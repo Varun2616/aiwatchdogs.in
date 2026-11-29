@@ -591,8 +591,8 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
 
                   <dl className="contrib-mobile-stats tabular">
                     <div>
-                      <dt>{agent.tasks_completed}</dt>
-                      <dd>Tasks</dd>
+                      <dt>{windowMode === 'hour' ? (agent.checks_1h ?? 0) : agent.tasks_completed}</dt>
+                      <dd>{windowMode === 'hour' ? 'Tasks (last hour)' : 'Tasks'}</dd>
                     </div>
                     <div>
                       <dt style={{ color: 'var(--ep-verified-fg)' }}>{agent.findings_verified ?? 0}</dt>
