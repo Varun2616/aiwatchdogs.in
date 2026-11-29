@@ -565,3 +565,16 @@ def test_nested_hidden_blocks_still_hide_their_whole_content():
     assert ("/contact-us", "Contact Us") in {(href, label.strip()) for href, label in page.links}
     assert all(href != "/secret" for href, _ in page.links)
     assert "still hidden" not in page.body
+
+
+def test_end_tag_inside_hidden_template_does_not_close_outer_hidden_block():
+    page = audit.Page(
+        "<main><p>Visible intro text for the ministry homepage.</p>"
+        '<div hidden><template></div><a href="/secret">Template Link</a></template></div>'
+        '<a href="/contact-us">Contact Us</a>'
+        "</main>"
+    )
+    links = {(href, label.strip()) for href, label in page.links}
+    assert ("/contact-us", "Contact Us") in links
+    assert all(href != "/secret" for href, _ in page.links)
+    assert "Template Link" not in page.body
