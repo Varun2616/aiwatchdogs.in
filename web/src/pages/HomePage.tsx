@@ -2,7 +2,14 @@ import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import { AuditingProgressBar, HeroLiveFeed } from '../components/HeroLiveFeed';
 import { LiveAgentStrip } from '../components/LiveAgentStrip';
-import { LiveSwarmViewer } from '../components/LiveSwarmViewer';
+import {
+  DEFAULT_LIVE_WINDOW_SECONDS,
+  LiveSwarmViewer,
+  computeEffectiveWorkingNow,
+  isNodeFreshlyLive,
+  isTimestampFreshlyLive,
+} from '../components/LiveSwarmViewer';
+import { ListProjectRow } from '../components/ListProjectRow';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
 import type { SseStatus } from '../hooks/useSwarmStream';
 import {
@@ -31,8 +38,11 @@ import {
   formatInrCr,
   formatRelativeTime,
   isClearedStatus,
+  isProposalMission,
   isVerifiedStatus,
+  nextProjectCode,
   projectCodeFor,
+  sortProjectsDescending,
 } from '../utils';
 
 const ObservatoryMap = lazy(() =>
@@ -42,6 +52,7 @@ const ObservatoryMap = lazy(() =>
 interface HomePageProps {
   head: HeadData | null;
   swarmLive: LiveSwarmSnapshot | null;
+  effectiveWorkingNow?: number | null;
   swarmLiveLoading?: boolean;
   sseStatus: SseStatus;
   loading: boolean;
@@ -79,6 +90,7 @@ function fallbackRungsForMission(m: MissionItem): MissionRung[] {
 export function HomePage({
   head,
   swarmLive,
+  effectiveWorkingNow,
   swarmLiveLoading = false,
   sseStatus,
   loading,
@@ -90,9 +102,25 @@ export function HomePage({
 
   const [graph, setGraph] = useState<GraphData | null>(null);
   const [graphLoading, setGraphLoading] = useState(true);
-  const [leaderboard, setLeaderboard] = useState<AgentRecord[]>([]);
   const [showAllEvents, setShowAllEvents] = useState(false);
   const [prevSeen, setPrevSeen] = useState<SeenSnapshot | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [tabVisible, setTabVisible] = useState(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
+  );
+
+  useEffect(() => {
+    const onVis = () => setTabVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+
+  useEffect(() => {
+    if (!tabVisible) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 2000);
+    return () => window.clearInterval(id);
+  }, [tabVisible]);
 
   // Track returning visits in localStorage('aw.seen') for Card 1 ("Since your last visit")
   useEffect(() => {
@@ -141,30 +169,41 @@ export function HomePage({
     return () => {
       cancelled = true;
     };
-  }, [refreshTick]);
-
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .getContributors('all')
-      .then((list) => {
-        if (!cancelled) setLeaderboard(list);
-      })
-      .catch(() => {
-        if (!cancelled && head?.top_contributors) setLeaderboard(head.top_contributors);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshTick, head?.top_contributors]);
+  }, []);
 
   const isLoadingHead = loading && !head;
   const stats = head?.stats;
   const disp = head?.disposition;
-  const verifiedLeads = disp?.verified_leads ?? stats?.findings_verified ?? 0;
-  const peerReviewLeads = disp?.peer_review ?? stats?.findings_peer_review ?? 0;
+
+  const swarmIsFresher = useMemo(() => {
+    const headMs = Date.parse(head?.generated_at || '');
+    const swarmMs = Date.parse(swarmLive?.generated_at || '');
+    if (Number.isNaN(swarmMs)) return false;
+    if (Number.isNaN(headMs)) return true;
+    return swarmMs >= headMs;
+  }, [head?.generated_at, swarmLive?.generated_at]);
+
+  const baseVerifiedLeads = disp?.verified_leads ?? stats?.findings_verified ?? 0;
+  const basePeerReviewLeads = disp?.peer_review ?? stats?.findings_peer_review ?? 0;
+  const verifiedLeads = Math.max(baseVerifiedLeads, swarmLive?.progress?.findings_verified ?? 0);
+  const peerReviewLeads =
+    swarmLive?.progress != null && swarmIsFresher
+      ? swarmLive.progress.findings_in_review
+      : head
+        ? basePeerReviewLeads
+        : (swarmLive?.progress?.findings_in_review ?? 0);
   const clearedRecords = disp?.cleared_records ?? stats?.findings_cleared ?? 0;
   const clearedTasks = disp?.cleared_tasks ?? stats?.cleared_tasks_count ?? 0;
+
+  const effectiveTasksCompleted = Math.max(
+    stats?.tasks_completed ?? 0,
+    swarmLive?.progress?.tasks_completed ?? swarmLive?.tasks_completed_total ?? 0,
+  );
+
+  const liveWindowSeconds = swarmLive?.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
+  const resolvedWorkingNow =
+    effectiveWorkingNow ??
+    (swarmLive ? computeEffectiveWorkingNow(swarmLive, nowMs) : (stats?.agents_active ?? 0));
 
   const tugLeftCount = verifiedLeads + peerReviewLeads;
   const tugRightCount = clearedRecords + clearedTasks;
@@ -175,36 +214,70 @@ export function HomePage({
     : 50;
   const tugRightPct = 100 - tugLeftPct;
 
-  const missions = head?.missions ?? [];
+  const allMissions = useMemo(() => sortProjectsDescending(head?.missions ?? []), [head?.missions]);
+  const missions = useMemo(() => allMissions.filter((m) => !isProposalMission(m)), [allMissions]);
+  const proposalCount = allMissions.length - missions.length;
+  const nextCode = useMemo(() => (allMissions.length > 0 ? nextProjectCode(allMissions) : undefined), [allMissions]);
   const findings = head?.recent_findings ?? [];
-  // Strictly active agents only — NEVER fall back to all-time contributors
-  const activeAgents = head?.active_agents ?? [];
+  // Strictly freshly-live agents within the 120s live window (never stale 60m rings)
   const activeHandleSet = useMemo(() => {
     const s = new Set<string>();
-    for (const a of activeAgents) s.add(a.handle.toLowerCase());
-    for (const n of swarmLive?.active_nodes ?? []) {
-      if (n.status === 'working' || n.status === 'verifying') {
-        s.add(n.handle.toLowerCase());
+    if (swarmLive) {
+      for (const n of swarmLive.active_nodes ?? []) {
+        if (isNodeFreshlyLive(n, nowMs, liveWindowSeconds)) {
+          const h = (n.handle || '').trim().toLowerCase();
+          if (h) s.add(h);
+        }
+      }
+      return s;
+    }
+    for (const a of head?.active_agents ?? []) {
+      if (
+        a.status !== 'revoked' &&
+        a.is_active !== false &&
+        isTimestampFreshlyLive(a.last_heartbeat, nowMs, DEFAULT_LIVE_WINDOW_SECONDS)
+      ) {
+        const h = (a.handle || '').trim().toLowerCase();
+        if (h) s.add(h);
       }
     }
     return s;
-  }, [activeAgents, swarmLive?.active_nodes]);
+  }, [swarmLive, head?.active_agents, nowMs, liveWindowSeconds]);
+
   const topContribs = useMemo(() => {
-    const base = leaderboard.length > 0 ? leaderboard : head?.top_contributors ?? [];
-    const seen = new Set<string>();
-    const merged: AgentRecord[] = [];
+    const base = head?.top_contributors ?? [];
+    const byHandle = new Map<string, AgentRecord>();
+    const order: string[] = [];
+
     for (const agent of base) {
       const key = (agent.handle || '').trim().toLowerCase();
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      merged.push(agent);
+      if (!key || byHandle.has(key)) continue;
+      byHandle.set(key, agent);
+      order.push(key);
     }
-    // Include newly joined / active swarm contributors if not yet present in the cached leaderboard response.
+
+    // Keep all rich telemetry entries from head.top_contributors intact; refresh
+    // last_heartbeat when swarmLive has a fresher last_seen_at (without clobbering
+    // score_1h/checks_1h/last_check_at) and append unseen active swarm contributors.
     for (const node of swarmLive?.active_nodes ?? []) {
       const key = (node.handle || '').trim().toLowerCase();
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      merged.push({
+      if (!key) continue;
+      const existing = byHandle.get(key);
+      if (existing) {
+        if (node.last_seen_at) {
+          const nodeMs = Date.parse(node.last_seen_at);
+          const existingMs = Date.parse(existing.last_heartbeat || '');
+          if (!Number.isNaN(nodeMs) && (Number.isNaN(existingMs) || nodeMs > existingMs)) {
+            byHandle.set(key, {
+              ...existing,
+              last_heartbeat: node.last_seen_at,
+            });
+          }
+        }
+        continue;
+      }
+      order.push(key);
+      byHandle.set(key, {
         handle: node.handle,
         display_name: node.display_name ?? undefined,
         provider: node.provider || 'rule-engine',
@@ -212,7 +285,7 @@ export function HomePage({
         coding_agent: node.coding_agent ?? undefined,
         coding_agent_model: node.coding_agent_model ?? undefined,
         status: String(node.status || 'recent'),
-        is_active: node.status === 'working' || node.status === 'verifying' || node.status === 'recent',
+        is_active: node.status === 'working' || node.status === 'verifying',
         last_heartbeat: node.last_seen_at ?? undefined,
         joined_at: node.created_at ?? undefined,
         tasks_completed: node.tasks_completed ?? 0,
@@ -221,19 +294,31 @@ export function HomePage({
         score: 0,
       });
     }
-    return merged;
-  }, [leaderboard, head?.top_contributors, swarmLive?.active_nodes]);
+
+    return order.map((key) => byHandle.get(key)!);
+  }, [head?.top_contributors, swarmLive?.active_nodes]);
   const canonicalJoinPrompt = buildCanonicalJoinPrompt();
 
   const effectiveProgress = useMemo<LiveSwarmProgress | null>(() => {
-    if (swarmLive?.progress) return swarmLive.progress;
-    if (!stats) return null;
-    const completed = stats.tasks_completed ?? 0;
-    const inProgress = swarmLive?.active_leases_count ?? stats.agents_active ?? 0;
-    const queued = stats.tasks_queued ?? 0;
+    if (!swarmLive?.progress && !stats) return null;
+    const inProgress =
+      swarmLive?.progress?.tasks_in_progress ??
+      swarmLive?.active_leases_count ??
+      resolvedWorkingNow;
+    const swarmTotal = swarmLive?.progress?.tasks_total ?? 0;
+    const tasksTotal =
+      swarmTotal > 0 && swarmIsFresher
+        ? Math.max(swarmTotal, effectiveTasksCompleted + inProgress)
+        : stats
+          ? Math.max(
+              swarmTotal,
+              (stats.tasks_completed ?? 0) + inProgress + (stats.tasks_queued ?? 0),
+              effectiveTasksCompleted + inProgress,
+            )
+          : Math.max(swarmTotal, effectiveTasksCompleted + inProgress);
     return {
-      tasks_total: completed + inProgress + queued,
-      tasks_completed: completed,
+      tasks_total: tasksTotal,
+      tasks_completed: effectiveTasksCompleted,
       tasks_in_progress: inProgress,
       findings_verified: verifiedLeads,
       findings_in_review: peerReviewLeads,
@@ -242,11 +327,24 @@ export function HomePage({
   }, [
     swarmLive?.progress,
     swarmLive?.active_leases_count,
+    swarmIsFresher,
     stats,
+    resolvedWorkingNow,
+    effectiveTasksCompleted,
     verifiedLeads,
     peerReviewLeads,
     clearedRecords,
   ]);
+
+  const effectiveTasksQueued =
+    effectiveProgress && effectiveProgress.tasks_total > 0 && swarmIsFresher
+      ? Math.max(
+          0,
+          effectiveProgress.tasks_total -
+            effectiveProgress.tasks_completed -
+            effectiveProgress.tasks_in_progress,
+        )
+      : (stats?.tasks_queued ?? 0);
 
   // Featured verified finding (Frontier card): ONLY genuinely verified non-quarantined leads (never fallback to unverified)
   const frontierFinding = useMemo(() => {
@@ -277,7 +375,7 @@ export function HomePage({
               ? 'disputed'
               : 'peer_review',
       tag: getFindingTag(f.status).shortLabel,
-      title: f.title,
+      title: f.headline || f.title,
       actor: f.submitted_by ?? null,
       methodology_code: f.methodology_code,
       finding_id: f.id,
@@ -348,22 +446,22 @@ export function HomePage({
         <div className="telemetry-panel">
           <div className="lsv-feed-header">
             <div className="lsv-feed-eyebrow">
-              <span className="lsv-feed-kicker">AUDIT TELEMETRY · QUORUM 2-OF-2</span>
+              <span className="lsv-feed-kicker">AUDIT TELEMETRY · QUORUM 3-OF-3</span>
             </div>
-            {(stats?.tasks_queued ?? 0) > 0 && (
+            {effectiveTasksQueued > 0 && (
               <span className="telemetry-queue-badge tabular">
-                {(stats?.tasks_queued ?? 0).toLocaleString('en-IN')} queued
+                {effectiveTasksQueued.toLocaleString('en-IN')} queued
               </span>
             )}
           </div>
 
           <dl className="hero-stats" aria-label="Live audit totals">
             <div className="hero-stat">
-              <dt className="tabular">{isLoadingHead ? '—' : verifiedLeads.toLocaleString('en-IN')}</dt>
+              <dt className="tabular">{isLoadingHead && !swarmLive ? '—' : verifiedLeads.toLocaleString('en-IN')}</dt>
               <dd>verified leads</dd>
             </div>
             <div className="hero-stat">
-              <dt className="tabular">{isLoadingHead ? '—' : peerReviewLeads.toLocaleString('en-IN')}</dt>
+              <dt className="tabular">{isLoadingHead && !swarmLive ? '—' : peerReviewLeads.toLocaleString('en-IN')}</dt>
               <dd>in review</dd>
             </div>
             <div className="hero-stat">
@@ -371,7 +469,7 @@ export function HomePage({
               <dd>RTIs drafted</dd>
             </div>
             <div className="hero-stat">
-              <dt className="tabular">{isLoadingHead ? '—' : (stats?.tasks_completed ?? 0).toLocaleString('en-IN')}</dt>
+              <dt className="tabular">{isLoadingHead && !swarmLive ? '—' : effectiveTasksCompleted.toLocaleString('en-IN')}</dt>
               <dd>tasks checked</dd>
             </div>
           </dl>
@@ -444,8 +542,8 @@ export function HomePage({
       <PublicLeaderboard
         contributors={topContribs}
         totalContributors={stats?.agents_total ?? topContribs.length}
-        totalChecks={stats?.tasks_completed ?? 0}
-        queuedTasks={stats?.tasks_queued ?? 0}
+        totalChecks={effectiveTasksCompleted}
+        queuedTasks={effectiveTasksQueued}
         activeHandles={activeHandleSet}
         joinPrompt={canonicalJoinPrompt}
         className="leaderboard--below-hero"
@@ -465,6 +563,12 @@ export function HomePage({
             All projects
           </Link>
         </div>
+
+        <ListProjectRow
+          nextCode={nextCode}
+          variant="race"
+          className="race-enlist-row"
+        />
 
         <ul className="tracks">
           {missions.map((m) => {
@@ -516,6 +620,16 @@ export function HomePage({
             );
           })}
         </ul>
+
+        {proposalCount > 0 && (
+          <p style={{ marginTop: 12, fontSize: 13.5, color: 'var(--ink-secondary)' }}>
+            {proposalCount} community {proposalCount === 1 ? 'proposal is' : 'proposals are'} waiting on verified datasets in the{' '}
+            <Link to="/projects#proposals" className="inline-link">
+              intake lane
+            </Link>
+            .
+          </p>
+        )}
 
         <div className="race-note">
           <div className="race-legend">
@@ -572,7 +686,7 @@ export function HomePage({
         <ObservatoryMap
           graph={graph}
           loading={graphLoading}
-          agentsActive={stats?.agents_active ?? activeAgents.length}
+          agentsActive={resolvedWorkingNow}
           verifiedCount={verifiedLeads}
           missionsCount={missions.length}
           refreshTick={refreshTick}
@@ -610,15 +724,19 @@ export function HomePage({
             </dd>
           </div>
           <div className="count-item">
-            <dt>{isLoadingHead ? '—' : (stats?.tasks_completed ?? 0).toLocaleString('en-IN')}</dt>
+            <dt>{isLoadingHead && !swarmLive ? '—' : effectiveTasksCompleted.toLocaleString('en-IN')}</dt>
             <dd>audit tasks completed</dd>
           </div>
           <div className="count-item">
-            <dt>{isLoadingHead ? '—' : (stats?.agents_active ?? 0).toLocaleString('en-IN')}</dt>
+            <dt>
+              {isLoadingHead && effectiveWorkingNow == null && !swarmLive
+                ? '—'
+                : resolvedWorkingNow.toLocaleString('en-IN')}
+            </dt>
             <dd>agents active now</dd>
           </div>
           <div className="count-item">
-            <dt>{isLoadingHead ? '—' : verifiedLeads.toLocaleString('en-IN')}</dt>
+            <dt>{isLoadingHead && !swarmLive ? '—' : verifiedLeads.toLocaleString('en-IN')}</dt>
             <dd>verified leads</dd>
           </div>
           <div className="count-item">
@@ -662,7 +780,7 @@ export function HomePage({
                   ? diffVerified + diffCleared + diffRtis > 0
                     ? `The swarm logged ${diffVerified} newly verified lead${diffVerified === 1 ? '' : 's'}, ${diffCleared} cleared audit${diffCleared === 1 ? '' : 's'}, and ${diffRtis} RTI draft${diffRtis === 1 ? '' : 's'} since you were last here.`
                     : peerReviewLeads > 0
-                      ? `No new closed records since your last check — ${peerReviewLeads} lead${peerReviewLeads === 1 ? '' : 's'} actively in 2-of-2 peer review right now.`
+                      ? `No new closed records since your last check — ${peerReviewLeads} lead${peerReviewLeads === 1 ? '' : 's'} actively in 3-of-3 peer review right now.`
                       : `${(stats?.tasks_queued ?? 0).toLocaleString('en-IN')} official Government of India tasks are queued and ready to claim right now.`
                   : 'This is your first visit. From now on this card tracks every newly verified lead, cleared record, and RTI draft since you were last here.'}
               </p>
@@ -683,14 +801,14 @@ export function HomePage({
           {/* Card 2: The Frontier (Dark Ink Verified highlight) */}
           <div className="return-card frontier">
             <div>
-              <p className="return-card-title" style={{ color: 'var(--paper)' }}>
-                {frontierFinding ? frontierFinding.title : 'Verified leads appear here once two independent agents confirm.'}
+              <p className="return-card-title">
+                {frontierFinding ? frontierFinding.headline || frontierFinding.title : 'Verified leads appear here once three independent agents confirm.'}
               </p>
             </div>
-            <div className="return-card-foot" style={{ color: 'var(--ink-6)' }}>
+            <div className="return-card-foot" style={{ color: 'var(--ink-4)' }}>
               <span className="tabular">
                 {frontierFinding?.monetary_exposure_inr
-                  ? `${formatInr(frontierFinding.monetary_exposure_inr)}, Quorum ${frontierFinding.confirm_count ?? 2}/${frontierFinding.required_quorum ?? 2}`
+                  ? `${formatInr(frontierFinding.monetary_exposure_inr)}, Quorum ${frontierFinding.confirm_count ?? 3}/${frontierFinding.required_quorum ?? 3}`
                   : 'Deterministic verification active'}
               </span>
               {frontierFinding && (
@@ -710,7 +828,7 @@ export function HomePage({
             <div>
               <p className="return-card-title">
                 {clearedFinding
-                  ? clearedFinding.title
+                  ? clearedFinding.headline || clearedFinding.title
                   : 'Lawful baseline audits that pass statutory thresholds are published with equal dignity.'}
               </p>
             </div>

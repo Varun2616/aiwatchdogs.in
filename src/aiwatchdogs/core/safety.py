@@ -8,7 +8,9 @@ import ipaddress
 import math
 import os
 import re
+import sys
 import unicodedata
+from bisect import bisect_left, bisect_right
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -49,7 +51,13 @@ _SEP = r"[\s\-\u2010-\u2015]"
 # Candidate 12-digit Aadhaar (UIDAI numbers always begin with digits 2-9).
 # Digit-only boundaries ensure labelled values (e.g. "Aadhaar234567890123", "aadhaar_234567890123",
 # "आधार234567890123") are still caught; whole cryptographic hex digests are excluded separately.
-_AADHAAR_CANDIDATE_RE = re.compile(rf"(?<!\d)([2-9]\d{{3}}{_SEP}?\d{{4}}{_SEP}?\d{{4}})(?!\d)")
+# Between groups: up to 4 horizontal spaces (any Unicode space), one line break, or a dash with optional
+# spaces around it. Matching runs on _aadhaar_view(), where non-ASCII digits are read as ASCII and invisible
+# format characters (soft hyphen, zero-width space/joiners, word joiner, BOM) are dropped.
+_AADHAAR_SEP = r"(?:[^\S\n]{1,4}|\n|[^\S\n]{0,2}[\-\u2010-\u2015][^\S\n]{0,2})"
+_AADHAAR_CANDIDATE_RE = re.compile(
+    rf"(?<![0-9])([2-9][0-9]{{3}}{_AADHAAR_SEP}?[0-9]{{4}}{_AADHAAR_SEP}?[0-9]{{4}})(?![0-9])"
+)
 
 # Whole cryptographic hex digests (MD5 32, SHA-1 40, SHA-224 56, SHA-256 64, SHA-384 96, SHA-512 128)
 # containing at least one hex letter A-F, so embedded 12-digit runs inside hashes are never misclassified.
@@ -84,6 +92,35 @@ _PHONE_BARE_RE = re.compile(r"(?<![\w₹.])([6-9]\d{9})(?![\w])")
 _PHONE_BARE_SPLIT_RE = re.compile(
     rf"(?<![\w])([6-9]\d{{4}}{_SEP}\d{{5}}|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}})(?![\w])"
 )
+_PHONE_CONTEXT_CUE_RE = re.compile(
+    r"\b(?:phone|mobile|mob|tel|telephone|contact|call|helpline|whatsapp)\b",
+    re.IGNORECASE,
+)
+_AADHAAR_CONTEXT_CUE_RE = re.compile(r"\b(?:aadhaar|aadhar|uidai)\b|आधार", re.IGNORECASE)
+
+
+def _is_statistical_table_digits(
+    text: str,
+    start: int,
+    end: int,
+    matched: str,
+    cue_re: re.Pattern[str],
+) -> bool:
+    """Return True only when whitespace-separated numbers sit inside an unlabelled >=5-column numeric table row."""
+    if not any(ch.isspace() for ch in matched) or any(
+        ch in "-\u2010\u2011\u2012\u2013\u2014\u2015" for ch in matched
+    ):
+        return False
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    end_idx = len(text) if line_end == -1 else line_end
+    line = text[line_start:end_idx]
+    if cue_re.search(line):
+        return False
+    before_on_line = text[line_start:start]
+    after_on_line = text[end:end_idx]
+    adjacent_col = bool(re.search(r"\b\d+\s+$", before_on_line) or re.match(r"^\s+\d+\b", after_on_line))
+    return adjacent_col and len(re.findall(r"\b\d+\b", line)) >= 5
 
 # Email addresses — linear-time anchored pattern (prevents O(N^2) backtracking ReDoS).
 _EMAIL_RE = re.compile(
@@ -392,6 +429,145 @@ def _record_redaction(redactions: list[str], tag: str) -> None:
         redactions.append(tag)
 
 
+_DIGIT_TRANSLATION: dict[int, str] | None = None
+_FORMAT_CHAR_RE: re.Pattern[str] | None = None
+_NUMBER_TOKEN_RE = re.compile(r"\b\d+\b")
+_DASH_CHARS = "-\u2010\u2011\u2012\u2013\u2014\u2015"
+
+
+def _unicode_digit_tables() -> tuple[dict[int, str], re.Pattern[str]]:
+    """Non-ASCII decimal digit -> ASCII digit table, and a pattern for invisible format characters (built once)."""
+    global _DIGIT_TRANSLATION, _FORMAT_CHAR_RE
+    if _DIGIT_TRANSLATION is None or _FORMAT_CHAR_RE is None:
+        digits: dict[int, str] = {}
+        formats: list[str] = []
+        for code_point in range(0x80, sys.maxunicode + 1):
+            ch = chr(code_point)
+            category = unicodedata.category(ch)
+            if category == "Nd":
+                digits[code_point] = str(unicodedata.decimal(ch))
+            elif category == "Cf":
+                formats.append(re.escape(ch))
+        _FORMAT_CHAR_RE = re.compile("[" + "".join(formats) + "]")
+        _DIGIT_TRANSLATION = digits
+    return _DIGIT_TRANSLATION, _FORMAT_CHAR_RE
+
+
+def _aadhaar_spans(text: str, skip_spans: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], bool]:
+    """Spans of ``text`` holding valid Aadhaar numbers to redact, and whether any was kept as a table column.
+
+    Matching runs on two views of the text with the same positions as ``text`` where possible: one with
+    non-ASCII digits read as ASCII (invisible format characters still separate numbers, as before), and one
+    that also drops those characters, so "2345\u00ad6789\u00ad0124" and "234567\u200b890124" are caught while
+    "1\u200b2345 6789 0124" still is. The numeric-table exemption is decided once, against neighbouring numbers
+    that are not themselves Aadhaar candidates, so the result does not depend on the order of redactions.
+    """
+    if text.isascii():
+        keep = text
+        dropped: tuple[str, list[int], list[int]] | None = None
+    else:
+        digit_table, format_re = _unicode_digit_tables()
+        keep = text.translate(digit_table)  # one ASCII digit per non-ASCII digit: positions are unchanged
+        dropped = None
+        if format_re.search(keep):
+            parts: list[str] = []
+            view_starts: list[int] = []
+            orig_starts: list[int] = []
+            pos = view_len = 0
+            for m in format_re.finditer(keep):
+                if m.start() > pos:
+                    parts.append(keep[pos : m.start()])
+                    view_starts.append(view_len)
+                    orig_starts.append(pos)
+                    view_len += m.start() - pos
+                pos = m.end()
+            if pos < len(keep):
+                parts.append(keep[pos:])
+                view_starts.append(view_len)
+                orig_starts.append(pos)
+            dropped = ("".join(parts), view_starts, orig_starts)
+
+    if dropped is None and _AADHAAR_CANDIDATE_RE.search(keep) is None:
+        return [], False  # nearly every string: no 12-digit candidate at all
+
+    found: set[tuple[int, int]] = set()
+
+    def _collect(view: str, to_orig: Any) -> None:
+        for m in _AADHAAR_CANDIDATE_RE.finditer(view):
+            if not _is_valid_aadhaar(m.group(1)):
+                continue
+            start, end = to_orig(*m.span(1))
+            if any(s0 <= start and end <= s1 for s0, s1 in skip_spans):
+                continue
+            found.add((start, end))
+
+    _collect(keep, lambda a, b: (a, b))
+    if dropped is not None:
+        view, view_starts, orig_starts = dropped
+
+        def _to_orig(a: int, b: int) -> tuple[int, int]:
+            def one(i: int) -> int:
+                seg = bisect_right(view_starts, i) - 1
+                return orig_starts[seg] + (i - view_starts[seg])
+
+            return one(a), one(b - 1) + 1
+
+        _collect(view, _to_orig)
+    if not found:
+        return [], False
+    candidates = sorted(found)
+    cue_present = bool(_AADHAAR_CONTEXT_CUE_RE.search(keep)) or (
+        dropped is not None and bool(_AADHAAR_CONTEXT_CUE_RE.search(dropped[0]))
+    )
+    if cue_present:  # an Aadhaar label anywhere (e.g. a column header) means no row is a plain statistics row
+        return candidates, False
+
+    tokens = [(m.start(), m.end()) for m in _NUMBER_TOKEN_RE.finditer(keep)]
+    token_starts = [t[0] for t in tokens]
+    owned = [False] * len(tokens)
+    for start, end in candidates:
+        for i in range(bisect_left(token_starts, start), bisect_left(token_starts, end)):
+            owned[i] = True
+    plain_prefix = [0]
+    for is_owned in owned:
+        plain_prefix.append(plain_prefix[-1] + (0 if is_owned else 1))
+    newlines = [m.start() for m in re.finditer("\n", keep)]
+
+    redact: list[tuple[int, int]] = []
+    kept_any = False
+    for start, end in candidates:
+        span_text = keep[start:end]
+        if not any(ch.isspace() for ch in span_text) or any(ch in _DASH_CHARS for ch in span_text):
+            redact.append((start, end))
+            continue
+        nl = bisect_left(newlines, start)
+        line_start = newlines[nl - 1] + 1 if nl > 0 else 0
+        nl_end = bisect_left(newlines, end)
+        line_end = newlines[nl_end] if nl_end < len(newlines) else len(keep)
+        first = bisect_left(token_starts, line_start)
+        last = bisect_left(token_starts, line_end)
+        own_first = bisect_left(token_starts, start)
+        own_last = bisect_left(token_starts, end)
+        numbers_on_line = (plain_prefix[last] - plain_prefix[first]) + (own_last - own_first)
+        before = own_first - 1
+        after = own_last
+        number_before = (
+            before >= first
+            and not owned[before]
+            and keep[tokens[before][1] : start].isspace()
+        )
+        number_after = (
+            after < last
+            and not owned[after]
+            and keep[end : tokens[after][0]].isspace()
+        )
+        if number_before and number_after and numbers_on_line >= 5:
+            kept_any = True
+            continue
+        redact.append((start, end))
+    return redact, kept_any
+
+
 def scrub_pii(text: str) -> tuple[str, list[str]]:
     """Scrub personal Indian PII from text per DPDP Act 2023 & Aadhaar Act 2016.
 
@@ -407,8 +583,28 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
     if not text:
         return text, []
 
+    cleaned, redactions, kept_table_numbers = _scrub_pii_once(text)
+    # A number kept as a table column can be exposed once its neighbour is redacted (e.g. a phone number
+    # beside an Aadhaar number), so repeat until nothing changes: scrubbing twice must equal scrubbing once.
+    # Aadhaar decisions are order-independent within a pass, so this rarely needs more than one extra pass;
+    # the bound keeps a crafted input from forcing many passes.
+    for _ in range(16):
+        if not kept_table_numbers:
+            break
+        again, more, kept_table_numbers = _scrub_pii_once(cleaned)
+        for tag in more:
+            _record_redaction(redactions, tag)
+        if again == cleaned:
+            break
+        cleaned = again
+    return cleaned, redactions
+
+
+def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
+    """One redaction pass; the flag says whether any number was kept only because it looked like a table column."""
     redactions: list[str] = []
     cleaned = text
+    kept_table_numbers = False
 
     hex_digest_spans = [
         (m.start(), m.end())
@@ -417,17 +613,22 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
     ]
 
     # 1. Aadhaar (12-digit Verhoeff-validated), skipping substrings inside whole hex digests
-    def _replace_aadhaar(match: re.Match[str]) -> str:
-        start, end = match.span(1)
-        if any(h_start <= start and end <= h_end for h_start, h_end in hex_digest_spans):
-            return match.group(0)
-        raw = match.group(1)
-        if _is_valid_aadhaar(raw):
-            _record_redaction(redactions, "aadhaar")
-            return "[REDACTED_AADHAAR]"
-        return match.group(0)
-
-    cleaned = _AADHAAR_CANDIDATE_RE.sub(_replace_aadhaar, cleaned)
+    if cleaned.isascii() and _AADHAAR_CANDIDATE_RE.search(cleaned) is None:
+        aadhaar_spans: list[tuple[int, int]] = []  # fast path: plain ASCII text with no 12-digit candidate
+    else:
+        aadhaar_spans, kept_table_numbers = _aadhaar_spans(cleaned, hex_digest_spans)
+    if aadhaar_spans:
+        _record_redaction(redactions, "aadhaar")
+        pieces: list[str] = []
+        last = 0
+        for start, end in aadhaar_spans:
+            if start < last:  # overlapping matches from the two views: extend the redaction
+                continue
+            pieces.append(cleaned[last:start])
+            pieces.append("[REDACTED_AADHAAR]")
+            last = end
+        pieces.append(cleaned[last:])
+        cleaned = "".join(pieces)
 
     # 2. Standalone PAN (case-insensitive)
     def _replace_pan(match: re.Match[str]) -> str:
@@ -470,8 +671,17 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
         _record_redaction(redactions, "phone")
         return "[REDACTED_PHONE]"
 
+    def _replace_bare_split_phone(match: re.Match[str]) -> str:
+        nonlocal kept_table_numbers
+        matched = match.group(0)
+        if _is_statistical_table_digits(cleaned, match.start(), match.end(), matched, _PHONE_CONTEXT_CUE_RE):
+            kept_table_numbers = True
+            return matched
+        _record_redaction(redactions, "phone")
+        return "[REDACTED_PHONE]"
+
     cleaned = _PHONE_PREFIXED_RE.sub(_replace_prefixed_phone, cleaned)
-    cleaned = _PHONE_BARE_SPLIT_RE.sub(_replace_prefixed_phone, cleaned)
+    cleaned = _PHONE_BARE_SPLIT_RE.sub(_replace_bare_split_phone, cleaned)
 
     def _replace_bare_phone(match: re.Match[str]) -> str:
         digits = match.group(1)
@@ -488,7 +698,7 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
 
     cleaned = _PHONE_BARE_RE.sub(_replace_bare_phone, cleaned)
 
-    return cleaned, redactions
+    return cleaned, redactions, kept_table_numbers
 
 
 def scrub_sensitive_field_value(key: str, val: Any, redactions: list[str]) -> tuple[bool, Any]:
@@ -656,3 +866,94 @@ def verify_token_digest(token: str, stored_hash: str, *, pepper: str | None = No
         expected = "hmac:" + hmac.new(secret.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected, stored_hash)
     return hmac.compare_digest(compute_sha256(token), stored_hash)
+
+
+_DISALLOWED_HTML_CHARS = frozenset("<>")
+
+
+def validate_safe_single_line_text(
+    value: Any,
+    *,
+    field: str = "display_name",
+    max_length: int = 120,
+    disallow_html: bool = True,
+) -> str:
+    """Validate and clean a single-line public profile text field.
+
+    Rejects CR/LF newlines, ASCII/Unicode control or invisible format characters (Cc/Cf),
+    and (by default) raw HTML angle brackets ``<`` / ``>`` so probe payloads such as
+    ``<img src=x onerror=...>`` or YAML frontmatter newline injections fail closed with HTTP 422.
+    """
+    raw = str("" if value is None else value)
+    if "\r" in raw or "\n" in raw:
+        raise ValueError(f"{field} must be a single line (newlines are not allowed).")
+    for ch in raw:
+        cat = unicodedata.category(ch)
+        if cat in {"Cc", "Cf"}:
+            raise ValueError(f"{field} must not contain control or invisible formatting characters.")
+        if disallow_html and ch in _DISALLOWED_HTML_CHARS:
+            raise ValueError(f"{field} must not contain HTML angle brackets ('<' or '>').")
+    collapsed = " ".join(raw.split()).strip()[:max_length]
+    scrubbed, _ = scrub_pii(collapsed)
+    return scrubbed.strip()[:max_length]
+
+
+def sanitize_markdown_inline(value: Any, *, max_len: int = 160) -> str:
+    """Defense-in-depth inline Markdown sanitizer for untrusted/legacy DB strings.
+
+    Strips newlines and control/invisible characters, collapses whitespace, and escapes
+    raw HTML angle brackets so rendered `.md` pages can never break line structure or
+    embed raw HTML tags even if legacy rows exist in the database.
+    """
+    raw = str("" if value is None else value)
+    cleaned_chars = [
+        " " if ch in ("\r", "\n", "\t") else ch
+        for ch in raw
+        if ch in ("\r", "\n", "\t") or unicodedata.category(ch) not in {"Cc", "Cf"}
+    ]
+    text = " ".join("".join(cleaned_chars).split())
+    text = text.replace("<", "&lt;").replace(">", "&gt;")
+    if len(text) > max_len:
+        text = text[: max_len - 1] + "…"
+    return text
+
+
+_NON_SYBIL_CLIENT_IPS = frozenset({"", "unknown", "testclient", "localhost", "127.0.0.1", "::1"})
+
+
+def compute_client_ip_hash(client_ip: str | None) -> str:
+    """Compute a privacy-preserving salted hash for a real routable client IP (or '' for local/test).
+
+    Normalizes IPv4-mapped IPv6 addresses to IPv4 and collapses IPv6 addresses to their /64
+    prefix so privacy-address rotation on the same network maps consistently without ever
+    persisting raw IP addresses in the database.
+    """
+    raw = str(client_ip or "").strip().lower()
+    if not raw or raw in _NON_SYBIL_CLIENT_IPS:
+        return ""
+    if raw.startswith("[") and "]" in raw:
+        raw = raw[1 : raw.index("]")]
+    elif raw.count(":") == 1 and "." in raw:
+        # Strip trailing :port from IPv4:port
+        raw = raw.split(":", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(raw)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        if ip_obj.is_loopback or ip_obj.is_unspecified:
+            return ""
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            canonical = str(ipaddress.IPv6Network((ip_obj, 64), strict=False).network_address) + "/64"
+        else:
+            canonical = str(ip_obj)
+    except ValueError:
+        canonical = raw[:64]
+
+    secret = (
+        os.environ.get("AIWATCHDOGS_IP_HASH_SECRET", "").strip()
+        or os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
+    )
+    msg = f"awd-ip-v1:{canonical}".encode("utf-8")
+    if secret:
+        return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+    return hashlib.sha256(msg).hexdigest()[:32]

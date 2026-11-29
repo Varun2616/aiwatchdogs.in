@@ -12,6 +12,7 @@ Defensive defaults for unattended execution:
 from __future__ import annotations
 
 import csv
+import gzip
 import html
 from html.parser import HTMLParser
 import io
@@ -22,6 +23,7 @@ import os
 import re
 import socket
 import stat
+import tarfile
 import tempfile
 import threading
 import time
@@ -59,6 +61,7 @@ DEFAULT_MAX_PDF_CHARS = 50_000_000
 DEFAULT_MAX_SHARED_STRINGS = 500_000
 DEFAULT_MAX_REDIRECTS = 5
 DEFAULT_CACHE_TTL_SECONDS = 3600
+_SHA256_PIN_RE = re.compile(r"[0-9a-fA-F]{64}")
 _PINNED_MEM_CACHE_MAX_ENTRIES = 16
 _PINNED_MEM_CACHE_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB bounded in-process cache for SHA-256-pinned artifacts
 _PINNED_MEM_CACHE_LOCK = threading.Lock()
@@ -242,6 +245,9 @@ def _parse_datetime_flex(value: Any) -> datetime | None:
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
         "%Y-%m-%d",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y/%m/%d",
         "%Y-%d-%m %H:%M:%S",
         "%Y-%d-%m %H:%M",
         "%Y-%d-%m",
@@ -281,14 +287,60 @@ def _infer_jurisdiction(source_ref: str, explicit: Any = None) -> str:
     if explicit and str(explicit).strip():
         return str(explicit).strip()
     lower = source_ref.lower()
-    if "assam" in lower:
+    if "assam" in lower or "/publication/131" in lower:
         return "State:Assam"
-    if "himachal" in lower or "hp_health" in lower or "hp%20health" in lower or "hptenders" in lower:
+    if (
+        "himachal" in lower
+        or "hp_health" in lower
+        or "hp%20health" in lower
+        or "hptenders" in lower
+        or "/publication/77" in lower
+    ):
         return "State:Himachal Pradesh"
+    if "odisha" in lower or "orissa" in lower or "tendersodisha" in lower:
+        return "State:Odisha"
+    if (
+        "uttar pradesh" in lower
+        or "flood-data-ecosystem-up" in lower
+        or "all_up_tenders" in lower
+        or "etender.up.nic.in" in lower
+    ):
+        return "State:Uttar Pradesh"
     if "andhra" in lower or "ap_child" in lower:
         return "State:Andhra Pradesh"
-    if "mp-jjm" in lower or "mp_jjm" in lower or "bhopal" in lower:
+    if "madhya pradesh" in lower or "mp-jjm" in lower or "mp_jjm" in lower or "mprrda" in lower or "bhopal" in lower:
         return "State:Madhya Pradesh"
+    state_markers: tuple[tuple[str, str], ...] = (
+        ("arunachal pradesh", "State:Arunachal Pradesh"),
+        ("bihar", "State:Bihar"),
+        ("chhattisgarh", "State:Chhattisgarh"),
+        ("goa", "State:Goa"),
+        ("gujarat", "State:Gujarat"),
+        ("haryana", "State:Haryana"),
+        ("jharkhand", "State:Jharkhand"),
+        ("karnataka", "State:Karnataka"),
+        ("kerala", "State:Kerala"),
+        ("maharashtra", "State:Maharashtra"),
+        ("manipur", "State:Manipur"),
+        ("meghalaya", "State:Meghalaya"),
+        ("mizoram", "State:Mizoram"),
+        ("nagaland", "State:Nagaland"),
+        ("punjab", "State:Punjab"),
+        ("rajasthan", "State:Rajasthan"),
+        ("sikkim", "State:Sikkim"),
+        ("tamil nadu", "State:Tamil Nadu"),
+        ("telangana", "State:Telangana"),
+        ("tripura", "State:Tripura"),
+        ("uttarakhand", "State:Uttarakhand"),
+        ("west bengal", "State:West Bengal"),
+        ("jammu and kashmir", "UT:Jammu and Kashmir"),
+        ("puducherry", "UT:Puducherry"),
+        ("chandigarh", "UT:Chandigarh"),
+        ("ladakh", "UT:Ladakh"),
+    )
+    for token, label in state_markers:
+        if re.search(rf"(?<![a-z]){re.escape(token)}(?![a-z])", lower):
+            return label
     return "Union of India"
 
 
@@ -359,6 +411,9 @@ def _flatten_ocds_release(
     bids_details = bids_obj.get("details") or []
     if not isinstance(bids_details, list):
         bids_details = []
+    # Unwrap accidental nested 1-element list wrapping on bids.details
+    while len(bids_details) == 1 and isinstance(bids_details[0], list):
+        bids_details = bids_details[0]
 
     period = _unwrap_dict(tender.get("tenderPeriod"))
     tender_published_date = str(tender.get("datePublished") or "").strip()
@@ -373,7 +428,7 @@ def _flatten_ocds_release(
         bid_window_days = _to_int_opt(period.get("durationInDays"))
 
     bid_count = _to_int_opt(tender.get("numberOfTenderers"))
-    if bid_count is None and bids_details:
+    if (bid_count is None or bid_count == 0) and bids_details:
         bid_count = len(bids_details)
 
     tender_val_obj = _unwrap_dict(tender.get("value"))
@@ -430,6 +485,35 @@ def _flatten_ocds_release(
         else ("tender_estimate" if tender_value_inr > 0 else "unrecorded")
     )
 
+    qualified_bid_count = _to_int_opt(
+        tender.get("numberOfQualifiedTenderers") or tender.get("qualifiedTenderers")
+    )
+    if qualified_bid_count is None and bids_details:
+        # Distinguish technical-stage rejection ("Rejected-Technical", "Not Admitted-*") from
+        # financially evaluated bids ("Accepted-*", "Rejected-AOC", "Rejected-Finance", "valid").
+        tech_eval_present = False
+        tech_passed = 0
+        for b in bids_details:
+            if not isinstance(b, dict):
+                continue
+            bstatus = str(b.get("status") or b.get("bidStatus") or b.get("tendererStatus") or "").strip().lower()
+            if not bstatus:
+                continue
+            if bstatus.startswith(("rejected-technical", "rejected_technical", "not admitted", "not-admitted", "not_admitted", "rejected-prequal", "rejected-eligib")) or bstatus in {"disqualified", "invalid", "withdrawn"}:
+                tech_eval_present = True
+            elif bstatus.startswith(("accepted", "rejected-aoc", "rejected_aoc", "rejected-finance", "rejected_finance", "rejected-financial")) or bstatus in {"valid", "qualified", "responsive"}:
+                tech_eval_present = True
+                tech_passed += 1
+        if tech_eval_present and tech_passed > 0:
+            qualified_bid_count = tech_passed
+
+    procurement_method_details = str(tender.get("procurementMethodDetails") or "").strip()
+    exemption_reason = str(
+        tender.get("procurementMethodRationale")
+        or first_award.get("rationale")
+        or ""
+    ).strip()
+
     return {
         "ocid": release.get("ocid") or "",
         "tender_id": tender.get("id") or release.get("ocid") or release.get("id") or "",
@@ -437,7 +521,10 @@ def _flatten_ocds_release(
         "buyer_name": buyer.get("name") or procuring_entity.get("name") or "",
         "buyer_id": buyer.get("id") or procuring_entity.get("id") or "",
         "procurement_method": tender.get("procurementMethod") or "open",
+        "procurement_method_details": procurement_method_details,
+        "exemption_reason": exemption_reason,
         "bid_count": bid_count,
+        "qualified_bid_count": qualified_bid_count,
         "release_date": release_date,
         "tender_published_date": tender_published_date,
         "tender_start_date": start_date,
@@ -550,8 +637,18 @@ def _normalize_ocds_flat_row(
     out["buyer_name"] = out.get("buyer_name") or buyer_name
     out["buyer_id"] = out.get("buyer_id") or buyer_id
     out["procurement_method"] = out.get("procurement_method") or str(row.get("tender/procurementMethod") or "open").strip()
+    out["procurement_method_details"] = out.get("procurement_method_details") or str(
+        row.get("tender/procurementMethodDetails") or ""
+    ).strip()
+    out["exemption_reason"] = out.get("exemption_reason") or str(
+        row.get("tender/procurementMethodRationale") or row.get("awards/0/rationale") or ""
+    ).strip()
     if "bid_count" not in out or out["bid_count"] is None:
         out["bid_count"] = bid_count
+    if "qualified_bid_count" not in out or out["qualified_bid_count"] is None:
+        out["qualified_bid_count"] = _to_int_opt(
+            row.get("tender/numberOfQualifiedTenderers") or row.get("qualified_bid_count")
+        )
     out["release_date"] = out.get("release_date") or release_date
     out["tender_published_date"] = out.get("tender_published_date") or tender_published_date
     out["tender_start_date"] = out.get("tender_start_date") or start_date
@@ -592,13 +689,26 @@ def _infer_format(source_ref: str, fmt: str | None, content_type: str = "", raw_
     if "application/pdf" in ct or raw_bytes[:5] == b"%PDF-":
         return "pdf"
 
-    parsed_path = urlparse(source_ref).path if _is_url(source_ref) else source_ref
+    parsed_url = urlparse(source_ref) if _is_url(source_ref) else None
+    parsed_path = parsed_url.path if parsed_url is not None else source_ref
     lower_path = parsed_path.lower()
+    lower_query = (parsed_url.query or "").lower() if parsed_url is not None else ""
+    if (
+        lower_path.endswith((".tar", ".tar.gz", ".tgz"))
+        or ".tar.gz" in lower_query
+        or ".tgz" in lower_query
+        or (len(raw_bytes) > 262 and raw_bytes[257:262] == b"ustar")
+    ):
+        return "tar"
+    if lower_path.endswith(".gz") or ".gz" in lower_query or raw_bytes[:2] == b"\x1f\x8b":
+        return "gzip"
     if lower_path.endswith(".xlsx"):
         return "xlsx"
     if lower_path.endswith(".json.zip") or lower_path.endswith(".zip"):
         return "zip"
-    if lower_path.endswith(".csv"):
+    if lower_path.endswith((".jsonl", ".ndjson")) or ".jsonl" in lower_query or ".ndjson" in lower_query:
+        return "jsonl"
+    if lower_path.endswith(".csv") or ".csv" in lower_query:
         return "csv"
     if lower_path.endswith(".json"):
         return "json"
@@ -611,13 +721,22 @@ def _infer_format(source_ref: str, fmt: str | None, content_type: str = "", raw_
 
     if "spreadsheetml" in ct:
         return "xlsx"
+    if "application/gzip" in ct or "application/x-gzip" in ct:
+        return "gzip"
     if "application/zip" in ct or raw_bytes[:4] == b"PK\x03\x04":
         return "zip"
+    if "application/x-ndjson" in ct or "application/jsonl" in ct:
+        return "jsonl"
     if "application/json" in ct or "+json" in ct:
         return "json"
     if "text/csv" in ct:
         return "csv"
     if "text/html" in ct:
+        return "html"
+    if "text/plain" in ct:
+        return "txt"
+    head_sniff = raw_bytes[:512].lstrip().lower()
+    if head_sniff.startswith((b"<!doctype html", b"<html", b"<?xml")):
         return "html"
     return "json"
 
@@ -714,7 +833,10 @@ def _read_validated_cache(
             return None
         ttl = int(os.environ.get("AIWATCHDOGS_CACHE_TTL_SECONDS", str(DEFAULT_CACHE_TTL_SECONDS)))
         fetched_at = str(meta.get("fetched_at") or "")
-        if ttl > 0 and fetched_at:
+        # A SHA-256-pinned entry cannot go stale: its bytes are re-verified against the pin below,
+        # so age-based expiry would only force re-downloading identical official files.
+        pinned = bool(expected_sha256 and _SHA256_PIN_RE.fullmatch(expected_sha256.strip()))
+        if ttl > 0 and fetched_at and not pinned:
             try:
                 ft = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
                 age = (datetime.now(timezone.utc) - ft).total_seconds()
@@ -1063,7 +1185,8 @@ def _read_zip_member_bounded(
 ) -> bytes:
     """Safely read a single zip member enforcing incremental decompressed byte and ratio limits."""
     name = info.filename
-    if name.startswith(("/", "\\")) or ".." in Path(name).parts:
+    norm_name = name.replace("\\", "/")
+    if norm_name.startswith("/") or ".." in Path(norm_name).parts:
         raise ValueError(f"Refused unsafe archive member path: {name!r}")
     if info.file_size > remaining_bytes:
         raise ValueError(
@@ -1330,6 +1453,111 @@ def _reject_non_finite_json(token: str) -> Any:
     raise ValueError(f"Non-standard JSON numeric constant '{token}' is not permitted.")
 
 
+def _looks_like_ocds_release(obj: dict[str, Any]) -> bool:
+    return bool(
+        obj.get("ocid")
+        and (
+            isinstance(obj.get("tender"), (dict, list))
+            or isinstance(obj.get("awards"), list)
+            or isinstance(obj.get("buyer"), (dict, list))
+        )
+    )
+
+
+def _decompress_gzip_bounded(
+    raw_bytes: bytes,
+    source_ref: str,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    max_compression_ratio: float = DEFAULT_MAX_COMPRESSION_RATIO,
+) -> bytes:
+    """Decompress a gzip payload with strict byte-size and compression-ratio bomb guards."""
+    compressed_size = max(1, len(raw_bytes))
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as gf:
+        while True:
+            chunk = gf.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_decompressed_bytes:
+                raise ValueError(
+                    f"Gzip source {source_ref} decompressed size exceeds limit of {max_decompressed_bytes} bytes."
+                )
+            if total > 1_048_576 and (total / compressed_size) > max_compression_ratio:
+                raise ValueError(
+                    f"Gzip source {source_ref} exceeds maximum allowed compression ratio ({max_compression_ratio}x)."
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _parse_jsonl_bytes(
+    raw_bytes: bytes,
+    source_ref: str = "",
+    *,
+    max_parse_rows: int = DEFAULT_MAX_PARSE_ROWS,
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Parse newline-delimited JSON (.jsonl/.ndjson), flattening OCDS release/record shapes automatically."""
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    preview = text[:8192]
+    records: list[dict[str, Any]] = []
+    detected_format = "jsonl"
+    default_meta = {
+        "jurisdiction": _infer_jurisdiction(source_ref),
+        "fiscal_year": None,
+        "source_url": source_ref if _is_url(source_ref) else None,
+    }
+
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        obj = json.loads(line, parse_constant=_reject_non_finite_json)
+        if not isinstance(obj, dict):
+            continue
+
+        if isinstance(obj.get("releases"), list):
+            detected_format = "ocds_jsonl"
+            pub = obj.get("publisher")
+            pub_name = pub.get("name") if isinstance(pub, dict) else None
+            pkg_meta = {
+                "jurisdiction": obj.get("jurisdiction") or _infer_jurisdiction(source_ref, pub_name),
+                "fiscal_year": obj.get("fiscal_year"),
+                "source_url": obj.get("uri") or obj.get("source_url") or default_meta["source_url"],
+            }
+            for rel in obj["releases"]:
+                if not isinstance(rel, dict):
+                    continue
+                if len(records) >= max_parse_rows:
+                    raise ValueError(f"JSONL dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows}).")
+                records.append(_flatten_ocds_release(rel, pkg_meta, row_index=len(records) + 1))
+            continue
+
+        if len(records) >= max_parse_rows:
+            raise ValueError(f"JSONL dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows}).")
+
+        compiled = obj.get("compiledRelease")
+        if isinstance(compiled, dict):
+            detected_format = "ocds_jsonl"
+            rel_obj = dict(compiled)
+            if not rel_obj.get("ocid") and obj.get("ocid"):
+                rel_obj["ocid"] = obj["ocid"]
+            records.append(_flatten_ocds_release(rel_obj, default_meta, row_index=line_no))
+        elif _looks_like_ocds_release(obj):
+            detected_format = "ocds_jsonl"
+            records.append(_flatten_ocds_release(obj, default_meta, row_index=line_no))
+        else:
+            row = dict(obj)
+            row.setdefault("source_row_index", line_no)
+            if _is_url(source_ref):
+                row.setdefault("source_url", source_ref)
+            records.append(row)
+
+    return records, preview, detected_format
+
+
 def _parse_json_bytes(
     raw_bytes: bytes,
     source_ref: str = "",
@@ -1337,15 +1565,48 @@ def _parse_json_bytes(
     max_parse_rows: int = DEFAULT_MAX_PARSE_ROWS,
 ) -> tuple[list[dict[str, Any]], str, Any, str]:
     text = raw_bytes.decode("utf-8-sig", errors="replace")
-    payload = json.loads(text, parse_constant=_reject_non_finite_json)
+    try:
+        payload = json.loads(text, parse_constant=_reject_non_finite_json)
+    except json.JSONDecodeError:
+        # Transparently fall back to JSONL when newline-delimited JSON is served with a .json suffix.
+        non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if len(non_empty) >= 2 and all(ln.startswith("{") and ln.endswith("}") for ln in non_empty[:3]):
+            recs, preview, fmt = _parse_jsonl_bytes(raw_bytes, source_ref, max_parse_rows=max_parse_rows)
+            return recs, preview, None, fmt
+        raise
     detected_format = "json"
     preview = text[:8192]
 
     if isinstance(payload, list):
         if len(payload) > max_parse_rows:
             raise ValueError(f"JSON array exceeds maximum allowed row cap ({max_parse_rows}).")
-        records = [r for r in payload if isinstance(r, dict)]
-        return records, preview, payload, detected_format
+        dict_rows = [r for r in payload if isinstance(r, dict)]
+        if dict_rows and (
+            isinstance(dict_rows[0].get("compiledRelease"), dict) or _looks_like_ocds_release(dict_rows[0])
+        ):
+            detected_format = "ocds_json"
+            pkg_meta = {
+                "jurisdiction": _infer_jurisdiction(source_ref),
+                "fiscal_year": None,
+                "source_url": source_ref if _is_url(source_ref) else None,
+            }
+            flattened: list[dict[str, Any]] = []
+            for idx, item in enumerate(dict_rows, start=1):
+                if isinstance(item.get("compiledRelease"), dict):
+                    rel_obj = dict(item["compiledRelease"])
+                    if not rel_obj.get("ocid") and item.get("ocid"):
+                        rel_obj["ocid"] = item["ocid"]
+                    flattened.append(_flatten_ocds_release(rel_obj, pkg_meta, row_index=idx))
+                elif _looks_like_ocds_release(item):
+                    flattened.append(_flatten_ocds_release(item, pkg_meta, row_index=idx))
+                else:
+                    row = dict(item)
+                    row.setdefault("source_row_index", idx)
+                    flattened.append(row)
+            return flattened, preview, payload, detected_format
+        for idx, row in enumerate(dict_rows, start=1):
+            row.setdefault("source_row_index", idx)
+        return dict_rows, preview, payload, detected_format
 
     if isinstance(payload, dict):
         if isinstance(payload.get("releases"), list):
@@ -1367,6 +1628,32 @@ def _parse_json_bytes(
             ]
             return records, preview, payload, detected_format
 
+        if isinstance(payload.get("records"), list) and payload["records"]:
+            first_rec = payload["records"][0]
+            if isinstance(first_rec, dict) and isinstance(first_rec.get("compiledRelease"), dict):
+                detected_format = "ocds_json"
+                ocds_records = payload["records"]
+                if len(ocds_records) > max_parse_rows:
+                    raise ValueError(f"OCDS record package exceeds maximum allowed row cap ({max_parse_rows}).")
+                publisher = payload.get("publisher")
+                pub_name = publisher.get("name") if isinstance(publisher, dict) else None
+                package_meta = {
+                    "jurisdiction": payload.get("jurisdiction") or _infer_jurisdiction(source_ref, pub_name),
+                    "fiscal_year": payload.get("fiscal_year"),
+                    "source_url": payload.get("uri") or payload.get("source_url") or (source_ref if _is_url(source_ref) else None),
+                }
+                records = []
+                for idx, rec_obj in enumerate(ocds_records, start=1):
+                    if not isinstance(rec_obj, dict):
+                        continue
+                    compiled = rec_obj.get("compiledRelease")
+                    if isinstance(compiled, dict):
+                        rel_obj = dict(compiled)
+                        if not rel_obj.get("ocid") and rec_obj.get("ocid"):
+                            rel_obj["ocid"] = rec_obj["ocid"]
+                        records.append(_flatten_ocds_release(rel_obj, package_meta, row_index=idx))
+                return records, preview, payload, detected_format
+
         if payload.get("success") is True and isinstance(payload.get("result"), dict):
             result_obj = payload["result"]
             if isinstance(result_obj.get("records"), list):
@@ -1380,6 +1667,13 @@ def _parse_json_bytes(
                     raise ValueError(f"CKAN dataset exceeds maximum allowed row cap ({max_parse_rows}).")
                 return [r for r in rows if isinstance(r, dict)], preview, payload, "ckan_json"
 
+        if isinstance(payload.get("procnotices"), list):
+            notices = payload["procnotices"]
+            if len(notices) > max_parse_rows:
+                raise ValueError(f"World Bank procnotices exceeds maximum allowed row cap ({max_parse_rows}).")
+            wb_records = _parse_worldbank_procnotices(notices, source_ref)
+            return wb_records, preview, payload, "worldbank_procnotices_json"
+
         for key in ("records", "data", "items", "paras", "tenders", "rows"):
             if isinstance(payload.get(key), list):
                 rows = payload[key]
@@ -1387,19 +1681,512 @@ def _parse_json_bytes(
                     raise ValueError(f"JSON dataset '{key}' exceeds maximum allowed row cap ({max_parse_rows}).")
                 return [r for r in rows if isinstance(r, dict)], preview, payload, detected_format
 
+        if _looks_like_ocds_release(payload):
+            pkg_meta = {
+                "jurisdiction": payload.get("jurisdiction") or _infer_jurisdiction(source_ref),
+                "fiscal_year": payload.get("fiscal_year"),
+                "source_url": payload.get("source_url") or (source_ref if _is_url(source_ref) else None),
+            }
+            return [_flatten_ocds_release(payload, pkg_meta, row_index=1)], preview, payload, "ocds_json"
+
         return [payload], preview, payload, detected_format
 
     return [], preview, payload, detected_format
+
+
+class _WBNoticeHTMLToLines(HTMLParser):
+    """Linear-time stdlib HTML-to-lines converter for World Bank STEP Contract Award notices."""
+
+    _BREAK_TAGS = frozenset({"br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "hr"})
+    _CELL_TAGS = frozenset({"td", "th"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._BREAK_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._BREAK_TAGS:
+            self._parts.append("\n")
+        elif t in self._CELL_TAGS:
+            self._parts.append(" | ")
+
+    def handle_data(self, data: str) -> None:
+        if data:
+            self._parts.append(data)
+
+    def lines(self) -> list[str]:
+        raw = "".join(self._parts).replace("\xa0", " ")
+        out: list[str] = []
+        for ln in raw.splitlines():
+            cleaned = re.sub(r"\s+", " ", ln).strip(" |")
+            if cleaned:
+                out.append(cleaned)
+        return out
+
+
+_WB_AWARDED_HEAD_RE = re.compile(
+    r"^(?:awarded|successful)\s+(?:bidder(?:\(s\)|s)?|firm(?:/individual|s)?|consultant(?:\(s\)|s)?|contractor(?:\(s\)|s)?|supplier(?:\(s\)|s)?)\s*[:|-]*",
+    re.IGNORECASE,
+)
+_WB_EVALUATED_HEAD_RE = re.compile(
+    r"^(?:other\s+)?evaluated\s+(?:bidder(?:\(s\)|s)?|firm(?:/individual|s)?|consultant(?:\(s\)|s)?|contractor(?:\(s\)|s)?|supplier(?:\(s\)|s)?)\s*[:|-]*",
+    re.IGNORECASE,
+)
+_WB_REJECTED_HEAD_RE = re.compile(
+    r"^(?:rejected|non[\s-]*responsive|disqualified)\s+(?:bidder(?:\(s\)|s)?|firm(?:/individual|s)?|consultant(?:\(s\)|s)?|contractor(?:\(s\)|s)?|supplier(?:\(s\)|s)?)\s*[:|-]*",
+    re.IGNORECASE,
+)
+_WB_STOP_HEAD_RE = re.compile(
+    r"^(?:scope\s+of\s+contract|contract\s+signature\s+date|duration\s+of\s+contract|"
+    r"evaluation\s+currency|beneficial\s+ownership|summary\s+of\s+contract|selection\s+method|"
+    r"procurement\s+method|project\s+id|country\s*:?\s*$)",
+    re.IGNORECASE,
+)
+_WB_NAME_LINE_RE = re.compile(r"^(?:name|bidder\s*name|firm\s*name|consultant\s*name|supplier\s*name)\s*[:|]\s*(.+)$", re.IGNORECASE)
+_WB_SUPPLIER_ID_RE = re.compile(r"^(.*?)\s*\((\d{4,12})\)\s*$")
+_WB_META_PREFIX_RE = re.compile(
+    r"^(?:address|country|city|province|postal|zip|phone|tel|fax|email|read[\s-]*out|evaluated\s+price|"
+    r"signed\s+contract|contract\s+price|contract\s+signature|duration|reason\s+for\s+rejection|"
+    r"rejection\s+reason|currency|price|amount|score|rank|technical\s+score|financial\s+score|combined\s+score)\b",
+    re.IGNORECASE,
+)
+_WB_SIGNED_INR_RE_1 = re.compile(
+    r"(?:signed\s+contract\s+price|final\s+contract\s+price|contract\s+price|awarded\s+(?:price|value|amount))"
+    r"[^0-9]{0,50}?(?:INR|Rs\.?|₹|Indian\s+Rupees?)\s*([0-9][0-9,]*(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_WB_SIGNED_INR_RE_2 = re.compile(
+    r"(?:signed\s+contract\s+price|final\s+contract\s+price|contract\s+price|awarded\s+(?:price|value|amount))"
+    r"[^0-9]{0,50}?([0-9][0-9,]*(?:\.\d+)?)\s*(?:INR|Indian\s+Rupees?)",
+    re.IGNORECASE,
+)
+_WB_AWARD_DATE_RE = re.compile(
+    r"(?:contract\s+signature\s+date|date\s+of\s+contract\s+signature|date\s+of\s+award|award\s+date)"
+    r"\s*[:|]?\s*(?:\(YYYY/MM/DD\)\s*|\([^)]{1,16}\)\s*)?"
+    r"([0-9]{1,2}[-/\s][A-Za-z0-9]{2,9}[-/\s]20\d{2}|20\d{2}[/-]\d{2}[/-]\d{2})",
+    re.IGNORECASE,
+)
+_WB_DIRECT_METHODS = frozenset({"DIR", "CDS", "SSS"})
+
+
+def _extract_wb_bidders(section_lines: list[str]) -> list[tuple[str, str]]:
+    """Extract (supplier_name, numeric_supplier_id) entries from a World Bank STEP bidder section."""
+    bidders: list[tuple[str, str]] = []
+    for ln in section_lines:
+        m_name = _WB_NAME_LINE_RE.match(ln)
+        if m_name:
+            cand = m_name.group(1).strip(" |")
+            if cand and not _WB_META_PREFIX_RE.match(cand):
+                m_id = _WB_SUPPLIER_ID_RE.match(cand)
+                if m_id:
+                    bidders.append((m_id.group(1).strip(), m_id.group(2).strip()))
+                else:
+                    bidders.append((cand, ""))
+    if bidders:
+        return bidders
+
+    # Fallback: table/paragraph lines bearing World Bank numeric Supplier IDs "(123456)"
+    for ln in section_lines:
+        if _WB_META_PREFIX_RE.match(ln):
+            continue
+        first_cell = ln.split(" | ", 1)[0].strip()
+        m_id = _WB_SUPPLIER_ID_RE.match(first_cell)
+        if m_id and m_id.group(1).strip():
+            bidders.append((m_id.group(1).strip(), m_id.group(2).strip()))
+    return bidders
+
+
+def _parse_worldbank_procnotices(notices: list[Any], source_ref: str) -> list[dict[str, Any]]:
+    """Parse World Bank ``procnotices[]`` JSON + STEP HTML ``notice_text`` into canonical procurement rows.
+
+    Forensic hygiene rules:
+    - Drops corrupt upstream notices where ``bid_reference_no`` is non-empty but absent from ``notice_text``.
+    - In WB STEP HTML, ``Evaluated Bidder(s)`` lists *other* evaluated losing bidders:
+      ``bids_received = 1 + len(evaluated) + len(rejected)``, ``qualified_bid_count = 1 + len(evaluated)``.
+    - On competitive methods (RFB/RFQ/QCBS/etc.) where NEITHER ``Evaluated`` NOR ``Rejected`` section is
+      present, leaves ``bid_count = None`` and ``qualified_bid_count = None`` (never misclassifying as 1 bid).
+    """
+    records: list[dict[str, Any]] = []
+    for idx, item in enumerate(notices, start=1):
+        if not isinstance(item, dict):
+            continue
+        notice_id = str(item.get("id") or "").strip()
+        bid_ref = str(item.get("bid_reference_no") or "").strip()
+        raw_html = str(item.get("notice_text") or "")
+
+        parser = _WBNoticeHTMLToLines()
+        parser.feed(raw_html)
+        parser.close()
+        lines = parser.lines()
+        plain_text = "\n".join(lines)
+
+        # Drop notices with empty notice_text or corrupt notices where bid_reference_no is absent from notice_text
+        if not plain_text.strip():
+            continue
+        if bid_ref:
+            norm_plain = re.sub(r"\s+", " ", plain_text).lower()
+            norm_ref = re.sub(r"\s+", " ", bid_ref).lower()
+            if norm_ref not in norm_plain:
+                continue
+
+        sections: dict[str, list[str]] = {"awarded": [], "evaluated": [], "rejected": []}
+        has_evaluated_section = False
+        has_rejected_section = False
+        active_sec: str | None = None
+
+        for ln in lines:
+            m_awd = _WB_AWARDED_HEAD_RE.match(ln)
+            if m_awd:
+                active_sec = "awarded"
+                remainder = ln[m_awd.end() :].strip(" :|-")
+                if remainder:
+                    sections["awarded"].append(remainder)
+                continue
+            m_eval = _WB_EVALUATED_HEAD_RE.match(ln)
+            if m_eval:
+                active_sec = "evaluated"
+                has_evaluated_section = True
+                remainder = ln[m_eval.end() :].strip(" :|-")
+                if remainder:
+                    sections["evaluated"].append(remainder)
+                continue
+            m_rej = _WB_REJECTED_HEAD_RE.match(ln)
+            if m_rej:
+                active_sec = "rejected"
+                has_rejected_section = True
+                remainder = ln[m_rej.end() :].strip(" :|-")
+                if remainder:
+                    sections["rejected"].append(remainder)
+                continue
+            if _WB_STOP_HEAD_RE.match(ln):
+                active_sec = None
+                continue
+            if active_sec is not None:
+                sections[active_sec].append(ln)
+
+        awarded_bidders = _extract_wb_bidders(sections["awarded"])
+        evaluated_bidders = _extract_wb_bidders(sections["evaluated"])
+        rejected_bidders = _extract_wb_bidders(sections["rejected"])
+
+        winner_name = awarded_bidders[0][0] if awarded_bidders else ""
+        vendor_id = awarded_bidders[0][1] if awarded_bidders else ""
+
+        # Search Awarded section first with BOTH regexes before falling back to full plain_text so
+        # a losing bidder's price can never override the awarded bidder's signed contract price.
+        awarded_text = "\n".join(sections["awarded"])
+        award_value_inr: float | None = None
+        for blob in (awarded_text, plain_text):
+            if not blob:
+                continue
+            for rx in (_WB_SIGNED_INR_RE_1, _WB_SIGNED_INR_RE_2):
+                m_val = rx.search(blob)
+                if m_val:
+                    parsed_v = _to_float_safe(m_val.group(1), 0.0)
+                    if parsed_v > 0:
+                        award_value_inr = parsed_v
+                        break
+            if award_value_inr is not None:
+                break
+
+        award_date = ""
+        m_dt = _WB_AWARD_DATE_RE.search(plain_text)
+        if m_dt:
+            parsed_dt = _parse_datetime_flex(m_dt.group(1).strip())
+            if parsed_dt is not None:
+                award_date = parsed_dt.date().isoformat()
+        noticedate = str(item.get("noticedate") or item.get("submission_date") or "").strip()
+        if not award_date and noticedate:
+            parsed_nd = _parse_datetime_flex(noticedate)
+            if parsed_nd is not None:
+                award_date = parsed_nd.date().isoformat()
+
+        method_code = str(item.get("procurement_method_code") or "").strip().upper()
+        method_name = str(item.get("procurement_method_name") or "").strip()
+        is_direct = method_code in _WB_DIRECT_METHODS or "direct selection" in method_name.lower() or "single source" in method_name.lower()
+
+        n_eval = len(evaluated_bidders)
+        n_rej = len(rejected_bidders)
+        if is_direct:
+            proc_method = "direct"
+            if awarded_bidders:
+                bid_count: int | None = 1 + n_eval + n_rej
+                qualified_bid_count: int | None = 1 + n_eval
+            else:
+                # Fail closed when direct-selection notice lacks a parsed awarded bidder
+                bid_count = None
+                qualified_bid_count = None
+        else:
+            proc_method = "open"
+            # Fail closed to None when Evaluated Bidder(s) heading existed but parsed 0 bidders,
+            # or when headings existed with 0 total parsed non-winning bidders (prevents false single-bid).
+            if has_evaluated_section and n_eval == 0:
+                bid_count = None
+                qualified_bid_count = None
+            elif (has_evaluated_section or has_rejected_section) and (n_eval + n_rej) > 0:
+                bid_count = 1 + n_eval + n_rej
+                qualified_bid_count = 1 + n_eval
+            else:
+                # Awarded-only RFB/RFQ without parsed Evaluated/Rejected bidders: NEVER misclassify as 1 bid!
+                bid_count = None
+                qualified_bid_count = None
+
+        method_details = f"{method_code} ({method_name})".strip() if method_code and method_name else (method_code or method_name)
+        buyer_name = str(
+            item.get("agency_name")
+            or item.get("contact_organization")
+            or item.get("implementing_agency")
+            or item.get("borrower")
+            or item.get("project_name")
+            or ""
+        ).strip()
+        title = str(
+            item.get("bid_description")
+            or item.get("noticetitle")
+            or item.get("notice_description")
+            or item.get("project_name")
+            or bid_ref
+            or notice_id
+        ).strip()
+        category = str(item.get("procurement_group_desc") or item.get("procurement_group") or "Public Procurement").strip()
+        detail_url = (
+            f"https://projects.worldbank.org/en/projects-operations/procurement-detail/{notice_id}"
+            if notice_id
+            else (source_ref if _is_url(source_ref) else "https://projects.worldbank.org")
+        )
+        fiscal_year = _normalize_fy(item.get("fiscal_year"), fallback_date=award_date or noticedate)
+
+        records.append(
+            {
+                "id": notice_id,
+                "ocid": notice_id,
+                "tender_id": bid_ref or notice_id,
+                "bid_reference_no": bid_ref,
+                "project_id": str(item.get("project_id") or "").strip(),
+                "project_name": str(item.get("project_name") or "").strip(),
+                "tender_title": title,
+                "buyer_name": buyer_name,
+                "vendor_name": winner_name,
+                "vendor_id": vendor_id,
+                "procurement_method": proc_method,
+                "procurement_method_details": method_details,
+                "exemption_reason": "",
+                "bid_count": bid_count,
+                "qualified_bid_count": qualified_bid_count,
+                "evaluated_bidder_count": n_eval,
+                "rejected_bidder_count": n_rej,
+                "has_award": bool(award_value_inr or winner_name),
+                "award_value_inr": award_value_inr,
+                "award_amount_inr": award_value_inr,
+                "tender_estimate_inr": 0.0,
+                "tender_value_inr": 0.0,
+                "amount_type": "award_value" if award_value_inr is not None else "unrecorded",
+                "award_date": award_date,
+                "release_date": noticedate,
+                "tender_published_date": "",
+                "bid_window_days": None,
+                "item_category": category,
+                "jurisdiction": _infer_jurisdiction(f"{buyer_name} {item.get('project_name') or ''}"),
+                "fiscal_year": fiscal_year,
+                "source_url": detail_url,
+                "record_url": detail_url,
+                "source_row_index": idx,
+            }
+        )
+    return records
+
+
+def _select_archive_member(members: list[str], archive_member: str | None) -> str | None:
+    """Safely resolve an optional requested member inside a ZIP/TAR archive (rejects traversal)."""
+    if not archive_member:
+        return None
+    norm_req = archive_member.strip().replace("\\", "/").lstrip("./")
+    if not norm_req or norm_req.startswith("/") or ".." in Path(norm_req).parts:
+        raise ValueError(f"Refused unsafe archive member selector: {archive_member!r}")
+    for m in members:
+        norm_m = m.replace("\\", "/").lstrip("./")
+        if norm_m == norm_req:
+            return m
+    suffix_matches = [m for m in members if m.replace("\\", "/").endswith("/" + norm_req)]
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    return ""
+
+
+def _parse_archive_member_bytes(
+    inner: bytes,
+    member_name: str,
+    source_ref: str,
+    *,
+    extract_html_text: bool = False,
+    max_parse_rows: int = DEFAULT_MAX_PARSE_ROWS,
+    max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES,
+    max_pdf_chars: int = DEFAULT_MAX_PDF_CHARS,
+) -> tuple[list[dict[str, Any]], str, Any, str]:
+    """Dispatch an extracted ZIP/TAR member's bytes to the appropriate bounded parser."""
+    lower_m = member_name.lower()
+    if lower_m.endswith(".pdf") or inner[:5] == b"%PDF-":
+        recs, preview, _ = _parse_pdf_bytes(
+            inner,
+            source_ref,
+            max_pdf_pages=max_pdf_pages,
+            max_pdf_chars=max_pdf_chars,
+        )
+        fmt = "pdf"
+        payload: Any = None
+    elif lower_m.endswith(".json"):
+        recs, preview, payload, fmt = _parse_json_bytes(inner, source_ref=source_ref, max_parse_rows=max_parse_rows)
+    elif lower_m.endswith((".jsonl", ".ndjson")):
+        recs, preview, fmt = _parse_jsonl_bytes(inner, source_ref=source_ref, max_parse_rows=max_parse_rows)
+        payload = None
+    elif lower_m.endswith(".csv"):
+        recs, preview = _parse_csv_bytes(inner, source_ref=source_ref, max_parse_rows=max_parse_rows)
+        fmt = "csv"
+        payload = None
+    elif lower_m.endswith((".html", ".htm")):
+        if extract_html_text:
+            visible_text = _extract_html_visible_text(inner, max_chars=max_pdf_chars)
+            recs = [
+                {
+                    "page": 1,
+                    "raw_text": visible_text,
+                    "source_ref": source_ref,
+                    "source_url": source_ref if _is_url(source_ref) else "",
+                    "source_format": "html",
+                    "jurisdiction": _infer_jurisdiction(source_ref),
+                }
+            ]
+            preview = visible_text[:65_536]
+            fmt = "html"
+            payload = None
+        else:
+            recs, preview, fmt = _parse_html_bytes(inner, source_ref=source_ref, max_parse_rows=max_parse_rows)
+            payload = None
+    else:
+        raw_txt = inner.decode("utf-8-sig", errors="replace")
+        recs = [{"raw_text": raw_txt, "page": 1, "source_ref": source_ref, "source_format": "txt"}]
+        preview = raw_txt[:65_536]
+        fmt = "txt"
+        payload = None
+
+    for r in recs:
+        if isinstance(r, dict):
+            r.setdefault("archive_member", member_name)
+    return recs, preview, payload, fmt
+
+
+def _parse_tar_bytes(
+    raw_bytes: bytes,
+    source_ref: str,
+    *,
+    archive_member: str | None = None,
+    extract_html_text: bool = False,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    max_compression_ratio: float = DEFAULT_MAX_COMPRESSION_RATIO,
+    max_zip_members: int = DEFAULT_MAX_ZIP_MEMBERS,
+    max_parse_rows: int = DEFAULT_MAX_PARSE_ROWS,
+    max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES,
+    max_pdf_chars: int = DEFAULT_MAX_PDF_CHARS,
+) -> tuple[list[dict[str, Any]], str, Any, str, str]:
+    """Pure-stdlib .tar / .tar.gz reader with decompression bomb, symlink, and traversal guards."""
+    tar_bytes = raw_bytes
+    if raw_bytes[:2] == b"\x1f\x8b":
+        tar_bytes = _decompress_gzip_bounded(
+            raw_bytes,
+            source_ref,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_compression_ratio=max_compression_ratio,
+        )
+
+    # Strictly disallow auto-detected bz2/xz/lzma streams (`mode="r:*"`) that would bypass
+    # `_decompress_gzip_bounded` and `max_compression_ratio` / `max_decompressed_bytes` guards.
+    try:
+        tf_ctx = tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:")
+    except tarfile.ReadError as exc:
+        raise ValueError(
+            f"Refused unsupported or compressed TAR stream for {source_ref} "
+            "(only uncompressed .tar and bounded .tar.gz are permitted)."
+        ) from exc
+
+    with tf_ctx as tf:
+        infos = tf.getmembers()
+        if len(infos) > max_zip_members:
+            raise ValueError(f"TAR archive has {len(infos)} members, exceeding cap of {max_zip_members}.")
+        regular_infos: dict[str, tarfile.TarInfo] = {}
+        ordered_names: list[str] = []
+        for info in infos:
+            norm_name = info.name.replace("\\", "/")
+            if norm_name.startswith("/") or ".." in Path(norm_name).parts:
+                raise ValueError(f"Refused unsafe TAR archive member path: {info.name!r}")
+            if not info.isfile() or info.issym() or info.islnk():
+                continue
+            if norm_name.startswith("__MACOSX/") or Path(norm_name).name.startswith("._"):
+                continue
+            regular_infos[info.name] = info
+            ordered_names.append(info.name)
+
+        chosen: str | None = None
+        if archive_member:
+            resolved = _select_archive_member(ordered_names, archive_member)
+            if not resolved:
+                return [], "", None, "tar", f"tar_member_missing={archive_member}"
+            chosen = resolved
+        else:
+            for exts in ((".pdf",), (".json",), (".jsonl", ".ndjson"), (".csv",), (".html", ".htm"), (".txt",)):
+                match = next((n for n in ordered_names if n.lower().endswith(exts)), None)
+                if match is not None:
+                    chosen = match
+                    break
+
+        if not chosen:
+            return [], "", None, "tar", "tar=empty"
+
+        tinfo = regular_infos[chosen]
+        if tinfo.size > max_decompressed_bytes:
+            raise ValueError(
+                f"TAR member '{chosen}' size {tinfo.size} exceeds remaining limit {max_decompressed_bytes}."
+            )
+        fh = tf.extractfile(tinfo)
+        if fh is None:
+            return [], "", None, "tar", f"tar_member={chosen}"
+        buf = bytearray()
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_decompressed_bytes:
+                raise ValueError(f"TAR member '{chosen}' exceeded maximum allowed decompressed size.")
+        inner = bytes(buf)
+        recs, preview, payload, fmt = _parse_archive_member_bytes(
+            inner,
+            chosen,
+            source_ref,
+            extract_html_text=extract_html_text,
+            max_parse_rows=max_parse_rows,
+            max_pdf_pages=max_pdf_pages,
+            max_pdf_chars=max_pdf_chars,
+        )
+        return recs, preview, payload, fmt, f"tar_member={chosen}"
 
 
 def _parse_zip_bytes(
     raw_bytes: bytes,
     source_ref: str,
     *,
+    archive_member: str | None = None,
+    extract_html_text: bool = False,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
     max_compression_ratio: float = DEFAULT_MAX_COMPRESSION_RATIO,
     max_zip_members: int = DEFAULT_MAX_ZIP_MEMBERS,
     max_parse_rows: int = DEFAULT_MAX_PARSE_ROWS,
+    max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES,
+    max_pdf_chars: int = DEFAULT_MAX_PDF_CHARS,
 ) -> tuple[list[dict[str, Any]], str, Any, str, str]:
     """Pure-stdlib .json.zip / .zip reader with decompression bomb and traversal guards."""
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
@@ -1413,7 +2200,7 @@ def _parse_zip_bytes(
             and not name.startswith("__MACOSX/")
             and not Path(name).name.startswith("._")
         ]
-        if "xl/workbook.xml" in members:
+        if not archive_member and "xl/workbook.xml" in members:
             recs, preview, fmt, locator = _parse_xlsx_bytes(
                 raw_bytes,
                 source_ref,
@@ -1423,6 +2210,27 @@ def _parse_zip_bytes(
                 max_parse_rows=max_parse_rows,
             )
             return recs, preview, None, fmt, locator
+
+        if archive_member:
+            chosen = _select_archive_member(members, archive_member)
+            if not chosen:
+                return [], "", None, "zip", f"zip_member_missing={archive_member}"
+            inner = _read_zip_member_bounded(
+                zf,
+                zf.getinfo(chosen),
+                remaining_bytes=max_decompressed_bytes,
+                max_ratio=max_compression_ratio,
+            )
+            recs, preview, payload, fmt = _parse_archive_member_bytes(
+                inner,
+                chosen,
+                source_ref,
+                extract_html_text=extract_html_text,
+                max_parse_rows=max_parse_rows,
+                max_pdf_pages=max_pdf_pages,
+                max_pdf_chars=max_pdf_chars,
+            )
+            return recs, preview, payload, fmt, f"zip_member={chosen}"
 
         json_members = [m for m in members if m.lower().endswith(".json")]
         if json_members:
@@ -1437,6 +2245,19 @@ def _parse_zip_bytes(
             )
             return recs, preview, payload, fmt, f"zip_member={json_members[0]}"
 
+        jsonl_members = [m for m in members if m.lower().endswith((".jsonl", ".ndjson"))]
+        if jsonl_members:
+            inner = _read_zip_member_bounded(
+                zf,
+                zf.getinfo(jsonl_members[0]),
+                remaining_bytes=max_decompressed_bytes,
+                max_ratio=max_compression_ratio,
+            )
+            recs, preview, fmt = _parse_jsonl_bytes(
+                inner, source_ref=source_ref, max_parse_rows=max_parse_rows
+            )
+            return recs, preview, None, fmt, f"zip_member={jsonl_members[0]}"
+
         csv_members = [m for m in members if m.lower().endswith(".csv")]
         if csv_members:
             inner = _read_zip_member_bounded(
@@ -1447,6 +2268,26 @@ def _parse_zip_bytes(
             )
             recs, preview = _parse_csv_bytes(inner, source_ref=source_ref, max_parse_rows=max_parse_rows)
             return recs, preview, None, "csv", f"zip_member={csv_members[0]}"
+
+        for exts in ((".pdf",), (".html", ".htm"), (".txt",)):
+            doc_members = [m for m in members if m.lower().endswith(exts)]
+            if doc_members:
+                inner = _read_zip_member_bounded(
+                    zf,
+                    zf.getinfo(doc_members[0]),
+                    remaining_bytes=max_decompressed_bytes,
+                    max_ratio=max_compression_ratio,
+                )
+                recs, preview, payload, fmt = _parse_archive_member_bytes(
+                    inner,
+                    doc_members[0],
+                    source_ref,
+                    extract_html_text=extract_html_text,
+                    max_parse_rows=max_parse_rows,
+                    max_pdf_pages=max_pdf_pages,
+                    max_pdf_chars=max_pdf_chars,
+                )
+                return recs, preview, payload, fmt, f"zip_member={doc_members[0]}"
 
     return [], "", None, "zip", "zip=empty"
 
@@ -1510,6 +2351,63 @@ class _HTMLTableParser(HTMLParser):
             self.rows.append(self._current_row)
         self._current_row = []
         self._in_tr = False
+
+
+class _HTMLVisibleTextParser(HTMLParser):
+    """Linear-time O(N) visible-text extractor for official government HTML press releases & circulars."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+    _BREAK_TAGS = frozenset(
+        {"br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "header", "footer", "hr", "dd", "dt"}
+    )
+    _CELL_TAGS = frozenset({"td", "th"})
+
+    def __init__(self, *, max_chars: int = DEFAULT_MAX_PDF_CHARS) -> None:
+        super().__init__(convert_charrefs=True)
+        self.max_chars = max_chars
+        self._skip_depth = 0
+        self._parts: list[str] = []
+        self._chars = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0 and t in self._BREAK_TAGS and self._chars < self.max_chars:
+            self._parts.append("\n")
+            self._chars += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif self._skip_depth == 0 and self._chars < self.max_chars:
+            if t in self._BREAK_TAGS:
+                self._parts.append("\n")
+                self._chars += 1
+            elif t in self._CELL_TAGS:
+                self._parts.append(" | ")
+                self._chars += 3
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data and self._chars < self.max_chars:
+            rem = self.max_chars - self._chars
+            chunk = data[:rem]
+            self._parts.append(chunk)
+            self._chars += len(chunk)
+
+    def extract_text(self) -> str:
+        raw = "".join(self._parts).replace("\xa0", " ")
+        lines = [" ".join(ln.split()).strip() for ln in raw.splitlines()]
+        return "\n".join(ln for ln in lines if ln)
+
+
+def _extract_html_visible_text(raw_bytes: bytes, *, max_chars: int = DEFAULT_MAX_PDF_CHARS) -> str:
+    text = raw_bytes.decode("utf-8", errors="replace")
+    parser = _HTMLVisibleTextParser(max_chars=max_chars)
+    parser.feed(text)
+    parser.close()
+    return parser.extract_text()
 
 
 def _strip_html_cell(fragment: str) -> str:
@@ -1650,7 +2548,12 @@ def _parse_pdf_bytes(
     max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES,
     max_pdf_chars: int = DEFAULT_MAX_PDF_CHARS,
 ) -> tuple[list[dict[str, Any]], str, str]:
-    reader = PdfReader(io.BytesIO(raw_bytes))
+    try:
+        reader = PdfReader(io.BytesIO(raw_bytes))
+    except Exception:
+        # Some older government PDFs (e.g. Union Budget 2015-16 Demands) have malformed xref pointers
+        # that pypdf rejects in strict mode but reads cleanly in non-strict mode.
+        reader = PdfReader(io.BytesIO(raw_bytes), strict=False)
     num_pages = len(reader.pages)
     if num_pages > max_pdf_pages:
         raise ValueError(
@@ -1661,7 +2564,10 @@ def _parse_pdf_bytes(
     preview_chars = 0
     total_chars = 0
     for page_idx, page in enumerate(reader.pages, start=1):
-        page_text = (page.extract_text() or "").strip()
+        try:
+            page_text = (page.extract_text() or "").strip()
+        except Exception:
+            page_text = ""
         total_chars += len(page_text)
         if total_chars > max_pdf_chars:
             raise ValueError(
@@ -1934,6 +2840,172 @@ def _resolve_provenance(
         inferred_publisher = "Union Budget / Ministry of Finance (unverified third-party mirror)"
         inferred_landing = "https://indiabudget.gov.in"
         inferred_mirror = "GitHub Mirror (Varnasr/PolicyStack)"
+    elif host == "sansad.in" or host.endswith(".sansad.in") or host == "rajyasabha.digital" or host.endswith(".rajyasabha.digital"):
+        inferred_publisher = "Parliament of India (Digital Sansad)"
+        inferred_landing = "https://sansad.in"
+        inferred_mirror = None
+    elif host == "nta.ac.in" or host.endswith(".nta.ac.in"):
+        inferred_publisher = "National Testing Agency (NTA), Ministry of Education"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "upsc.gov.in" or host.endswith(".upsc.gov.in"):
+        inferred_publisher = "Union Public Service Commission (UPSC)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host in {"ssc.gov.in", "ssc.nic.in"} or host.endswith((".ssc.gov.in", ".ssc.nic.in")):
+        inferred_publisher = "Staff Selection Commission (SSC), Government of India"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "natboard.edu.in" or host.endswith(".natboard.edu.in"):
+        inferred_publisher = "National Board of Examinations in Medical Sciences (NBEMS)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "cbse.gov.in" or host.endswith(".cbse.gov.in"):
+        inferred_publisher = "Central Board of Secondary Education (CBSE)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "ibps.in" or host.endswith(".ibps.in"):
+        inferred_publisher = "Institute of Banking Personnel Selection (IBPS)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "prsindia.org" or host.endswith(".prsindia.org"):
+        inferred_publisher = "PRS Legislative Research (Parliamentary Records)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "cag.gov.in" or host.endswith(".cag.gov.in"):
+        inferred_publisher = "Comptroller and Auditor General of India (CAG)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "indian-supreme-court-judgments.s3.amazonaws.com":
+        inferred_publisher = "Supreme Court of India (eSCR Official Judgments Archive)"
+        inferred_landing = "https://judgments.ecourts.gov.in/"
+        inferred_mirror = "AWS Open Data Registry (indian-supreme-court-judgments)"
+    elif host == "indian-high-court-judgments.s3.amazonaws.com":
+        inferred_publisher = "High Courts of India (eCourts Official Judgments Archive)"
+        inferred_landing = "https://judgments.ecourts.gov.in/"
+        inferred_mirror = "AWS Open Data Registry (indian-high-court-judgments)"
+    elif host == "sci.gov.in" or host.endswith(".sci.gov.in"):
+        inferred_publisher = "Supreme Court of India"
+        inferred_landing = "https://www.sci.gov.in/"
+        inferred_mirror = None
+    elif host == "rajyasabha.digital" or host.endswith(".rajyasabha.digital"):
+        inferred_publisher = "Rajya Sabha, Parliament of India (Digital Sansad)"
+        inferred_landing = "https://sansad.in/rs"
+        inferred_mirror = None
+    elif host == "nhrc.nic.in" or host.endswith(".nhrc.nic.in"):
+        inferred_publisher = "National Human Rights Commission of India (NHRC)"
+        inferred_landing = "https://nhrc.nic.in/"
+        inferred_mirror = None
+    elif host == "nalsa.gov.in" or host.endswith(".nalsa.gov.in"):
+        inferred_publisher = "National Legal Services Authority (NALSA)"
+        inferred_landing = "https://nalsa.gov.in/"
+        inferred_mirror = None
+    elif host == "cdnbbsr.s3waas.gov.in":
+        inferred_publisher = "National Informatics Centre (S3WaaS Official Government Document Repository)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "mha.gov.in" or host.endswith(".mha.gov.in"):
+        inferred_publisher = "Ministry of Home Affairs, Government of India"
+        inferred_landing = "https://www.mha.gov.in/"
+        inferred_mirror = None
+    elif host == "doj.gov.in" or host.endswith(".doj.gov.in"):
+        inferred_publisher = "Department of Justice, Ministry of Law and Justice, Government of India"
+        inferred_landing = "https://doj.gov.in/"
+        inferred_mirror = None
+    elif host == "eprisons.nic.in" or host.endswith(".eprisons.nic.in"):
+        inferred_publisher = "ePrisons National Portal, NIC / Ministry of Home Affairs"
+        inferred_landing = "https://eprisons.nic.in/"
+        inferred_mirror = None
+    elif host == "dslsa.org" or host.endswith(".dslsa.org"):
+        inferred_publisher = "Delhi State Legal Services Authority (DSLSA)"
+        inferred_landing = "https://dslsa.org/"
+        inferred_mirror = None
+    elif host == "jhalsa.org" or host.endswith(".jhalsa.org"):
+        inferred_publisher = "Jharkhand State Legal Services Authority (JHALSA)"
+        inferred_landing = "https://jhalsa.org/"
+        inferred_mirror = None
+    elif host == "pshrc.net" or host.endswith(".pshrc.net"):
+        inferred_publisher = "Punjab State Human Rights Commission (PSHRC)"
+        inferred_landing = "https://pshrc.net/"
+        inferred_mirror = None
+    elif host == "allahabadhighcourt.in" or host.endswith(".allahabadhighcourt.in"):
+        inferred_publisher = "High Court of Judicature at Allahabad"
+        inferred_landing = "https://www.allahabadhighcourt.in/"
+        inferred_mirror = None
+    elif host == "rbi.org.in" or host.endswith(".rbi.org.in"):
+        inferred_publisher = "Reserve Bank of India"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "pib.gov.in" or host.endswith(".pib.gov.in"):
+        inferred_publisher = "Press Information Bureau, Government of India"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "indiabudget.gov.in" or host.endswith(".indiabudget.gov.in"):
+        inferred_publisher = "Ministry of Finance, Government of India (Union Budget)"
+        inferred_landing = "https://www.indiabudget.gov.in"
+        inferred_mirror = None
+    elif host == "incometaxindia.gov.in" or host.endswith(".incometaxindia.gov.in"):
+        inferred_publisher = "Central Board of Direct Taxes, Ministry of Finance"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "indiacode.nic.in" or host.endswith(".indiacode.nic.in"):
+        inferred_publisher = "Legislative Department, Ministry of Law and Justice (India Code)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "egazette.gov.in" or host.endswith(".egazette.gov.in"):
+        inferred_publisher = "The Gazette of India, Department of Publication"
+        inferred_landing = "https://egazette.gov.in"
+        inferred_mirror = None
+    elif host == "myscheme.gov.in" or host.endswith(".myscheme.gov.in"):
+        inferred_publisher = "National e-Governance Division, MeitY (myScheme)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "epfindia.gov.in" or host.endswith(".epfindia.gov.in"):
+        inferred_publisher = "Employees' Provident Fund Organisation (EPFO)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "pfrda.org.in" or host.endswith(".pfrda.org.in"):
+        inferred_publisher = "Pension Fund Regulatory and Development Authority (PFRDA)"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host in {"dea.gov.in", "dor.gov.in", "finmin.nic.in", "nsiindia.gov.in"} or host.endswith(
+        (".dea.gov.in", ".dor.gov.in", ".finmin.nic.in", ".nsiindia.gov.in")
+    ):
+        inferred_publisher = "Ministry of Finance, Government of India"
+        inferred_landing = source_ref
+        inferred_mirror = None
+    elif host == "open-contracting.in" or host.endswith(".open-contracting.in"):
+        inferred_publisher = "Public Procurement Open Contracting India"
+        inferred_landing = source_ref
+        inferred_mirror = "CivicDataLab Open Contracting India"
+    elif host == "data.open-contracting.org" or host.endswith(".open-contracting.org"):
+        inferred_publisher = "Open Contracting Partnership Data Registry (India OCDS)"
+        inferred_landing = "https://data.open-contracting.org"
+        inferred_mirror = "Open Contracting Partnership Data Registry"
+    elif is_github_host and path_lower.startswith("/civicdatalab/flood-data-ecosystem-"):
+        inferred_publisher = "State e-Procurement Portal (CivicDataLab IDS-DRR Open Data)"
+        inferred_landing = "https://github.com/CivicDataLab"
+        inferred_mirror = "GitHub Mirror (CivicDataLab IDS-DRR)"
+    elif host == "data.gov.in" or host.endswith(".data.gov.in"):
+        inferred_publisher = "Open Government Data (OGD) Platform India, NIC"
+        inferred_landing = "https://data.gov.in"
+        inferred_mirror = None
+    elif host == "gem.gov.in" or host.endswith(".gem.gov.in"):
+        inferred_publisher = "Government e-Marketplace (GeM), Ministry of Commerce & Industry"
+        inferred_landing = "https://gem.gov.in"
+        inferred_mirror = None
+    elif host in {"eprocure.gov.in", "etenders.gov.in"} or host.endswith((".eprocure.gov.in", ".etenders.gov.in")):
+        inferred_publisher = "Central Public Procurement Portal (CPPP), NIC / Ministry of Finance"
+        inferred_landing = f"https://{host}"
+        inferred_mirror = None
+    elif host == "worldbank.org" or host.endswith(".worldbank.org"):
+        inferred_publisher = "Indian Government (World Bank–assisted projects)"
+        inferred_landing = "https://projects.worldbank.org"
+        inferred_mirror = None
+    elif host == "zenodo.org" or host.endswith(".zenodo.org"):
+        inferred_publisher = "Open Research Procurement Archive (Zenodo)"
+        inferred_landing = source_ref
+        inferred_mirror = "Zenodo"
     elif host in {"gov.in", "nic.in"} or host.endswith((".gov.in", ".nic.in")):
         inferred_publisher = host
         inferred_landing = source_ref
@@ -2164,11 +3236,78 @@ def load_dataset(
 
     resolved_fmt = _infer_format(source_ref, fmt, content_type, raw_bytes)
 
+    p10_spec = ctx.get("innocent_but_locked_up") if isinstance(ctx.get("innocent_but_locked_up"), dict) else None
+    p10_selector = p10_spec.get("record_selector") if isinstance(p10_spec, dict) and isinstance(p10_spec.get("record_selector"), dict) else {}
+    requested_archive_member = str(ctx.get("_archive_member") or p10_selector.get("archive_member") or "").strip() or None
+    wants_html_visible_text = bool(
+        isinstance(ctx.get("sovereign_lies"), dict)
+        or isinstance(ctx.get("auditing_government_exams"), dict)
+        or isinstance(p10_spec, dict)
+        or ctx.get("_extract_html_text")
+    )
+
     parsed_json: Any = None
     source_locator: str | None = None
-    if resolved_fmt == "csv":
+    if resolved_fmt == "tar":
+        records, raw_text, parsed_json, resolved_fmt, source_locator = _parse_tar_bytes(
+            raw_bytes,
+            source_ref,
+            archive_member=requested_archive_member,
+            extract_html_text=wants_html_visible_text,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_compression_ratio=max_compression_ratio,
+            max_zip_members=max_zip_members,
+            max_parse_rows=max_parse_rows,
+            max_pdf_pages=max_pdf_pages,
+            max_pdf_chars=max_pdf_chars,
+        )
+    elif resolved_fmt == "gzip":
+        decompressed = _decompress_gzip_bounded(
+            raw_bytes,
+            source_ref,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_compression_ratio=max_compression_ratio,
+        )
+        inner_ref = re.sub(r"\.gz(?=$|[?&#])", "", source_ref, flags=re.IGNORECASE)
+        inner_fmt = _infer_format(inner_ref, None, "", decompressed)
+        if inner_fmt == "gzip":
+            head_strip = decompressed[:2048].decode("utf-8-sig", errors="replace").lstrip()
+            inner_fmt = "json" if (head_strip.startswith("{") or head_strip.startswith("[")) else "csv"
+        if inner_fmt == "tar":
+            records, raw_text, parsed_json, resolved_fmt, source_locator = _parse_tar_bytes(
+                decompressed,
+                inner_ref,
+                archive_member=requested_archive_member,
+                extract_html_text=wants_html_visible_text,
+                max_decompressed_bytes=max_decompressed_bytes,
+                max_compression_ratio=max_compression_ratio,
+                max_zip_members=max_zip_members,
+                max_parse_rows=max_parse_rows,
+                max_pdf_pages=max_pdf_pages,
+                max_pdf_chars=max_pdf_chars,
+            )
+        elif inner_fmt == "csv":
+            records, raw_text = _parse_csv_bytes(decompressed, inner_ref, max_parse_rows=max_parse_rows)
+            resolved_fmt = "csv"
+            source_locator = f"rows=1-{len(records)}" if records else "rows=0"
+        elif inner_fmt == "jsonl":
+            records, raw_text, resolved_fmt = _parse_jsonl_bytes(
+                decompressed, inner_ref, max_parse_rows=max_parse_rows
+            )
+            source_locator = f"records=1-{len(records)}" if records else "records=0"
+        else:
+            records, raw_text, parsed_json, resolved_fmt = _parse_json_bytes(
+                decompressed, inner_ref, max_parse_rows=max_parse_rows
+            )
+            source_locator = f"records=1-{len(records)}" if records else "records=0"
+    elif resolved_fmt == "csv":
         records, raw_text = _parse_csv_bytes(raw_bytes, source_ref, max_parse_rows=max_parse_rows)
         source_locator = f"rows=1-{len(records)}" if records else "rows=0"
+    elif resolved_fmt == "jsonl":
+        records, raw_text, resolved_fmt = _parse_jsonl_bytes(
+            raw_bytes, source_ref, max_parse_rows=max_parse_rows
+        )
+        source_locator = f"records=1-{len(records)}" if records else "records=0"
     elif resolved_fmt == "xlsx":
         records, raw_text, resolved_fmt, source_locator = _parse_xlsx_bytes(
             raw_bytes,
@@ -2182,10 +3321,14 @@ def load_dataset(
         records, raw_text, parsed_json, resolved_fmt, source_locator = _parse_zip_bytes(
             raw_bytes,
             source_ref,
+            archive_member=requested_archive_member,
+            extract_html_text=wants_html_visible_text,
             max_decompressed_bytes=max_decompressed_bytes,
             max_compression_ratio=max_compression_ratio,
             max_zip_members=max_zip_members,
             max_parse_rows=max_parse_rows,
+            max_pdf_pages=max_pdf_pages,
+            max_pdf_chars=max_pdf_chars,
         )
     elif resolved_fmt == "json":
         records, raw_text, parsed_json, resolved_fmt = _parse_json_bytes(
@@ -2196,7 +3339,22 @@ def load_dataset(
         records, raw_text, resolved_fmt = _parse_html_bytes(
             raw_bytes, source_ref, max_parse_rows=max_parse_rows
         )
-        source_locator = f"table_rows=1-{len(records)}" if records else "table_rows=0"
+        if wants_html_visible_text:
+            visible_text = _extract_html_visible_text(raw_bytes, max_chars=max_pdf_chars)
+            html_body_record = {
+                "page": 1,
+                "raw_text": visible_text,
+                "source_ref": source_ref,
+                "source_url": source_ref if _is_url(source_ref) else "",
+                "source_format": "html",
+                "jurisdiction": _infer_jurisdiction(source_ref),
+            }
+            records = [html_body_record, *records]
+            raw_text = visible_text[:65_536]
+            resolved_fmt = "html"
+            source_locator = "html_body"
+        else:
+            source_locator = f"table_rows=1-{len(records)}" if records else "table_rows=0"
     elif resolved_fmt == "pdf":
         records, raw_text, source_locator = _parse_pdf_bytes(
             raw_bytes, source_ref, max_pdf_pages=max_pdf_pages, max_pdf_chars=max_pdf_chars
@@ -2225,7 +3383,15 @@ def load_dataset(
     secondary_sha256: str | None = None
     secondary_digest_verified: bool | None = None
     secondary_provenance: dict[str, Any] | None = None
-    if secondary_ref and secondary_ref != source_ref:
+    if secondary_ref and secondary_ref == source_ref:
+        if resolved_sec_expected_sha is not None and sha256.lower() != resolved_sec_expected_sha:
+            raise DigestMismatchError(
+                f"Secondary artifact SHA-256 mismatch for {secondary_ref}: "
+                f"expected {resolved_sec_expected_sha}, observed {sha256}."
+            )
+        secondary_sha256 = sha256
+        secondary_digest_verified = True if resolved_sec_expected_sha is not None else digest_verified
+    elif secondary_ref and secondary_ref != source_ref:
         sec_ctx: dict[str, Any] = {
             "max_download_bytes": max_download_bytes,
             "max_decompressed_bytes": max_decompressed_bytes,
@@ -2235,6 +3401,15 @@ def load_dataset(
             "max_pdf_pages": max_pdf_pages,
             "max_pdf_chars": max_pdf_chars,
         }
+        if (
+            isinstance(ctx.get("sovereign_lies"), dict)
+            or isinstance(ctx.get("auditing_government_exams"), dict)
+            or isinstance(p10_spec, dict)
+        ):
+            sec_ctx["_extract_html_text"] = True
+        sec_arc_member = str(p10_selector.get("secondary_archive_member") or "").strip()
+        if sec_arc_member:
+            sec_ctx["_archive_member"] = sec_arc_member
         sec_ds = load_dataset(
             secondary_ref,
             context=sec_ctx,
@@ -2250,6 +3425,33 @@ def load_dataset(
             # each marked with the document it came from. Page numbers restart in the second one.
             records = [{**rec, "document": "primary"} for rec in records] + [
                 {**rec, "document": "secondary"} for rec in sec_ds.records
+            ]
+        elif isinstance(ctx.get("parliaments_to_do_list"), dict) and sec_ds.format == "pdf":
+            # P6 attaches an official Lok Sabha Question PDF or Rajya Sabha Implementation Report PDF
+            # alongside the primary Digital Sansad JSON record without reusing UB1's secondary_document flag.
+            records = [{**rec, "document": "primary"} for rec in records] + [
+                {**rec, "document": "secondary", "secondary_sha256": sec_ds.sha256} for rec in sec_ds.records
+            ]
+        elif isinstance(ctx.get("only_one_bid"), dict):
+            # P7 attaches a pinned companion procurement shard for cross-year repeat-winner cohorts.
+            records = [{**rec, "document": "primary"} for rec in records] + [
+                {**rec, "document": "secondary", "secondary_sha256": sec_ds.sha256} for rec in sec_ds.records
+            ]
+        elif (
+            isinstance(ctx.get("sovereign_lies"), dict)
+            or isinstance(ctx.get("auditing_government_exams"), dict)
+            or isinstance(p10_spec, dict)
+        ):
+            # P8 / P9 / P10 pair a primary official record with a secondary official record
+            # across PDF, HTML, JSON, JSONL, CSV, TXT, ZIP, or TAR formats while keeping both sets clearly tagged.
+            records = [{**rec, "document": "primary"} for rec in records] + [
+                {
+                    **rec,
+                    "document": "secondary",
+                    "secondary_sha256": sec_ds.sha256,
+                    "secondary_format": sec_ds.format,
+                }
+                for rec in sec_ds.records
             ]
         else:
             records = _join_secondary_records(records, sec_ds.records, secondary_ref, sec_ds.sha256)

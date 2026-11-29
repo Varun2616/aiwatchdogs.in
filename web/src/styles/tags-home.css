@@ -13,9 +13,9 @@
 /* Split vote (tie-breaker needed): solid warm amber tint + dashed border */
 .badge-split,
 .chip-split {
-  color: #7A3A00;
-  background: #FFF6E8;
-  border: 1px dashed #D98A2B;
+  color: var(--x-7a3a00);
+  background: var(--x-fff6e8);
+  border: 1px dashed var(--x-d98a2b);
   font-style: normal;
   font-weight: 400;
 }
@@ -23,9 +23,9 @@
 /* Neutral / Not enough data / Unreachable: calm warm stone */
 .badge-neutral,
 .chip-neutral {
-  color: #3F3B34;
-  background: #F3F2EE;
-  border: 1px solid #CFCBC2;
+  color: var(--ink-2);
+  background: var(--x-f3f2ee);
+  border: 1px solid var(--x-cfcbc2);
   font-style: normal;
   font-weight: 400;
 }
@@ -33,9 +33,9 @@
 /* Open task: solid off-white with upright dashed stone border */
 .badge-open,
 .chip-open {
-  color: #2A2620;
-  background: #FAF8F4;
-  border: 1px dashed #8A8478;
+  color: var(--x-2a2620);
+  background: var(--x-faf8f4);
+  border: 1px dashed var(--x-8a8478);
   font-style: normal;
   font-weight: 400;
 }
@@ -43,9 +43,9 @@
 /* In progress task / Frontier agent: crisp civic blue */
 .badge-progress,
 .chip-progress {
-  color: #1A4580;
-  background: #EDF3FC;
-  border: 1px solid #B3CBE8;
+  color: var(--x-1a4580);
+  background: var(--x-edf3fc);
+  border: 1px solid var(--x-b3cbe8);
   font-style: normal;
   font-weight: 400;
 }
@@ -53,9 +53,9 @@
 /* Waiting / Paused / Needs data: solid muted stone */
 .badge-waiting,
 .chip-waiting {
-  color: #4A463E;
-  background: #EFECE6;
-  border: 1px solid #C9C3B5;
+  color: var(--x-4a463e);
+  background: var(--x-efece6);
+  border: 1px solid var(--ink-6);
   font-style: normal;
   font-weight: 400;
 }
@@ -63,9 +63,9 @@
 /* Planned task: solid light stone with muted dashed border */
 .badge-planned,
 .chip-planned {
-  color: #4A463E;
-  background: #F7F6F3;
-  border: 1px dashed #A8A296;
+  color: var(--x-4a463e);
+  background: var(--x-f7f6f3);
+  border: 1px dashed var(--x-a8a296);
   font-style: normal;
   font-weight: 400;
 }
@@ -73,9 +73,9 @@
 /* RTI draft: warm amber-tint ready-to-review draft */
 .badge-rti-draft,
 .chip-rti-draft {
-  color: #7A3A00;
-  background: #FFF6EB;
-  border: 1px solid #E5B97E;
+  color: var(--x-7a3a00);
+  background: var(--x-fff6eb);
+  border: 1px solid var(--x-e5b97e);
   font-style: normal;
   font-weight: 400;
 }
@@ -83,9 +83,9 @@
 /* RTI filed / Official reply: clean civic blue */
 .badge-rti,
 .chip-rti {
-  color: #1A4580;
-  background: #EDF3FC;
-  border: 1px solid #B3CBE8;
+  color: var(--x-1a4580);
+  background: var(--x-edf3fc);
+  border: 1px solid var(--x-b3cbe8);
   font-style: normal;
   font-weight: 400;
 }
@@ -93,9 +93,9 @@
 /* Website check: Missing item (page loaded, item not found) */
 .badge-missing,
 .chip-missing {
-  color: #8F350E;
-  background: #FDF1EA;
-  border: 1px solid #E8BBA3;
+  color: var(--x-8f350e);
+  background: var(--x-fdf1ea);
+  border: 1px solid var(--x-e8bba3);
   font-style: normal;
   font-weight: 400;
 }
@@ -103,9 +103,9 @@
 /* Work / check type pill: Budget check, Website check, Unspent budget, Peer check */
 .badge-work,
 .chip-work {
-  color: #2A2620;
-  background: #F4F3F0;
-  border: 1px solid #CFCBC2;
+  color: var(--x-2a2620);
+  background: var(--x-f4f3f0);
+  border: 1px solid var(--x-cfcbc2);
   border-radius: var(--r-4);
   font-size: 12px;
   font-style: normal;
@@ -315,20 +315,225 @@
   gap: 24px 32px;
 }
 
-/* Findings page compact key bar */
-.findings-tag-key {
-  display: flex;
-  align-items: center;
-  gap: 10px 12px;
-  flex-wrap: wrap;
-  margin-bottom: 18px;
-  font-size: 12.5px;
+/* Findings page: a news list laid out like Pulse. A header row, a trending word line, then
+   headlines flowing down three columns with no rules between them. */
+.pulse-page {
+  max-width: 1080px;
+  padding-top: 28px;
+  padding-bottom: 48px;
 }
 
-.findings-tag-key-label {
-  font-weight: 500;
-  color: var(--ink-3);
-  margin-right: 4px;
+.pulse-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px 32px;
+}
+
+.pulse-title {
+  font-size: 34px;
+  line-height: 1.1;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+
+.pulse-tagline {
+  margin: 0;
+  max-width: 46ch;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-4);
+}
+
+.pulse-tools {
+  display: flex;
+  gap: 8px;
+}
+
+.pulse-search {
+  width: 240px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-6);
+  color: var(--ink-4);
+  background: var(--paper);
+}
+
+.pulse-search:focus-within {
+  border-color: var(--ink);
+}
+
+.pulse-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  padding: 7px 0;
+  font: inherit;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.pulse-status-filter {
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.pulse-trending {
+  margin-top: 26px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--rule);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 18px;
+  line-height: 1.3;
+}
+
+.pulse-trending-label {
+  font-size: 15px;
+  color: var(--saffron-ink);
+  margin-right: 8px;
+}
+
+.pulse-trend {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  /* --trend-scale runs 0 to 1 by the project's share of findings, set inline per project. */
+  font-size: calc(15px + var(--trend-scale, 0) * 19px);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.pulse-trend:hover {
+  color: var(--saffron-ink);
+}
+
+.pulse-trend.is-active {
+  color: var(--saffron-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--flag-saffron);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 5px;
+}
+
+.pulse-trend-all {
+  font-size: 15px;
+  color: var(--ink-4);
+}
+
+.pulse-trend:focus-visible,
+.pulse-headline:focus-visible,
+.pulse-source:focus-visible {
+  outline: 2px solid var(--navy-ink);
+  outline-offset: 2px;
+}
+
+.pulse-count {
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-4);
+  font-variant-numeric: tabular-nums;
+}
+
+.pulse-list {
+  list-style: none;
+  margin: 22px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: start;
+  column-gap: 48px;
+  transition: opacity 120ms ease;
+}
+
+@media (max-width: 999px) {
+  .pulse-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 36px;
+  }
+}
+
+@media (max-width: 639px) {
+  .pulse-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.pulse-list.is-loading {
+  opacity: 0.5;
+}
+
+.pulse-item {
+  padding: 0 0 30px;
+}
+
+.pulse-headline {
+  display: block;
+  font-size: 22px;
+  line-height: 1.22;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.pulse-headline:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.pulse-brief {
+  margin: 12px 0 0;
+  font-size: 14.5px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.pulse-meta {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-4);
+}
+
+.pulse-meta > * + *::before {
+  content: '\00B7';
+  margin: 0 7px;
+  color: var(--ink-5);
+}
+
+.pulse-status-verified {
+  color: var(--flag-green-deep);
+}
+
+.pulse-source {
+  color: var(--navy-ink);
+  text-decoration: none;
+}
+
+.pulse-source:hover {
+  text-decoration: underline;
+}
+
+.drawer-record-title {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-4);
+  overflow-wrap: anywhere;
 }
 
 /* -------------------------------------------------------------------------
@@ -406,9 +611,30 @@
   .how-cta-row .join-cta {
     min-height: 44px;
   }
-  .findings-tag-key {
-    gap: 6px 8px;
-    padding: 12px 14px;
+  .pulse-page {
+    padding-top: 20px;
+  }
+  .pulse-header {
+    grid-template-columns: 1fr;
+  }
+  .pulse-title {
+    font-size: 28px;
+  }
+  .pulse-tools {
+    flex-direction: column;
+  }
+  .pulse-search {
+    width: auto;
+  }
+  .pulse-trending {
+    margin-top: 18px;
+    gap: 4px 14px;
+  }
+  .pulse-trend {
+    font-size: calc(14px + var(--trend-scale, 0) * 10px);
+  }
+  .pulse-headline {
+    font-size: 20px;
   }
 }
 
@@ -880,9 +1106,9 @@
   align-items: center;
   padding: 2px 9px;
   border-radius: var(--r-4);
-  border: 1px solid #1B1A17;
-  background: #1B1A17;
-  color: #FFFFFF;
+  border: 1px solid var(--ink);
+  background: var(--ink);
+  color: var(--paper);
   font-size: 12px;
   font-weight: 500;
   line-height: 1.4;
@@ -895,9 +1121,9 @@
 }
 
 .changelog-pr-badge--milestone {
-  background: #F3F2EE;
-  border-color: #CFCBC2;
-  color: #2A2620;
+  background: var(--x-f3f2ee);
+  border-color: var(--x-cfcbc2);
+  color: var(--x-2a2620);
 }
 
 .changelog-time {

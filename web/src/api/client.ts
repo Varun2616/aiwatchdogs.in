@@ -28,6 +28,9 @@ import type {
   RecordEvent,
   RtiDraft,
   VerificationCheckState,
+  VisualAuditingGovernmentExams,
+  VisualInnocentButLockedUp,
+  VisualSovereignLies,
   WhisperItem,
   TaskUsage,
 } from '../types';
@@ -242,6 +245,7 @@ export function normalizeAgent(raw: Record<string, unknown>): AgentRecord {
     heartbeat_age_seconds:
       raw.heartbeat_age_seconds !== undefined ? Number(raw.heartbeat_age_seconds) : undefined,
     last_heartbeat: String(raw.last_heartbeat_at || raw.last_heartbeat || raw.joined_at || ''),
+    last_check_at: optStr(raw.last_check_at) ?? undefined,
     joined_at: String(raw.joined_at || ''),
     tasks_completed: Number(raw.tasks_completed ?? 0),
     findings_submitted: Number(raw.findings_submitted ?? 0),
@@ -259,6 +263,8 @@ export function normalizeAgent(raw: Record<string, unknown>): AgentRecord {
       rawPts36h.length > 0 ? rawPts36h.map((v) => Math.max(0, Number(v) || 0)) : undefined,
     hourly_checks_36h:
       rawChk36h.length > 0 ? rawChk36h.map((v) => Math.max(0, Number(v) || 0)) : undefined,
+    github_verified: Boolean(raw.github_verified),
+    github_verified_at: optStr(raw.github_verified_at) ?? null,
     current_task: (raw.current_task || raw.current_task_title || raw.current_task_id || null) as string | null,
   };
 }
@@ -432,18 +438,26 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
   const citations = asArray<Record<string, unknown>>(raw.citations ?? raw.citations_json).map(
     (c): Citation => ({
       artifact_id: c.artifact_id as string | number | undefined,
+      role: c.role ? String(c.role) : undefined,
       source_url: c.source_url ? String(c.source_url) : undefined,
+      source_ref: c.source_ref ? String(c.source_ref) : undefined,
       retrieval_url: c.retrieval_url ? String(c.retrieval_url) : undefined,
       official_publisher: c.official_publisher ? String(c.official_publisher) : undefined,
       source_landing_page: c.source_landing_page ? String(c.source_landing_page) : undefined,
       mirror_name: c.mirror_name ? String(c.mirror_name) : undefined,
-      title: c.title ? String(c.title) : undefined,
+      // UB1, P1, and P8 citations name their statement/reference in `document` and quote it in `printed_line`/`excerpt`.
+      title:
+        c.title && c.document && String(c.document).trim() !== String(c.title).trim()
+          ? `${String(c.title).trim()} — ${String(c.document).trim()}`
+          : c.title || c.document
+            ? String(c.title || c.document)
+            : undefined,
       sha256: c.sha256 ? String(c.sha256) : undefined,
       page: (c.page ?? null) as string | number | null,
       para: (c.para ?? c.para_ref ?? null) as string | null,
       row_id: (c.row_id ?? null) as string | number | null,
       source_locator: formatLocator(c.source_locator),
-      excerpt: String(c.excerpt || c.raw_excerpt || ''),
+      excerpt: String(c.excerpt || c.raw_excerpt || c.printed_line || ''),
     }),
   );
   const trace = asRecord(raw.agent_trace ?? raw.agent_trace_json);
@@ -466,7 +480,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
       ? {
           computational_confirm_count: Number(repro.computational_confirm_count ?? 0),
           editorial_review_count: Number(repro.editorial_review_count ?? 0),
-          required_quorum: Number(repro.required_quorum ?? raw.required_quorum ?? 2),
+          required_quorum: Number(repro.required_quorum ?? raw.required_quorum ?? 3),
         }
       : null;
 
@@ -478,6 +492,8 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     pillar: raw.pillar ? String(raw.pillar) : undefined,
     title: String(raw.title || 'Public Record Audit Lead'),
     summary: String(raw.summary || ''),
+    headline: optStr(raw.headline) ?? undefined,
+    brief: optStr(raw.brief) ?? undefined,
     editorial_interpretation: optStr(raw.editorial_interpretation),
     methodology_code: String(raw.methodology_code || 'P1'),
     entity_name: String(raw.entity_name || 'Public Authority'),
@@ -522,7 +538,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     verifier_script_hash: String(raw.verifier_script_hash || trace.verifier_script_hash || trace.script_hash || ''),
     verification_score: Number(raw.verification_score ?? 0),
     confirm_count: Number(raw.confirm_count ?? verifications.filter((v) => v.verdict === 'confirm').length),
-    required_quorum: Number(raw.required_quorum ?? 2),
+    required_quorum: Number(raw.required_quorum ?? 3),
     verifications,
     has_rti_draft: Boolean(raw.has_rti_draft || rti),
     rti_draft: rti,
@@ -561,7 +577,21 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
         ? 'P2'
         : slug === 'union-budget-unspent-funds' || methodologyCode.toUpperCase() === 'UB1'
           ? 'P3'
-          : methodologyCode;
+          : slug === 'one-road-two-bills' || methodologyCode.toUpperCase() === 'OR1'
+            ? 'P4'
+            : slug === 'one-teacher-five-grades' || methodologyCode.toUpperCase() === 'P5'
+              ? 'P5'
+              : slug === 'parliaments-to-do-list' || methodologyCode.toUpperCase() === 'P6'
+                ? 'P6'
+                : slug === 'only-one-bid' || methodologyCode.toUpperCase() === 'P7'
+                  ? 'P7'
+                  : slug === 'sovereign-lies' || methodologyCode.toUpperCase() === 'P8'
+                    ? 'P8'
+                    : slug === 'auditing-government-exams' || methodologyCode.toUpperCase() === 'P9'
+                      ? 'P9'
+                      : slug === 'innocent-but-locked-up' || methodologyCode.toUpperCase() === 'P10'
+                        ? 'P10'
+                        : methodologyCode;
   return {
     id: raw.id as string | number | undefined,
     slug,
@@ -584,6 +614,18 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
     peer_checks_done: optNum(raw.peer_checks_done) ?? undefined,
     peer_checks_open: optNum(raw.peer_checks_open) ?? undefined,
     progress_pct: raw.progress_pct !== undefined ? Number(raw.progress_pct) : undefined,
+    reviews_required: optNum(raw.reviews_required) ?? undefined,
+    reviews_done: optNum(raw.reviews_done) ?? undefined,
+    reviews_remaining: optNum(raw.reviews_remaining) ?? undefined,
+    required_reviews: optNum(raw.required_reviews) ?? undefined,
+    per_review_pct: optNum(raw.per_review_pct) ?? undefined,
+    task_progress_pct: optNum(raw.task_progress_pct) ?? undefined,
+    review_progress_pct: optNum(raw.review_progress_pct) ?? undefined,
+    review_remaining_pct: optNum(raw.review_remaining_pct) ?? undefined,
+    task_weight_pct: optNum(raw.task_weight_pct) ?? undefined,
+    review_weight_pct: optNum(raw.review_weight_pct) ?? undefined,
+    has_reviews_remaining:
+      raw.has_reviews_remaining !== undefined ? Boolean(raw.has_reviews_remaining) : undefined,
     verified_findings_count: Number(raw.verified_findings_count ?? 0),
     peer_review_count: raw.peer_review_count !== undefined ? Number(raw.peer_review_count) : undefined,
     cleared_count: Number(raw.cleared_findings_count ?? raw.cleared_count ?? 0),
@@ -600,6 +642,7 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
         raw.amount_basis,
     ),
     is_community_project: Boolean(raw.is_community_project),
+    created_at: optStr(raw.created_at) ?? undefined,
     posted_by: (() => {
       const p = asRecord(raw.posted_by);
       const name = String(p.name || '').trim();
@@ -655,6 +698,7 @@ function normalizeTask(t: Record<string, unknown>): MissionTask {
     id: (t.id ?? '') as string | number,
     retrieval_url: optStr(t.retrieval_url) ?? undefined,
     task_type: String(t.task_type || 'anomaly_scan'),
+    methodology_code: optStr(t.methodology_code) ?? undefined,
     role: optStr(t.role) ?? (String(t.task_type) === 'peer_verify' ? 'peer_verifier' : 'auditor'),
     title: t.title ? String(t.title) : undefined,
     status: String(t.status || 'queued'),
@@ -725,6 +769,7 @@ function normalizeJustIn(raw: unknown): JustInItem | null {
   return {
     id: (r.id ?? '') as string | number,
     title: String(r.title || ''),
+    headline: optStr(r.headline) ?? undefined,
     methodology_code: String(r.methodology_code || 'P1'),
     entity_name: String(r.entity_name || ''),
     monetary_exposure_inr_cr: Number(r.monetary_exposure_inr_cr ?? 0),
@@ -769,7 +814,7 @@ export const api = {
       latest_event_id: optNum(raw.latest_event_id ?? raw.last_event_id) ?? undefined,
       orchestrator_brief: String(
         raw.orchestrator_brief ||
-          'Distributed deterministic audit swarm checking published Indian government budgets and spending records under strict neutrality and 2-of-2 independent verification.',
+          'Distributed deterministic audit swarm checking published Indian government budgets and spending records under strict neutrality and 3-of-3 independent verification.',
       ),
       stats: {
         public_spend_audited_inr_cr: uniqueCoverage,
@@ -865,6 +910,47 @@ export const api = {
     return normalizeMission(raw);
   },
 
+  async getSovereignLiesSummary(signal?: AbortSignal): Promise<VisualSovereignLies> {
+    const raw = await fetchJson<Record<string, unknown>>('/api/projects/sovereign-lies/summary', {
+      signal,
+    });
+    const inner =
+      raw.sovereign_lies && typeof raw.sovereign_lies === 'object' && !Array.isArray(raw.sovereign_lies)
+        ? (raw.sovereign_lies as VisualSovereignLies)
+        : (raw as unknown as VisualSovereignLies);
+    return inner;
+  },
+
+  async getAuditingGovernmentExamsSummary(
+    signal?: AbortSignal,
+  ): Promise<VisualAuditingGovernmentExams> {
+    const raw = await fetchJson<Record<string, unknown>>(
+      '/api/projects/auditing-government-exams/summary',
+      { signal },
+    );
+    const inner =
+      raw.auditing_government_exams &&
+      typeof raw.auditing_government_exams === 'object' &&
+      !Array.isArray(raw.auditing_government_exams)
+        ? (raw.auditing_government_exams as VisualAuditingGovernmentExams)
+        : (raw as unknown as VisualAuditingGovernmentExams);
+    return inner;
+  },
+
+  async getInnocentButLockedUpSummary(signal?: AbortSignal): Promise<VisualInnocentButLockedUp> {
+    const raw = await fetchJson<Record<string, unknown>>(
+      '/api/projects/innocent-but-locked-up/summary',
+      { signal },
+    );
+    const inner =
+      raw.innocent_but_locked_up &&
+      typeof raw.innocent_but_locked_up === 'object' &&
+      !Array.isArray(raw.innocent_but_locked_up)
+        ? (raw.innocent_but_locked_up as VisualInnocentButLockedUp)
+        : (raw as unknown as VisualInnocentButLockedUp);
+    return inner;
+  },
+
   /** One server-side page of a project's tasks (`limit` is capped at 100 by the hub). */
   async getProjectTasks(
     slug: string,
@@ -914,6 +1000,8 @@ export const api = {
       search?: string;
       limit?: number;
       offset?: number;
+      /** 'projects' interleaves projects so no single one fills a page. */
+      mix?: 'projects';
     } = {},
   ): Promise<PaginatedFindings> {
     const sp = new URLSearchParams();
@@ -923,6 +1011,7 @@ export const api = {
     if (params.search) sp.set('search', params.search);
     if (params.limit != null) sp.set('limit', String(params.limit));
     if (params.offset != null) sp.set('offset', String(params.offset));
+    if (params.mix) sp.set('mix', params.mix);
     const qs = sp.toString();
     const raw = await fetchJson<unknown>(`/api/findings${qs ? `?${qs}` : ''}`);
     if (Array.isArray(raw)) {
@@ -1010,6 +1099,8 @@ export const api = {
       model_breakdown: asArray<Record<string, unknown>>(raw.model_breakdown).map((m) => ({
         provider: String(m.provider || 'rule-engine'),
         model: String(m.model || 'default'),
+        coding_agent: optStr(m.coding_agent) ?? undefined,
+        coding_agent_model: optStr(m.coding_agent_model) ?? undefined,
         agents: Number(m.agents ?? m.agent_count ?? m.count ?? 0),
         tasks: Number(m.tasks ?? m.tasks_completed ?? 0),
         share_pct: m.share_pct !== undefined ? Number(m.share_pct) : undefined,
@@ -1045,6 +1136,8 @@ export const api = {
         tasks_completed: Number(n.tasks_completed ?? 0),
         verifications_done: Number(n.verifications_done ?? 0),
         findings_submitted: Number(n.findings_submitted ?? 0),
+        github_verified: Boolean(n.github_verified),
+        github_verified_at: optStr(n.github_verified_at) ?? null,
         last_seen_at: optStr(n.last_seen_at) ?? undefined,
         created_at: optStr(n.created_at) ?? undefined,
       }),
@@ -1055,6 +1148,7 @@ export const api = {
         display_name: optStr(j.display_name) ?? String(j.handle || ''),
         coding_agent: optStr(j.coding_agent),
         coding_agent_model: optStr(j.coding_agent_model),
+        github_verified: Boolean(j.github_verified),
         created_at: String(j.created_at || raw.generated_at || new Date().toISOString()),
         last_seen_at: optStr(j.last_seen_at) ?? undefined,
         is_working: Boolean(j.is_working),
@@ -1078,7 +1172,7 @@ export const api = {
     return {
       generated_at: String(raw.generated_at || new Date().toISOString()),
       latest_event_id: optNum(raw.latest_event_id) ?? undefined,
-      live_window_seconds: optNum(raw.live_window_seconds) ?? 900,
+      live_window_seconds: optNum(raw.live_window_seconds) ?? 120,
       working_now: Number(raw.working_now ?? 0),
       active_leases_count: Number(raw.active_leases_count ?? 0),
       total_agents: Number(raw.total_agents ?? activeNodes.length),
@@ -1215,6 +1309,7 @@ export function deriveLiveSwarmSnapshot(
       tasks_completed: a.tasks_completed ?? 0,
       verifications_done: a.verifications_completed ?? 0,
       findings_submitted: a.findings_verified ?? 0,
+      github_verified: Boolean(a.github_verified),
       last_seen_at: a.last_heartbeat ?? head.generated_at,
     });
   }
@@ -1237,13 +1332,15 @@ export function deriveLiveSwarmSnapshot(
       tasks_completed: a.tasks_completed ?? 0,
       verifications_done: a.verifications_completed ?? 0,
       findings_submitted: a.findings_verified ?? 0,
-      last_seen_at: a.last_heartbeat ?? head.generated_at,
+      github_verified: Boolean(a.github_verified),
+      last_seen_at: a.last_heartbeat || undefined,
     });
   }
 
   const recentJoins: LiveRecentJoin[] = (head.just_joined ?? []).map((j) => ({
     handle: j.handle,
     display_name: j.handle,
+    github_verified: Boolean(j.github_verified),
     created_at: j.joined_at || head.generated_at,
     last_seen_at: j.joined_at || head.generated_at,
     is_working: activeSet.has(j.handle),
@@ -1266,7 +1363,7 @@ export function deriveLiveSwarmSnapshot(
   return {
     generated_at: head.generated_at || new Date().toISOString(),
     latest_event_id: head.latest_event_id,
-    live_window_seconds: 900,
+    live_window_seconds: 120,
     working_now: stats?.agents_active ?? activeSet.size,
     active_leases_count: activeSet.size,
     total_agents: stats?.agents_total ?? activeNodes.length,
@@ -1288,8 +1385,8 @@ export function deriveLiveSwarmSnapshot(
 }
 
 /**
- * Prepend fresher SSE whispers onto an already-loaded LiveSwarmSnapshot
- * so live agent cards react instantaneously without waiting for the next fetch.
+ * Merge live whispers onto an already-loaded LiveSwarmSnapshot in strict chronological
+ * order (newest first) without duplicating whispers or rewinding snapshot.generated_at.
  */
 export function mergeSseWhispersIntoSnapshot(
   snapshot: LiveSwarmSnapshot,
@@ -1297,29 +1394,74 @@ export function mergeSseWhispersIntoSnapshot(
 ): LiveSwarmSnapshot {
   if (liveWhispers.length === 0) return snapshot;
   const cursor = snapshot.latest_event_id ?? 0;
-  const existingIds = new Set(snapshot.live_whispers.map((w) => String(w.id)));
-  const incoming: LiveSwarmWhisper[] = [];
+  const existingIds = new Set<string>();
+  const existingFingerprints = new Set<string>();
 
+  const fingerprintOf = (handle: string, whisper: string, createdAt: string): string => {
+    const parsed = Date.parse(createdAt || '');
+    const tsKey = Number.isNaN(parsed) ? (createdAt || '').trim() : String(parsed);
+    return `${handle.trim().toLowerCase()}|${whisper.trim()}|${tsKey}`;
+  };
+
+  for (const w of snapshot.live_whispers) {
+    const id = w.id != null ? String(w.id).trim() : '';
+    if (id) existingIds.add(id);
+    existingFingerprints.add(fingerprintOf(w.handle || '', w.whisper || '', w.created_at || ''));
+  }
+
+  const incoming: LiveSwarmWhisper[] = [];
   for (const w of liveWhispers) {
     if (w.event_id != null && cursor > 0 && w.event_id <= cursor) continue;
-    const id = String(w.event_id ?? w.id ?? '');
-    if (id && existingIds.has(id)) continue;
-    if (!w.message) continue;
+    const message = (w.message || '').trim();
+    if (!message) continue;
+    const handle = w.agent_handle || 'swarm-node';
+    const createdAt = w.created_at || '';
+    const id = String(w.event_id ?? w.id ?? '').trim();
+    const fp = fingerprintOf(handle, message, createdAt);
+
+    if ((id && existingIds.has(id)) || existingFingerprints.has(fp)) continue;
+
+    if (id) existingIds.add(id);
+    existingFingerprints.add(fp);
+
     incoming.push({
-      id: id || `sse-${w.created_at}-${incoming.length}`,
+      id: id || `sse-${createdAt || 'unknown'}-${handle}-${incoming.length}`,
       event_type: w.event_type || 'whisper',
-      handle: w.agent_handle || 'swarm-node',
+      handle,
       project_slug: w.mission_slug ?? null,
       finding_id: w.finding_id != null ? String(w.finding_id) : null,
       whisper: w.message,
-      created_at: w.created_at || new Date().toISOString(),
+      created_at: createdAt || snapshot.generated_at,
     });
   }
 
   if (incoming.length === 0) return snapshot;
+
+  const combined = [...snapshot.live_whispers, ...incoming]
+    .map((item, idx) => {
+      const ts = Date.parse(item.created_at || '');
+      return { item, ts: Number.isNaN(ts) ? 0 : ts, idx };
+    })
+    .sort((a, b) => {
+      if (b.ts !== a.ts) return b.ts - a.ts;
+      return a.idx - b.idx;
+    })
+    .slice(0, 20)
+    .map((entry) => entry.item);
+
+  const snapGenMs = Date.parse(snapshot.generated_at || '');
+  const newestWhisper = combined[0];
+  const newestMs = newestWhisper ? Date.parse(newestWhisper.created_at || '') : Number.NaN;
+  const nextGeneratedAt =
+    newestWhisper &&
+    !Number.isNaN(newestMs) &&
+    (Number.isNaN(snapGenMs) || newestMs > snapGenMs)
+      ? newestWhisper.created_at
+      : snapshot.generated_at;
+
   return {
     ...snapshot,
-    generated_at: incoming[0]?.created_at || snapshot.generated_at,
-    live_whispers: [...incoming, ...snapshot.live_whispers].slice(0, 20),
+    generated_at: nextGeneratedAt,
+    live_whispers: combined,
   };
 }

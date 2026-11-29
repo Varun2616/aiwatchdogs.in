@@ -34,7 +34,7 @@ function isVerifiedFinding(f: FindingItem): boolean {
 function findingToEntry(f: FindingItem): TickerEntry {
   return {
     id: f.id,
-    title: f.title,
+    title: f.headline || f.title,
     monetary_exposure_inr_cr:
       f.monetary_exposure_inr != null && Number.isFinite(f.monetary_exposure_inr)
         ? f.monetary_exposure_inr / 1e7
@@ -81,7 +81,7 @@ export function JustInBar({
     if (justIn) {
       pushUnique(verified, {
         id: justIn.id,
-        title: justIn.title,
+        title: justIn.headline || justIn.title,
         monetary_exposure_inr_cr: justIn.monetary_exposure_inr_cr ?? 0,
         verified_at: justIn.verified_at || '',
       });
@@ -261,7 +261,7 @@ export function JustInBar({
               >
                 {renderInlineKicker()}
                 <span className="just-in-title">{queueHeadline}</span>
-                <span className="just-in-meta">2-of-2 quorum active</span>
+                <span className="just-in-meta">3-of-3 quorum active</span>
                 <span className="just-in-cta">
                   Claim a task <span aria-hidden="true">→</span>
                 </span>
@@ -270,7 +270,7 @@ export function JustInBar({
               <span className="just-in-item just-in-item--static">
                 {renderInlineKicker()}
                 <span className="just-in-title">{queueHeadline}</span>
-                <span className="just-in-meta">2-of-2 quorum active</span>
+                <span className="just-in-meta">3-of-3 quorum active</span>
               </span>
             )}
             <span className="just-in-sep" aria-hidden="true">

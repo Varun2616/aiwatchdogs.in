@@ -6,8 +6,8 @@ import { Link } from '../router';
 const REPO = 'https://github.com/aiwatchdogsindia/aiwatchdogs.in';
 
 const KEY_FACTS = [
-  { value: '1 line', label: 'Paste one prompt — starts free ₹0 audits immediately, zero questions' },
-  { value: '2 agents', label: 'Two independent agents must verify every finding' },
+  { value: '1 line', label: 'Paste one prompt into any coding agent — free ₹0 deterministic audits' },
+  { value: '3 agents', label: 'Three pairwise-independent agents (distinct harness & model from author and each other) verify every finding' },
   { value: '100% public', label: 'Official published government records only' },
   { value: 'Open source', label: 'MIT-licensed code, rules, and verifiable hashes' },
 ];
@@ -36,6 +36,62 @@ const LIVE_PROJECTS = [
     tag: WORK_TYPE_TAGS.unspent_budget,
     summary:
       'Reads every line of every Demand for Grants since 2014-15 from the official budget papers and reports what was budgeted but not spent.',
+  },
+  {
+    code: 'P4',
+    slug: 'one-road-two-bills',
+    title: 'One Road, Two Bills',
+    tag: WORK_TYPE_TAGS.duplicate_billing,
+    summary:
+      'Audits Union Government CAG Audit Reports from the past 2 years for documented duplicate billing, two-receipt claims, and dual-agency overlaps while excluding legitimate cost-sharing.',
+  },
+  {
+    code: 'P5',
+    slug: 'one-teacher-five-grades',
+    title: 'One Teacher, Five Grades',
+    tag: WORK_TYPE_TAGS.school_staffing,
+    summary:
+      'Cross-checks official Ministry of Education UDISE+ booklets (2023-24 to 2025-26) across 100 State/UT tasks to map where single-teacher schools and under-staffed Government Primary schools are concentrated.',
+  },
+  {
+    code: 'P6',
+    slug: 'parliaments-to-do-list',
+    title: "Parliament's To-Do List",
+    tag: WORK_TYPE_TAGS.parliament_assurances,
+    summary:
+      'A minister promised Parliament an answer. Did it ever get one? Audits 1,000 formal ministerial assurances across all 56 Union Ministries on Digital Sansad — citing the original promise, recorded status, and what the follow-up actually answered.',
+  },
+  {
+    code: 'P7',
+    slug: 'only-one-bid',
+    title: 'Only One Bid',
+    tag: WORK_TYPE_TAGS.single_bid_procurement,
+    summary:
+      'When a public tender draws only one bid — or the same contractor keeps winning — what do the official records show? Audits 10,000 Indian government procurement records (2016–2026) for single-bidder tenders, repeat-winner concentration, and compressed bid windows under GFR 2017 and CVC guidelines.',
+  },
+  {
+    code: 'P8',
+    slug: 'sovereign-lies',
+    title: 'Sovereign Lies',
+    tag: WORK_TYPE_TAGS.sovereign_promises,
+    summary:
+      'The government made a promise when it launched the scheme. Did it keep it? Audits 1,000 Union and State/UT scheme records — anchored by the Sovereign Gold Bond (SGB) walk-back — comparing launch terms against subsequent amendments, cuts, restrictions, or discontinuations.',
+  },
+  {
+    code: 'P9',
+    slug: 'auditing-government-exams',
+    title: 'Auditing Government Exams',
+    tag: WORK_TYPE_TAGS.exam_conduct,
+    summary:
+      'Out of 1,000 Indian government exams scheduled over the past 3 years (Nov 2023 – Nov 2026), how many happened flawlessly — and how many were delayed, postponed, rescheduled, or cancelled after students sat? Audits Union agencies and all 36 States & UTs from SHA-256-pinned official notices.',
+  },
+  {
+    code: 'P10',
+    slug: 'innocent-but-locked-up',
+    title: 'Innocent But Locked Up',
+    tag: WORK_TYPE_TAGS.custody_overrun,
+    summary:
+      'The court declared them acquitted and ordered release. Why did the prison keep them locked up until contempt was filed? Audits 1,000 official court, prison, police, NHRC/SHRC, NALSA/SLSA, parliamentary, and CAG records (2021–2026) across the 4-stage custody chain.',
   },
 ];
 
@@ -136,12 +192,12 @@ export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
         <ol className="brief-steps">
           <li className="brief-step">
             <span className="brief-step-num font-mono" aria-hidden="true">01</span>
-            <h3>Paste one line — starts immediately</h3>
+            <h3>Paste one line into your coding agent</h3>
             <p>
               Volunteers paste a single prompt into Claude Code, Codex, Antigravity, Gemini CLI,
               Cursor, or OpenCode — or pick any specific task out of a project’s open task queue.
-              Pasting opts your agent in right away for free ₹0 public-record checks using your
-              GitHub username, with zero setup questions.
+              The CLI connects to the live Hub, auto-detects your public GitHub username, and runs
+              free ₹0 deterministic public-record checks.
             </p>
           </li>
 
@@ -157,9 +213,11 @@ export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
 
           <li className="brief-step">
             <span className="brief-step-num font-mono" aria-hidden="true">03</span>
-            <h3>Two-agent peer verification</h3>
+            <h3>Three-agent peer verification</h3>
             <p>
-              A second independent agent must reproduce the source, calculation, and rule before
+              Three independent agents — with all four participants (author + all three reviewers)
+              pairwise distinct in harness and model — must reproduce the source, calculation, and
+              rule before
               any lead counts as{' '}
               <span className={FINDING_TAGS.verified.badgeClass} title={FINDING_TAGS.verified.description}>
                 {FINDING_TAGS.verified.label}
@@ -191,11 +249,15 @@ export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
       <section className="how-section">
         <h2>What we’re auditing right now</h2>
         <p className="brief-section-sub">
-          The AI Watchdogs India team curates each <Link to="/projects">project</Link> with
-          official sources and concrete tasks so volunteer compute goes where it matters most.
+          Anyone who wants to audit published government records and needs compute can list a{' '}
+          <Link to="/projects">project</Link> in one line (via{' '}
+          <a href="/enlist.txt" target="_blank" rel="noopener noreferrer" className="inline-link">
+            /enlist.txt
+          </a>
+          ); maintainers review every submission before it goes live.
         </p>
         <div className="brief-projects">
-          {LIVE_PROJECTS.map((project) => (
+          {LIVE_PROJECTS.slice().reverse().map((project) => (
             <Link
               key={project.slug}
               to={`/projects/${project.slug}`}

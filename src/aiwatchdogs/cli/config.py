@@ -7,6 +7,7 @@ several agents on one machine never overwrite each other's token. The older sing
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -66,15 +67,6 @@ def normalize_hub_origin(url: str) -> str:
     netloc = host_fmt if (port is None or is_default_port) else f"{host_fmt}:{port}"
     path = parsed.path.rstrip("/")
     return f"{scheme}://{netloc}{path}"
-
-
-def is_loopback_hub(url: str) -> bool:
-    """Return True if the URL resolves to a loopback hostname."""
-    try:
-        parsed = urlsplit(url.strip())
-    except ValueError:
-        return False
-    return (parsed.hostname or "").lower() in LOOPBACK_HOSTS
 
 
 def validate_hub_url(url: str, *, allow_insecure_http: bool = False) -> str:
@@ -298,6 +290,97 @@ def _load_legacy_node_config(path: Path) -> AgentConfig | None:
     )
 
 
+def _fallback_temp_agents_dir() -> Path:
+    """Private per-user temp credential directory used only when ~/.config is read-only (e.g. sandboxes)."""
+    uid = getattr(os, "getuid", lambda: 0)()
+    return Path(tempfile.gettempdir()) / f"aiwatchdogs-{uid}" / AGENTS_DIRNAME
+
+
+_INITIAL_TEMP_FALLBACK_DIR = _fallback_temp_agents_dir()
+
+
+def _temp_fallback_enabled() -> bool:
+    """Enable temp fallback discovery in production or whenever tests override the temp fallback dir."""
+    return (
+        DEFAULT_CONFIG_PATH == _INITIAL_DEFAULT_CONFIG_PATH
+        or _fallback_temp_agents_dir() != _INITIAL_TEMP_FALLBACK_DIR
+    )
+
+
+def _is_owned_regular_file(path: Path) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            return False
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _load_temp_fallback_for_handle(cleaned: str) -> AgentConfig | None:
+    if not _HANDLE_FILE_RE.fullmatch(cleaned):
+        return None
+    candidate = _fallback_temp_agents_dir() / f"{cleaned}.json"
+    if not _is_owned_regular_file(candidate):
+        return None
+    try:
+        loaded = load_config(candidate)
+        if loaded is not None and _clean_handle(loaded.handle) == cleaned:
+            return loaded
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def find_temp_fallback_configs(
+    *,
+    hub_url: str | None = None,
+) -> list[tuple[AgentConfig, Path]]:
+    """Return saved sandbox temp-dir configs (newest first), preferring matches for ``hub_url``."""
+    if not _temp_fallback_enabled():
+        return []
+    agents_dir = _fallback_temp_agents_dir()
+    base_dir = agents_dir.parent
+    paths: list[Path] = []
+    try:
+        if agents_dir.is_dir() and not agents_dir.is_symlink():
+            st_dir = agents_dir.lstat()
+            if not stat.S_ISLNK(st_dir.st_mode) and (not hasattr(os, "getuid") or st_dir.st_uid == os.getuid()):
+                for f in agents_dir.glob("*.json"):
+                    if _HANDLE_FILE_RE.fullmatch(f.stem) and _is_owned_regular_file(f):
+                        paths.append(f)
+    except OSError:
+        pass
+    legacy_temp = base_dir / "config.json"
+    if _is_owned_regular_file(legacy_temp):
+        paths.append(legacy_temp)
+
+    target_origin = normalize_hub_origin(hub_url) if hub_url else ""
+    matches_hub: list[tuple[float, AgentConfig, Path]] = []
+    others: list[tuple[float, AgentConfig, Path]] = []
+    for p in paths:
+        try:
+            loaded = load_config(p)
+            mtime = p.lstat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if loaded is None or not loaded.handle.strip() or not loaded.api_token.strip():
+            continue
+        if target_origin and normalize_hub_origin(loaded.hub_url) == target_origin:
+            matches_hub.append((mtime, loaded, p))
+        else:
+            others.append((mtime, loaded, p))
+
+    matches_hub.sort(key=lambda item: item[0], reverse=True)
+    others.sort(key=lambda item: item[0], reverse=True)
+    ordered = matches_hub if matches_hub else ([] if target_origin else others)
+    return [(cfg, p) for _, cfg, p in ordered]
+
+
 def load_legacy_config_for_handle(handle: str) -> AgentConfig | None:
     """Return a legacy saved config (``config.json``, ``node.json``, or XDG fallback) matching ``handle``."""
     cleaned = _clean_handle(handle)
@@ -349,6 +432,12 @@ def load_legacy_config_for_handle(handle: str) -> AgentConfig | None:
                 xdg_node = _load_legacy_node_config(xdg_dir / LEGACY_NODE_FILENAME)
                 if xdg_node is not None and _clean_handle(xdg_node.handle) == cleaned:
                     return xdg_node
+    if _temp_fallback_enabled():
+        temp_cfg = _load_temp_fallback_for_handle(cleaned)
+        if temp_cfg is not None:
+            if temp_cfg.api_token.strip():
+                return temp_cfg
+            fallback_without_token = fallback_without_token or temp_cfg
 
     return fallback_without_token
 
@@ -421,6 +510,10 @@ def find_saved_config_for_handle(handle: str, *, hub_url: str) -> AgentConfig | 
                 xdg_node = _load_legacy_node_config(xdg_dir / LEGACY_NODE_FILENAME)
                 if xdg_node is not None and _clean_handle(xdg_node.handle) == cleaned:
                     candidates.append(xdg_node)
+    if _temp_fallback_enabled():
+        temp_cfg = _load_temp_fallback_for_handle(cleaned)
+        if temp_cfg is not None:
+            candidates.append(temp_cfg)
 
     for cand in candidates:
         if _config_has_file_token_for_hub(cand, hub_url=hub_url, handle=cleaned):
@@ -581,6 +674,28 @@ def save_config(
     cfg_path = get_config_path(path)
     payload = json.dumps(cfg_model.model_dump(mode="json"), indent=2, sort_keys=False) + "\n"
     return _atomic_write_text_0600(cfg_path, payload)
+
+
+def save_config_with_fallback(
+    config: AgentConfig | dict[str, Any],
+    path: str | Path | None = None,
+) -> tuple[Path, bool]:
+    """Persist AgentConfig, falling back to a private temp dir if ~/.config is read-only in a sandbox."""
+    cfg_model = config if isinstance(config, AgentConfig) else AgentConfig.model_validate(config)
+    try:
+        return save_config(cfg_model, path=path), False
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        if explicit_config_path() is not None:
+            raise
+        cleaned = _clean_handle(cfg_model.handle)
+        if cleaned and _HANDLE_FILE_RE.fullmatch(cleaned):
+            fallback_path = _fallback_temp_agents_dir() / f"{cleaned}.json"
+        else:
+            fallback_path = _fallback_temp_agents_dir().parent / "config.json"
+        payload = json.dumps(cfg_model.model_dump(mode="json"), indent=2, sort_keys=False) + "\n"
+        return _atomic_write_text_0600(fallback_path, payload), True
 
 
 def _utc_today_iso() -> str:

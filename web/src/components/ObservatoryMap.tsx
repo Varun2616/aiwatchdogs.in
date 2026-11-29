@@ -2,6 +2,7 @@ import { ArrowUpRight, ChevronLeft, ChevronRight, ExternalLink, Minus, Plus, Rot
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from '../router';
 import type { GraphData, GraphNode } from '../types';
+import { getTheme, themed, useTheme } from '../lib/theme';
 import { formatInrCr, isUnverifiedStatus, pillarLabel, pillarTint, projectCodeFor, safeExternalUrl, statusMeta } from '../utils';
 
 interface ObservatoryMapProps {
@@ -39,6 +40,10 @@ interface ClusterInfo {
   reviewCount: number;
   sourceCount: number;
   totalCount: number;
+  /** The project's verified findings in all, not just the sample drawn on the map. */
+  verifiedTotal: number;
+  /** Findings of any status drawn in this cluster. */
+  findingCount: number;
 }
 
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
@@ -74,6 +79,7 @@ export function ObservatoryMap({
   refreshTick = 0,
   onSelectFinding,
 }: ObservatoryMapProps) {
+  const theme = useTheme();
   const { navigate } = useRouter();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -141,7 +147,13 @@ export function ObservatoryMap({
     }
 
     // Determine canonical cluster keys (prefer mission slugs, fallback to pillar)
-    const clusterList: Array<{ key: string; label: string; shortCode: string; pillar: string }> = [];
+    const clusterList: Array<{
+      key: string;
+      label: string;
+      shortCode: string;
+      pillar: string;
+      verifiedTotal: number;
+    }> = [];
     const seenKeys = new Set<string>();
     const missionIdToSlug = new Map<string, string>();
 
@@ -159,6 +171,7 @@ export function ObservatoryMap({
             methodology_code: mn.meta?.methodology_code ? String(mn.meta.methodology_code) : undefined,
           }),
           pillar: mn.pillar || 'procurement',
+          verifiedTotal: Number(mn.meta?.verified_findings_count || 0),
         });
       }
     }
@@ -172,16 +185,30 @@ export function ObservatoryMap({
           label: pillarLabel(p),
           shortCode: p.slice(0, 3).toUpperCase(),
           pillar: p,
+          verifiedTotal: 0,
         });
       }
     }
 
-    // Place cluster centers in a spacious 2-row constellation across world space
+    // Place cluster centers on a grid spaced by the largest cluster, so neighbours never overlap.
+    // A cluster of n nodes spreads to about 34 * sqrt(n - 0.35) + 28 (see the phyllotaxis below).
+    const membersPerCluster = new Map<string, number>();
+    for (const n of nodes) {
+      const k =
+        classifyNodeKind(n) === 'mission'
+          ? String(n.meta?.slug || n.id.replace(/^mission:/, ''))
+          : String(n.meta?.mission_slug || '');
+      if (k) membersPerCluster.set(k, (membersPerCluster.get(k) || 0) + 1);
+    }
+    const largest = Math.max(1, ...clusterList.map((c) => (membersPerCluster.get(c.key) || 0) + 1));
+    const largestRadius = Math.min(138, Math.max(76, 34 * Math.sqrt(Math.max(0, largest - 1) + 0.65) + 28));
     const cCount = Math.max(1, clusterList.length);
     const cols = Math.min(4, Math.max(2, Math.ceil(cCount / 2)));
     const rows = Math.ceil(cCount / cols);
-    const spanX = 960;
-    const spanY = rows > 1 ? 370 : 120;
+    // Room for two circles, the two-line label under each, and the +/-26 stagger.
+    const rowStep = 2 * largestRadius + 96;
+    const spanX = Math.max(960, (cols - 1) * (2 * largestRadius + 80));
+    const spanY = rows > 1 ? (rows - 1) * rowStep : 120;
 
     const clusterCenters = new Map<string, { cx: number; cy: number; meta: (typeof clusterList)[number] }>();
     clusterList.forEach((c, idx) => {
@@ -250,12 +277,14 @@ export function ObservatoryMap({
       let vCount = 0;
       let rCount = 0;
       let sCount = 0;
+      let fCount = 0;
 
       members.forEach((node, i) => {
         const kind = classifyNodeKind(node);
         if (kind === 'verified') vCount += 1;
         if (kind === 'review') rCount += 1;
         if (kind === 'source') sCount += 1;
+        if (node.type === 'finding') fCount += 1;
 
         let x = center.cx;
         let y = center.cy;
@@ -309,6 +338,8 @@ export function ObservatoryMap({
         reviewCount: rCount,
         sourceCount: sCount,
         totalCount: members.length,
+        verifiedTotal: c.verifiedTotal,
+        findingCount: fCount,
       });
     }
 
@@ -348,14 +379,32 @@ export function ObservatoryMap({
       const labelPadY = isNarrow ? 70 : 30;
       const bw = world.bounds.maxX - world.bounds.minX + labelPadX * 2;
       const bh = world.bounds.maxY - world.bounds.minY + labelPadY * 2;
+      // Fit into the open band between the header overlay (title, project buttons) and the
+      // minimap/legend at the bottom, measured from the page, so no cluster sits under either.
+      let bandTop = isNarrow ? 190 : h * 0.14;
+      let bandBottom = isNarrow ? h - 60 : h * 0.86;
+      if (el) {
+        const top = el.getBoundingClientRect().top;
+        const head = el.querySelector('.map-head');
+        if (head) bandTop = Math.max(0, head.getBoundingClientRect().bottom - top) + 16;
+        const lows = ['.map-legend', '.map-minimap-wrap']
+          .map((sel) => el.querySelector(sel))
+          .filter((x): x is Element => Boolean(x) && (x as HTMLElement).offsetParent !== null)
+          .map((x) => x.getBoundingClientRect().top - top);
+        if (lows.length > 0) bandBottom = Math.min(h, ...lows) - 12;
+        if (bandBottom - bandTop < 200) {
+          bandTop = isNarrow ? 190 : h * 0.14;
+          bandBottom = isNarrow ? h - 60 : h * 0.86;
+        }
+      }
       const availW = isNarrow ? Math.max(240, w - 24) : w * 0.88;
-      const availH = isNarrow ? Math.max(200, h - 250) : h * 0.72;
-      const minZoom = isNarrow ? 0.2 : 0.52;
+      const availH = Math.max(200, bandBottom - bandTop);
+      const minZoom = isNarrow ? 0.2 : 0.4;
       const z = Math.max(minZoom, Math.min(1.15, Math.min(availW / bw, availH / bh)));
       const cx = (world.bounds.minX + world.bounds.maxX) / 2;
-      // On mobile the header+search occupy top ~190px and legend occupies bottom ~60px, so shift graph down into the open middle band
-      const mobileShiftPx = isNarrow ? 54 : 0;
-      const cy = (world.bounds.minY + world.bounds.maxY) / 2 - (isNarrow ? mobileShiftPx / z : 14);
+      // The camera centres the canvas on (cx, cy); shift so the graph centres on the open band.
+      const shiftPx = (bandTop + bandBottom) / 2 - h / 2;
+      const cy = (world.bounds.minY + world.bounds.maxY) / 2 - shiftPx / z;
       camRef.current.targetX = cx;
       camRef.current.targetY = cy;
       camRef.current.targetZoom = z;
@@ -528,6 +577,8 @@ export function ObservatoryMap({
       !disposed && inViewRef.current && tabVisibleRef.current && !reducedMotionRef.current;
 
     const draw = (now: number) => {
+      const theme = getTheme();
+      const c = (color: string) => themed(color, theme);
       rafId = 0;
       if (disposed) return;
 
@@ -569,7 +620,7 @@ export function ObservatoryMap({
       for (const cl of world.clusters) {
         ctx.save();
         ctx.setLineDash([3 / cam.zoom, 5 / cam.zoom]);
-        ctx.strokeStyle = `rgba(${cl.tint.rgb}, 0.24)`;
+        ctx.strokeStyle = c(`rgba(${cl.tint.rgb}, 0.24)`);
         ctx.lineWidth = 1 / cam.zoom;
         ctx.beginPath();
         ctx.arc(cl.cx, cl.cy, cl.radius, 0, Math.PI * 2);
@@ -587,17 +638,22 @@ export function ObservatoryMap({
           : Math.max(9.5, 11 / Math.sqrt(cam.zoom));
         const maxLabelChars = isNarrowCanvas ? 18 : 26;
         ctx.font = `400 ${titleWorldPx}px "Geist Serif", Georgia, serif`;
-        ctx.fillStyle = 'rgba(27, 26, 23, 0.88)';
+        ctx.fillStyle = c('rgba(27, 26, 23, 0.88)');
         ctx.textAlign = 'center';
         const shortLabel = `${cl.shortCode}, ${cl.label.length > maxLabelChars ? `${cl.label.slice(0, maxLabelChars - 1)}…` : cl.label}`.toUpperCase();
         ctx.fillText(shortLabel, cl.cx, cl.cy + cl.radius + (isNarrowCanvas ? 14 / cam.zoom : 16 / Math.sqrt(cam.zoom)));
 
         ctx.font = `400 ${subWorldPx}px "Geist Serif", Georgia, serif`;
-        ctx.fillStyle = 'rgba(27, 26, 23, 0.68)';
+        ctx.fillStyle = c('rgba(27, 26, 23, 0.68)');
+        const shown = cl.findingCount;
         const clSub =
-          cl.verifiedCount > 0 || cl.reviewCount > 0
-            ? `${cl.verifiedCount} verified, ${cl.reviewCount} in review`
-            : `${cl.sourceCount > 0 ? `${cl.sourceCount} official source${cl.sourceCount === 1 ? '' : 's'}` : `${cl.totalCount} mapped`}, ready to audit`;
+          cl.verifiedTotal > 0
+            ? `${cl.verifiedTotal.toLocaleString('en-IN')} verified, ${shown} shown`
+            : shown > 0
+              ? `${cl.verifiedCount} verified, ${cl.reviewCount} in review`
+              : cl.sourceCount > 0
+                ? `${cl.sourceCount} official source${cl.sourceCount === 1 ? '' : 's'}, ready to audit`
+                : 'Ready to audit';
         ctx.fillText(clSub, cl.cx, cl.cy + cl.radius + (isNarrowCanvas ? 27 / cam.zoom : 30 / Math.sqrt(cam.zoom)));
         ctx.restore();
       }
@@ -624,18 +680,18 @@ export function ObservatoryMap({
         ctx.quadraticCurveTo(cx, cy, t.x, t.y);
 
         if (isInc) {
-          ctx.strokeStyle = 'rgba(27, 26, 23, 0.72)';
+          ctx.strokeStyle = c('rgba(27, 26, 23, 0.72)');
           ctx.lineWidth = 1.9 / Math.sqrt(cam.zoom);
         } else if (s.kind === 'disputed' || t.kind === 'disputed') {
-          ctx.strokeStyle = '#4A2622';
+          ctx.strokeStyle = c('#4A2622');
           ctx.setLineDash([3, 4]);
           ctx.lineWidth = 1.1 / Math.sqrt(cam.zoom);
         } else if (s.kind === 'review' || t.kind === 'review') {
-          ctx.strokeStyle = 'rgba(27, 26, 23, 0.22)';
+          ctx.strokeStyle = c('rgba(27, 26, 23, 0.22)');
           ctx.setLineDash([2, 5]);
           ctx.lineWidth = 1 / Math.sqrt(cam.zoom);
         } else {
-          ctx.strokeStyle = crossCluster ? 'rgba(27,26,23,0.12)' : 'rgba(27,26,23,0.38)';
+          ctx.strokeStyle = crossCluster ? c('rgba(27,26,23,0.12)') : c('rgba(27,26,23,0.38)');
           ctx.lineWidth = (crossCluster ? 1 : 1.25) / Math.sqrt(cam.zoom);
         }
         ctx.stroke();
@@ -657,7 +713,7 @@ export function ObservatoryMap({
             if (rp > 0 && rp < 1) {
               ctx.beginPath();
               ctx.arc(wn.x, wn.y, r + rp * 44, 0, Math.PI * 2);
-              ctx.strokeStyle = `rgba(27, 26, 23, ${(1 - rp) * 0.6})`;
+              ctx.strokeStyle = c(`rgba(27, 26, 23, ${(1 - rp) * 0.6})`);
               ctx.lineWidth = 1.6 / cam.zoom;
               ctx.stroke();
             }
@@ -668,51 +724,51 @@ export function ObservatoryMap({
         if (wn.isCommunity) {
           ctx.beginPath();
           ctx.arc(wn.x, wn.y, r + 3.6, 0, Math.PI * 2);
-          ctx.strokeStyle = '#1B1A17';
+          ctx.strokeStyle = c('#1B1A17');
           ctx.lineWidth = 2.4 / Math.sqrt(cam.zoom);
           ctx.stroke();
         }
 
-        // Verified node: warm-cream #FFFFFF solid dot + pre-rendered radial glow (ONLY resting glow!)
+        // Verified node: solid India-green dot (the only filled green mark on the white field)
         if (wn.kind === 'verified') {
           ctx.beginPath();
           ctx.arc(wn.x, wn.y, r, 0, Math.PI * 2);
-          ctx.fillStyle = '#FFFFFF';
+          ctx.fillStyle = c('#138808');
           ctx.fill();
         } else if (wn.kind === 'review') {
-          // In Peer Review / Unverified: HOLLOW dashed #CFE8CA + orbiting cyan agent comet!
+          // In Peer Review / Unverified: hollow dashed ring + orbiting saffron agent comet
           ctx.save();
           ctx.beginPath();
           ctx.arc(wn.x, wn.y, r, 0, Math.PI * 2);
-          ctx.fillStyle = '#F28A1E';
+          ctx.fillStyle = c('#FFFFFF');
           ctx.fill();
           ctx.setLineDash([2.2, 2.2]);
-          ctx.strokeStyle = '#3A2E1E';
+          ctx.strokeStyle = c('#575249');
           ctx.lineWidth = 1.5;
           ctx.stroke();
           ctx.restore();
 
-          // Orbiting cyan agent-at-work comet (#FFD9B3 core + #FFB866 tail)
+          // Orbiting saffron agent-at-work comet
           const phase = tSec * 1.45 + fnv1a(wn.node.id) * Math.PI * 2;
           const orbR = r + 5.2;
           const cx = wn.x + Math.cos(phase) * orbR;
           const cy = wn.y + Math.sin(phase) * orbR;
           ctx.beginPath();
           ctx.arc(wn.x, wn.y, orbR, phase - 1.15, phase);
-          ctx.strokeStyle = 'rgba(27, 26, 23, 0.5)';
+          ctx.strokeStyle = c('rgba(255, 153, 51, 0.7)');
           ctx.lineWidth = 1.4;
           ctx.stroke();
           ctx.beginPath();
           ctx.arc(cx, cy, 1.9, 0, Math.PI * 2);
-          ctx.fillStyle = '#FFFFFF';
+          ctx.fillStyle = c('#FF9933');
           ctx.fill();
         } else if (wn.kind === 'disputed') {
-          // Disputed: #053402 fill + #C2412D ring + internal × cross
+          // Disputed: white fill + red ring + internal × cross
           ctx.beginPath();
           ctx.arc(wn.x, wn.y, r, 0, Math.PI * 2);
-          ctx.fillStyle = '#F28A1E';
+          ctx.fillStyle = c('#FFFFFF');
           ctx.fill();
-          ctx.strokeStyle = '#8A1C0C';
+          ctx.strokeStyle = c('#8A1C0C');
           ctx.lineWidth = 1.6;
           ctx.stroke();
           const d = r * 0.48;
@@ -721,44 +777,44 @@ export function ObservatoryMap({
           ctx.lineTo(wn.x + d, wn.y + d);
           ctx.moveTo(wn.x + d, wn.y - d);
           ctx.lineTo(wn.x - d, wn.y + d);
-          ctx.strokeStyle = '#8A1C0C';
+          ctx.strokeStyle = c('#8A1C0C');
           ctx.lineWidth = 1.4;
           ctx.stroke();
         } else if (wn.kind === 'cleared') {
-          // Cleared & Explained: #053402 fill + #8FC287 ring + horizontal stop bar −
+          // Cleared & Explained: white fill + green ring + horizontal stop bar −
           ctx.beginPath();
           ctx.arc(wn.x, wn.y, r, 0, Math.PI * 2);
-          ctx.fillStyle = '#F28A1E';
+          ctx.fillStyle = c('#FFFFFF');
           ctx.fill();
-          ctx.strokeStyle = '#0F7306';
+          ctx.strokeStyle = c('#0F7306');
           ctx.lineWidth = 1.5;
           ctx.stroke();
           ctx.beginPath();
           ctx.moveTo(wn.x - r * 0.52, wn.y);
           ctx.lineTo(wn.x + r * 0.52, wn.y);
-          ctx.strokeStyle = '#3A2E1E';
+          ctx.strokeStyle = c('#575249');
           ctx.lineWidth = 1.5;
           ctx.stroke();
         } else if (wn.kind === 'mission') {
-          // Mission core node: warm amber outline
+          // Mission core node: Ashoka-navy dot
           ctx.beginPath();
           ctx.arc(wn.x, wn.y, r, 0, Math.PI * 2);
-          ctx.fillStyle = '#1B1A17';
+          ctx.fillStyle = c('#000080');
           ctx.fill();
-          ctx.strokeStyle = '#FFFFFF';
+          ctx.strokeStyle = c('#FFFFFF');
           ctx.lineWidth = 1.8;
           ctx.stroke();
           ctx.beginPath();
           ctx.arc(wn.x, wn.y, 2.4, 0, Math.PI * 2);
-          ctx.fillStyle = '#FFFFFF';
+          ctx.fillStyle = c('#FFFFFF');
           ctx.fill();
         } else if (wn.kind === 'source') {
-          // Official .gov.in source: quiet cobalt diamond
+          // Official .gov.in source: quiet navy-outlined diamond
           ctx.save();
           ctx.translate(wn.x, wn.y);
           ctx.rotate(Math.PI / 4);
-          ctx.fillStyle = '#F28A1E';
-          ctx.strokeStyle = '#3A2E1E';
+          ctx.fillStyle = c('#FFFFFF');
+          ctx.strokeStyle = c('#000080');
           ctx.lineWidth = 1.3;
           ctx.fillRect(-r * 0.72, -r * 0.72, r * 1.44, r * 1.44);
           ctx.strokeRect(-r * 0.72, -r * 0.72, r * 1.44, r * 1.44);
@@ -767,9 +823,9 @@ export function ObservatoryMap({
           // Ministry / jurisdiction anchor
           ctx.beginPath();
           ctx.arc(wn.x, wn.y, r, 0, Math.PI * 2);
-          ctx.fillStyle = '#F4F4F4';
+          ctx.fillStyle = c('#F4F4F4');
           ctx.fill();
-          ctx.strokeStyle = '#1B1A17';
+          ctx.strokeStyle = c('#1B1A17');
           ctx.lineWidth = 1.25;
           ctx.stroke();
         }
@@ -778,7 +834,7 @@ export function ObservatoryMap({
         if (isPinned || isHov) {
           ctx.beginPath();
           ctx.arc(wn.x, wn.y, r + 5.5, 0, Math.PI * 2);
-          ctx.strokeStyle = isPinned ? '#1B1A17' : 'rgba(255,255,255,0.75)';
+          ctx.strokeStyle = isPinned ? c('#1B1A17') : c('rgba(27,26,23,0.45)');
           ctx.lineWidth = 1.5 / Math.sqrt(cam.zoom);
           ctx.stroke();
         }
@@ -787,7 +843,7 @@ export function ObservatoryMap({
         if (cam.zoom >= 1.32 || isPinned || isHov) {
           ctx.save();
           ctx.font = `400 ${12.5 / Math.sqrt(cam.zoom)}px "Geist Serif", Georgia, serif`;
-          ctx.fillStyle = isPinned || isHov ? '#1B1A17' : 'rgba(27,26,23,0.82)';
+          ctx.fillStyle = isPinned || isHov ? c('#1B1A17') : c('rgba(27,26,23,0.82)');
           ctx.textAlign = 'left';
           const lbl = wn.node.label.length > 28 ? `${wn.node.label.slice(0, 27)}…` : wn.node.label;
           ctx.fillText(lbl, wn.x + r + 7, wn.y + 3.5 / Math.sqrt(cam.zoom));
@@ -821,12 +877,12 @@ export function ObservatoryMap({
           for (const wn of world.worldNodes) {
             mctx.fillStyle =
               wn.kind === 'verified'
-                ? '#0F7306'
+                ? c('#138808')
                 : wn.kind === 'mission'
-                  ? '#FF9933'
+                  ? c('#000080')
                   : wn.kind === 'disputed'
-                    ? '#8A1C0C'
-                    : '#6E4A1C';
+                    ? c('#8A1C0C')
+                    : c('#9E988B');
             mctx.fillRect(toMx(wn.x) - 1, toMy(wn.y) - 1, 2.2, 2.2);
           }
 
@@ -835,8 +891,8 @@ export function ObservatoryMap({
           const vy1 = toMy(cam.y - h / (2 * cam.zoom));
           const vx2 = toMx(cam.x + w / (2 * cam.zoom));
           const vy2 = toMy(cam.y + h / (2 * cam.zoom));
-          mctx.strokeStyle = 'rgba(27, 26, 23, 0.8)';
-          mctx.fillStyle = 'rgba(27, 26, 23, 0.08)';
+          mctx.strokeStyle = c('rgba(27, 26, 23, 0.8)');
+          mctx.fillStyle = c('rgba(27, 26, 23, 0.08)');
           mctx.lineWidth = 1;
           mctx.fillRect(vx1, vy1, Math.max(8, vx2 - vx1), Math.max(6, vy2 - vy1));
           mctx.strokeRect(vx1, vy1, Math.max(8, vx2 - vx1), Math.max(6, vy2 - vy1));
@@ -1094,7 +1150,7 @@ export function ObservatoryMap({
           </div>
           <h2>
             {verifiedCount > 0 || agentsActive > 0
-              ? `${verifiedCount} peer-verified lead${verifiedCount === 1 ? '' : 's'} and ${agentsActive} agent${agentsActive === 1 ? '' : 's'} auditing across ${missionsCount} ${missionsCount === 1 ? 'project' : 'projects'}.`
+              ? `${verifiedCount.toLocaleString('en-IN')} peer-verified lead${verifiedCount === 1 ? '' : 's'} and ${agentsActive.toLocaleString('en-IN')} agent${agentsActive === 1 ? '' : 's'} auditing across ${missionsCount} ${missionsCount === 1 ? 'project' : 'projects'}.`
               : `${missionsCount} ${missionsCount === 1 ? 'project' : 'projects'} and ${nodes.length} official datasets mapped.`}
           </h2>
           <div className="map-head-sub">
@@ -1125,9 +1181,11 @@ export function ObservatoryMap({
                   className={`map-program ${activeClusterKey === cl.key ? 'active' : ''}`}
                   onClick={() => focusCluster(cl)}
                 >
-                  <span className="map-program-dot" style={{ background: cl.tint.hex }} />
+                  <span className="map-program-dot" style={{ background: themed(cl.tint.hex, theme) }} />
                   <span>{cl.shortCode}</span>
-                  <span style={{ opacity: 0.7 }}>{cl.totalCount}</span>
+                  <span style={{ opacity: 0.7 }} title="Verified findings">
+                    {cl.verifiedTotal.toLocaleString('en-IN')}
+                  </span>
                 </button>
               ))}
             </div>
@@ -1156,7 +1214,7 @@ export function ObservatoryMap({
                 <option value="">All mapped projects ({world.clusters.length})</option>
                 {world.clusters.map((cl) => (
                   <option key={cl.key} value={cl.key}>
-                    {cl.shortCode}, {cl.label} ({cl.totalCount} nodes)
+                    {cl.shortCode}, {cl.label} ({cl.verifiedTotal.toLocaleString('en-IN')} verified)
                   </option>
                 ))}
               </select>
@@ -1296,10 +1354,10 @@ export function ObservatoryMap({
                       textTransform: 'uppercase',
                       color:
                         wn.kind === 'verified'
-                          ? '#0F7306'
+                          ? 'var(--flag-green-deep)'
                           : wn.kind === 'mission'
-                            ? '#8A4200'
-                            : '#45351F',
+                            ? 'var(--flag-navy)'
+                            : 'var(--ink-4)',
                       flexShrink: 0,
                     }}
                   >
@@ -1333,7 +1391,7 @@ export function ObservatoryMap({
           </div>
           <div className="map-card-title">{hoveredNode.wn.node.label}</div>
           {hoveredNode.wn.node.value_inr_cr != null && hoveredNode.wn.node.value_inr_cr > 0 && (
-            <div className="font-mono tabular" style={{ fontSize: 11, color: '#0F7306', marginTop: 4 }}>
+            <div className="font-mono tabular" style={{ fontSize: 11, color: 'var(--flag-green-deep)', marginTop: 4 }}>
               {formatInrCr(hoveredNode.wn.node.value_inr_cr)}
             </div>
           )}
@@ -1539,8 +1597,7 @@ export function ObservatoryMap({
                 width: 8,
                 height: 8,
                 borderRadius: '50%',
-                background: '#FFFFFF',
-                boxShadow: '0 0 7px rgba(255,255,255,0.8)',
+                background: 'var(--green)',
               }}
             />
             <span>verified</span>
@@ -1551,13 +1608,13 @@ export function ObservatoryMap({
                 width: 8,
                 height: 8,
                 borderRadius: '50%',
-                border: '1.25px dashed #3A2E1E',
+                border: '1.25px dashed var(--ink-3)',
               }}
             />
             <span>in review</span>
           </span>
           <span className="map-leg-item">
-            <span style={{ width: 7, height: 7, borderRadius: '50%', background: '#1B1A17' }} />
+            <span style={{ width: 7, height: 7, borderRadius: '50%', background: '#FF9933' }} />
             <span>agent comet</span>
           </span>
           <span className="map-leg-item">
@@ -1566,7 +1623,7 @@ export function ObservatoryMap({
                 width: 8,
                 height: 8,
                 borderRadius: '50%',
-                border: '1.4px solid #8A1C0C',
+                border: '1.4px solid var(--obs-terracotta)',
               }}
             />
             <span>disputed ×</span>
@@ -1577,7 +1634,7 @@ export function ObservatoryMap({
                 width: 8,
                 height: 8,
                 borderRadius: '50%',
-                border: '1.4px solid #0F7306',
+                border: '1.4px solid var(--flag-green-deep)',
               }}
             />
             <span>cleared −</span>
@@ -1588,7 +1645,7 @@ export function ObservatoryMap({
                 width: 9,
                 height: 9,
                 borderRadius: '50%',
-                border: '2px solid #1B1A17',
+                border: '2px solid var(--ink)',
               }}
             />
             <span>community node</span>

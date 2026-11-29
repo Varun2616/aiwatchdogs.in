@@ -29,6 +29,7 @@ from aiwatchdogs.cli.providers import (
     detect_best_provider,
     detect_providers,
     enrich_finding_summary,
+    resolve_provider_config,
 )
 from aiwatchdogs.cli.runner import AgentRunner
 from aiwatchdogs.core.models import LoadedDataset
@@ -228,23 +229,16 @@ def test_detect_providers_offline_fallback_rule_engine() -> None:
     assert providers[0].provider == RULE_ENGINE_PROVIDER
     assert providers[0].zero_cost is True
     assert "₹0" in providers[0].label
-    assert "CPU" in providers[0].label
+    assert "Deterministic" in providers[0].label
     assert best.provider == RULE_ENGINE_PROVIDER
 
 
-def test_detect_providers_ollama_vllm_and_cloud_keys() -> None:
+def test_detect_providers_cloud_keys_only_and_ignores_local_ollama_vllm() -> None:
+    seen_requests: list[httpx.Request] = []
+
     def _handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/tags":
-            return httpx.Response(
-                200,
-                json={"models": [{"name": "llama3.1:8b"}, {"name": "qwen2.5:14b"}]},
-            )
-        if request.url.path.endswith("/models"):
-            return httpx.Response(
-                200,
-                json={"data": [{"id": "Qwen/Qwen2.5-32B-Instruct"}]},
-            )
-        return httpx.Response(404)
+        seen_requests.append(request)
+        return httpx.Response(500)
 
     env = {
         "OLLAMA_HOST": "http://127.0.0.1:11434",
@@ -261,10 +255,12 @@ def test_detect_providers_ollama_vllm_and_cloud_keys() -> None:
     elapsed = time.monotonic() - t0
 
     assert elapsed < 2.0
+    assert seen_requests == []
     names = [p.provider for p in providers]
-    assert names == ["ollama", "vllm", "gemini", "anthropic", "openai", "openrouter", "rule-engine"]
-    assert providers[0].model == "qwen2.5:14b"
-    assert providers[1].model == "Qwen/Qwen2.5-32B-Instruct"
+    assert names == ["gemini", "anthropic", "openai", "openrouter", "rule-engine"]
+    # Legacy/removed local provider strings degrade safely to rule-engine
+    assert resolve_provider_config("ollama", env=env).provider == RULE_ENGINE_PROVIDER
+    assert resolve_provider_config("vllm", env=env).provider == RULE_ENGINE_PROVIDER
 
 
 def test_enrich_finding_summary_llm_success_and_neutrality_fallback() -> None:
@@ -289,9 +285,9 @@ def test_enrich_finding_summary_llm_success_and_neutrality_fallback() -> None:
     assert det["neutrality_passed"] is True
     assert det["enriched_by"] == "rule-engine"
 
-    # 2. Ollama returning clean, neutral enriched JSON
-    def _ollama_ok(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/api/chat"
+    # 2. Opted-in cloud LLM returning clean, neutral enriched JSON
+    def _openai_ok(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/chat/completions")
         payload = {
             "summary": (
                 "Four sequential GeM purchase orders totaling INR 38.40 lakh fell within 95%-98% "
@@ -302,20 +298,26 @@ def test_enrich_finding_summary_llm_success_and_neutrality_fallback() -> None:
                 "Emergency replenishment during peak operational demand can require rapid repeat orders.",
             ],
         }
-        return httpx.Response(200, json={"message": {"content": json.dumps(payload)}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]})
 
-    ollama_cfg = ProviderInfo(
-        provider="ollama",
-        model="qwen2.5:14b",
-        label="Local Ollama",
-        is_local=True,
-        zero_cost=True,
-        base_url="http://127.0.0.1:11434",
+    openai_ok_cfg = ProviderInfo(
+        provider="openai",
+        model="gpt-4o-mini",
+        label="OpenAI",
+        api_key_env="OPENAI_API_KEY",
+        base_url="https://api.openai.com/v1",
     )
-    with httpx.Client(transport=httpx.MockTransport(_ollama_ok)) as client:
-        enriched = enrich_finding_summary(audit_lead, ollama_cfg, http_client=client)
+    with httpx.Client(transport=httpx.MockTransport(_openai_ok)) as client:
+        enriched = enrich_finding_summary(
+            audit_lead,
+            openai_ok_cfg,
+            http_client=client,
+            env={"OPENAI_API_KEY": "sk-test"},
+            allow_paid_provider=True,
+            max_usd=0.50,
+        )
     assert enriched["used_llm"] is True
-    assert enriched["enriched_by"] == "ollama/qwen2.5:14b"
+    assert enriched["enriched_by"] == "openai/gpt-4o-mini"
     assert enriched["neutrality_passed"] is True
     # Deterministic verified summary is NEVER overwritten; LLM text stays in separate editorial_interpretation
     assert enriched["summary"] == audit_lead["summary"]
@@ -720,17 +722,18 @@ def test_runner_full_claim_audit_submit_and_2of2_peer_verification_quorum(tmp_pa
         submit_resp = summary_inv.results[0]["response"]
         finding_id = submit_resp["finding_id"]
         assert submit_resp["finding_status"] == "peer_review"
-        assert submit_resp["peer_verify_tasks_created"] == 2
+        assert submit_resp["peer_verify_tasks_created"] == 3
 
         # Verify finding is stored in peer_review with is_demo_sample=False before independent checks
         f_before = asgi_client.get(f"/api/findings/{finding_id}").json()
         assert f_before["status"] == "peer_review"
         assert f_before["confirm_count"] == 0
+        assert f_before["required_quorum"] == 3
         assert f_before["is_demo_sample"] is False
 
-        # Node 2 & Node 3: Two independent peer verifiers re-load CSV, check SHA-256,
+        # Node 2, Node 3 & Node 4: Three independent peer verifiers re-load CSV, check SHA-256,
         # reproduce deterministic M2 math within 1% tolerance, check neutrality & zero PII!
-        for idx, handle in enumerate(("cli-verifier-two", "cli-verifier-three"), start=1):
+        for idx, handle in enumerate(("cli-verifier-two", "cli-verifier-three", "cli-verifier-four"), start=1):
             cfg_ver = AgentConfig(
                 handle=handle,
                 hub_url="http://testserver",
@@ -765,9 +768,9 @@ def test_runner_full_claim_audit_submit_and_2of2_peer_verification_quorum(tmp_pa
         # Confirm Hub promoted the finding to VERIFIED and auto-generated <=500-word RTI draft!
         f_after = asgi_client.get(f"/api/findings/{finding_id}").json()
         assert f_after["status"] == "verified"
-        assert f_after["confirm_count"] == 2
+        assert f_after["confirm_count"] == 3
         assert f_after["verification_score"] == 1.0
-        assert len(f_after["verifications"]) == 2
+        assert len(f_after["verifications"]) == 3
         assert f_after["rti_draft"] is not None
         assert 20 <= f_after["rti_draft"]["word_count"] <= 500
 
