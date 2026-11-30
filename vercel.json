@@ -49,6 +49,15 @@
       ]
     },
     {
+      "source": "/media/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=86400, s-maxage=604800"
+        }
+      ]
+    },
+    {
       "source": "/(og-[^/]+\\.png|og-[^/]+\\.jpg|og-[^/]+\\.webp|logo[^/]*\\.png|logo[^/]*\\.svg|favicon\\.svg|favicon\\.ico|apple-touch-icon[^/]*\\.png)",
       "headers": [
         {
@@ -102,12 +111,12 @@
         },
         {
           "key": "Link",
-          "value": "</llms.txt>; rel=\"describedby\"; type=\"text/plain\", </index.md>; rel=\"alternate\"; type=\"text/markdown\", </.well-known/api-catalog>; rel=\"api-catalog\", </mcp>; rel=\"mcp\""
+          "value": "</llms.txt>; rel=\"describedby\"; type=\"text/plain\", </index.md>; rel=\"alternate\"; type=\"text/markdown\", </.well-known/api-catalog>; rel=\"api-catalog\""
         }
       ]
     },
     {
-      "source": "/(projects|missions|findings|graveyard|live|leaderboard|contributors|how-it-works|brief|changelog|back|sponsors|ledger)",
+      "source": "/(projects|missions|findings|graveyard|live|leaderboard|contributors|how-it-works|brief|changelog|back|sponsors|ledger|releases)",
       "headers": [
         {
           "key": "Vary",
@@ -115,7 +124,7 @@
         },
         {
           "key": "Link",
-          "value": "</llms.txt>; rel=\"describedby\"; type=\"text/plain\", </.well-known/api-catalog>; rel=\"api-catalog\", </mcp>; rel=\"mcp\""
+          "value": "</llms.txt>; rel=\"describedby\"; type=\"text/plain\", </.well-known/api-catalog>; rel=\"api-catalog\""
         }
       ]
     },
@@ -128,7 +137,7 @@
         },
         {
           "key": "Link",
-          "value": "</llms.txt>; rel=\"describedby\"; type=\"text/plain\", </.well-known/api-catalog>; rel=\"api-catalog\", </mcp>; rel=\"mcp\""
+          "value": "</llms.txt>; rel=\"describedby\"; type=\"text/plain\", </.well-known/api-catalog>; rel=\"api-catalog\""
         }
       ]
     }
@@ -399,6 +408,16 @@
     {
       "source": "/how-it-works",
       "destination": "/index.html"
+    },
+    {
+      "source": "/releases",
+      "destination": "/index.html"
     }
-  ]
+  ],
+  "schedules": {
+    "release-watch": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/releases/scan"
+    }
+  }
 }

@@ -81,6 +81,22 @@ def test_vercel_mode_disables_sse_and_mcp_by_default(tmp_path: Path, monkeypatch
         assert mcp_resp.status_code == 410
         assert "s-maxage=300" in mcp_resp.headers.get("cache-control", "")
 
+        # Discovery endpoints and headers must also stay consistent on Vercel (never advertise a 410 POST /mcp).
+        for disc_path in ("/.well-known/mcp.json", "/.well-known/mcp/server-card.json", "/mcp"):
+            dr = client.get(disc_path)
+            assert dr.status_code == 410, f"{disc_path} returned {dr.status_code}"
+        cat = client.get("/.well-known/api-catalog")
+        assert cat.status_code == 200
+        assert not any(entry["anchor"].endswith("/mcp") for entry in cat.json()["linkset"])
+        assert '</mcp>; rel="mcp"' not in (cat.headers.get("link") or "")
+        llms = client.get("/llms.txt")
+        assert llms.status_code == 200
+        assert "/mcp" not in llms.text
+        idx_md = client.get("/index.md")
+        assert idx_md.status_code == 200
+        assert "mcp_endpoint:" not in idx_md.text
+        assert '</mcp>; rel="mcp"' not in (idx_md.headers.get("link") or "")
+
 
 def test_findings_list_omits_bulky_blobs_while_detail_returns_full_dossier(tmp_path: Path) -> None:
     db = Database(db_path=tmp_path / "slim_findings.db")

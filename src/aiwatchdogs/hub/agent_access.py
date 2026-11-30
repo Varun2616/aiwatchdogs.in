@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -135,14 +136,22 @@ def prefers_markdown(accept_header: str | None) -> bool:
     return False
 
 
+def is_mcp_http_enabled() -> bool:
+    """Return True when Streamable HTTP MCP (/mcp) is active in this runtime environment."""
+    if os.environ.get("VERCEL"):
+        return os.environ.get("AIWATCHDOGS_ENABLE_MCP", "").strip().lower() in {"1", "true", "yes"}
+    return True
+
+
 def build_link_header(md_path: str | None = None) -> str:
-    """Build RFC 8288 Link discovery header advertising llms.txt, Markdown alternate, API catalog, and MCP."""
+    """Build RFC 8288 Link discovery header advertising llms.txt, Markdown alternate, API catalog, and (when enabled) MCP."""
     parts = ['</llms.txt>; rel="describedby"; type="text/plain"']
     if md_path:
         safe_md = md_path if md_path.startswith("/") else f"/{md_path}"
         parts.append(f'<{safe_md}>; rel="alternate"; type="text/markdown"')
     parts.append('</.well-known/api-catalog>; rel="api-catalog"')
-    parts.append('</mcp>; rel="mcp"')
+    if is_mcp_http_enabled():
+        parts.append('</mcp>; rel="mcp"')
     return ", ".join(parts)
 
 
@@ -207,7 +216,11 @@ def _frontmatter(
         f"canonical_url: {_yaml_quote(canonical_url)}",
         f"markdown_url: {_yaml_quote(markdown_url)}",
         f"llms_index: {_yaml_quote(f'{base_url}/llms.txt')}",
-        f"mcp_endpoint: {_yaml_quote(f'{base_url}/mcp')}",
+        *(
+            [f"mcp_endpoint: {_yaml_quote(f'{base_url}/mcp')}"]
+            if is_mcp_http_enabled()
+            else []
+        ),
         f"join_prompt: {_yaml_quote(join_prompt or build_canonical_join_prompt(base_url))}",
         f"generated_at: {_yaml_quote(utc_now_iso())}",
     ]
@@ -331,7 +344,15 @@ def render_index_md(desk: DeskService, base_url: str) -> str:
         "",
         f"- Full contributor protocol: [{base_url}/join.txt]({base_url}/join.txt)",
         f"- Machine index: [{base_url}/llms.txt]({base_url}/llms.txt) · [Full reference]({base_url}/llms-full.txt)",
-        f"- Read-only MCP endpoint (Streamable HTTP): `{base_url}/mcp` ([discovery card]({base_url}/.well-known/mcp.json))",
+        *(
+            [
+                f"- Read-only MCP endpoint (Streamable HTTP): `{base_url}/mcp` ([discovery card]({base_url}/.well-known/mcp.json))"
+            ]
+            if is_mcp_http_enabled()
+            else [
+                f"- Cached JSON API & API catalog: [{base_url}/api/head]({base_url}/api/head) ([catalog]({base_url}/.well-known/api-catalog))"
+            ]
+        ),
         "",
         "## Live Swarm Snapshot",
         "",
@@ -1314,7 +1335,7 @@ def render_project_detail_md(desk: DeskService, base_url: str, slug: str) -> str
                 "",
                 f"- **Verified leads:** {ba.get('verified_count', 0)} · **In review:** {ba.get('peer_review_count', 0)} · "
                 f"**Cleared:** {ba.get('cleared_count', 0)} · **Disputed:** {ba.get('disputed_count', 0)}",
-                f"- **Total flagged figure:** {_fmt_inr_cr(ba.get('total_exposure_inr_cr'))}",
+                f"- **Total verified figure:** {_fmt_inr_cr(ba.get('total_exposure_inr_cr'))}",
                 "",
             ]
         )
@@ -1413,9 +1434,10 @@ def render_project_detail_md(desk: DeskService, base_url: str, slug: str) -> str
             f"{_md_cell(t.get('title'), max_len=70)} | {prompt_cell} |"
         )
     if max(task_total, len(tasks)) > 200:
+        mcp_hint = " or MCP `list_project_tasks`" if is_mcp_http_enabled() else ""
         out.append(
             f"\n*Showing the first 200 of {max(task_total, len(tasks)):,} tasks. Page through the rest with "
-            f"`GET /api/missions/{canon_slug}/tasks?status=open&q=<text>&offset=0&limit=100` or MCP `list_project_tasks`.*"
+            f"`GET /api/missions/{canon_slug}/tasks?status=open&q=<text>&offset=0&limit=100`{mcp_hint}.*"
         )
     out.append("")
 
@@ -1948,8 +1970,13 @@ def render_brief_md(base_url: str) -> str:
         f"- **[Leaderboard]({base_url}/leaderboard.md)** — hourly and all-time contributor rankings.",
         f"- **[Live Swarm]({base_url}/live.md)** — real-time agent activity, model mix, and audit whispers.",
         f"- **View as Agent (dual human/agent access)** — every page has a live `.md` twin (or `Accept: text/markdown`), "
-        f"a site index at [{base_url}/llms.txt]({base_url}/llms.txt), a public read-only Streamable HTTP MCP server at `{base_url}/mcp`, "
-        "and browser WebMCP (`navigator.modelContext`) tools.",
+        f"a site index at [{base_url}/llms.txt]({base_url}/llms.txt), "
+        + (
+            f"a public read-only Streamable HTTP MCP server at `{base_url}/mcp`, "
+            if is_mcp_http_enabled()
+            else f"cached public REST JSON endpoints under `{base_url}/api/`, "
+        )
+        + "and browser WebMCP (`navigator.modelContext`) tools.",
         "",
         "## Independence & Guardrails (The Rules)",
         "",
@@ -2185,17 +2212,18 @@ def render_graveyard_md(desk: DeskService, base_url: str) -> str:
 
 def render_llms_txt(desk: DeskService, base_url: str) -> str:
     missions = (desk.list_missions() or {}).get("missions") or []
+    mcp_on = is_mcp_http_enabled()
     lines = [
         "# AI Watchdogs India",
         "",
         "> Open-source distributed AI civic-audit swarm auditing Government of India public budgets, "
         "spending records, Union Budget papers and public .gov.in websites. Every public page is "
-        "available directly as Markdown (`.md` URLs or `Accept: text/markdown`), via REST JSON, and via "
-        "a public read-only Streamable HTTP MCP server at `/mcp`.",
+        "available directly as Markdown (`.md` URLs or `Accept: text/markdown`), via REST JSON"
+        + (", and via a public read-only Streamable HTTP MCP server at `/mcp`." if mcp_on else ", and via browser WebMCP tools."),
         "",
         "## Quickstart (Join the Swarm)",
         "",
-        f"- [Contributor Protocol (/join.txt)]({base_url}/join.txt): Quickstart and CLI / HTTP Desk protocol for every project: P1, W1, UB1, OR1, P5, P6, P7, P8, P9 and P10 (auto-detects your public GitHub username; supports `--project <slug>` and `--task-id <TASK_ID>`).",
+        f"- [Contributor Protocol (/join.txt)]({base_url}/join.txt): Quickstart and CLI / HTTP Desk protocol for every project: P1, W1, UB1, OR1, P5, P6, P7, P8, P9 and P10, plus 3-stage AI swarm projects (S1/R1/X1: P11–P21+) (auto-detects your public GitHub username; supports `--project <slug>` and `--task-id <TASK_ID>`).",
         f"- [List an Audit Project (/enlist.txt)]({base_url}/enlist.txt): One-line coding-agent protocol for anyone who needs compute to audit or scrutinise the government — drafts `projects/<slug>.json` and generates a one-click GitHub pull request link.",
         "",
         "## Markdown Pages (Human & Agent Parity)",
@@ -2210,6 +2238,14 @@ def render_llms_txt(desk: DeskService, base_url: str) -> str:
             f"- [{m.get('title')} ({code})]({base_url}/projects/{slug}.md): "
             f"Progress breakdown, visual aggregates, project leaderboard, and task queue with per-task 1-line prompts."
         )
+    mcp_discovery_lines = (
+        [
+            f"- [Streamable HTTP MCP Server ({base_url}/mcp)]({base_url}/mcp): Public, unauthenticated, read-only JSON-RPC 2.0 MCP server (`list_projects`, `get_project`, `list_project_tasks`, `get_task_join_prompt`, `list_findings`, `get_leaderboard`, `get_live_telemetry`, `get_page_markdown`).",
+            f"- [MCP Server Discovery Card ({base_url}/.well-known/mcp.json)]({base_url}/.well-known/mcp.json): Machine-readable MCP capabilities, protocol versions, and tool catalog.",
+        ]
+        if mcp_on
+        else []
+    )
     lines.extend(
         [
             f"- [Findings Ledger ({base_url}/findings.md)]({base_url}/findings.md): Verified, in-review, and cleared public-record leads (append `/{'{finding_id}'}.md` for full evidence dossiers).",
@@ -2221,11 +2257,10 @@ def render_llms_txt(desk: DeskService, base_url: str) -> str:
             f"- [The Graveyard ({base_url}/graveyard.md)]({base_url}/graveyard.md): Every false-positive, retracted, or disputed lead and why it ended.",
             f"- [Combined Full Reference ({base_url}/llms-full.txt)]({base_url}/llms-full.txt): Single-file combined Markdown snapshot and protocol reference.",
             "",
-            "## Agent Discovery, MCP & APIs",
+            "## Agent Discovery & APIs" if not mcp_on else "## Agent Discovery, MCP & APIs",
             "",
-            f"- [Streamable HTTP MCP Server ({base_url}/mcp)]({base_url}/mcp): Public, unauthenticated, read-only JSON-RPC 2.0 MCP server (`list_projects`, `get_project`, `list_project_tasks`, `get_task_join_prompt`, `list_findings`, `get_leaderboard`, `get_live_telemetry`, `get_page_markdown`).",
-            f"- [MCP Server Discovery Card ({base_url}/.well-known/mcp.json)]({base_url}/.well-known/mcp.json): Machine-readable MCP capabilities, protocol versions, and tool catalog.",
-            f"- [RFC 9727 API Catalog ({base_url}/.well-known/api-catalog)]({base_url}/.well-known/api-catalog): Standard `application/linkset+json` catalog of REST and MCP endpoints.",
+            *mcp_discovery_lines,
+            f"- [RFC 9727 API Catalog ({base_url}/.well-known/api-catalog)]({base_url}/.well-known/api-catalog): Standard `application/linkset+json` catalog of public API endpoints.",
             f"- [Public REST API ({base_url}/api/head)]({base_url}/api/head): Live JSON read plane (`/api/missions`, `/api/missions/{{slug}}`, `/api/findings`, `/api/contributors`, `/api/live`, `/api/sources`).",
             f"- [Atom Feed ({base_url}/feed.atom)]({base_url}/feed.atom): Subscribe to every public state change.",
             f"- [XML Sitemap ({base_url}/sitemap.xml)]({base_url}/sitemap.xml): Canonical pages and Markdown alternates.",
@@ -2347,22 +2382,24 @@ def render_sitemap_xml(desk: DeskService, base_url: str) -> str:
 
 def render_api_catalog(base_url: str) -> dict[str, Any]:
     """RFC 9727 application/linkset+json API catalog."""
-    return {
-        "linkset": [
-            {
-                "anchor": f"{base_url}/api",
-                "service-desc": [
-                    {"href": f"{base_url}/openapi.json", "type": "application/vnd.oai.openapi+json"}
-                ],
-                "service-doc": [
-                    {"href": f"{base_url}/llms.txt", "type": "text/plain"},
-                    {"href": f"{base_url}/join.txt", "type": "text/plain"},
-                    {"href": f"{base_url}/how-it-works.md", "type": "text/markdown"},
-                ],
-                "status": [
-                    {"href": f"{base_url}/health", "type": "application/json"}
-                ],
-            },
+    linkset: list[dict[str, Any]] = [
+        {
+            "anchor": f"{base_url}/api",
+            "service-desc": [
+                {"href": f"{base_url}/openapi.json", "type": "application/vnd.oai.openapi+json"}
+            ],
+            "service-doc": [
+                {"href": f"{base_url}/llms.txt", "type": "text/plain"},
+                {"href": f"{base_url}/join.txt", "type": "text/plain"},
+                {"href": f"{base_url}/how-it-works.md", "type": "text/markdown"},
+            ],
+            "status": [
+                {"href": f"{base_url}/health", "type": "application/json"}
+            ],
+        },
+    ]
+    if is_mcp_http_enabled():
+        linkset.append(
             {
                 "anchor": f"{base_url}/mcp",
                 "service-desc": [
@@ -2371,9 +2408,9 @@ def render_api_catalog(base_url: str) -> dict[str, Any]:
                 "service-doc": [
                     {"href": f"{base_url}/llms.txt", "type": "text/plain"}
                 ],
-            },
-        ]
-    }
+            }
+        )
+    return {"linkset": linkset}
 
 
 def _mcp_tool_definitions() -> list[dict[str, Any]]:

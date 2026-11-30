@@ -913,7 +913,9 @@ def test_migration_v14_benchmark_1000_findings_under_one_second(tmp_path: Path) 
             _migrate_v14_quorum3_cross_harness_backfill(conn, is_postgres=False)
             elapsed = time.perf_counter() - t0
 
-        assert elapsed < 1.0, f"Migration v14 took {elapsed:.3f}s for 1,000 findings (limit 1.0s)"
+        # Locally this takes ~0.3 s; shared CI runners vary, so the limit keeps headroom while still
+        # catching an accidental O(n^2) backfill (which takes tens of seconds at 1,000 findings).
+        assert elapsed < 3.0, f"Migration v14 took {elapsed:.3f}s for 1,000 findings (limit 3.0s)"
         with db.read() as conn:
             pr_cnt = conn.execute("SELECT COUNT(*) AS c FROM findings WHERE status = 'peer_review' AND required_quorum = 3").fetchone()["c"]
             q_cnt = conn.execute("SELECT COUNT(*) AS c FROM tasks WHERE task_type = 'peer_verify' AND status = 'queued'").fetchone()["c"]

@@ -1,9 +1,17 @@
+import { useEffect } from 'react';
+import { changelogAnchor } from '../components/ChangelogCard';
 import { CHANGELOG_ENTRIES } from '../lib/changelog';
 import { formatDateTimeIst, safeExternalUrl } from '../utils';
 
 const REPO = 'https://github.com/aiwatchdogsindia/aiwatchdogs.in';
 
 export function ChangelogPage() {
+  // The page loads lazily, so a link to /changelog#pr-N can arrive before the entry exists.
+  useEffect(() => {
+    const id = window.location.hash.replace(/^#/, '');
+    if (id) document.getElementById(id)?.scrollIntoView({ block: 'start' });
+  }, []);
+
   return (
     <div className="how changelog-page">
       <header className="how-intro">
@@ -17,7 +25,7 @@ export function ChangelogPage() {
 
       <ol className="changelog-list" aria-label="Pull request changelog">
         {CHANGELOG_ENTRIES.map((entry) => {
-          const key = entry.pr ? `pr-${entry.pr}` : `commit-${entry.commit || entry.mergedAt}`;
+          const key = changelogAnchor(entry);
           const refHref = entry.pr
             ? safeExternalUrl(entry.prUrl) || `${REPO}/pull/${entry.pr}`
             : entry.commit
@@ -30,7 +38,7 @@ export function ChangelogPage() {
               : 'Launch';
 
           return (
-            <li key={key} className="changelog-entry">
+            <li key={key} id={key} className="changelog-entry">
               <article>
                 <div className="changelog-entry-meta">
                   {refHref ? (

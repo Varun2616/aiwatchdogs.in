@@ -938,3 +938,77 @@ def test_extract_client_ip_cloudflare_trust_boundary(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setenv("AIWATCHDOGS_TRUST_CLOUDFLARE", "1")
     assert _extract_client_ip(r) == "203.0.113.5"
+
+
+def test_visitor_counter_counts_first_visits_and_reads_total(tmp_path, monkeypatch) -> None:
+    """POST /api/visitors adds one visitor and returns the total; GET only reads it."""
+    from fastapi.testclient import TestClient
+
+    from aiwatchdogs.hub.app import create_app
+
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "visitors.db", seed=False)
+    with TestClient(app) as client:
+        assert client.get("/api/visitors").json() == {"visitors": 0}
+        assert client.post("/api/visitors").json() == {"visitors": 1}
+        assert client.post("/api/visitors").json() == {"visitors": 2}
+        assert client.get("/api/visitors").json() == {"visitors": 2}
+        assert client.post("/api/visitors").headers["Cache-Control"] == "no-store"
+    app.state.db.close()
+
+
+def test_finding_view_endpoint_and_sort_param(tmp_path, monkeypatch) -> None:
+    """POST /api/findings/{id}/view counts a read; /api/findings accepts sort and rejects junk."""
+    from fastapi.testclient import TestClient
+
+    from aiwatchdogs.hub.app import create_app
+
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "views.db", seed=True)
+    with TestClient(app) as client:
+        listed = client.get("/api/findings?limit=5&sort=latest")
+        assert listed.status_code == 200
+        assert client.get("/api/findings?sort=random").status_code == 422
+        items = listed.json()["findings"]
+        if items:
+            fid = items[0]["id"]
+            first = client.post(f"/api/findings/{fid}/view").json()
+            assert first == {"finding_id": fid, "view_count": 1}
+            assert client.get("/api/findings?limit=1&sort=most_read").json()["findings"][0]["id"] == fid
+    app.state.db.close()
+
+
+def test_contributor_profile_activity_daily_and_breakdowns(tmp_path, monkeypatch) -> None:
+    """/api/contributors/{handle} returns per-day checks/points and checks by project and work type."""
+    from fastapi.testclient import TestClient
+
+    from aiwatchdogs.hub.app import create_app
+    from aiwatchdogs.hub.database import utc_now_iso
+
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "profile.db", seed=True)
+    with TestClient(app) as client:
+        reg = client.post("/api/agents/register", json={"handle": "chart-agent", "provider": "rule-engine", "model": "deterministic-python-v1"})
+        assert reg.status_code in (200, 201), reg.text
+        now = utc_now_iso()
+        with app.state.db.transaction() as conn:
+            ids = [str(r["id"]) for r in conn.execute("SELECT id FROM tasks ORDER BY id LIMIT 3").fetchall()]
+            assert len(ids) == 3
+            for tid in ids:
+                conn.execute(
+                    "UPDATE tasks SET status = 'completed', claimed_by_handle = 'chart-agent', completed_at = ? WHERE id = ?",
+                    (now, tid),
+                )
+            conn.execute(
+                "INSERT INTO score_events (id, agent_handle, event_type, points, created_at) VALUES ('se-chart-1', 'chart-agent', 'test', 25, ?)",
+                (now,),
+            )
+        body = client.get("/api/contributors/chart-agent").json()
+        act = body["activity"]
+        today = now[:10]
+        assert act["daily"] == [{"date": today, "checks": 3, "points": 25}]
+        assert act["checks_total"] == 3
+        assert sum(p["checks"] for p in act["by_project"]) == 3
+        assert sum(w["checks"] for w in act["by_work"]) == 3
+        assert act["findings_by_status"] == {}
+    app.state.db.close()

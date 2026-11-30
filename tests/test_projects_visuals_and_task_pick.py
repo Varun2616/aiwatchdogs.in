@@ -654,7 +654,9 @@ def test_mission_detail_visual_summary_and_project_leaderboards_all_three_projec
         ba = p1_after["visual_summary"]["budget_audit"]
         assert ba["peer_review_count"] == 1
         assert ba["cleared_count"] == 1
-        assert ba["total_exposure_inr_cr"] == 40.0
+        # The only lead is still in peer review, so nothing counts toward the verified total yet
+        # (30 Nov 2026 audit: unverified figures must not be shown as flagged money).
+        assert ba["total_exposure_inr_cr"] == 0.0
         assert len(ba["top_divergences"]) == 1
         assert ba["top_divergences"][0]["finding_id"] == f1_id
         assert ba["top_divergences"][0]["pct_difference"] == -22.5

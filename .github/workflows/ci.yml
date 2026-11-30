@@ -121,6 +121,9 @@ jobs:
       - name: Install frontend dependencies, typecheck, and build
         run: npm ci && npx tsc --noEmit && npm run build
 
+      - name: Web regression tests
+        run: node --test tests/*.test.mjs
+
   security-audit:
     name: Dependency Security Audit (pip-audit & npm audit)
     runs-on: ubuntu-latest

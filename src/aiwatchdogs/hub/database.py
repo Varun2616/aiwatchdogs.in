@@ -61,6 +61,10 @@ HUB_TABLES: frozenset[str] = frozenset(
         "rate_limit_buckets",
         "summary_cache",
         "github_verification_challenges",
+        "site_counters",
+        "finding_votes",
+        "release_items",
+        "release_feed_status",
     }
 )
 
@@ -71,7 +75,7 @@ _WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
 PG_PROJECT_SYNC_ADVISORY_LOCK_KEY = 84729106
-LATEST_SCHEMA_VERSION = 16
+LATEST_SCHEMA_VERSION = 24
 
 DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
     (sqlite3.IntegrityError, psycopg.errors.IntegrityError)
@@ -101,6 +105,59 @@ CREATE TABLE IF NOT EXISTS summary_cache (
     version_stamp TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+"""
+
+# Site-wide counters (for example the total number of browsers that have visited the site).
+# Holds only numbers: no IP addresses, cookies or other personal data.
+SITE_COUNTERS_SQL = """
+CREATE TABLE IF NOT EXISTS site_counters (
+    counter_key TEXT PRIMARY KEY,
+    value BIGINT NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"""
+
+# Reader up/down votes on findings: one row per (finding, voter). voter_key is a salted HMAC of a
+# random id the browser makes for itself, so no IP address, account or other personal data is kept.
+# The totals are copied onto findings (upvotes, downvotes, vote_score) for cheap listing and sorting.
+FINDING_VOTES_SQL = """
+CREATE TABLE IF NOT EXISTS finding_votes (
+    finding_id TEXT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    voter_key TEXT NOT NULL,
+    vote INTEGER NOT NULL CHECK (vote IN (-1, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (finding_id, voter_key)
+);
+"""
+
+# Release watcher (hub/releases.py): official releases noticed by the scheduled feed scan, and each
+# feed's last scan result. Holds only public titles and links to official sites; titles are scrubbed of
+# personal data before they are stored.
+RELEASE_WATCH_SQL = """
+CREATE TABLE IF NOT EXISTS release_items (
+    id TEXT PRIMARY KEY,
+    feed_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL UNIQUE,
+    publisher TEXT NOT NULL,
+    published_at TEXT,
+    first_seen_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'new',
+    task_id TEXT,
+    queued_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_release_items_seen ON release_items(first_seen_at);
+CREATE INDEX IF NOT EXISTS idx_release_items_category_seen ON release_items(category, first_seen_at);
+CREATE TABLE IF NOT EXISTS release_feed_status (
+    feed_id TEXT PRIMARY KEY,
+    last_checked_at TEXT,
+    last_ok_at TEXT,
+    last_error TEXT,
+    last_new_count INTEGER NOT NULL DEFAULT 0,
+    total_items INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -306,7 +363,11 @@ CREATE TABLE IF NOT EXISTS findings (
     dispute_count INTEGER NOT NULL DEFAULT 0,
     required_quorum INTEGER NOT NULL DEFAULT 3,
     created_at TEXT NOT NULL,
-    verified_at TEXT
+    verified_at TEXT,
+    view_count INTEGER NOT NULL DEFAULT 0,
+    upvotes INTEGER NOT NULL DEFAULT 0,
+    downvotes INTEGER NOT NULL DEFAULT 0,
+    vote_score INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS finding_corrections (
@@ -496,7 +557,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at)
 CREATE INDEX IF NOT EXISTS idx_tasks_claimed_agent_status ON tasks(claimed_by_agent_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_completed_amt ON tasks(mission_id, status, monetary_audited_inr);
 CREATE INDEX IF NOT EXISTS idx_findings_mission_status_quar ON findings(mission_id, status, quarantined);
-""" + RESEARCH_BATCHES_SQL + SUMMARY_CACHE_SQL + GITHUB_VERIFICATION_CHALLENGES_SQL
+""" + RESEARCH_BATCHES_SQL + SUMMARY_CACHE_SQL + GITHUB_VERIFICATION_CHALLENGES_SQL + SITE_COUNTERS_SQL + FINDING_VOTES_SQL + RELEASE_WATCH_SQL
 
 # Named editorial corrections for the 4 confirmed defective published dossiers from the
 # 24 November 2026 public audit. Applied idempotently during migration v4 if those IDs exist.
@@ -648,9 +709,37 @@ def loads_json(raw: str | None, default: Any) -> Any:
         return default
 
 
+def strip_nul_chars(value: Any) -> Any:
+    """Recursively remove NUL (0x00) characters that PostgreSQL TEXT/JSONB rejects."""
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, dict):
+        return {strip_nul_chars(k): strip_nul_chars(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [strip_nul_chars(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(strip_nul_chars(item) for item in value)
+    return value
+
+
 def dumps_json(value: Any) -> str:
-    """Serialize a Python object to strict RFC-8259 compact JSON (disallowing NaN/Infinity)."""
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    """Serialize a Python object to strict RFC-8259 compact JSON (disallowing NaN/Infinity & NUL)."""
+    clean = strip_nul_chars(value)
+    return json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def is_transient_db_lock_error(exc: BaseException) -> bool:
+    """Return True for transient lock-timeout, deadlock, or serialization conflicts."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate in {"55P03", "40P01", "40001"}:
+        return True
+    if type(exc).__name__ in {"LockNotAvailable", "DeadlockDetected", "SerializationFailure"}:
+        return True
+    if isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return True
+    return False
 
 
 def redact_database_url(dsn: str | None) -> str | None:
@@ -983,9 +1072,14 @@ class _PgConnectionAdapter:
             return _NoOpCursor()
 
         conn = self._active_conn()
+        clean_params = (
+            tuple(p.replace("\x00", "") if isinstance(p, str) and "\x00" in p else p for p in params)
+            if has_params
+            else ()
+        )
         try:
             if has_params:
-                cursor = conn.execute(translated, tuple(params))  # type: ignore[arg-type]
+                cursor = conn.execute(translated, clean_params)  # type: ignore[arg-type]
             else:
                 cursor = conn.execute(translated)
             self._stmt_count += 1
@@ -998,14 +1092,17 @@ class _PgConnectionAdapter:
             conn = self._db._replace_pg_connection(self._conn)
             self._conn = conn
             if has_params:
-                cursor = conn.execute(translated, tuple(params))  # type: ignore[arg-type]
+                cursor = conn.execute(translated, clean_params)  # type: ignore[arg-type]
             else:
                 cursor = conn.execute(translated)
             self._stmt_count += 1
             return cursor
 
     def executemany(self, sql: str, params_seq: Sequence[Sequence[Any]]) -> Any:
-        rows = [tuple(p) for p in params_seq]
+        rows = [
+            tuple(p.replace("\x00", "") if isinstance(p, str) and "\x00" in p else p for p in row)
+            for row in params_seq
+        ]
         if not rows:
             return _NoOpCursor()
         translated = translate_sql_for_postgres(sql, parameterized=True)
@@ -2406,6 +2503,226 @@ def _migrate_v16_github_identity_and_sybil_guard(conn: Any, *, is_postgres: bool
         conn.execute(stmt)
 
 
+def _migrate_v17_editorial_correction_cag_p168(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v17: Record editorial correction for misattributed CAG Report No. 12 of 2024 p. 168 dossier."""
+    _ = is_postgres
+    fid = "fnd-89b429474c4a"
+    finding = conn.execute("SELECT id, mission_id, status FROM findings WHERE id = ?", (fid,)).fetchone()
+    if finding is None:
+        return
+    now = utc_now_iso()
+    prev_status = str(finding["status"] or "")
+    cor_id = "cor-audit-2026-11-29-fnd-89b429474c4a"
+    summary = (
+        "Retracted from verified due to entity misattribution: on CAG Report No. 12 of 2024 "
+        "Annexure X (PDF p. 168), New India Assurance Company Limited is ₹1.75 lakh excess "
+        "insurance claim recovery; the ₹3.61 lakh hospital double-payment recovery belongs to "
+        "Steel Authority of India Limited."
+    )
+    details = (
+        "Independent audit of CAG Compliance Audit Report No. 12 of 2024 (Commercial, Union "
+        "Government, year ended 31 March 2022, Annexure X, PDF page 168) confirmed that the "
+        "legacy OR1 text window blended adjacent table rows. The row for The New India Assurance "
+        "Company Limited records ₹1.75 lakh recovered for excess payment of a claim under a "
+        "Contractors Plant and Machinery Policy, while the ₹3.61 lakh recovery for double payment "
+        "of hospital medical bills belongs to Steel Authority of India Limited (both FY 2021-22 "
+        "recoveries already effected at the instance of audit, not outstanding exposure)."
+    )
+    evidence_url = (
+        "https://d1jmc0u14z2tmp.cloudfront.net/uploads/download_audit_report/2024/"
+        "Final-Report-No.12-English%2805.11.2024%29-signed-067615b308aac13.57331340.pdf#page=168"
+    )
+    conn.execute(
+        """
+        INSERT INTO finding_corrections (
+            id, finding_id, correction_type, previous_status, new_status,
+            summary, details, source_evidence_url, reviewed_by, created_at
+        ) VALUES (?, ?, 'retraction', ?, 'retracted', ?, ?, ?, 'editorial-audit-2026-11-29', ?)
+        ON CONFLICT(id) DO NOTHING
+        """,
+        (cor_id, fid, prev_status, summary, details, evidence_url, now),
+    )
+    conn.execute(
+        "UPDATE findings SET status = 'retracted', editorial_status = 'retracted' WHERE id = ?",
+        (fid,),
+    )
+    rti_notice = (
+        "EDITORIAL HOLD (2026-11-29): Retracted due to row misattribution on CAG Report No. 12 of 2024 "
+        "Annexure X (p. 168). New India Assurance is ₹1.75 lakh excess claim recovery; Steel Authority "
+        "of India Limited is ₹3.61 lakh hospital double-payment recovery."
+    )
+    existing_rtis = conn.execute("SELECT * FROM rti_drafts WHERE finding_id = ?", (fid,)).fetchall()
+    for rd in existing_rtis:
+        snap_id = f"rtiv-audit-2026-11-29-{rd['id']}"
+        already_snap = conn.execute(
+            "SELECT 1 FROM rti_draft_versions WHERE id = ? LIMIT 1", (snap_id,)
+        ).fetchone()
+        if already_snap is not None:
+            continue
+        next_version = int(rd["version"] or 1) + 1
+        conn.execute(
+            """
+            UPDATE rti_drafts
+            SET status = 'editorial_hold',
+                editorial_notice = ?,
+                version = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (rti_notice, next_version, now, rd["id"]),
+        )
+        conn.execute(
+            """
+            INSERT INTO rti_draft_versions (
+                id, rti_draft_id, finding_id, version, public_authority, cpio_designation,
+                rti_portal_url, jurisdiction_level, filing_channel, subject, body_text,
+                word_count, requested_records_json, status, editorial_notice, change_note, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'editorial_hold', ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+            """,
+            (
+                snap_id,
+                rd["id"],
+                fid,
+                next_version,
+                rd["public_authority"],
+                rd["cpio_designation"],
+                rd["rti_portal_url"],
+                rd["jurisdiction_level"],
+                rd["filing_channel"],
+                rd["subject"],
+                rd["body_text"],
+                int(rd["word_count"] or 0),
+                rd["requested_records_json"],
+                rti_notice,
+                summary,
+                now,
+            ),
+        )
+    cnt_row = conn.execute(
+        """
+        SELECT COUNT(*) AS c FROM findings
+        WHERE mission_id = ? AND status IN ('verified', 'rti_filed') AND COALESCE(quarantined, 0) = 0
+        """,
+        (finding["mission_id"],),
+    ).fetchone()
+    conn.execute(
+        "UPDATE missions SET verified_findings_count = ? WHERE id = ?",
+        (int(cnt_row["c"] or 0) if cnt_row is not None else 0, finding["mission_id"]),
+    )
+
+
+def _migrate_v18_strip_nul_bytes_from_json(conn: Any, *, is_postgres: bool) -> None:
+    """Idempotently scrub real NUL bytes (and JSON ``\\u0000`` escapes) from stored JSON/text columns.
+
+    PostgreSQL ``jsonb`` rejects ``\\u0000`` escapes with ``UntranslatableCharacter`` even when
+    the underlying TEXT column accepted the JSON string (e.g. a CAG PDF title containing a NUL byte).
+    JSON columns are parsed and re-serialized via ``dumps_json`` so literal escaped backslashes
+    like ``\\\\u0000`` are preserved intact instead of corrupting valid JSON.
+    """
+    json_targets: tuple[tuple[str, str], ...] = (
+        ("tasks", "payload_json"),
+        ("tasks", "output_json"),
+        ("tasks", "settlement_response_json"),
+        ("findings", "citations_json"),
+        ("findings", "provenance_json"),
+        ("findings", "source_locator_json"),
+        ("findings", "anomaly_metrics_json"),
+        ("findings", "agent_trace_json"),
+        ("events", "payload_json"),
+    )
+    text_targets: tuple[tuple[str, str], ...] = (
+        ("tasks", "title"),
+        ("tasks", "instructions"),
+        ("findings", "title"),
+        ("findings", "summary"),
+        ("whispers", "message"),
+    )
+    like_escape = "%\\u0000%"
+    for table, col in json_targets:
+        rows = conn.execute(
+            f"SELECT id, {col} FROM {table} WHERE {col} IS NOT NULL AND {col} LIKE ? ESCAPE '!'",
+            (like_escape,),
+        ).fetchall()
+        for r in rows:
+            raw_val = r[col]
+            if not isinstance(raw_val, str):
+                continue
+            try:
+                parsed = json.loads(raw_val)
+            except Exception:
+                continue
+            cleaned_json = dumps_json(parsed)
+            if cleaned_json != raw_val:
+                conn.execute(f"UPDATE {table} SET {col} = ? WHERE id = ?", (cleaned_json, r["id"]))
+
+    if not is_postgres:
+        # SQLite's REPLACE/INSTR treat NUL as a C-string terminator; scan candidates via HEX() and clean in Python.
+        for table, col in (*json_targets, *text_targets):
+            cand_rows = conn.execute(
+                f"SELECT id, {col} FROM {table} WHERE {col} IS NOT NULL AND INSTR(HEX({col}), '00') > 0"
+            ).fetchall()
+            for r in cand_rows:
+                raw_val = r[col]
+                if isinstance(raw_val, str) and "\x00" in raw_val:
+                    conn.execute(
+                        f"UPDATE {table} SET {col} = ? WHERE id = ?",
+                        (raw_val.replace("\x00", ""), r["id"]),
+                    )
+
+
+def _migrate_v19_site_counters(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v19: site_counters table for the public visitor count."""
+    _ = is_postgres
+    _execute_statements(conn, SITE_COUNTERS_SQL)
+
+
+def _migrate_v20_finding_view_count(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v20: findings.view_count (dossier opens) for the "Most read" sort on /findings."""
+    _ensure_column(conn, "findings", "view_count", "INTEGER NOT NULL DEFAULT 0", is_postgres=is_postgres, column_cache={})
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_view_count ON findings(view_count)")
+
+
+_V21_VOTE_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("findings", "upvotes", "INTEGER NOT NULL DEFAULT 0"),
+    ("findings", "downvotes", "INTEGER NOT NULL DEFAULT 0"),
+    ("findings", "vote_score", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _migrate_v21_finding_votes(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v21: reader up/down votes (finding_votes) and their totals on findings ("Most upvoted")."""
+    cache: dict[str, set[str]] = {}
+    for table, column, col_def in _V21_VOTE_COLUMNS:
+        _ensure_column(conn, table, column, col_def, is_postgres=is_postgres, column_cache=cache)
+    _execute_statements(conn, FINDING_VOTES_SQL)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_vote_score ON findings(vote_score)")
+
+
+def _migrate_v22_release_watch(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v22: release_items and release_feed_status for the release watcher (/releases)."""
+    _ = is_postgres
+    _execute_statements(conn, RELEASE_WATCH_SQL)
+
+
+def _migrate_v23_release_tasks(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v23: release_items.task_id / queued_at, linking a release to the audit task made for it."""
+    cache: dict[str, set[str]] = {}
+    _ensure_column(conn, "release_items", "task_id", "TEXT", is_postgres=is_postgres, column_cache=cache)
+    _ensure_column(conn, "release_items", "queued_at", "TEXT", is_postgres=is_postgres, column_cache=cache)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_release_items_status_seen ON release_items(status, first_seen_at)")
+
+
+def _migrate_v24_purge_raw_ip_rate_buckets(conn: Any, *, is_postgres: bool) -> None:
+    """Migration v24: drop rate-limit buckets keyed by raw client IPs.
+
+    From v24 the hub keys every bucket by a salted hash of the address. Buckets only hold short-lived
+    counters, so clearing them just resets current limits; it removes stored raw addresses.
+    """
+    _ = is_postgres
+    conn.execute("DELETE FROM rate_limit_buckets")
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (1, "001_initial_schema", _migrate_v1_baseline),
     (2, "002_audit_remediation_schema", _migrate_v2_audit_remediation_schema),
@@ -2423,6 +2740,14 @@ MIGRATIONS: tuple[tuple[int, str, Callable[..., None]], ...] = (
     (14, "014_quorum3_cross_harness_backfill", _migrate_v14_quorum3_cross_harness_backfill),
     (15, "015_peer_verify_claim_indexes", _migrate_v15_peer_verify_claim_indexes),
     (16, "016_github_identity_and_sybil_guard", _migrate_v16_github_identity_and_sybil_guard),
+    (17, "017_editorial_correction_cag_p168", _migrate_v17_editorial_correction_cag_p168),
+    (18, "018_strip_nul_bytes_from_json", _migrate_v18_strip_nul_bytes_from_json),
+    (19, "019_site_counters", _migrate_v19_site_counters),
+    (20, "020_finding_view_count", _migrate_v20_finding_view_count),
+    (21, "021_finding_votes", _migrate_v21_finding_votes),
+    (22, "022_release_watch", _migrate_v22_release_watch),
+    (23, "023_release_tasks", _migrate_v23_release_tasks),
+    (24, "024_purge_raw_ip_rate_buckets", _migrate_v24_purge_raw_ip_rate_buckets),
 )
 
 

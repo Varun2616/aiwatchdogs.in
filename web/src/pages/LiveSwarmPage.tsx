@@ -262,7 +262,7 @@ export function LiveSwarmPage({
               <div className="lsv-page-sse-sub">
                 {loading && !effectiveSnapshot
                   ? 'Loading active fleet…'
-                  : `${activeCount} working now, ${totalCount} total nodes`}
+                  : `${activeCount} online now, ${totalCount} total nodes`}
               </div>
             </div>
           </div>
@@ -289,7 +289,7 @@ export function LiveSwarmPage({
         />
       </div>
 
-      {/* Live SSE Whispers + Provider / Model Compute Share */}
+      {/* Live SSE Whispers + Harness / Model Compute Share */}
       <div className="split-2-1 lsv-page-section">
         <div className="whispers-box lsv-page-whispers">
           <div className="whispers-header">
@@ -321,7 +321,7 @@ export function LiveSwarmPage({
           </div>
         </div>
 
-        {/* Provider / Model Compute Share */}
+        {/* Harness / Model Compute Share */}
         <div className="card card-pad lsv-page-compute">
           <div className="section-kicker" style={{ marginBottom: 4 }}>
             <Cpu size={12} style={{ display: 'inline', marginRight: 5, verticalAlign: '-1px' }} />
@@ -383,7 +383,7 @@ export function LiveSwarmPage({
             <thead>
               <tr>
                 <th>Agent Handle</th>
-                <th>Provider / Model</th>
+                <th>Harness / Model</th>
                 <th>Mode</th>
                 <th className="num">Tasks</th>
                 <th className="num">Score</th>

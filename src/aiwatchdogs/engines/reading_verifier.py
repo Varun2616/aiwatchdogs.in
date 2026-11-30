@@ -602,6 +602,40 @@ _META_NON_METRIC_KEYS = frozenset(
 )
 
 
+_UNIT_SCALE_MULTIPLIERS: tuple[tuple[str, float], ...] = (
+    ("crore", 10_000_000.0),
+    ("cr", 10_000_000.0),
+    ("lakh", 100_000.0),
+    ("lac", 100_000.0),
+    ("thousand", 1_000.0),
+)
+_UNIT_BASE_CURRENCY_MARKERS: tuple[str, ...] = ("rupee", "rs", "inr")
+
+
+def unit_to_inr_multiplier(unit_val: Any) -> float | None:
+    """Map an Indian currency unit string ('crore', 'Rs in lakh', 'rupees', 'Rs', '₹', 'INR') to its INR multiplier.
+
+    Resolves scale words (crore/lakh/thousand) across ALL tokens before currency markers (Rs/rupees/₹/INR)
+    so compound printed headers like 'Rs in lakh' or '₹ in crore' resolve to 100,000 / 10,000,000 rather than 1.
+    """
+    raw = str(unit_val or "").strip()
+    if not raw:
+        return None
+    norm = _norm_text(raw)
+    tokens = [t.strip(".,;:()[]{}") for t in norm.split() if t.strip(".,;:()[]{}")]
+    for tok in tokens:
+        for prefix, mult in _UNIT_SCALE_MULTIPLIERS:
+            if tok == prefix or (len(prefix) >= 4 and tok.startswith(prefix)):
+                return mult
+    for tok in tokens:
+        for prefix in _UNIT_BASE_CURRENCY_MARKERS:
+            if tok == prefix or (len(prefix) >= 4 and tok.startswith(prefix)):
+                return 1.0
+    if "₹" in raw:
+        return 1.0
+    return None
+
+
 def verify_document_extraction(
     submission: dict[str, Any],
     *,
@@ -632,10 +666,7 @@ def verify_document_extraction(
       independent 2-model corroboration whenever server-pinned text is absent or pages are scans.
     """
     clean_doc_type = str(document_type or "union_budget_sbe").strip().lower()
-    has_printed_gt = isinstance(submission, dict) and isinstance(submission.get("printed_grand_total"), dict) and bool(
-        submission.get("printed_grand_total")
-    )
-    if clean_doc_type == "union_budget_sbe" or expected_grand_total is not None or has_printed_gt:
+    if clean_doc_type == "union_budget_sbe":
         res = verify_budget_extraction(
             submission,
             expected_sha256=expected_sha256,
@@ -823,6 +854,7 @@ def verify_document_extraction(
     unverified_scan_rows = 0
     horizontal_checked = 0
     horizontal_failed = False
+    seen_row_unit_mults: set[float] = set()
 
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
@@ -879,6 +911,35 @@ def verify_document_extraction(
                 row_nums[k] = fval
                 column_sums[k] = column_sums.get(k, 0.0) + fval
 
+        # Unit-exact INR normalization: verify amount_inr == amount_printed * unit multiplier when unit is present
+        row_computed_inr_verified = False
+        raw_unit = row.get("unit")
+        if raw_unit is not None and str(raw_unit).strip() and "amount_printed" in row_nums:
+            u_mult = unit_to_inr_multiplier(raw_unit)
+            if u_mult is None:
+                errors.append(
+                    f"rows[{idx}].unit ({raw_unit!r}) is not a recognized Indian currency unit "
+                    "(use printed unit such as crore, lakh, thousand, rupees, Rs, or ₹)."
+                )
+            else:
+                seen_row_unit_mults.add(u_mult)
+                expected_inr = round(row_nums["amount_printed"] * u_mult, 2)
+                if "amount_inr" in row_nums:
+                    if not _within_tol(
+                        row_nums["amount_inr"],
+                        expected_inr,
+                        abs_tol=max(1.0, abs_tolerance),
+                        rel_tol=0.005,
+                    ):
+                        errors.append(
+                            f"rows[{idx}].amount_inr={row_nums['amount_inr']:g} does not match "
+                            f"amount_printed={row_nums['amount_printed']:g} * unit({raw_unit!r}) = {expected_inr:g}."
+                        )
+                    else:
+                        row_computed_inr_verified = True
+                else:
+                    column_sums["amount_inr"] = column_sums.get("amount_inr", 0.0) + expected_inr
+
         # Horizontal check if standard Revenue+Capital / Plan+Non-Plan / Charged+Voted triples exist
         if row_nums:
             h_chk, h_fail, h_errs = _check_horizontal_triples(
@@ -904,7 +965,11 @@ def verify_document_extraction(
                 else:
                     page_nums = page_num_tokens.get(r_page, set())
                     quote_nums = _extract_numeric_tokens(quote)
-                    nonzero_vals = [(c, v) for c, v in row_nums.items() if abs(v) > 1e-6]
+                    nonzero_vals = [
+                        (c, v)
+                        for c, v in row_nums.items()
+                        if abs(v) > 1e-6 and not (c == "amount_inr" and row_computed_inr_verified)
+                    ]
                     if nonzero_vals:
                         grounded_checked += 1
                         missing_on_page = [
@@ -950,7 +1015,7 @@ def verify_document_extraction(
                             errors.append(
                                 f"rows[{idx}].{fname} ('{fval[:60]}') is not grounded in page {r_page} text."
                             )
-                        elif in_quote_ratio < 0.6:
+                        elif in_quote_ratio < 0.6 and fname != "unit":
                             row_str_unquoted = True
                     if row_str_unquoted:
                         unverified_scan_rows += 1
@@ -958,12 +1023,22 @@ def verify_document_extraction(
     if checks["schema_fields"] != "fail":
         checks["schema_fields"] = "pass" if not any("missing required field" in e or "must include a non-empty 'label'" in e for e in errors) else "fail"
 
+    # Never sum mixed-unit raw amount_printed (e.g. 5 crore + 5 lakh = 10); rely on normalized amount_inr!
+    if len(seen_row_unit_mults) > 1:
+        column_sums.pop("amount_printed", None)
+
     # Optional vertical grand total closure when printed_grand_total is supplied
     for k in list(column_sums):
         column_sums[k] = round(column_sums[k], 4)
-    if printed_gt:
+    if printed_gt or (isinstance(expected_grand_total, dict) and expected_grand_total):
+        target_gt = dict(printed_gt)
+        if isinstance(expected_grand_total, dict):
+            for col, raw_v in expected_grand_total.items():
+                fv = _to_float(raw_v)
+                if fv is not None:
+                    target_gt[str(col)] = fv
         gt_mismatches: list[str] = []
-        for col, expected_tot in printed_gt.items():
+        for col, expected_tot in target_gt.items():
             obs_tot = column_sums.get(col, 0.0)
             if not _within_tol(obs_tot, expected_tot, abs_tol=abs_tolerance, rel_tol=rel_tolerance):
                 gt_mismatches.append(f"{col}: sum={obs_tot:.2f} != printed_grand_total={expected_tot:.2f}")

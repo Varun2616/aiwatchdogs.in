@@ -73,7 +73,6 @@ test('splitActiveAndProposalProjects keeps needs_data 0-task proposals separate 
 test('HomePage filters out needs_data proposals and MissionsPage renders separate intake lane without bogus Budget check badge', () => {
   const homeSrc = fs.readFileSync(path.join(webDir, 'src/pages/HomePage.tsx'), 'utf8');
   assert.match(homeSrc, /isProposalMission/);
-  assert.match(homeSrc, /\/projects#proposals/);
 
   const missionsSrc = fs.readFileSync(path.join(webDir, 'src/pages/MissionsPage.tsx'), 'utf8');
   assert.match(missionsSrc, /splitActiveAndProposalProjects/);

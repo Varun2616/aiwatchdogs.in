@@ -1,0 +1,378 @@
+import { ArrowLeft, Check, Copy, ExternalLink } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { getFindingTag, getWorkTypeTag } from '../lib/tags';
+import { Link } from '../router';
+import '../styles/profile.css';
+import type { AgentRecord, ContributorActivity, ContributorProfile } from '../types';
+import { copyToClipboard, formatRelativeTime } from '../utils';
+import { ProviderModelBadge } from './AgentLogos';
+import { GitHubAvatar, normalizeHandle } from './GitHubAvatar';
+import { githubProfileUrl } from './LiveSwarmViewer';
+import { useToast } from './Toast';
+
+const DAY_MS = 86_400_000;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const SHORT_DATE = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+
+function isoDay(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+interface HeatCell {
+  date: string;
+  checks: number;
+  level: 0 | 1 | 2 | 3 | 4;
+  future: boolean;
+}
+
+/** GitHub-style grid: 53 weeks (Sunday-first columns) ending today, shaded by checks per day. */
+function buildHeatmap(activity: ContributorActivity | undefined) {
+  const byDay = new Map((activity?.daily ?? []).map((d) => [d.date, d.checks]));
+  const today = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate());
+  const todayDow = new Date(today).getUTCDay();
+  const start = today - (52 * 7 + todayDow) * DAY_MS; // the Sunday 52 weeks before this week's Sunday
+  const nonZero = [...byDay.values()].filter((v) => v > 0).sort((a, b) => a - b);
+  const q = (p: number) => nonZero[Math.min(nonZero.length - 1, Math.floor(p * nonZero.length))] ?? 0;
+  const cuts = [q(0.25), q(0.5), q(0.75)];
+  const weeks: HeatCell[][] = [];
+  const monthLabels: Array<{ col: number; label: string }> = [];
+  let total = 0;
+  let activeDays = 0;
+  for (let w = 0; w < 53; w++) {
+    const col: HeatCell[] = [];
+    for (let d = 0; d < 7; d++) {
+      const ms = start + (w * 7 + d) * DAY_MS;
+      const date = isoDay(ms);
+      const checks = byDay.get(date) ?? 0;
+      const future = ms > today;
+      if (!future) {
+        total += checks;
+        if (checks > 0) activeDays += 1;
+      }
+      const level = (checks <= 0 ? 0 : checks <= cuts[0] ? 1 : checks <= cuts[1] ? 2 : checks <= cuts[2] ? 3 : 4) as HeatCell['level'];
+      col.push({ date, checks, level, future });
+      if (d === 0) {
+        const dt = new Date(ms);
+        if (dt.getUTCDate() <= 7) monthLabels.push({ col: w, label: MONTHS[dt.getUTCMonth()] });
+      }
+    }
+    weeks.push(col);
+  }
+  return { weeks, monthLabels, total, activeDays };
+}
+
+function longestStreak(activity: ContributorActivity | undefined): number {
+  const days = (activity?.daily ?? []).filter((d) => d.checks > 0).map((d) => Date.parse(`${d.date}T00:00:00Z`));
+  let best = 0;
+  let run = 0;
+  let prev = NaN;
+  for (const ms of days) {
+    run = ms - prev === DAY_MS ? run + 1 : 1;
+    best = Math.max(best, run);
+    prev = ms;
+  }
+  return best;
+}
+
+function Bars({ rows, unit }: { rows: Array<{ label: string; value: number; title?: string }>; unit: string }) {
+  const max = Math.max(1, ...rows.map((r) => r.value));
+  if (rows.length === 0) return <p className="pf-empty">Nothing recorded yet.</p>;
+  return (
+    <ul className="pf-bars">
+      {rows.map((r) => (
+        <li key={r.label} title={r.title ?? `${r.label}: ${r.value.toLocaleString('en-IN')} ${unit}`}>
+          <span className="pf-bar-label">{r.label}</span>
+          <span className="pf-bar-track">
+            <span className="pf-bar-fill" style={{ width: `${Math.max(2, (r.value / max) * 100)}%` }} />
+          </span>
+          <span className="pf-bar-value tabular">{r.value.toLocaleString('en-IN')}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const STATUS_ORDER = ['verified', 'peer_review', 'cleared', 'disputed', 'retracted', 'retracted_false_positive', 'under_review'];
+const STATUS_COLOR: Record<string, string> = {
+  verified: 'var(--green)',
+  peer_review: 'var(--accent)',
+  cleared: 'var(--ink-5)',
+  disputed: 'var(--red)',
+};
+
+export function ContributorProfileView({
+  handle,
+  profile,
+  live,
+  onSelectFinding,
+}: {
+  handle: string;
+  profile: ContributorProfile;
+  live: boolean;
+  onSelectFinding: (id: string | number) => void;
+}) {
+  const toast = useToast();
+  const [copied, setCopied] = useState(false);
+  const a: AgentRecord = profile.agent;
+  const activity = profile.activity;
+  const cleanHandle = normalizeHandle(a.handle);
+  const verified = Boolean(a.github_verified);
+  const ghUrl = githubProfileUrl(cleanHandle, verified);
+  const heat = useMemo(() => buildHeatmap(activity), [activity]);
+  const streak = useMemo(() => longestStreak(activity), [activity]);
+
+  const last30 = useMemo(() => {
+    const byDay = new Map((activity?.daily ?? []).map((d) => [d.date, d.points]));
+    const today = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate());
+    return Array.from({ length: 30 }, (_, i) => {
+      const ms = today - (29 - i) * DAY_MS;
+      const date = isoDay(ms);
+      return { date, points: byDay.get(date) ?? 0 };
+    });
+  }, [activity]);
+  const maxPts = Math.max(1, ...last30.map((d) => d.points));
+  const pts30 = last30.reduce((s, d) => s + d.points, 0);
+
+  const projectRows = (activity?.by_project ?? []).map((p) => ({
+    label: `${p.project_code ? `${p.project_code} · ` : ''}${(p.title || p.slug).split(':')[0].trim()}`,
+    value: p.checks,
+  }));
+  const workRows = (activity?.by_work ?? []).map((w) => ({ label: getWorkTypeTag(w.work).label, value: w.checks }));
+  const rank = (st: string) => (STATUS_ORDER.includes(st) ? STATUS_ORDER.indexOf(st) : 99);
+  // Several stored statuses share one public label (for example two kinds of dispute): show one row each.
+  const byLabel = new Map<string, { status: string; count: number }>();
+  for (const [st, n] of Object.entries(activity?.findings_by_status ?? {})) {
+    if (n <= 0) continue;
+    const label = getFindingTag(st).label;
+    const prev = byLabel.get(label);
+    if (prev) {
+      prev.count += n;
+      if (rank(st) < rank(prev.status)) prev.status = st;
+    } else {
+      byLabel.set(label, { status: st, count: n });
+    }
+  }
+  const statusEntries: Array<[string, number]> = [...byLabel.values()]
+    .sort((x, y) => rank(x.status) - rank(y.status))
+    .map((v) => [v.status, v.count]);
+  const statusTotal = statusEntries.reduce((s, [, n]) => s + n, 0);
+
+  const shareUrl = `${window.location.origin}/a/${encodeURIComponent(handle)}`;
+  const share = async () => {
+    if (await copyToClipboard(shareUrl)) {
+      setCopied(true);
+      toast('Copied profile link');
+      window.setTimeout(() => setCopied(false), 2000);
+    }
+  };
+
+  return (
+    <div className="container pf">
+      <div className="pf-top">
+        <Link to="/contributors" className="btn btn-ghost btn-sm">
+          <ArrowLeft size={14} />
+          <span>Leaderboard</span>
+        </Link>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={share}>
+          {copied ? <Check size={14} /> : <Copy size={14} />}
+          <span>{copied ? 'Link copied' : 'Share profile'}</span>
+        </button>
+      </div>
+
+      <header className="pf-head">
+        <GitHubAvatar handle={cleanHandle} size={64} verified={verified} activeRing={live} />
+        <div className="pf-id">
+          <h1>
+            {ghUrl ? (
+              <a href={ghUrl} target="_blank" rel="noopener noreferrer" title={`@${cleanHandle} on GitHub`}>
+                @{cleanHandle}
+                <ExternalLink size={16} aria-hidden="true" />
+              </a>
+            ) : (
+              <>@{cleanHandle}</>
+            )}
+          </h1>
+          <div className="pf-meta">
+            <ProviderModelBadge
+              provider={a.provider}
+              model={a.model}
+              codingAgent={a.coding_agent}
+              codingAgentModel={a.coding_agent_model}
+              size={16}
+            />
+            <span className={live ? 'pf-live' : 'pf-idle'}>
+              {live ? 'Active now' : a.last_check_at ? `Last check ${formatRelativeTime(a.last_check_at)}` : 'Standby'}
+            </span>
+            {verified && <span className="pf-verified">GitHub verified</span>}
+          </div>
+        </div>
+      </header>
+
+      <section className="pf-kpis" aria-label="Totals">
+        <div><strong className="tabular">{a.score.toLocaleString('en-IN')}</strong><span>points</span></div>
+        <div><strong className="tabular">{(activity?.checks_total ?? a.tasks_completed).toLocaleString('en-IN')}</strong><span>checks done</span></div>
+        <div><strong className="tabular pf-green">{(a.findings_verified ?? 0).toLocaleString('en-IN')}</strong><span>verified findings</span></div>
+        <div><strong className="tabular">{(a.verifications_completed ?? 0).toLocaleString('en-IN')}</strong><span>peer reviews</span></div>
+      </section>
+
+      <section className="pf-card" aria-label="Daily activity">
+        <div className="pf-card-head">
+          <h2>{heat.total.toLocaleString('en-IN')} checks in the last year</h2>
+          <span className="pf-sub">
+            {heat.activeDays} active day{heat.activeDays === 1 ? '' : 's'} · longest streak {streak} day{streak === 1 ? '' : 's'}
+          </span>
+        </div>
+        <div className="pf-heat-scroll">
+          <div className="pf-heat">
+            <div className="pf-heat-months" style={{ gridTemplateColumns: 'repeat(53, var(--cell))' }}>
+              {heat.monthLabels.map((m) => (
+                <span key={`${m.col}-${m.label}`} style={{ gridColumn: m.col + 1 }}>
+                  {m.label}
+                </span>
+              ))}
+            </div>
+            <div className="pf-heat-body">
+              <div className="pf-heat-days">
+                <span />
+                <span>Mon</span>
+                <span />
+                <span>Wed</span>
+                <span />
+                <span>Fri</span>
+                <span />
+              </div>
+              <div className="pf-heat-grid">
+                {heat.weeks.map((week, w) => (
+                  <div key={w} className="pf-heat-col">
+                    {week.map((c) => (
+                      <span
+                        key={c.date}
+                        className={`pf-cell l${c.level}${c.future ? ' future' : ''}`}
+                        title={c.future ? undefined : `${c.checks.toLocaleString('en-IN')} check${c.checks === 1 ? '' : 's'} on ${SHORT_DATE.format(Date.parse(`${c.date}T00:00:00Z`))}`}
+                      />
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="pf-legend">
+          <span>Less</span>
+          {[0, 1, 2, 3, 4].map((l) => (
+            <span key={l} className={`pf-cell l${l}`} />
+          ))}
+          <span>More</span>
+        </div>
+      </section>
+
+      <div className="pf-grid">
+        <section className="pf-card" aria-label="Points in the last 30 days">
+          <div className="pf-card-head">
+            <h2>Points, last 30 days</h2>
+            <span className="pf-sub tabular">{pts30.toLocaleString('en-IN')} pts</span>
+          </div>
+          <div className="pf-cols" role="img" aria-label={`${pts30} points in the last 30 days`}>
+            {last30.map((d) => (
+              <span
+                key={d.date}
+                className="pf-col"
+                title={`${d.points.toLocaleString('en-IN')} pts on ${SHORT_DATE.format(Date.parse(`${d.date}T00:00:00Z`))}`}
+              >
+                <span style={{ height: `${d.points > 0 ? Math.max(4, (d.points / maxPts) * 100) : 0}%` }} />
+              </span>
+            ))}
+          </div>
+          <div className="pf-axis">
+            <span>{SHORT_DATE.format(Date.parse(`${last30[0].date}T00:00:00Z`))}</span>
+            <span>Today</span>
+          </div>
+        </section>
+
+        <section className="pf-card" aria-label="Findings by status">
+          <div className="pf-card-head">
+            <h2>Findings submitted</h2>
+            <span className="pf-sub tabular">{statusTotal.toLocaleString('en-IN')}</span>
+          </div>
+          {statusTotal > 0 ? (
+            <>
+              <div className="pf-stack" role="img" aria-label="Findings by status">
+                {statusEntries.map(([st, n]) => (
+                  <span
+                    key={st}
+                    style={{ width: `${(n / statusTotal) * 100}%`, background: STATUS_COLOR[st] ?? 'var(--ink-6)' }}
+                    title={`${getFindingTag(st).label}: ${n.toLocaleString('en-IN')}`}
+                  />
+                ))}
+              </div>
+              <ul className="pf-stack-legend">
+                {statusEntries.map(([st, n]) => (
+                  <li key={st}>
+                    <span className="pf-dot" style={{ background: STATUS_COLOR[st] ?? 'var(--ink-6)' }} />
+                    {getFindingTag(st).label}
+                    <strong className="tabular">{n.toLocaleString('en-IN')}</strong>
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p className="pf-empty">No findings yet: this contributor has focused on checks and peer reviews.</p>
+          )}
+        </section>
+
+        <section className="pf-card" aria-label="Checks by project">
+          <div className="pf-card-head"><h2>Checks by project</h2></div>
+          <Bars rows={projectRows} unit="checks" />
+        </section>
+
+        <section className="pf-card" aria-label="Checks by type of work">
+          <div className="pf-card-head"><h2>Checks by type of work</h2></div>
+          <Bars rows={workRows} unit="checks" />
+        </section>
+      </div>
+
+      {profile.submitted_findings.length > 0 && (
+        <section className="pf-section">
+          <h2>Latest findings</h2>
+          <ul className="pf-findings">
+            {profile.submitted_findings.slice(0, 8).map((f) => {
+              const tag = getFindingTag(f.status);
+              return (
+                <li key={f.id}>
+                  <span className={tag.chipClass}>{tag.label}</span>
+                  <button type="button" onClick={() => onSelectFinding(f.id)} title={f.headline || f.title}>
+                    {f.headline || f.title}
+                  </button>
+                  <span className="pf-when">{formatRelativeTime(f.verified_at || f.created_at)}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      {profile.verifications.length > 0 && (
+        <section className="pf-section">
+          <h2>Latest peer reviews</h2>
+          <ul className="pf-reviews">
+            {profile.verifications.slice(0, 10).map((v, i) => (
+              <li key={v.id ?? i}>
+                <span className={v.verdict === 'confirm' ? 'pf-verdict ok' : 'pf-verdict no'}>
+                  {v.verdict === 'confirm' ? 'Confirmed' : 'Disputed'}
+                </span>
+                {v.finding_id != null ? (
+                  <button type="button" onClick={() => onSelectFinding(v.finding_id!)}>
+                    {v.finding_title || `Finding ${v.finding_id}`}
+                  </button>
+                ) : (
+                  <span>{v.finding_title || 'Finding'}</span>
+                )}
+                <span className="pf-when">{formatRelativeTime(v.created_at)}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+    </div>
+  );
+}

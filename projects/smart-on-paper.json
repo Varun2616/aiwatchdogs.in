@@ -1,0 +1,304 @@
+{
+  "slug": "smart-on-paper",
+  "project_code": "P20",
+  "priority": 3,
+  "title": "Smart on Paper: Delayed Smart Cities, AMRUT Water Projects & Unspent Urban Grants",
+  "summary": "Flagship urban missions — Smart Cities Mission, AMRUT / AMRUT 2.0 water and sewerage works, PMAY-Urban housing, and Swachh Bharat Mission (Urban) — channelled lakhs of crores to Special Purpose Vehicles and municipalities, yet deadlines were repeatedly extended and grants sat idle. This 3-stage AI swarm fingerprints official CAG Smart City/urban infrastructure audits alongside PMAY-U, SBM-Urban, and NIUA publications, verifies every city row with dual models, and publishes 3-of-3 peer-verified findings.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "scheme",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "100 Smart Cities, AMRUT Cities & Urban Local Bodies across 28 States and 8 UTs",
+  "authority": "Ministry of Housing and Urban Affairs (MoHUA), Smart City SPVs, State Urban Development Departments, NIUA, and CAG of India",
+  "statutory_anchors": [
+    "Constitution-74th-Amendment",
+    "GFR-2017-R238-239",
+    "Smart-Cities-Mission-Guidelines",
+    "AMRUT-2-0-Guidelines"
+  ],
+  "scope": [
+    "Official CAG Smart Cities Mission, AMRUT, urban water supply, sewerage, and municipal housing audit reports (2020-2026 English PDFs).",
+    "Official MoHUA / PMAY-Urban, Swachh Bharat Mission (Urban), and National Institute of Urban Affairs (NIUA) official PDF reports and handbooks.",
+    "Quantified urban delivery gaps: funds released vs. utilized vs. unspent, projects tendered vs. completed past deadline, houses sanctioned vs. completed, and waste-processing shortfalls.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+  ],
+  "out_of_scope": [
+    "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official published text and figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "CAG of India — Smart Cities Mission & Urban Infrastructure Audits",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=smart+city"
+    },
+    {
+      "name": "PMAY-Urban (MoHUA) — Official Reports & Publications",
+      "publisher": "Ministry of Housing and Urban Affairs, Government of India",
+      "url": "https://pmay-urban.gov.in/"
+    },
+    {
+      "name": "Swachh Bharat Mission (Urban) — Official Technical & Progress PDFs",
+      "publisher": "Ministry of Housing and Urban Affairs, Government of India",
+      "url": "https://sbmurban.org/"
+    },
+    {
+      "name": "National Institute of Urban Affairs (NIUA) — Official Publications",
+      "publisher": "NIUA (MoHUA, Government of India)",
+      "url": "https://niua.in/"
+    },
+    {
+      "name": "CAG of India — Social Infrastructure & AMRUT Audits",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?sector[]=34"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "City-by-city Smart City SPV final closure reconciliation across all 100 designated Smart Cities",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 cross-check comparing verified Smart City SPV releases against physical completion tallies."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "sop-s1-cag-smart-cities",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Urban Discover · CAG Smart Cities Mission SPV Audits (Delays & Unspent Funds)",
+      "instructions": "Visit the CAG smart-city keyword archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing Smart Cities Mission SPVs, delayed ICT/command-centre works, cost escalations, or unspent central/state equity grants. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "sop-s1-cag-smart-cities",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG smart-city keyword audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Smart Cities Audits)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=smart+city",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Smart City Special Purpose Vehicles (SPVs) recorded the highest unspent central/state grants, incomplete works past mission deadlines, or cost overruns in official CAG audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=smart+city"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_smart_city_finance_table",
+              "extraction_goal": "Extract Smart City SPV grant releases, actual expenditure, unspent balances, or cost overruns from CAG Smart Cities audit tables. Attribute every figure strictly to the exact Smart City SPV or state printed on that row. Keep amount_printed verbatim, copy printed unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "sop-s1-pmay-urban",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Urban Discover · PMAY-Urban Official Progress Reports & Housing Financial Tables",
+      "instructions": "Visit the official PMAY-Urban seed URL, locate up to 4 English official MoHUA/PMAY-Urban PDF reports quantifying state-wise central assistance released vs. utilized, houses sanctioned vs. grounded vs. completed, or Light House / affordable housing project costs. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "sop-s1-pmay-urban",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official PMAY-Urban portal PDFs.",
+      "payload": {
+        "official_publisher": "Ministry of Housing and Urban Affairs (PMAY-Urban)",
+        "source_landing_page": "https://pmay-urban.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Across States and UTs under PMAY-Urban, where are the largest gaps between sanctioned urban housing units/central assistance and actual completed houses or utilized funds?",
+            "seed_urls": [
+              "https://pmay-urban.gov.in/"
+            ],
+            "allowed_domains": [
+              "pmay-urban.gov.in",
+              "mohua.gov.in",
+              "www.mohua.gov.in",
+              "cpwd.gov.in",
+              "ghtc-india.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "pmay_urban_finance_table",
+              "extraction_goal": "Extract state or city-wise PMAY-Urban central assistance committed, released, utilized, or unspent balances from official MoHUA/PMAY-U PDFs. Attribute every figure strictly to the exact State/UT or city printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "sop-s1-sbm-urban",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Urban Discover · Swachh Bharat Mission (Urban) Official Progress & Waste Reports",
+      "instructions": "Visit the official SBM-Urban seed URL, locate up to 4 English official SBM-Urban PDF reports quantifying state/city solid-waste processing capacity, legacy dumpsite remediation, used-water management, or SBM-U grant allocations. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain sbmurban.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "sop-s1-sbm-urban",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official SBM-Urban portal PDFs.",
+      "payload": {
+        "official_publisher": "Swachh Bharat Mission (Urban), MoHUA",
+        "source_landing_page": "https://sbmurban.org/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which states and cities show persistent shortfalls in urban solid-waste processing, dumpsite remediation, or SBM-Urban grant utilization in official SBM-U reports?",
+            "seed_urls": [
+              "https://sbmurban.org/"
+            ],
+            "allowed_domains": [
+              "sbmurban.org",
+              "www.sbmurban.org",
+              "mohua.gov.in",
+              "www.mohua.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "sbm_urban_audit_table",
+              "extraction_goal": "Extract state or city-wise SBM-Urban grant allocations, expenditure, or waste-remediation financial figures from official SBM-U PDFs. Attribute every figure strictly to the exact State/UT or ULB printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "sop-s1-niua-urban",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Urban Discover · NIUA Official Urban Mission, AMRUT & Smart Cities Publications",
+      "instructions": "Visit the official National Institute of Urban Affairs (NIUA) seed URL, locate up to 4 English official NIUA PDF reports or quarterly mission compendiums quantifying Smart Cities, AMRUT, or municipal finance performance. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain niua.in '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "sop-s1-niua-urban",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official NIUA PDF publications.",
+      "payload": {
+        "official_publisher": "National Institute of Urban Affairs (NIUA, MoHUA)",
+        "source_landing_page": "https://niua.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "What municipal finance shortfalls, urban mission expenditure gaps, or Smart City / AMRUT delivery benchmarks are documented in official NIUA publications?",
+            "seed_urls": [
+              "https://niua.in/"
+            ],
+            "allowed_domains": [
+              "niua.in",
+              "www.niua.in",
+              "mohua.gov.in",
+              "www.mohua.gov.in",
+              "pmay-urban.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "niua_urban_finance_table",
+              "extraction_goal": "Extract city or state-wise urban mission outlay, grant release, expenditure, or municipal revenue figures from official NIUA PDFs. Attribute every figure strictly to the exact city, state, or mission printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "sop-s1-cag-amrut-water",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Urban Discover · CAG Social Infrastructure Audits (AMRUT Water Supply & Sewerage)",
+      "instructions": "Visit the CAG Social Infrastructure sector archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing AMRUT water supply, urban sewerage/drainage schemes, or state urban housing missions. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "sop-s1-cag-amrut-water",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG Social Infrastructure sector reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Social Infrastructure Sector)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?sector[]=34",
+        "context": {
+          "discovery": {
+            "audit_question": "How much AMRUT urban water supply, sewerage, and social-infrastructure funding remained unspent, delayed, or resulted in non-functional assets in official CAG audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?sector[]=34"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_amrut_urban_table",
+              "extraction_goal": "Extract state or city AMRUT / urban water-supply allocations, expenditure, unspent balances, or stalled work values from CAG Social Infrastructure audit tables. Attribute every figure strictly to the exact city, water board, or state printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

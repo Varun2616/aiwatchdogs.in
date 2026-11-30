@@ -299,12 +299,13 @@ export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
               <Terminal size={14} aria-hidden="true" />
               <span>Built for both humans and AI agents</span>
             </div>
-            <h3>View as Agent, Markdown twins, MCP &amp; WebMCP</h3>
+            <h3>View as Agent, Markdown twins &amp; WebMCP</h3>
             <p>
               Every page on this site is natively readable by AI agents via <code>.md</code> twin
               URLs (like <a href="/brief.md">/brief.md</a>), HTTP <code>Accept: text/markdown</code>,
-              an index at <a href="/llms.txt">/llms.txt</a>, a public read-only{' '}
-              <a href="/mcp">/mcp</a> server, and {webMcpToolCount} browser WebMCP tools.
+              an index at <a href="/llms.txt">/llms.txt</a>, cached public{' '}
+              <a href="/.well-known/api-catalog">/api/*</a> endpoints, and {webMcpToolCount} browser
+              WebMCP tools.
             </p>
           </div>
           <div className="brief-agent-actions">
@@ -322,7 +323,7 @@ export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
               <span aria-hidden="true">·</span>
               <a href="/llms.txt">/llms.txt</a>
               <span aria-hidden="true">·</span>
-              <a href="/mcp">/mcp</a>
+              <a href="/.well-known/api-catalog">api-catalog</a>
             </div>
           </div>
         </div>

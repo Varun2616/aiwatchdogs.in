@@ -1216,6 +1216,14 @@ def _extract_dated_disposition(
     return atn_status, years_pending, evidence_date, pac_atr_filed
 
 
+_STATES_AND_UTS = (
+    "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chhattisgarh", "Goa", "Gujarat", "Haryana",
+    "Himachal Pradesh", "Jharkhand", "Karnataka", "Kerala", "Madhya Pradesh", "Maharashtra", "Manipur",
+    "Meghalaya", "Mizoram", "Nagaland", "Odisha", "Punjab", "Rajasthan", "Sikkim", "Tamil Nadu", "Telangana",
+    "Tripura", "Uttar Pradesh", "Uttarakhand", "West Bengal", "Delhi", "Jammu and Kashmir", "Puducherry",
+)
+
+
 def _detect_report_metadata(full_text: str, source_ref: str) -> tuple[str, str, str]:
     """Infer CAG report title/number, jurisdiction, and fiscal year from cover/opening pages."""
     head = full_text[:8000]
@@ -1228,6 +1236,13 @@ def _detect_report_metadata(full_text: str, source_ref: str) -> tuple[str, str, 
         jurisdiction = "State:Madhya Pradesh"
     elif "government of assam" in lower_ref or "cag_assam" in lower_ref:
         jurisdiction = "State:Assam"
+    else:
+        # Any State/UT named as "Government of <State>" on the cover, or in a CAG state-office URL.
+        for name in _STATES_AND_UTS:
+            low = name.lower()
+            if f"government of {low}" in lower_ref or f"/{low.replace(' ', '-')}/" in lower_ref:
+                jurisdiction = f"State:{name}"
+                break
 
     fy_match = re.search(r"(?:20\d{2})\s*[-–]\s*(?:20)?(\d{2})", head)
     fiscal_year = f"FY {fy_match.group(0).replace('–', '-')}" if fy_match else "Unspecified"
@@ -1236,6 +1251,7 @@ def _detect_report_metadata(full_text: str, source_ref: str) -> tuple[str, str, 
 
 def _extract_paras_from_pages(
     page_records: list[dict[str, Any]],
+    jurisdiction_hint: str | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically extract structured CAG Audit Para records with strict amount & disposition linkage."""
     page_offsets: list[tuple[int, int]] = []
@@ -1265,6 +1281,9 @@ def _extract_paras_from_pages(
         return found
 
     report_no, jurisdiction, fiscal_year = _detect_report_metadata(full_text, source_ref)
+    # The task's own jurisdiction (e.g. "State:Karnataka") outranks guessing from the PDF text.
+    if jurisdiction_hint and jurisdiction_hint.strip():
+        jurisdiction = jurisdiction_hint.strip()
 
     legacy_matches = list(_LEGACY_PARA_HEADER_RE.finditer(full_text))
     numbered_matches = list(_NUMBERED_SECTION_RE.finditer(full_text))
@@ -1401,7 +1420,8 @@ def run_m6_cag_paras(
 
     normalized_records = list(structured_records)
     if raw_pages:
-        normalized_records.extend(_extract_paras_from_pages(raw_pages))
+        hint = ctx.get("jurisdiction")
+        normalized_records.extend(_extract_paras_from_pages(raw_pages, hint if isinstance(hint, str) else None))
 
     leads: list[AuditLeadCandidate] = []
     cleared_count = 0
@@ -1463,7 +1483,8 @@ def run_m6_cag_paras(
                 "Concerned Ministry / Department",
             )
         )
-        jurisdiction = _norm_str(rec.get("jurisdiction"), "Union of India")
+        ctx_juris = ctx.get("jurisdiction") if isinstance(ctx.get("jurisdiction"), str) else ""
+        jurisdiction = _norm_str(rec.get("jurisdiction"), ctx_juris.strip() or "Union of India")
         fiscal_year = _norm_str(rec.get("fiscal_year"), "Unspecified")
         typology = _norm_str(rec.get("typology"), "compliance_observation")
         para_title = _neutralize_text(_norm_str(rec.get("title"), f"{report_no} {para_id}"))

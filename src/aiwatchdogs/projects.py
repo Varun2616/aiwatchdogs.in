@@ -50,6 +50,25 @@ CANONICAL_PROJECT_CODES: dict[str, str] = {
     "sovereign-lies": "P8",
     "auditing-government-exams": "P9",
     "innocent-but-locked-up": "P10",
+    "flagged-and-forgotten": "P11",
+    "no-doctor-on-duty": "P12",
+    "empty-benches": "P13",
+    "right-to-wait": "P14",
+    "written-off-never-recovered": "P15",
+    "cess-without-benefit": "P16",
+    "off-the-tracks": "P17",
+    "fined-on-paper": "P18",
+    "deadly-highways": "P19",
+    "smart-on-paper": "P20",
+    "empty-lecture-halls": "P21",
+    "subsidies-ranked": "P22",
+    "sewer-deaths-vs-manual-scavenging-count": "P23",
+    "road-black-spots-rectification-audit": "P24",
+    "karnataka-public-health-procurement-cag": "P25",
+    "east-singhbhum-public-spending": "P26",
+    "chennai-metro-phase-2-porur-connectivity": "P27",
+    "just-released": "P28",
+    "ap-liquor-procurement": "P29",
 }
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PINNED_GITHUB_RAW_PATH_RE = re.compile(r"^/[^/]+/[^/]+/[0-9a-f]{40}/.+$")
@@ -1106,8 +1125,11 @@ def files_already_accepted(db: Any, directory: Path | None = None) -> bool:
 _HEADERS: dict[str, tuple[str, list[dict[str, Any]]]] = {}
 
 
+_HEADER_KEYS = ("slug", "formerly", "project_code", "title", "status", "methodology_code")
+
+
 def _read_header_fields(path: Path) -> dict[str, Any]:
-    """Read top-level ``slug``, ``formerly`` and ``project_code`` without parsing 19 MB ``tasks`` arrays."""
+    """Read top-level header metadata without parsing 19 MB ``tasks`` arrays."""
     try:
         size = path.stat().st_size
     except OSError:
@@ -1122,11 +1144,33 @@ def _read_header_fields(path: Path) -> dict[str, Any]:
                 prefix = head[: marker.start()].rstrip() + "\n}"
                 parsed = json.loads(prefix)
                 if isinstance(parsed, dict) and "slug" in parsed:
-                    return {k: parsed.get(k) for k in ("slug", "formerly", "project_code")}
+                    return {k: parsed.get(k) for k in _HEADER_KEYS}
         except (OSError, ValueError):
             pass
     data = json.loads(path.read_text(encoding="utf-8"))
-    return {k: data.get(k) for k in ("slug", "formerly", "project_code")} if isinstance(data, dict) else {}
+    return {k: data.get(k) for k in _HEADER_KEYS} if isinstance(data, dict) else {}
+
+
+def list_active_project_headers(directory: Path | None = None) -> list[dict[str, Any]]:
+    """Return lightweight header dicts for all active enlisted projects sorted by sequential code (P1, P2, ...)."""
+    root = directory or default_projects_dir()
+    headers = _accepted_headers(root)
+    active = [
+        h
+        for h in headers
+        if isinstance(h, dict)
+        and str(h.get("slug") or "").strip()
+        and str(h.get("status") or "active").strip().lower() not in {"archived", "needs_data"}
+    ]
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+        raw_code = str(item.get("project_code") or "").strip().upper()
+        m = PROJECT_CODE_RE.fullmatch(raw_code)
+        if m:
+            return (0, int(raw_code[1:]), str(item.get("slug") or ""))
+        return (1, 999_999, str(item.get("slug") or ""))
+
+    return sorted(active, key=_sort_key)
 
 
 def _accepted_headers(root: Path) -> list[dict[str, Any]]:

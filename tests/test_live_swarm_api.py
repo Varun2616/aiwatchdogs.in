@@ -946,3 +946,57 @@ def test_leaderboard_activity_telemetry_windows_and_36h_sparklines(tmp_path: Pat
         proj_hr_by_handle = {c["handle"]: c for c in mission_resp["contributors_hour"]}
         _assert_alpha(proj_hr_by_handle[alpha["handle"]])
     app.state.db.close()
+
+
+def test_lapsed_lease_excludes_agent_and_live_counts_agents_with_tasks(tmp_path: Path) -> None:
+    """An agent that lets a lease lapse cannot re-claim that task (another agent takes it), and
+    /api/swarm/live tells online agents apart from agents that hold a task."""
+    app = create_app(db_path=tmp_path / "lapse.db", seed=True)
+    with TestClient(app) as client:
+        stuck = _register(client, "stuck-looper", coding_agent="Cursor")
+        other = _register(client, "fresh-taker", coding_agent="Codex")
+        _register(client, "online-idle", coding_agent="Claude Code")
+
+        claim = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": stuck["api_token"]},
+            json={"handle": stuck["handle"], "mode": "investigate"},
+        )
+        assert claim.status_code == 200
+        task_id = claim.json()["task"]["id"]
+
+        # One agent holds a task; the others are only registered: the snapshot must say so.
+        snap = client.get("/api/swarm/live").json()
+        assert snap["agents_with_tasks"] == 1
+        assert snap["working_now"] >= snap["agents_with_tasks"]
+
+        with app.state.db.transaction() as conn:
+            conn.execute(
+                "UPDATE tasks SET lease_expires_at = ? WHERE id = ?",
+                (_iso_offset(minutes=-1), task_id),
+            )
+            app.state.desk._reclaim_expired_leases(conn)
+            row = conn.execute(
+                "SELECT status, excluded_handles_json FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assert row["status"] == "queued"
+            assert stuck["handle"] in json.loads(row["excluded_handles_json"])
+            # Skip the retry back-off so the task is claimable straight away.
+            conn.execute("UPDATE tasks SET available_at = NULL WHERE id = ?", (task_id,))
+
+        again = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": stuck["api_token"]},
+            json={"handle": stuck["handle"], "mode": "investigate", "task_id": task_id},
+        )
+        assert again.status_code == 409
+        assert "excluded" in again.json()["detail"]
+
+        taken = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": other["api_token"]},
+            json={"handle": other["handle"], "mode": "investigate", "task_id": task_id},
+        )
+        assert taken.status_code == 200, taken.text
+        assert taken.json()["task"]["id"] == task_id
+    app.state.db.close()

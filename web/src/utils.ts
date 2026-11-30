@@ -159,7 +159,7 @@ export function pillarLabel(pillar?: string): string {
   return map[(pillar || '').toLowerCase()] || pillar || 'Public Audit';
 }
 
-const SLUG_PROJECT_CODES: Record<string, string> = {
+export const SLUG_PROJECT_CODES: Record<string, string> = {
   'police-finances': 'P1',
   'gov-in-public-information': 'P2',
   'union-budget-unspent-funds': 'P3',
@@ -170,6 +170,25 @@ const SLUG_PROJECT_CODES: Record<string, string> = {
   'sovereign-lies': 'P8',
   'auditing-government-exams': 'P9',
   'innocent-but-locked-up': 'P10',
+  'flagged-and-forgotten': 'P11',
+  'no-doctor-on-duty': 'P12',
+  'empty-benches': 'P13',
+  'right-to-wait': 'P14',
+  'written-off-never-recovered': 'P15',
+  'cess-without-benefit': 'P16',
+  'off-the-tracks': 'P17',
+  'fined-on-paper': 'P18',
+  'deadly-highways': 'P19',
+  'smart-on-paper': 'P20',
+  'empty-lecture-halls': 'P21',
+  'subsidies-ranked': 'P22',
+  'sewer-deaths-vs-manual-scavenging-count': 'P23',
+  'road-black-spots-rectification-audit': 'P24',
+  'karnataka-public-health-procurement-cag': 'P25',
+  'east-singhbhum-public-spending': 'P26',
+  'chennai-metro-phase-2-porur-connectivity': 'P27',
+  'just-released': 'P28',
+  'ap-liquor-procurement': 'P29',
 };
 
 const METHODOLOGY_PROJECT_CODES: Record<string, string> = {
@@ -545,7 +564,22 @@ export function isOfficialGovUrl(url?: string | null): boolean {
       host === 'jhalsa.org' ||
       host.endsWith('.jhalsa.org') ||
       host === 'pshrc.net' ||
-      host.endsWith('.pshrc.net')
+      host.endsWith('.pshrc.net') ||
+      host === 'd1jmc0u14z2tmp.cloudfront.net' ||
+      host === 'nhsrcindia.org' ||
+      host.endsWith('.nhsrcindia.org') ||
+      host === 'niua.in' ||
+      host.endsWith('.niua.in') ||
+      host === 'sbmurban.org' ||
+      host.endsWith('.sbmurban.org') ||
+      host === 'cert-in.org.in' ||
+      host.endsWith('.cert-in.org.in') ||
+      host === 'mahalegislature.org.in' ||
+      host.endsWith('.mahalegislature.org.in') ||
+      host === 'arunachalbudget.in' ||
+      host.endsWith('.arunachalbudget.in') ||
+      host === 'mls.org.in' ||
+      host.endsWith('.mls.org.in')
     );
   } catch {
     return false;

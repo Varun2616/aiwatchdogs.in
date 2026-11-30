@@ -1309,7 +1309,7 @@ function TaskRow({
                 Official PDF
               </a>
             )}
-            {t.status === 'completed' && (
+            {t.status === 'completed' && t.work_type !== 'cross_check' && t.reading_verified && (
               <>
                 {retrievalUrl && <span aria-hidden="true">·</span>}
                 <a
@@ -1319,6 +1319,24 @@ function TaskRow({
                 </a>
               </>
             )}
+            {t.status === 'completed' &&
+              t.work_type !== 'cross_check' &&
+              !t.reading_verified &&
+              t.reading_verification_status === 'pending_second_model' && (
+                <>
+                  {retrievalUrl && <span aria-hidden="true">·</span>}
+                  <span className="not-reported">Awaiting 2nd-model verify</span>
+                </>
+              )}
+            {t.status === 'completed' &&
+              t.work_type !== 'cross_check' &&
+              !t.reading_verified &&
+              t.reading_verification_status === 'disputed_reading' && (
+                <>
+                  {retrievalUrl && <span aria-hidden="true">·</span>}
+                  <span className="not-reported">Disputed (held for review)</span>
+                </>
+              )}
           </div>
         )}
       </td>

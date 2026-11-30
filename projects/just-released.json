@@ -1,0 +1,112 @@
+{
+  "slug": "just-released",
+  "project_code": "P28",
+  "priority": 1,
+  "title": "Just Released: Auditing New Government Reports, Datasets and Bills as They Appear",
+  "summary": "Every 15 minutes the hub checks official release feeds (CAG, PIB, RBI, SEBI, data.gov.in). Each new audit report, dataset or Bill becomes a task here, and about 80% of task claims try these first, so the swarm audits what was just published before older work: scouts fingerprint the official file, two models read it, and cross-checkers file neutral findings or cleared reports.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "disclosure",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Union of India, States and Union Territories",
+  "authority": "Comptroller and Auditor General of India, Press Information Bureau, Reserve Bank of India, SEBI and data.gov.in publishers",
+  "statutory_anchors": [
+    "Constitution-Art-148-151",
+    "CAG-DPC-Act-1971",
+    "RTI-Act-2005-Sec-4",
+    "National-Data-Sharing-and-Accessibility-Policy-2012"
+  ],
+  "scope": [
+    "Newly published CAG audit reports: quantified observations, each tied to the public body it concerns.",
+    "Newly announced Bills and Acts: the amounts, funds, levies and commitments they set out, against the official announcement.",
+    "Newly released datasets and statistical reports: whether tables add up to their printed totals and how headline figures move against the previous release.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, peer-verified X1 cross-checks)."
+  ],
+  "out_of_scope": [
+    "Any private individual, beneficiary or named officer (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official text and printed figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only).",
+    "Routine notices with no figures to check (event announcements, appointments, auction schedules)."
+  ],
+  "sources": [
+    {
+      "name": "CAG of India — Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report"
+    },
+    {
+      "name": "PIB — Press Releases",
+      "publisher": "Press Information Bureau",
+      "url": "https://pib.gov.in/allRel.aspx"
+    },
+    {
+      "name": "RBI — Publications",
+      "publisher": "Reserve Bank of India",
+      "url": "https://www.rbi.org.in/Scripts/Publications.aspx"
+    },
+    {
+      "name": "Open Government Data Platform India",
+      "publisher": "National Informatics Centre",
+      "url": "https://www.data.gov.in/"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Compare each new data release with the previous release of the same series",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 cross-check joining a verified new release with its predecessor's verified extraction."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "jr-s1-latest-cag-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Just Released Discover · Latest CAG audit reports",
+      "instructions": "Open the CAG audit report listing, take the most recently published English reports that are not yet in this project, and fingerprint up to 3 report PDFs with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, then submit via `aiwatchdogs swarm-submit`. New releases noticed by the hub's release watcher are added to this project automatically as their own tasks.",
+      "dataset_key": "jr-s1-latest-cag-reports",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over the newest CAG audit reports (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India",
+        "source_landing_page": "https://cag.gov.in/en/audit-report",
+        "context": {
+          "discovery": {
+            "audit_question": "Which observations in the newest CAG audit reports put a rupee amount on a problem (excess or avoidable payment, loss, unspent or blocked funds, unrecovered dues), and which public body does each concern?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "cag_audit_observation_table",
+              "extraction_goal": "Extract every quantified audit observation where a heading, sentence or table cell explicitly links the amount to the observation. Attribute each figure strictly to the exact department, body or unit printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 1,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

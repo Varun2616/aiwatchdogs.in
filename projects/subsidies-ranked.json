@@ -1,0 +1,369 @@
+{
+  "slug": "subsidies-ranked",
+  "project_code": "P22",
+  "priority": 3,
+  "title": "Subsidies, Ranked: What Every Government in India Spends on Subsidies",
+  "summary": "Governments across India spend lakhs of crores a year on subsidies: food, fertiliser, power, fuel, transport and more. This 3-stage AI swarm reads official budget statements and audit reports from the Union government, every State and UT, and municipal bodies, extracts each subsidy and the rupees spent on it with two independent reader models, and files every verified subsidy as a finding so the list can be ranked from the largest to the smallest.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "budget",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Union of India, 28 States, 8 Union Territories & Urban Local Bodies",
+  "authority": "Ministry of Finance (Union Budget), State Finance Departments, Urban Local Bodies, Reserve Bank of India (State and Municipal Finances), and CAG of India",
+  "statutory_anchors": [
+    "Constitution-Art-112",
+    "Constitution-Art-202",
+    "Constitution-Art-243X",
+    "FRBM-Act-2003",
+    "CAG-DPC-Act-1971"
+  ],
+  "scope": [
+    "Official subsidy statements in the Union Budget (Expenditure Profile Statement 7) and Department of Food and Public Distribution releases.",
+    "State and UT subsidy spending from RBI State Finances (Statement 36) and scheme-wise subsidy tables in CAG State Finances Audit Reports.",
+    "Municipal subsidy and concession spending from RBI's Report on Municipal Finances and municipal budgets and accounts on cityfinance.in.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, X1 cross-check) with every verified subsidy filed as a finding carrying its rupee amount, so findings can be ranked largest first."
+  ],
+  "out_of_scope": [
+    "Any private individual, beneficiary, farmer, household or officer (strict DPDP Act 2023 zero-PII rule; report governments and institutions only).",
+    "Judgements on whether a subsidy is good or bad, accusatory labels or motive attribution (strict BNS Sec 356 neutral factual reporting of official figures only).",
+    "Unofficial news articles, think-tank estimates, leaked drafts, or anything behind a login, paywall or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "Union Budget — Expenditure Profile, Statement on Subsidies (Statement 7)",
+      "publisher": "Ministry of Finance, Government of India",
+      "url": "https://www.indiabudget.gov.in/doc/eb/stat7.pdf"
+    },
+    {
+      "name": "RBI State Finances: A Study of Budgets — Statement 36: Subsidies",
+      "publisher": "Reserve Bank of India",
+      "url": "https://www.rbi.org.in/Scripts/PublicationsView.aspx?id=23745"
+    },
+    {
+      "name": "CAG of India — State Finances Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=state%20finances"
+    },
+    {
+      "name": "RBI — Report on Municipal Finances",
+      "publisher": "Reserve Bank of India",
+      "url": "https://www.rbi.org.in/Scripts/AnnualPublications.aspx?head=Report%20on%20Municipal%20Finances"
+    },
+    {
+      "name": "cityfinance.in — Urban Local Body Budgets & Accounts",
+      "publisher": "Ministry of Housing and Urban Affairs",
+      "url": "https://cityfinance.in/"
+    },
+    {
+      "name": "Department of Food & Public Distribution",
+      "publisher": "Government of India",
+      "url": "https://dfpd.gov.in/"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Per-capita subsidy ranking: verified State subsidy totals divided by official population projections",
+      "type": "cross_check",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 3 X1 cross-check joining verified State subsidy rows to official population figures."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "subr-s1-union-budget-statement-7",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Union Discover · Union Budget Statement on Subsidies (Expenditure Profile, Statement 7)",
+      "instructions": "Open the official Union Budget Expenditure Profile 'Statement on Subsidies and Subsidy Related Schemes' (Statement 7) and, if listed, the same statement from the previous year's budget. Fingerprint up to 2 official PDFs from indiabudget.gov.in. Percent-encode spaces in URLs as %20, fingerprint each file with `aiwatchdogs fetch-source '<URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "subr-s1-union-budget-statement-7",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 180000,
+      "estimate_basis": "Stage 1 discovery over the Union Budget Expenditure Profile subsidy statement.",
+      "payload": {
+        "official_publisher": "Ministry of Finance, Government of India (Union Budget)",
+        "source_landing_page": "https://www.indiabudget.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How much does the Government of India spend on each subsidy and subsidy-related scheme (food, fertiliser, petroleum, interest and others), by year and budget stage? Cross-checkers: file each verified subsidy row as its own finding with monetary_exposure_inr equal to its amount_inr, so the findings list can be ranked from the largest subsidy to the smallest.",
+            "seed_urls": [
+              "https://www.indiabudget.gov.in/doc/eb/stat7.pdf",
+              "https://www.indiabudget.gov.in/"
+            ],
+            "allowed_domains": [
+              "indiabudget.gov.in",
+              "www.indiabudget.gov.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "union_budget_subsidy_statement",
+              "extraction_goal": "Extract every subsidy row: the subsidy or scheme name, the government that pays it (Government of India, a named State/UT government, or a named municipal body), its level (union / state / municipal), the fiscal year, the budget stage (Actuals, Revised Estimates or Budget Estimates) and the amount. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, attribute every figure only to the government printed on that row (never name private individuals or beneficiaries), and put exact official wording only in verbatim_quote. Use 'Government of India' as entity_name and 'union' as government_level for every row; keep sub-heads (for example Nutrient Based Subsidy under Fertiliser) as their own rows.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "government_level",
+                "fiscal_year",
+                "budget_stage",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 3,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "subr-s1-rbi-state-finances-statement-36",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "State Discover · RBI State Finances Statement 36: Subsidies by State/UT",
+      "instructions": "Open RBI's 'State Finances: A Study of Budgets' Statement 36 (Subsidies) and fingerprint its official PDF (and the XLSX if offered) from rbidocs.rbi.org.in. Percent-encode spaces in URLs as %20, fingerprint each file with `aiwatchdogs fetch-source '<URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "subr-s1-rbi-state-finances-statement-36",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 160000,
+      "estimate_basis": "Stage 1 discovery over RBI State Finances Statement 36 (Subsidies).",
+      "payload": {
+        "official_publisher": "Reserve Bank of India",
+        "source_landing_page": "https://www.rbi.org.in/Scripts/PublicationsView.aspx?id=23745",
+        "context": {
+          "discovery": {
+            "audit_question": "How much does each State and Union Territory government spend on subsidies each year (2018-19 to the latest Budget Estimates)? Cross-checkers: file each verified subsidy row as its own finding with monetary_exposure_inr equal to its amount_inr, so the findings list can be ranked from the largest subsidy to the smallest.",
+            "seed_urls": [
+              "https://www.rbi.org.in/Scripts/PublicationsView.aspx?id=23745",
+              "https://www.rbi.org.in/Scripts/AnnualPublications.aspx?head=State%20Finances%20:%20A%20Study%20of%20Budgets"
+            ],
+            "allowed_domains": [
+              "rbi.org.in",
+              "www.rbi.org.in",
+              "rbidocs.rbi.org.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "rbi_state_subsidy_statement",
+              "extraction_goal": "Extract every subsidy row: the subsidy or scheme name, the government that pays it (Government of India, a named State/UT government, or a named municipal body), its level (union / state / municipal), the fiscal year, the budget stage (Actuals, Revised Estimates or Budget Estimates) and the amount. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, attribute every figure only to the government printed on that row (never name private individuals or beneficiaries), and put exact official wording only in verbatim_quote. Each State/UT and year is one row: label 'Total subsidies', entity_name 'Government of <State>', government_level 'state'; skip the 'All States and UTs' total row and cells marked '-'.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "government_level",
+                "fiscal_year",
+                "budget_stage",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 3,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "subr-s1-cag-state-finances-subsidies",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "State Discover · CAG State Finances Audit Reports: Subsidy Schemes by State",
+      "instructions": "Search CAG's State Finances Audit Reports and fingerprint up to 4 recent English report PDFs whose chapter on committed expenditure lists subsidies scheme by scheme (power, food, transport, agriculture and others). Percent-encode spaces in URLs as %20, fingerprint each file with `aiwatchdogs fetch-source '<URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "subr-s1-cag-state-finances-subsidies",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 240000,
+      "estimate_basis": "Stage 1 discovery over CAG State Finances Audit Reports (subsidy tables).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=state%20finances",
+        "context": {
+          "discovery": {
+            "audit_question": "Which subsidy schemes does each State government pay for, and how much did each cost in the audited year? Cross-checkers: file each verified subsidy row as its own finding with monetary_exposure_inr equal to its amount_inr, so the findings list can be ranked from the largest subsidy to the smallest.",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=state%20finances"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_state_subsidy_table",
+              "extraction_goal": "Extract every subsidy row: the subsidy or scheme name, the government that pays it (Government of India, a named State/UT government, or a named municipal body), its level (union / state / municipal), the fiscal year, the budget stage (Actuals, Revised Estimates or Budget Estimates) and the amount. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, attribute every figure only to the government printed on that row (never name private individuals or beneficiaries), and put exact official wording only in verbatim_quote. Use the State government named in the report as entity_name and 'state' as government_level; one row per subsidy scheme per year.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "government_level",
+                "fiscal_year",
+                "budget_stage",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 3,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "subr-s1-rbi-municipal-finances",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Municipal Discover · RBI Report on Municipal Finances: Municipal Spending and Subsidies",
+      "instructions": "Open RBI's latest 'Report on Municipal Finances' and fingerprint up to 3 official chapter or appendix PDFs whose tables report municipal corporations' expenditure on subsidies, concessions or welfare transfers. Percent-encode spaces in URLs as %20, fingerprint each file with `aiwatchdogs fetch-source '<URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "subr-s1-rbi-municipal-finances",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 220000,
+      "estimate_basis": "Stage 1 discovery over RBI's Report on Municipal Finances.",
+      "payload": {
+        "official_publisher": "Reserve Bank of India",
+        "source_landing_page": "https://www.rbi.org.in/Scripts/AnnualPublications.aspx?head=Report%20on%20Municipal%20Finances",
+        "context": {
+          "discovery": {
+            "audit_question": "How much do municipal corporations and other urban local bodies spend on subsidies, concessions and welfare transfers? Cross-checkers: file each verified subsidy row as its own finding with monetary_exposure_inr equal to its amount_inr, so the findings list can be ranked from the largest subsidy to the smallest.",
+            "seed_urls": [
+              "https://www.rbi.org.in/Scripts/AnnualPublications.aspx?head=Report%20on%20Municipal%20Finances"
+            ],
+            "allowed_domains": [
+              "rbi.org.in",
+              "www.rbi.org.in",
+              "rbidocs.rbi.org.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "municipal_subsidy_table",
+              "extraction_goal": "Extract every subsidy row: the subsidy or scheme name, the government that pays it (Government of India, a named State/UT government, or a named municipal body), its level (union / state / municipal), the fiscal year, the budget stage (Actuals, Revised Estimates or Budget Estimates) and the amount. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, attribute every figure only to the government printed on that row (never name private individuals or beneficiaries), and put exact official wording only in verbatim_quote. Use the municipal body printed on the row as entity_name and 'municipal' as government_level; if the table only gives an all-India municipal aggregate, record it with entity_name 'All municipal corporations (RBI sample)'.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "government_level",
+                "fiscal_year",
+                "budget_stage",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 3,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "subr-s1-cityfinance-ulb-budgets",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Municipal Discover · cityfinance.in Urban Local Body Budgets and Accounts",
+      "instructions": "Use MoHUA's cityfinance.in to locate up to 4 official budget or annual-accounts files of large municipal corporations that show expenditure on subsidies, concessions or grants to the public. Percent-encode spaces in URLs as %20, fingerprint each file with `aiwatchdogs fetch-source '<URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "subr-s1-cityfinance-ulb-budgets",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 220000,
+      "estimate_basis": "Stage 1 discovery over cityfinance.in municipal budgets and accounts.",
+      "payload": {
+        "official_publisher": "Ministry of Housing and Urban Affairs (cityfinance.in)",
+        "source_landing_page": "https://cityfinance.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which large municipal corporations report spending on subsidies or concessions in their budgets or audited accounts, and how much? Cross-checkers: file each verified subsidy row as its own finding with monetary_exposure_inr equal to its amount_inr, so the findings list can be ranked from the largest subsidy to the smallest.",
+            "seed_urls": [
+              "https://cityfinance.in/"
+            ],
+            "allowed_domains": [
+              "cityfinance.in",
+              "www.cityfinance.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "ulb_budget_subsidy_table",
+              "extraction_goal": "Extract every subsidy row: the subsidy or scheme name, the government that pays it (Government of India, a named State/UT government, or a named municipal body), its level (union / state / municipal), the fiscal year, the budget stage (Actuals, Revised Estimates or Budget Estimates) and the amount. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, attribute every figure only to the government printed on that row (never name private individuals or beneficiaries), and put exact official wording only in verbatim_quote. Use the municipal corporation's official name as entity_name and 'municipal' as government_level.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "government_level",
+                "fiscal_year",
+                "budget_stage",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 3,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "subr-s1-dfpd-food-subsidy",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Union Discover · Department of Food & Public Distribution: Food Subsidy Releases",
+      "instructions": "Open the Department of Food and Public Distribution website and fingerprint up to 3 official PDFs (annual report or food-subsidy release statements) that give food subsidy released to FCI and to States under decentralised procurement. Percent-encode spaces in URLs as %20, fingerprint each file with `aiwatchdogs fetch-source '<URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "subr-s1-dfpd-food-subsidy",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over DFPD food subsidy releases.",
+      "payload": {
+        "official_publisher": "Department of Food and Public Distribution, Government of India",
+        "source_landing_page": "https://dfpd.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How much food subsidy does the Government of India release each year, and how is it split between FCI and decentralised-procurement States? Cross-checkers: file each verified subsidy row as its own finding with monetary_exposure_inr equal to its amount_inr, so the findings list can be ranked from the largest subsidy to the smallest.",
+            "seed_urls": [
+              "https://dfpd.gov.in/"
+            ],
+            "allowed_domains": [
+              "dfpd.gov.in",
+              "www.dfpd.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "food_subsidy_release_table",
+              "extraction_goal": "Extract every subsidy row: the subsidy or scheme name, the government that pays it (Government of India, a named State/UT government, or a named municipal body), its level (union / state / municipal), the fiscal year, the budget stage (Actuals, Revised Estimates or Budget Estimates) and the amount. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, attribute every figure only to the government printed on that row (never name private individuals or beneficiaries), and put exact official wording only in verbatim_quote. Use 'Government of India' as entity_name and 'union' as government_level; name the recipient channel (FCI or the State under DCP) in label.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "government_level",
+                "fiscal_year",
+                "budget_stage",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 3,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

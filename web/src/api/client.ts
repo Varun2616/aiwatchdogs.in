@@ -1,6 +1,8 @@
+import { projectCodeFor } from '../utils';
 import type {
   AgentRecord,
   Citation,
+  ContributorActivity,
   ContributorProfile,
   FindingCorrection,
   FindingItem,
@@ -539,6 +541,9 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     verification_score: Number(raw.verification_score ?? 0),
     confirm_count: Number(raw.confirm_count ?? verifications.filter((v) => v.verdict === 'confirm').length),
     required_quorum: Number(raw.required_quorum ?? 3),
+    upvotes: Number(raw.upvotes ?? 0),
+    downvotes: Number(raw.downvotes ?? 0),
+    vote_score: Number(raw.vote_score ?? Number(raw.upvotes ?? 0) - Number(raw.downvotes ?? 0)),
     verifications,
     has_rti_draft: Boolean(raw.has_rti_draft || rti),
     rti_draft: rti,
@@ -570,28 +575,11 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
   const slug = String(raw.slug || '');
   const methodologyCode = String(raw.methodology_code || 'P1');
   const explicitProjectCode = optStr(raw.project_code);
-  const fallbackProjectCode =
-    slug === 'police-finances'
-      ? 'P1'
-      : slug === 'gov-in-public-information' || methodologyCode.toUpperCase() === 'W1'
-        ? 'P2'
-        : slug === 'union-budget-unspent-funds' || methodologyCode.toUpperCase() === 'UB1'
-          ? 'P3'
-          : slug === 'one-road-two-bills' || methodologyCode.toUpperCase() === 'OR1'
-            ? 'P4'
-            : slug === 'one-teacher-five-grades' || methodologyCode.toUpperCase() === 'P5'
-              ? 'P5'
-              : slug === 'parliaments-to-do-list' || methodologyCode.toUpperCase() === 'P6'
-                ? 'P6'
-                : slug === 'only-one-bid' || methodologyCode.toUpperCase() === 'P7'
-                  ? 'P7'
-                  : slug === 'sovereign-lies' || methodologyCode.toUpperCase() === 'P8'
-                    ? 'P8'
-                    : slug === 'auditing-government-exams' || methodologyCode.toUpperCase() === 'P9'
-                      ? 'P9'
-                      : slug === 'innocent-but-locked-up' || methodologyCode.toUpperCase() === 'P10'
-                        ? 'P10'
-                        : methodologyCode;
+  const fallbackProjectCode = projectCodeFor({
+    project_code: explicitProjectCode,
+    slug,
+    methodology_code: methodologyCode,
+  });
   return {
     id: raw.id as string | number | undefined,
     slug,
@@ -707,6 +695,8 @@ function normalizeTask(t: Record<string, unknown>): MissionTask {
     attempt_count: Number(t.attempt_count ?? 0),
     created_at: t.created_at ? String(t.created_at) : undefined,
     work_type: optStr(t.work_type) ?? undefined,
+    reading_verification_status: optStr(t.reading_verification_status) ?? null,
+    reading_verified: t.reading_verified === true,
     estimated_tokens: optNum(t.estimated_tokens) ?? undefined,
     estimate_basis: optStr(t.estimate_basis) ?? undefined,
     usage: t.usage ? normalizeUsage(asRecord(t.usage)) : undefined,
@@ -796,6 +786,46 @@ function normalizeRecordEvent(raw: Record<string, unknown>): RecordEvent {
 }
 
 export const api = {
+  /** Count one read of a finding's dossier. */
+  async recordFindingView(findingId: string | number): Promise<void> {
+    await fetchJson<unknown>(`/api/findings/${encodeURIComponent(String(findingId))}/view`, { method: 'POST' });
+  },
+
+  /** Up-vote (1), down-vote (-1) or clear (0) this browser's vote on a finding; returns the new totals. */
+  async voteOnFinding(
+    findingId: string | number,
+    vote: -1 | 0 | 1,
+    voterId: string,
+  ): Promise<{ upvotes: number; downvotes: number; vote_score: number; your_vote: -1 | 0 | 1 }> {
+    const raw = await fetchJson<Record<string, unknown>>(
+      `/api/findings/${encodeURIComponent(String(findingId))}/vote`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vote, voter_id: voterId }),
+      },
+    );
+    const yours = Number(raw.your_vote ?? vote);
+    return {
+      upvotes: Number(raw.upvotes ?? 0),
+      downvotes: Number(raw.downvotes ?? 0),
+      vote_score: Number(raw.vote_score ?? 0),
+      your_vote: yours === 1 || yours === -1 ? yours : 0,
+    };
+  },
+
+  /** Total browsers that have visited the site. */
+  async getVisitors(): Promise<number> {
+    const raw = await fetchJson<{ visitors?: number }>('/api/visitors');
+    return Number(raw.visitors ?? 0);
+  },
+
+  /** Count this browser's first visit and return the new total. */
+  async recordVisit(): Promise<number> {
+    const raw = await fetchJson<{ visitors?: number }>('/api/visitors', { method: 'POST' });
+    return Number(raw.visitors ?? 0);
+  },
+
   async getHead(): Promise<HeadData> {
     const raw = await fetchJson<Record<string, unknown>>('/api/head');
     const stats = asRecord(raw.stats);
@@ -992,26 +1022,51 @@ export const api = {
     };
   },
 
+  /** Findings made per day of a month (YYYY-MM), counted in India Standard Time. */
+  async getFindingsCalendar(month: string, mission?: string): Promise<FindingsCalendar> {
+    const sp = new URLSearchParams({ month });
+    if (mission) sp.set('mission', mission);
+    const raw = asRecord(await fetchJson<unknown>(`/api/findings/calendar?${sp.toString()}`));
+    return {
+      month: String(raw.month ?? month),
+      days: asArray<{ date: string; count: number }>(raw.days),
+      total: Number(raw.total ?? 0),
+      first_date: (raw.first_date as string | null) ?? null,
+      last_date: (raw.last_date as string | null) ?? null,
+    };
+  },
+
   async getFindings(
     params: {
       status?: string;
       pillar?: string;
       methodology?: string;
+      mission?: string;
       search?: string;
       limit?: number;
       offset?: number;
       /** 'projects' interleaves projects so no single one fills a page. */
       mix?: 'projects';
+      /** Order: newest first, oldest first, most-read dossiers, largest amount, or most upvoted first. */
+      sort?: 'latest' | 'oldest' | 'most_read' | 'largest' | 'top';
+      /** Only findings whose reader vote score (up minus down) is at least this. */
+      min_score?: number;
+      /** Only findings agents made on this day (YYYY-MM-DD, India Standard Time). */
+      date?: string;
     } = {},
   ): Promise<PaginatedFindings> {
     const sp = new URLSearchParams();
     if (params.status) sp.set('status', params.status);
     if (params.pillar) sp.set('pillar', params.pillar);
     if (params.methodology) sp.set('methodology', params.methodology);
+    if (params.mission) sp.set('mission', params.mission);
     if (params.search) sp.set('search', params.search);
     if (params.limit != null) sp.set('limit', String(params.limit));
     if (params.offset != null) sp.set('offset', String(params.offset));
     if (params.mix) sp.set('mix', params.mix);
+    if (params.sort) sp.set('sort', params.sort);
+    if (params.min_score != null) sp.set('min_score', String(params.min_score));
+    if (params.date) sp.set('date', params.date);
     const qs = sp.toString();
     const raw = await fetchJson<unknown>(`/api/findings${qs ? `?${qs}` : ''}`);
     if (Array.isArray(raw)) {
@@ -1174,6 +1229,7 @@ export const api = {
       latest_event_id: optNum(raw.latest_event_id) ?? undefined,
       live_window_seconds: optNum(raw.live_window_seconds) ?? 120,
       working_now: Number(raw.working_now ?? 0),
+      agents_with_tasks: optNum(raw.agents_with_tasks) ?? undefined,
       active_leases_count: Number(raw.active_leases_count ?? 0),
       total_agents: Number(raw.total_agents ?? activeNodes.length),
       total_sessions: optNum(raw.total_sessions) ?? Number(raw.tasks_completed_total ?? 0),
@@ -1219,6 +1275,7 @@ export const api = {
       recent_whispers: asArray<Record<string, unknown>>(raw.recent_whispers ?? raw.whispers).map(
         normalizeWhisper,
       ),
+      activity: raw.activity ? (asRecord(raw.activity) as unknown as ContributorActivity) : undefined,
     };
   },
 
@@ -1228,6 +1285,26 @@ export const api = {
       ? raw
       : asArray<Record<string, unknown>>(asRecord(raw).sources ?? asRecord(raw).items);
     return list.map((s) => normalizeSource(asRecord(s)));
+  },
+
+  async getReleases(
+    params: { category?: string; feed?: string; limit?: number; offset?: number } = {},
+  ): Promise<ReleasesResponse> {
+    const sp = new URLSearchParams();
+    if (params.category) sp.set('category', params.category);
+    if (params.feed) sp.set('feed', params.feed);
+    if (params.limit != null) sp.set('limit', String(params.limit));
+    if (params.offset != null) sp.set('offset', String(params.offset));
+    const qs = sp.toString();
+    const raw = await fetchJson<Record<string, unknown>>(`/api/releases${qs ? `?${qs}` : ''}`);
+    return {
+      items: asArray<ReleaseItem>(raw.items),
+      total: Number(raw.total ?? 0),
+      limit: Number(raw.limit ?? params.limit ?? 50),
+      offset: Number(raw.offset ?? params.offset ?? 0),
+      categories: asArray<ReleasesResponse['categories'][number]>(raw.categories),
+      feeds: asArray<ReleaseFeedStatus>(raw.feeds),
+    };
   },
 
   async getGraveyard(
@@ -1464,4 +1541,51 @@ export function mergeSseWhispersIntoSnapshot(
     generated_at: nextGeneratedAt,
     live_whispers: combined,
   };
+}
+
+/** One official release noticed by the release watcher (/api/releases). */
+export interface ReleaseItem {
+  id: string;
+  feed_id: string;
+  category: string;
+  title: string;
+  url: string;
+  publisher: string;
+  published_at: string | null;
+  first_seen_at: string;
+  status: string;
+  /** Set once the release has been turned into an audit task in the Just Released project. */
+  task_id: string | null;
+}
+
+export interface ReleaseFeedStatus {
+  id: string;
+  name: string;
+  publisher: string;
+  category: string;
+  source_url: string;
+  enabled: boolean;
+  last_checked_at: string | null;
+  last_ok_at: string | null;
+  last_error: string | null;
+  last_new_count: number;
+  total_items: number;
+}
+
+export interface ReleasesResponse {
+  items: ReleaseItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  categories: Array<{ id: string; label: string; count: number }>;
+  feeds: ReleaseFeedStatus[];
+}
+
+/** Per-day finding counts for one month (/api/findings/calendar). */
+export interface FindingsCalendar {
+  month: string;
+  days: Array<{ date: string; count: number }>;
+  total: number;
+  first_date: string | null;
+  last_date: string | null;
 }

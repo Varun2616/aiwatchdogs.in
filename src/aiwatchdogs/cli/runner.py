@@ -1271,6 +1271,8 @@ class AgentRunner:
         self._task_output_tokens = 0
         self._sleep: Callable[[float], None] = time.sleep
         self._empty_retry_after: float | None = None
+        # AI swarm tasks the Hub reported waiting when it last had nothing for this runner.
+        self._open_ai_tasks: int = 0
         self._lease_note_enabled = bool(record_lease_note)
         self.last_summary: RunSummary | None = None
 
@@ -1603,9 +1605,17 @@ class AgentRunner:
         if resp.status_code == 204:
             # The Hub may hint how long to wait before asking again (Retry-After on the 204).
             self._empty_retry_after = _retry_after_seconds(resp)
+            try:
+                self._open_ai_tasks = max(0, int(resp.headers.get("X-AIW-Open-AI-Tasks") or 0))
+            except ValueError:
+                self._open_ai_tasks = 0
             self._emit(
                 "queue_empty",
-                {"handle": self.config.handle, "retry_after_seconds": self._empty_retry_after},
+                {
+                    "handle": self.config.handle,
+                    "retry_after_seconds": self._empty_retry_after,
+                    "open_ai_tasks": self._open_ai_tasks,
+                },
             )
             return None
         resp.raise_for_status()
@@ -1808,6 +1818,7 @@ class AgentRunner:
         observations: list[dict[str, Any]] | None = None,
         extraction: dict[str, Any] | None = None,
         discovered_sources: list[dict[str, Any]] | None = None,
+        seed_outcomes: list[dict[str, Any]] | None = None,
         verification: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
@@ -1833,6 +1844,8 @@ class AgentRunner:
             body["extraction"] = extraction
         if discovered_sources is not None:
             body["discovered_sources"] = discovered_sources
+        if seed_outcomes is not None:
+            body["seed_outcomes"] = seed_outcomes
         if finding is not None:
             body["finding"] = finding
         if findings is not None:
@@ -2133,7 +2146,10 @@ class AgentRunner:
             ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
             reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
             table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
-            page_texts = extract_pdf_pages_for_reading(dataset.records, table_pages=table_pages)
+            target_pages = reading_ctx.get("target_pages") if isinstance(reading_ctx.get("target_pages"), list) else None
+            page_texts = extract_pdf_pages_for_reading(
+                dataset.records, table_pages=table_pages, target_pages=target_pages
+            )
             if not page_texts and dataset.records:
                 # Non-PDF structured files (CSV/JSON/HTML): serialize records into numbered page text for reading
                 chunks = [
@@ -3019,6 +3035,15 @@ class AgentRunner:
                     raise
                 consecutive_claim_429 = 0
                 if lease is None:
+                    if self._open_ai_tasks > 0 and not self._can_run_document_reading():
+                        # This runner cannot read documents, but AI swarm tasks are waiting: stop polling
+                        # so the coding agent driving it goes back to `swarm-claim` (join.txt Step 1A).
+                        summary.stopped_reason = "ai_tasks_waiting"
+                        self._emit(
+                            "ai_tasks_waiting",
+                            {"handle": self.config.handle, "open_ai_tasks": self._open_ai_tasks},
+                        )
+                        break
                     if continuous and not target_task_id:
                         consecutive_empty += 1
                         self._sleep(self._empty_queue_delay(consecutive_empty))

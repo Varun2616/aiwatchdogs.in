@@ -41,6 +41,7 @@ const uiStubPlugin = {
         export const useState = (v) => [v, noop];
         export const AlertTriangle = noop;
         export const BarChart3 = noop;
+        export const CalendarDays = noop;
         export const Check = noop;
         export const CheckCircle2 = noop;
         export const CircleDashed = noop;
@@ -58,6 +59,8 @@ const uiStubPlugin = {
         export const Search = noop;
         export const ShieldAlert = noop;
         export const ShieldCheck = noop;
+        export const ThumbsDown = noop;
+        export const ThumbsUp = noop;
         export const X = noop;
         export const XCircle = noop;
         export default {};

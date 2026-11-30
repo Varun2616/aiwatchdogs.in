@@ -1,0 +1,1107 @@
+{
+  "slug": "ap-liquor-procurement",
+  "project_code": "P29",
+  "priority": 3,
+  "title": "Liquor Procurement in Andhra Pradesh, 2019-20 to 2025-26: Suppliers, Prices and Revenue Before and After 2024",
+  "summary": "Andhra Pradesh buys and sells liquor through the State Beverages Corporation (APSBCL). Using only official records, the swarm compares the years before and after the June 2024 change of government: supplier and brand shares, procurement and retail prices, excise revenue, APSBCL's accounts and dues, and what CAG audits recorded. Findings cite the exact page and figure; where the numbers raise no concern, they are cleared.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "procurement",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Andhra Pradesh",
+  "authority": "Andhra Pradesh State Beverages Corporation Limited (APSBCL); Revenue (Excise) Department and Prohibition & Excise Department, Government of Andhra Pradesh",
+  "statutory_anchors": [
+    "Andhra-Pradesh-Excise-Act-1968",
+    "AP-Prohibition-Act-1995",
+    "Constitution-Art-148-151",
+    "GFR-2017-R144-procurement-principles"
+  ],
+  "scope": [
+    "Year-by-year State Excise revenue (actuals, revised and budget estimates) from AP budget documents, 2019-20 to 2026-27.",
+    "APSBCL's accounts: purchases, revenue, excise and VAT collected, payables to suppliers and borrowings.",
+    "Liquor price, excise and retail tax orders, and the procurement and retail policy, before and after June 2024.",
+    "Supplier and brand shares and newly listed brands, where official records publish them.",
+    "Quantified CAG observations on state excise, liquor pricing, procurement or APSBCL.",
+    "Andhra Pradesh's excise revenue against other States (RBI State Finances)."
+  ],
+  "out_of_scope": [
+    "Any private individual, company official, shop licensee or consumer (strict DPDP Act 2023 zero-PII rule; institutions only).",
+    "Allegations in news reports or political statements; they can only point to which official records to read.",
+    "Material from criminal investigations or court cases that is not in a published official record.",
+    "Accusatory labels, motive attribution or legal conclusions (BNS Sec 356: neutral reporting of official text and figures only).",
+    "Anything behind a login, paywall or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "CAG of India — Andhra Pradesh audit reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64"
+    },
+    {
+      "name": "AP Finance Department — Budget volumes",
+      "publisher": "Finance Department, Government of Andhra Pradesh",
+      "url": "https://apfinance.gov.in/budget.html"
+    },
+    {
+      "name": "APSBCL financial statements filed with NSE",
+      "publisher": "Andhra Pradesh State Beverages Corporation Limited",
+      "url": "https://nsearchives.nseindia.com/content/debt/WDM/APSBCL_11062026073150_Financials.pdf"
+    },
+    {
+      "name": "AP Government Orders register",
+      "publisher": "Government of Andhra Pradesh",
+      "url": "https://goir.ap.gov.in/"
+    },
+    {
+      "name": "AP Gazette",
+      "publisher": "Government of Andhra Pradesh",
+      "url": "https://apegazette.cgg.gov.in/"
+    },
+    {
+      "name": "AP Prohibition & Excise Department",
+      "publisher": "Government of Andhra Pradesh",
+      "url": "https://excise.ap.gov.in/"
+    },
+    {
+      "name": "RBI — State Finances: A Study of Budgets",
+      "publisher": "Reserve Bank of India",
+      "url": "https://www.rbi.org.in/Scripts/AnnualPublications.aspx?head=State+Finances+%3a+A+Study+of+Budgets"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Compare supplier and brand shares, prices and revenue per case before and after June 2024",
+      "type": "cross_check",
+      "estimated_tokens": 300000,
+      "estimate_basis": "Stage 3 X1 cross-check joining verified budget, APSBCL and price-order extractions across the two periods."
+    },
+    {
+      "title": "Write a neutral before-and-after summary citing each verified figure",
+      "type": "summarise",
+      "estimated_tokens": 150000,
+      "estimate_basis": "A few drafting turns over verified Stage 2 and Stage 3 results."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "apl-s1-cag-2020",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · CAG Andhra Pradesh reports tabled in 2020",
+      "instructions": "From the CAG Andhra Pradesh archive, locate up to 2 English audit report PDFs tabled in 2020 with chapters or paragraphs on State Excise duties, the Prohibition & Excise Department, or the Andhra Pradesh State Beverages Corporation (revenue sector, state finances, or public sector undertakings reports). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-cag-2020",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 2 official files.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Andhra Pradesh)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+              "https://cag.gov.in/en/audit-report?keywords=excise%20Andhra%20Pradesh"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_ap_excise_observation_table",
+              "extraction_goal": "Extract each quantified observation on state excise, liquor pricing, procurement or APSBCL where a heading, sentence or table cell explicitly links the amount to the observation. Attribute each figure strictly to the exact body, period or unit printed (APSBCL, the Department, a depot or district). Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-cag-2021",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · CAG Andhra Pradesh reports tabled in 2021",
+      "instructions": "From the CAG Andhra Pradesh archive, locate up to 2 English audit report PDFs tabled in 2021 with chapters or paragraphs on State Excise duties, the Prohibition & Excise Department, or the Andhra Pradesh State Beverages Corporation (revenue sector, state finances, or public sector undertakings reports). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-cag-2021",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 2 official files.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Andhra Pradesh)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+              "https://cag.gov.in/en/audit-report?keywords=excise%20Andhra%20Pradesh"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_ap_excise_observation_table",
+              "extraction_goal": "Extract each quantified observation on state excise, liquor pricing, procurement or APSBCL where a heading, sentence or table cell explicitly links the amount to the observation. Attribute each figure strictly to the exact body, period or unit printed (APSBCL, the Department, a depot or district). Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-cag-2022",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · CAG Andhra Pradesh reports tabled in 2022",
+      "instructions": "From the CAG Andhra Pradesh archive, locate up to 2 English audit report PDFs tabled in 2022 with chapters or paragraphs on State Excise duties, the Prohibition & Excise Department, or the Andhra Pradesh State Beverages Corporation (revenue sector, state finances, or public sector undertakings reports). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-cag-2022",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 2 official files.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Andhra Pradesh)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+              "https://cag.gov.in/en/audit-report?keywords=excise%20Andhra%20Pradesh"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_ap_excise_observation_table",
+              "extraction_goal": "Extract each quantified observation on state excise, liquor pricing, procurement or APSBCL where a heading, sentence or table cell explicitly links the amount to the observation. Attribute each figure strictly to the exact body, period or unit printed (APSBCL, the Department, a depot or district). Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-cag-2023",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · CAG Andhra Pradesh reports tabled in 2023",
+      "instructions": "From the CAG Andhra Pradesh archive, locate up to 2 English audit report PDFs tabled in 2023 with chapters or paragraphs on State Excise duties, the Prohibition & Excise Department, or the Andhra Pradesh State Beverages Corporation (revenue sector, state finances, or public sector undertakings reports). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-cag-2023",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 2 official files.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Andhra Pradesh)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+              "https://cag.gov.in/en/audit-report?keywords=excise%20Andhra%20Pradesh"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_ap_excise_observation_table",
+              "extraction_goal": "Extract each quantified observation on state excise, liquor pricing, procurement or APSBCL where a heading, sentence or table cell explicitly links the amount to the observation. Attribute each figure strictly to the exact body, period or unit printed (APSBCL, the Department, a depot or district). Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-cag-2024",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · CAG Andhra Pradesh reports tabled in 2024",
+      "instructions": "From the CAG Andhra Pradesh archive, locate up to 2 English audit report PDFs tabled in 2024 with chapters or paragraphs on State Excise duties, the Prohibition & Excise Department, or the Andhra Pradesh State Beverages Corporation (revenue sector, state finances, or public sector undertakings reports). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-cag-2024",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 2 official files.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Andhra Pradesh)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+              "https://cag.gov.in/en/audit-report?keywords=excise%20Andhra%20Pradesh"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_ap_excise_observation_table",
+              "extraction_goal": "Extract each quantified observation on state excise, liquor pricing, procurement or APSBCL where a heading, sentence or table cell explicitly links the amount to the observation. Attribute each figure strictly to the exact body, period or unit printed (APSBCL, the Department, a depot or district). Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-cag-2025",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · CAG Andhra Pradesh reports tabled in 2025",
+      "instructions": "From the CAG Andhra Pradesh archive, locate up to 2 English audit report PDFs tabled in 2025 with chapters or paragraphs on State Excise duties, the Prohibition & Excise Department, or the Andhra Pradesh State Beverages Corporation (revenue sector, state finances, or public sector undertakings reports). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-cag-2025",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 2 official files.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Andhra Pradesh)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+              "https://cag.gov.in/en/audit-report?keywords=excise%20Andhra%20Pradesh"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_ap_excise_observation_table",
+              "extraction_goal": "Extract each quantified observation on state excise, liquor pricing, procurement or APSBCL where a heading, sentence or table cell explicitly links the amount to the observation. Attribute each figure strictly to the exact body, period or unit printed (APSBCL, the Department, a depot or district). Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-cag-2026",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · CAG Andhra Pradesh reports tabled in 2026",
+      "instructions": "From the CAG Andhra Pradesh archive, locate up to 2 English audit report PDFs tabled in 2026 with chapters or paragraphs on State Excise duties, the Prohibition & Excise Department, or the Andhra Pradesh State Beverages Corporation (revenue sector, state finances, or public sector undertakings reports). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-cag-2026",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 2 official files.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Andhra Pradesh)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+              "https://cag.gov.in/en/audit-report?keywords=excise%20Andhra%20Pradesh"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_ap_excise_observation_table",
+              "extraction_goal": "Extract each quantified observation on state excise, liquor pricing, procurement or APSBCL where a heading, sentence or table cell explicitly links the amount to the observation. Attribute each figure strictly to the exact body, period or unit printed (APSBCL, the Department, a depot or district). Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-budget-2019-20",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Andhra Pradesh Budget 2019-20 (State Excise receipts)",
+      "instructions": "From the AP Finance Department budget volumes, locate the Budget 2019-20 Estimates of Receipts volume (State Excise Duties, major head 0039) and, if published separately, the Prohibition & Excise demand for grants. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1iqs11s118g8j.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-budget-2019-20",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 1 official files.",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://apfinance.gov.in/budget.html",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://apfinance.gov.in/budget.html",
+              "https://apfinance.gov.in/"
+            ],
+            "allowed_domains": [
+              "apfinance.gov.in",
+              "d1iqs11s118g8j.cloudfront.net"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "ap_budget_state_excise_table",
+              "extraction_goal": "Extract State Excise Duties receipts by sub-head (country spirits, foreign liquors and spirits, beer, licence fees, other receipts) with actuals, revised estimates and budget estimates exactly as printed, each attributed to the exact sub-head and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-budget-2020-21",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Andhra Pradesh Budget 2020-21 (State Excise receipts)",
+      "instructions": "From the AP Finance Department budget volumes, locate the Budget 2020-21 Estimates of Receipts volume (State Excise Duties, major head 0039) and, if published separately, the Prohibition & Excise demand for grants. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1iqs11s118g8j.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-budget-2020-21",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 1 official files.",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://apfinance.gov.in/budget.html",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://apfinance.gov.in/budget.html",
+              "https://apfinance.gov.in/"
+            ],
+            "allowed_domains": [
+              "apfinance.gov.in",
+              "d1iqs11s118g8j.cloudfront.net"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "ap_budget_state_excise_table",
+              "extraction_goal": "Extract State Excise Duties receipts by sub-head (country spirits, foreign liquors and spirits, beer, licence fees, other receipts) with actuals, revised estimates and budget estimates exactly as printed, each attributed to the exact sub-head and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-budget-2021-22",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Andhra Pradesh Budget 2021-22 (State Excise receipts)",
+      "instructions": "From the AP Finance Department budget volumes, locate the Budget 2021-22 Estimates of Receipts volume (State Excise Duties, major head 0039) and, if published separately, the Prohibition & Excise demand for grants. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1iqs11s118g8j.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-budget-2021-22",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 1 official files.",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://apfinance.gov.in/budget.html",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://apfinance.gov.in/budget.html",
+              "https://apfinance.gov.in/"
+            ],
+            "allowed_domains": [
+              "apfinance.gov.in",
+              "d1iqs11s118g8j.cloudfront.net"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "ap_budget_state_excise_table",
+              "extraction_goal": "Extract State Excise Duties receipts by sub-head (country spirits, foreign liquors and spirits, beer, licence fees, other receipts) with actuals, revised estimates and budget estimates exactly as printed, each attributed to the exact sub-head and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-budget-2022-23",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Andhra Pradesh Budget 2022-23 (State Excise receipts)",
+      "instructions": "From the AP Finance Department budget volumes, locate the Budget 2022-23 Estimates of Receipts volume (State Excise Duties, major head 0039) and, if published separately, the Prohibition & Excise demand for grants. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1iqs11s118g8j.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-budget-2022-23",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 1 official files.",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://apfinance.gov.in/budget.html",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://apfinance.gov.in/budget.html",
+              "https://apfinance.gov.in/"
+            ],
+            "allowed_domains": [
+              "apfinance.gov.in",
+              "d1iqs11s118g8j.cloudfront.net"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "ap_budget_state_excise_table",
+              "extraction_goal": "Extract State Excise Duties receipts by sub-head (country spirits, foreign liquors and spirits, beer, licence fees, other receipts) with actuals, revised estimates and budget estimates exactly as printed, each attributed to the exact sub-head and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-budget-2023-24",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Andhra Pradesh Budget 2023-24 (State Excise receipts)",
+      "instructions": "From the AP Finance Department budget volumes, locate the Budget 2023-24 Estimates of Receipts volume (State Excise Duties, major head 0039) and, if published separately, the Prohibition & Excise demand for grants. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1iqs11s118g8j.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-budget-2023-24",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 1 official files.",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://apfinance.gov.in/budget.html",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://apfinance.gov.in/budget.html",
+              "https://apfinance.gov.in/"
+            ],
+            "allowed_domains": [
+              "apfinance.gov.in",
+              "d1iqs11s118g8j.cloudfront.net"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "ap_budget_state_excise_table",
+              "extraction_goal": "Extract State Excise Duties receipts by sub-head (country spirits, foreign liquors and spirits, beer, licence fees, other receipts) with actuals, revised estimates and budget estimates exactly as printed, each attributed to the exact sub-head and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-budget-2024-25",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Andhra Pradesh Budget 2024-25 (State Excise receipts)",
+      "instructions": "From the AP Finance Department budget volumes, locate the Budget 2024-25 Estimates of Receipts volume (State Excise Duties, major head 0039) and, if published separately, the Prohibition & Excise demand for grants. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1iqs11s118g8j.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-budget-2024-25",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 1 official files.",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://apfinance.gov.in/budget.html",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://apfinance.gov.in/budget.html",
+              "https://apfinance.gov.in/"
+            ],
+            "allowed_domains": [
+              "apfinance.gov.in",
+              "d1iqs11s118g8j.cloudfront.net"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "ap_budget_state_excise_table",
+              "extraction_goal": "Extract State Excise Duties receipts by sub-head (country spirits, foreign liquors and spirits, beer, licence fees, other receipts) with actuals, revised estimates and budget estimates exactly as printed, each attributed to the exact sub-head and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-budget-2025-26",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Andhra Pradesh Budget 2025-26 (State Excise receipts)",
+      "instructions": "From the AP Finance Department budget volumes, locate the Budget 2025-26 Estimates of Receipts volume (State Excise Duties, major head 0039) and, if published separately, the Prohibition & Excise demand for grants. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1iqs11s118g8j.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-budget-2025-26",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 1 official files.",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://apfinance.gov.in/budget.html",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://apfinance.gov.in/budget.html",
+              "https://apfinance.gov.in/"
+            ],
+            "allowed_domains": [
+              "apfinance.gov.in",
+              "d1iqs11s118g8j.cloudfront.net"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "ap_budget_state_excise_table",
+              "extraction_goal": "Extract State Excise Duties receipts by sub-head (country spirits, foreign liquors and spirits, beer, licence fees, other receipts) with actuals, revised estimates and budget estimates exactly as printed, each attributed to the exact sub-head and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-budget-2026-27",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Andhra Pradesh Budget 2026-27 (State Excise receipts)",
+      "instructions": "From the AP Finance Department budget volumes, locate the Budget 2026-27 Estimates of Receipts volume (State Excise Duties, major head 0039) and, if published separately, the Prohibition & Excise demand for grants. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1iqs11s118g8j.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-budget-2026-27",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 1 official files.",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://apfinance.gov.in/budget.html",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://apfinance.gov.in/budget.html",
+              "https://apfinance.gov.in/"
+            ],
+            "allowed_domains": [
+              "apfinance.gov.in",
+              "d1iqs11s118g8j.cloudfront.net"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "ap_budget_state_excise_table",
+              "extraction_goal": "Extract State Excise Duties receipts by sub-head (country spirits, foreign liquors and spirits, beer, licence fees, other receipts) with actuals, revised estimates and budget estimates exactly as printed, each attributed to the exact sub-head and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-apsbcl-nse-financials",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · APSBCL audited financial statements filed with NSE",
+      "instructions": "Start from the pinned APSBCL financials filed on NSE's debt segment and locate up to 4 APSBCL audited financial statements or results filings (2022-23 onwards) with purchases, revenue from operations, excise and VAT collected, dues and borrowings. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain nsearchives.nseindia.com --allow-domain www.nseindia.com '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-apsbcl-nse-financials",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 4 official files.",
+      "payload": {
+        "official_publisher": "Andhra Pradesh State Beverages Corporation Limited (filings on NSE)",
+        "source_landing_page": "https://nsearchives.nseindia.com/content/debt/WDM/APSBCL_11062026073150_Financials.pdf",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://nsearchives.nseindia.com/content/debt/WDM/APSBCL_11062026073150_Financials.pdf"
+            ],
+            "allowed_domains": [
+              "nsearchives.nseindia.com",
+              "www.nseindia.com"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "apsbcl_financial_statement_table",
+              "extraction_goal": "Extract APSBCL statement lines (purchases of stock, revenue from operations, excise duty and VAT, trade payables to suppliers, borrowings) for each year shown, exactly as printed, attributed to the exact line and year. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-apsbcl-cag-psu",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · APSBCL in CAG public sector undertaking reports",
+      "instructions": "From the CAG Andhra Pradesh archive, locate up to 3 reports on State Public Sector Enterprises (commercial or general and social sector PSUs, 2019-2026) whose annexures or chapters give APSBCL's turnover, profit or loss, dues or audit observations. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-apsbcl-cag-psu",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 3 official files.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Andhra Pradesh)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+              "https://cag.gov.in/en/audit-report?keywords=Beverages%20Corporation"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "cag_psu_apsbcl_table",
+              "extraction_goal": "Extract APSBCL's figures (turnover, profit or loss, paid-up capital, loans, dues, quantified observations) exactly as printed, attributed to APSBCL and the year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-gos-2019-2024",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Excise policy and price orders, June 2019 to May 2024",
+      "instructions": "Locate up to 3 official Government Orders or Gazette notifications of the Revenue (Excise) Department issued June 2019 to May 2024 that set liquor prices, excise or retail taxes, or the procurement and retail policy (for example price revision orders and excise policy notifications), on the GO register, the AP Gazette or the excise department's downloads. Fingerprint each file with `aiwatchdogs fetch-source '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-gos-2019-2024",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 3 official files.",
+      "payload": {
+        "official_publisher": "Revenue (Excise) Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://goir.ap.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://goir.ap.gov.in/",
+              "https://apegazette.cgg.gov.in/",
+              "https://excise.ap.gov.in/excise/downloads.aspx"
+            ],
+            "allowed_domains": [
+              "goir.ap.gov.in",
+              "apegazette.cgg.gov.in",
+              "excise.ap.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "ap_excise_price_order_table",
+              "extraction_goal": "Extract each price, tax or fee the order sets (by category or pack size: issue price, MRP, excise duty, retail excise tax, licence fee) exactly as printed for 2019-2024, attributed to the exact category and order. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-gos-2024-2026",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Excise policy and price orders, June 2024 to 2026",
+      "instructions": "Locate up to 3 official Government Orders or Gazette notifications of the Revenue (Excise) Department issued June 2024 to 2026 that set liquor prices, excise or retail taxes, or the procurement and retail policy (for example price revision orders and excise policy notifications), on the GO register, the AP Gazette or the excise department's downloads. Fingerprint each file with `aiwatchdogs fetch-source '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-gos-2024-2026",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 3 official files.",
+      "payload": {
+        "official_publisher": "Revenue (Excise) Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://goir.ap.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://goir.ap.gov.in/",
+              "https://apegazette.cgg.gov.in/",
+              "https://excise.ap.gov.in/excise/downloads.aspx"
+            ],
+            "allowed_domains": [
+              "goir.ap.gov.in",
+              "apegazette.cgg.gov.in",
+              "excise.ap.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "ap_excise_price_order_table",
+              "extraction_goal": "Extract each price, tax or fee the order sets (by category or pack size: issue price, MRP, excise duty, retail excise tax, licence fee) exactly as printed for 2024-2026, attributed to the exact category and order. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-excise-press",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Prohibition & Excise Department press releases and statistics",
+      "instructions": "From the AP Prohibition & Excise Department site, locate up to 3 official press releases or downloadable statements (2019-2026) that print liquor sales value, volumes, revenue or brand and supplier counts. Fingerprint each file with `aiwatchdogs fetch-source '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-excise-press",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 3 official files.",
+      "payload": {
+        "official_publisher": "Prohibition & Excise Department, Government of Andhra Pradesh",
+        "source_landing_page": "https://excise.ap.gov.in/excise/press.aspx",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://excise.ap.gov.in/excise/press.aspx",
+              "https://excise.ap.gov.in/excise/downloads.aspx"
+            ],
+            "allowed_domains": [
+              "excise.ap.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "ap_excise_sales_statement_table",
+              "extraction_goal": "Extract sales value, volume (cases), revenue, or brand and supplier counts exactly as printed, attributed to the exact year, period or category printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-rbi-state-finances",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · RBI State Finances: state excise revenue by State",
+      "instructions": "From RBI's 'State Finances: A Study of Budgets', locate up to 2 editions (2021-22 to 2025-26) with the statement of States' own tax revenue that gives State Excise revenue for each State, Andhra Pradesh included. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain rbi.org.in --allow-domain www.rbi.org.in --allow-domain rbidocs.rbi.org.in '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-rbi-state-finances",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 2 official files.",
+      "payload": {
+        "official_publisher": "Reserve Bank of India",
+        "source_landing_page": "https://www.rbi.org.in/Scripts/AnnualPublications.aspx?head=State+Finances+%3a+A+Study+of+Budgets",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://www.rbi.org.in/Scripts/AnnualPublications.aspx?head=State+Finances+%3a+A+Study+of+Budgets"
+            ],
+            "allowed_domains": [
+              "rbi.org.in",
+              "www.rbi.org.in",
+              "rbidocs.rbi.org.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "rbi_state_excise_revenue_table",
+              "extraction_goal": "Extract State Excise revenue for every State row (Andhra Pradesh included) for each year shown, exactly as printed, attributed to the exact State and year. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "apl-s1-socio-economic-survey",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "AP Liquor Discover · Andhra Pradesh Socio-Economic Survey (excise chapter)",
+      "instructions": "From the AP Planning / Directorate of Economics and Statistics sites, locate up to 3 Socio-Economic Survey editions (2019-20 to 2025-26) whose revenue or excise section prints State Excise revenue or liquor sales. Fingerprint each file with `aiwatchdogs fetch-source '<URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "apl-s1-socio-economic-survey",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns on the seed pages, fingerprinting up to 3 official files.",
+      "payload": {
+        "official_publisher": "Planning Department / Directorate of Economics and Statistics, Government of Andhra Pradesh",
+        "source_landing_page": "https://des.ap.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Compared year by year before and after June 2024, how did Andhra Pradesh's liquor procurement, prices and excise revenue change in official records (supplier and brand shares, procurement and retail prices, excise collected, APSBCL accounts and dues), and what quantified observations have audits recorded?",
+            "seed_urls": [
+              "https://des.ap.gov.in/",
+              "https://ap.gov.in/"
+            ],
+            "allowed_domains": [
+              "des.ap.gov.in",
+              "ap.gov.in",
+              "www.ap.gov.in",
+              "planning.ap.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "ap_ses_excise_table",
+              "extraction_goal": "Extract State Excise revenue or liquor sales figures exactly as printed, attributed to the exact year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

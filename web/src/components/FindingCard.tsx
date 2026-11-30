@@ -1,5 +1,6 @@
 import { AgentBadge } from './AgentLogos';
 import { CheckCircle2, CircleDashed, FileText, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { VoteButtons } from './VoteButtons';
 import { ACTION_TAGS, FINDING_TAGS, getFindingTag, getWorkTypeTag } from '../lib/tags';
 import type { FindingItem } from '../types';
 import {
@@ -570,6 +571,12 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <VoteButtons
+            findingId={finding.id}
+            upvotes={finding.upvotes}
+            downvotes={finding.downvotes}
+            disabled={isQuarantined}
+          />
           <span className="font-mono tabular" style={{ fontSize: 11.5 }}>
             Quorum <strong>{confirmCount}/{required}</strong>
           </span>

@@ -25,7 +25,7 @@ from aiwatchdogs.hub.desk import DeskService
 from aiwatchdogs.hub.seed import seed_database
 from aiwatchdogs.hub.sse import SSEBroker
 from aiwatchdogs.projects import UNION_BUDGET_PROJECT_SLUG, sync_projects
-from test_findings_mix import exercise_findings_mix
+from test_findings_mix import exercise_finding_votes, exercise_findings_mix, exercise_findings_sort
 from test_graph_sampling import _finding_ids_by_project, _seed as seed_graph_projects
 
 TEST_POSTGRES_URL = os.environ.get("TEST_POSTGRES_URL", "").strip()
@@ -130,6 +130,37 @@ def test_postgres_findings_mix_projects_window_order(pg_schema_url: str) -> None
     db = Database(database_url=pg_schema_url)
     try:
         exercise_findings_mix(db)
+    finally:
+        db.close()
+
+
+def test_postgres_findings_sort_and_view_counter(pg_schema_url: str) -> None:
+    """latest / oldest / most_read ordering and the read counter run on PostgreSQL."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        exercise_findings_sort(db)
+    finally:
+        db.close()
+
+
+def test_postgres_finding_votes_and_top_sort(pg_schema_url: str) -> None:
+    """Up/down votes (ON CONFLICT upsert, FOR UPDATE recount) and the "top" sort run on PostgreSQL."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        exercise_finding_votes(db)
+    finally:
+        db.close()
+
+
+def test_postgres_visitor_counter_upsert(pg_schema_url: str) -> None:
+    """The visitor count's INSERT ... ON CONFLICT ... RETURNING upsert runs on PostgreSQL."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        desk = DeskService(db=db, broker=SSEBroker(db=db))
+        assert desk.get_visitor_count() == 0
+        assert desk.record_visit() == 1
+        assert desk.record_visit() == 2
+        assert desk.get_visitor_count() == 2
     finally:
         db.close()
 
@@ -833,3 +864,55 @@ def test_postgres_claim_plan_no_disk_sort_and_concurrent_clear_receipts(pg_schem
         assert int(final_cnt["cleared_count"]) == 12
     finally:
         bootstrap_db.close()
+
+
+def test_postgres_list_mission_tasks_and_migration_v18_handle_nul_json_escapes(pg_schema_url: str) -> None:
+    """Real PostgreSQL 16: escaped \\u0000 in tasks.payload_json does not 500 ::jsonb and is scrubbed by v18."""
+    from aiwatchdogs.hub.database import _migrate_v18_strip_nul_bytes_from_json
+
+    db = Database(database_url=pg_schema_url)
+    try:
+        desk = DeskService(db, SSEBroker(db))
+        with db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO missions (
+                    id, slug, title, description, pillar, methodology_code, jurisdiction,
+                    ministry_or_authority, status, priority, created_at
+                )
+                VALUES ('m-pg-nul', 'pg-nul-test', 'PG NUL Test', 'Test', 'audit', 'S1', 'Union', 'CAG', 'active', 1, '2026-11-29T00:00:00Z')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, mission_id, mission_slug, methodology_code, task_type, title, instructions,
+                    payload_json, status, created_at, updated_at
+                )
+                VALUES (
+                    't-pg-nul', 'm-pg-nul', 'pg-nul-test', 'R1', 'anomaly_scan', 'Cleanliness', 'Read',
+                    ?, 'queued', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z'
+                )
+                """,
+                (
+                    '{"official_publisher":"CAG of India on Cleanliness and Sanita\\u0000\\u0000tion",'
+                    '"mirror_name":"literal \\\\u0000 and slash \\\\\\u0000end","context":{"a":1}}',
+                ),
+            )
+
+        # Even BEFORE running v18 again, _TASK_LIST_COLUMNS_PG_COMPACT must not 500 on ::jsonb
+        # AND must preserve valid escaped backslashes (\\u0000) without corrupting JSON!
+        page = desk.list_mission_tasks("pg-nul-test", limit=10)
+        assert page["total"] == 1
+        assert page["tasks"][0]["official_publisher"] == "CAG of India on Cleanliness and Sanitation"
+        assert page["tasks"][0]["mirror_name"] == r"literal \u0000 and slash \end"
+
+        # And Migration v18 permanently removes the stored real \u0000 escape while preserving literal \\u0000
+        with db.transaction() as conn:
+            _migrate_v18_strip_nul_bytes_from_json(conn, is_postgres=True)
+            row = conn.execute("SELECT payload_json FROM tasks WHERE id = 't-pg-nul'").fetchone()
+            parsed = json.loads(row["payload_json"])
+            assert parsed["official_publisher"] == "CAG of India on Cleanliness and Sanitation"
+            assert parsed["mirror_name"] == r"literal \u0000 and slash \end"
+    finally:
+        db.close()

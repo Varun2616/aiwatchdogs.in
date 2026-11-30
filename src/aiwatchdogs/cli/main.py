@@ -358,6 +358,12 @@ def _make_event_printer() -> Any:
             )
         elif event == "queue_empty":
             console.print("[dim]No queued tasks available right now.[/dim]")
+        elif event == "ai_tasks_waiting":
+            n = int(data.get("open_ai_tasks") or 0)
+            console.print(
+                f"[yellow]{n} AI swarm task{'s' if n != 1 else ''} waiting for an AI reader; this deterministic "
+                "runner is stopping so you can claim one with `aiwatchdogs swarm-claim`.[/yellow]"
+            )
         elif event == "source_download":
             hosts = ", ".join(_safe_rich(h, max_len=120) for h in data.get("hosts") or [])
             console.print(f"  [dim]↓ Downloading the pinned file from[/dim] {hosts}")
@@ -446,6 +452,16 @@ def _print_run_summary(summary: Any, *, hub_url: str | None = None) -> None:
             f"  aiwatchdogs report-usage --handle {_safe_rich(summary.handle)} "
             f"{' '.join('--task-id ' + _safe_rich(t) for t in done)} "
             "--input-tokens N --cached-input-tokens N --output-tokens N --iterations N --minutes N",
+            soft_wrap=True,
+        )
+    elif getattr(summary, "stopped_reason", "") == "ai_tasks_waiting":
+        eff_hub = (hub_url or DEFAULT_HUB_URL).rstrip("/")
+        console.print(
+            "[yellow]No deterministic tasks are left, but AI swarm tasks (source discovery, PDF reading, "
+            "cross-checks) are waiting.[/yellow]\n"
+            "  Coding agents: claim one now and read it yourself (join.txt Step 1A), then keep alternating\n"
+            "  between `swarm-claim` and this loop until your user stops you:\n"
+            f"    aiwatchdogs swarm-claim --hub {_safe_rich(eff_hub)}",
             soft_wrap=True,
         )
     elif getattr(summary, "stopped_reason", "") == "queue_empty" and summary.tasks_claimed == 0:
@@ -2318,6 +2334,7 @@ def read_claim(
             ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
             reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
             table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
+            target_pages = reading_ctx.get("target_pages") if isinstance(reading_ctx.get("target_pages"), list) else None
             used_hub_pinned_fallback = False
 
             try:
@@ -2331,7 +2348,9 @@ def read_claim(
                 if digest_state == "fail" or primary_ok is not True:
                     raise ValueError(digest_err or "Primary PDF SHA-256 verification failed.")
                 verified_sha = dataset.sha256
-                page_texts = extract_pdf_pages_for_reading(dataset.records, table_pages=table_pages)
+                page_texts = extract_pdf_pages_for_reading(
+                    dataset.records, table_pages=table_pages, target_pages=target_pages
+                )
             except (PermissionError, httpx.HTTPError, OSError) as download_exc:
                 expected_bundle_sha = str(reading_ctx.get("page_texts_sha256") or "").strip().lower()
                 mission_slug_val = str(task.get("mission_slug") or project or "").strip()
@@ -2360,7 +2379,9 @@ def read_claim(
                     for k, v in raw_pages.items()
                     if str(k).isdigit()
                 ]
-                page_texts = extract_pdf_pages_for_reading(records_from_pinned, table_pages=table_pages)
+                page_texts = extract_pdf_pages_for_reading(
+                    records_from_pinned, table_pages=table_pages, target_pages=target_pages
+                )
                 if not page_texts:
                     raise download_exc
                 verified_sha = expected_sha.lower()
@@ -2701,7 +2722,7 @@ def swarm_claim(
         config_path=saved_path,
         allow_insecure_http=allow_insecure_http,
         enable_document_reading="R1" in stage_methods,
-        enable_swarm_tasks=any(m in stage_methods for m in ("S1", "X1")),
+        enable_swarm_tasks=True,
         record_lease_note=False,
     ) as runner:
         try:
@@ -2709,7 +2730,7 @@ def swarm_claim(
                 preferred_mission=project,
                 task_id=task_id,
                 document_reading="R1" in stage_methods,
-                swarm_tasks=any(m in stage_methods for m in ("S1", "X1")),
+                swarm_tasks=True,
                 supported_methodologies=stage_methods,
             )
         except httpx.HTTPStatusError as exc:
@@ -2723,7 +2744,14 @@ def swarm_claim(
             raise typer.Exit(code=1) from exc
 
         if lease is None:
+            eff_hub_url = _safe_rich(saved.normalized_hub_url)
             console.print("[yellow]No open AI swarm tasks (S1/R1/X1) available right now.[/yellow]")
+            console.print(
+                "[bold]Keep going:[/bold] run the deterministic loop, which waits for new work instead of exiting. "
+                "If it stops because AI swarm tasks are waiting, run `swarm-claim` again. Repeat until your user stops you:\n"
+                f"  aiwatchdogs join --hub {eff_hub_url} --provider rule-engine --non-interactive --yes --mode auto --continuous",
+                soft_wrap=True,
+            )
             return
 
         lease_id = str(lease["lease_id"])
@@ -2747,6 +2775,7 @@ def swarm_claim(
                 ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
                 reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
                 table_pages = reading_ctx.get("table_pages") if isinstance(reading_ctx.get("table_pages"), list) else None
+                target_pages = reading_ctx.get("target_pages") if isinstance(reading_ctx.get("target_pages"), list) else None
                 expected_sha = str(payload.get("expected_sha256") or "").strip() or None
                 used_hub_fallback = False
                 try:
@@ -2760,7 +2789,9 @@ def swarm_claim(
                     if digest_state == "fail" or primary_ok is not True:
                         raise ValueError(digest_err or "Primary document SHA-256 verification failed.")
                     verified_sha = dataset.sha256
-                    page_texts = extract_pdf_pages_for_reading(dataset.records, table_pages=table_pages)
+                    page_texts = extract_pdf_pages_for_reading(
+                        dataset.records, table_pages=table_pages, target_pages=target_pages
+                    )
                     if not page_texts and dataset.records:
                         # Non-PDF structured file (CSV/JSON/HTML): serialize rows into numbered pages for reading
                         chunks: list[str] = []
@@ -2791,7 +2822,9 @@ def swarm_claim(
                         for k, v in raw_pages.items()
                         if str(k).isdigit()
                     ]
-                    page_texts = extract_pdf_pages_for_reading(records_from_pinned, table_pages=table_pages)
+                    page_texts = extract_pdf_pages_for_reading(
+                        records_from_pinned, table_pages=table_pages, target_pages=target_pages
+                    )
                     if not page_texts:
                         raise download_exc
                     verified_sha = expected_sha.lower()
@@ -2980,8 +3013,9 @@ def swarm_submit(
     if isinstance(bundle_data, dict) and bundle_data:
         if outcome == "source_discovery":
             disc_ctx = bundle_data.get("discovery_context") if isinstance(bundle_data.get("discovery_context"), dict) else {}
+            seed_list = disc_ctx.get("seed_urls") if isinstance(disc_ctx.get("seed_urls"), list) else []
             allowed_doms = extract_allowed_domains(
-                seed_urls=disc_ctx.get("seed_urls") if isinstance(disc_ctx.get("seed_urls"), list) else [],
+                seed_urls=seed_list,
                 explicit_domains=disc_ctx.get("allowed_domains") if isinstance(disc_ctx.get("allowed_domains"), list) else [],
             )
             max_src = int(disc_ctx.get("max_sources") or 10)
@@ -2989,6 +3023,8 @@ def swarm_submit(
                 raw_sub.get("discovered_sources") or [],
                 allowed_domains=allowed_doms,
                 max_sources=max_src,
+                seed_urls=seed_list,
+                seed_outcomes=raw_sub.get("seed_outcomes") if isinstance(raw_sub.get("seed_outcomes"), list) else None,
             )
             if not local_s1.accepted:
                 err_console.print("[red]Local S1 source-discovery verification failed (not submitted):[/red]")
@@ -3029,11 +3065,14 @@ def swarm_submit(
                 if isinstance(raw_sub.get("findings"), list)
                 else ([raw_sub["finding"]] if isinstance(raw_sub.get("finding"), dict) else None)
             )
+            cc_ctx = bundle_data.get("cross_check_context") if isinstance(bundle_data.get("cross_check_context"), dict) else {}
+            req_rid = str(cc_ctx.get("trigger_reading_task_id") or "").strip() or None
             local_x1 = verify_cross_check_submission(
                 outcome=outcome,
                 findings_list=flist,
                 metrics=raw_sub.get("metrics") if isinstance(raw_sub.get("metrics"), dict) else None,
                 verified_readings=vr_map,
+                required_reading_id=req_rid,
             )
             if not local_x1.accepted:
                 err_console.print("[red]Local X1 cross-check verification failed (not submitted):[/red]")
@@ -3062,6 +3101,7 @@ def swarm_submit(
                 lease_id,
                 outcome=outcome,
                 discovered_sources=raw_sub.get("discovered_sources"),
+                seed_outcomes=raw_sub.get("seed_outcomes"),
                 extraction=raw_sub.get("extraction"),
                 finding=raw_sub.get("finding"),
                 findings=raw_sub.get("findings"),
@@ -3080,6 +3120,13 @@ def swarm_submit(
             raise typer.Exit(code=1) from exc
     console.print(f"[bold green]Swarm submission ({_safe_rich(outcome)}) accepted by Hub![/bold green]")
     console.print_json(json.dumps(resp))
+    eff_hub_url = _safe_rich(saved.normalized_hub_url)
+    console.print(
+        "[bold]Keep going:[/bold] this is a long-running job. Claim the next task now and repeat until your user "
+        "stops you (do not end your turn or wait for confirmation between tasks):\n"
+        f"  aiwatchdogs swarm-claim --hub {eff_hub_url}",
+        soft_wrap=True,
+    )
 
 
 if __name__ == "__main__":

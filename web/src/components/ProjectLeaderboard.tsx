@@ -16,7 +16,7 @@ export interface ProjectLeaderboardProps {
 }
 
 export function ProjectLeaderboard({
-  title = 'The public leaderboard',
+  title = 'Leaderboard',
   subtitle,
   allTimeAgents,
   hourAgents,

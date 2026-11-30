@@ -1515,3 +1515,1319 @@ def test_x1_capacity_cap_allows_26th_reading_after_25_completed_x1_tasks(
         assert page_2.json()["has_more"] is False
 
 
+def test_cag_report_12_p168_unit_exact_attribution_and_recovery_separation() -> None:
+    """CAG Report No. 12 of 2024 Annexure X (p. 168): 7 rows -> Rs 382.37 lakh, SAIL Rs 3.61L vs NIA Rs 1.75L."""
+    doc_sha = "f" * 64
+    page_168_text = (
+        "Annexure X: Recoveries effected at the instance of audit during FY 2021-22 (Rs in lakh)\n"
+        "1. Department of Financial Services | The New India Assurance Company Limited | Excess payment of claim under Contractors Plant and Machinery Policy | 1.75\n"
+        "2. Ministry of Steel | Steel Authority of India Limited | Double payment of hospital medical bills | 3.61\n"
+        "3. Petroleum and Natural Gas | Oil and Natural Gas Corporation Limited | Recovery of HRA paid to non-entitled employees | 11.00\n"
+        "4. Road Transport and Highways | National Highways Authority of India | Non-recovery of penalty under contract | 145.20\n"
+        "5. Power | NTPC Limited | Overpayment of railway freight charges | 88.45\n"
+        "6. Coal | Coal India Limited | Excess reimbursement of medical expenses | 62.36\n"
+        "7. Petroleum and Natural Gas | Indian Oil Corporation Limited | Short recovery of licence fee | 70.00\n"
+        "Total: 382.37 lakh\n"
+    )
+    rows_p168 = [
+        {
+            "page": 168,
+            "label": "Excess payment of claim under Contractors Plant and Machinery Policy",
+            "entity_name": "The New India Assurance Company Limited",
+            "amount_printed": 1.75,
+            "unit": "lakh",
+            "amount_inr": 175_000.0,
+            "status_text": "recovered",
+            "verbatim_quote": "The New India Assurance Company Limited | Excess payment of claim under Contractors Plant and Machinery Policy | 1.75",
+        },
+        {
+            "page": 168,
+            "label": "Double payment of hospital medical bills",
+            "entity_name": "Steel Authority of India Limited",
+            "amount_printed": 3.61,
+            "unit": "lakh",
+            "amount_inr": 361_000.0,
+            "status_text": "recovered",
+            "verbatim_quote": "Steel Authority of India Limited | Double payment of hospital medical bills | 3.61",
+        },
+        {
+            "page": 168,
+            "label": "Recovery of HRA paid to non-entitled employees",
+            "entity_name": "Oil and Natural Gas Corporation Limited",
+            "amount_printed": 11.00,
+            "unit": "lakh",
+            "amount_inr": 1_100_000.0,
+            "status_text": "recovered",
+            "verbatim_quote": "Oil and Natural Gas Corporation Limited | Recovery of HRA paid to non-entitled employees | 11.00",
+        },
+        {
+            "page": 168,
+            "label": "Non-recovery of penalty under contract",
+            "entity_name": "National Highways Authority of India",
+            "amount_printed": 145.20,
+            "unit": "lakh",
+            "amount_inr": 14_520_000.0,
+            "status_text": "recovered",
+            "verbatim_quote": "National Highways Authority of India | Non-recovery of penalty under contract | 145.20",
+        },
+        {
+            "page": 168,
+            "label": "Overpayment of railway freight charges",
+            "entity_name": "NTPC Limited",
+            "amount_printed": 88.45,
+            "unit": "lakh",
+            "amount_inr": 8_845_000.0,
+            "status_text": "recovered",
+            "verbatim_quote": "NTPC Limited | Overpayment of railway freight charges | 88.45",
+        },
+        {
+            "page": 168,
+            "label": "Excess reimbursement of medical expenses",
+            "entity_name": "Coal India Limited",
+            "amount_printed": 62.36,
+            "unit": "lakh",
+            "amount_inr": 6_236_000.0,
+            "status_text": "recovered",
+            "verbatim_quote": "Coal India Limited | Excess reimbursement of medical expenses | 62.36",
+        },
+        {
+            "page": 168,
+            "label": "Short recovery of licence fee",
+            "entity_name": "Indian Oil Corporation Limited",
+            "amount_printed": 70.00,
+            "unit": "lakh",
+            "amount_inr": 7_000_000.0,
+            "status_text": "recovered",
+            "verbatim_quote": "Indian Oil Corporation Limited | Short recovery of licence fee | 70.00",
+        },
+    ]
+
+    # 1. Stage 2 R1 verifies full 7-row table reconciling to 382.37 lakh (Rs 38,237,000)
+    r1_ok = verify_document_extraction(
+        {
+            "document_sha256": doc_sha,
+            "page": 168,
+            "printed_grand_total": {"amount_printed": 382.37, "amount_inr": 38_237_000.0},
+            "rows": rows_p168,
+        },
+        document_type="cag_audit_recovery_table",
+        expected_sha256=doc_sha,
+        page_texts={168: page_168_text},
+        required_fields=["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+        numeric_fields=["amount_printed", "amount_inr"],
+        min_rows=2,
+    )
+    assert r1_ok.accepted, r1_ok.errors
+    assert r1_ok.verification_mode == "deterministic_verified"
+    assert r1_ok.column_sums["amount_printed"] == pytest.approx(382.37)
+    assert r1_ok.column_sums["amount_inr"] == pytest.approx(38_237_000.0)
+
+    # 2. Wrong unit scaling in R1 (3.61 lakh claimed as 3.61 crore = 36,100,000 INR) MUST fail!
+    bad_unit_rows = json.loads(json.dumps(rows_p168[:2]))
+    bad_unit_rows[1]["amount_inr"] = 36_100_000.0
+    r1_bad_unit = verify_document_extraction(
+        {"document_sha256": doc_sha, "page": 168, "rows": bad_unit_rows},
+        document_type="cag_audit_recovery_table",
+        expected_sha256=doc_sha,
+        page_texts={168: page_168_text},
+        required_fields=["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+        numeric_fields=["amount_printed", "amount_inr"],
+        min_rows=2,
+    )
+    assert not r1_bad_unit.accepted
+    assert any("amount_inr" in e and "does not match" in e for e in r1_bad_unit.errors)
+
+    # 3. Mixed-unit reading (5 crore + 5 lakh) MUST NOT sum raw amount_printed as 10; normalizes to 50,500,000 INR!
+    mixed_text = "Row A: Ministry X 5 crore pending\nRow B: Ministry Y 5 lakh pending\n"
+    r1_mixed = verify_document_extraction(
+        {
+            "document_sha256": doc_sha,
+            "page": 1,
+            "rows": [
+                {
+                    "page": 1,
+                    "label": "Ministry X pending UC",
+                    "entity_name": "Ministry X",
+                    "amount_printed": 5.0,
+                    "unit": "crore",
+                    "amount_inr": 50_000_000.0,
+                    "verbatim_quote": "Ministry X 5 crore pending",
+                },
+                {
+                    "page": 1,
+                    "label": "Ministry Y pending UC",
+                    "entity_name": "Ministry Y",
+                    "amount_printed": 5.0,
+                    "unit": "lakh",
+                    "amount_inr": 500_000.0,
+                    "verbatim_quote": "Ministry Y 5 lakh pending",
+                },
+            ],
+        },
+        document_type="cag_audit_recovery_table",
+        expected_sha256=doc_sha,
+        page_texts={1: mixed_text},
+        required_fields=["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+        numeric_fields=["amount_printed", "amount_inr"],
+        min_rows=2,
+    )
+    assert r1_mixed.accepted, r1_mixed.errors
+    assert "amount_printed" not in r1_mixed.column_sums
+    assert r1_mixed.column_sums["amount_inr"] == pytest.approx(50_500_000.0)
+
+    # 4. Stage 3 X1 tests against verified p.168 reading
+    vr = {
+        "tsk-sw-r1-cag12p168": {
+            "task_id": "tsk-sw-r1-cag12p168",
+            "title": "CAG Report No. 12 of 2024 Annexure X",
+            "document_sha256": doc_sha,
+            "source_url": "https://d1jmc0u14z2tmp.cloudfront.net/uploads/download_audit_report/2024/Final-Report-No.12.pdf",
+            "source_landing_page": "https://cag.gov.in/en/audit-report?gt=50&udt=56",
+            "official_publisher": "Comptroller and Auditor General of India",
+            "extraction": {"document_sha256": doc_sha, "page": 168, "rows": rows_p168},
+        }
+    }
+    sail_quote = {
+        "reading_task_id": "tsk-sw-r1-cag12p168",
+        "document_sha256": doc_sha,
+        "page": 168,
+        "verbatim_quote": "Steel Authority of India Limited | Double payment of hospital medical bills | 3.61",
+    }
+    benign = [
+        "Duplicate medical billings often occur across separate hospital settlement batches prior to internal reconciliation.",
+        "Recovery was subsequently effected at the instance of audit during FY 2021-22.",
+    ]
+
+    # 4a. Reject 3.61 crore (100x wrong!) on a 3.61 lakh row
+    res_crore = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Steel Authority of India Limited hospital double payment recovery (CAG Report 12 of 2024)",
+                "summary": "CAG Annexure X p.168 records Rs 3.61 lakh recovered for hospital bill double payment at SAIL.",
+                "severity": "low",
+                "entity_name": "Steel Authority of India Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 0.0,
+                "anomaly_metrics": {"recovered_amount_inr": 36_100_000.0},
+                "benign_explanations": benign,
+                "evidence_quotes": [sail_quote],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert not res_crore.accepted
+    assert any("not grounded" in e or "unit-consistent" in e for e in res_crore.errors)
+
+    # 4b. Reject claiming already-recovered Rs 3.61 lakh as outstanding monetary_exposure_inr
+    res_exp_on_rec = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Steel Authority of India Limited hospital double payment recovery (CAG Report 12 of 2024)",
+                "summary": "CAG Annexure X p.168 records Rs 3.61 lakh recovered for hospital bill double payment at SAIL.",
+                "severity": "low",
+                "entity_name": "Steel Authority of India Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 361_000.0,
+                "anomaly_metrics": {"recovered_amount_inr": 361_000.0},
+                "benign_explanations": benign,
+                "evidence_quotes": [sail_quote],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert not res_exp_on_rec.accepted
+    assert any("already-recovered" in e for e in res_exp_on_rec.errors)
+
+    # 4c. Reject misattributing SAIL's row to New India Assurance OR CAG publisher!
+    for wrong_ent in ("The New India Assurance Company Limited", "Comptroller and Auditor General of India"):
+        res_wrong_ent = verify_cross_check_submission(
+            outcome="finding",
+            findings_list=[
+                {
+                    "title": "Hospital double payment recovery recorded on CAG Report 12 of 2024 page 168",
+                    "summary": "CAG Annexure X p.168 records Rs 3.61 lakh recovered for double payment of hospital medical bills.",
+                    "severity": "low",
+                    "entity_name": wrong_ent,
+                    "fiscal_year": "FY2021-22",
+                    "monetary_exposure_inr": 0.0,
+                    "anomaly_metrics": {"recovered_amount_inr": 361_000.0},
+                    "benign_explanations": benign,
+                    "evidence_quotes": [sail_quote],
+                }
+            ],
+            metrics=None,
+            verified_readings=vr,
+            required_reading_id="tsk-sw-r1-cag12p168",
+        )
+        assert not res_wrong_ent.accepted
+        assert any("entity_name" in e for e in res_wrong_ent.errors)
+
+    # 4d. Correct SAIL finding (Rs 3,61,000 recovered, exposure 0, FY2021-22) -> ACCEPTED!
+    res_sail_ok = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Steel Authority of India Limited hospital double-payment recovery of Rs 3.61 lakh (p. 168)",
+                "summary": "CAG Report No. 12 of 2024 Annexure X (p. 168) records Rs 3.61 lakh (Rs 3,61,000) recovered at the instance of audit for double payment of hospital medical bills at SAIL.",
+                "severity": "low",
+                "entity_name": "Steel Authority of India Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 0.0,
+                "anomaly_metrics": {"recovered_amount_inr": 361_000.0, "recovery_lakh": 3.61},
+                "benign_explanations": benign,
+                "evidence_quotes": [sail_quote],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert res_sail_ok.accepted, res_sail_ok.errors
+    assert res_sail_ok.sanitized_findings[0]["fiscal_year"] == "FY2021-22"
+
+    # 4e. Omitted fiscal_year becomes 'unspecified' (NEVER fabricated 'FY2024-25'!)
+    res_no_fy = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "New India Assurance excess claim recovery of Rs 1.75 lakh (CAG Report 12 of 2024 p. 168)",
+                "summary": "CAG Report No. 12 of 2024 Annexure X (p. 168) records Rs 1.75 lakh recovered on an excess insurance claim at New India Assurance.",
+                "severity": "low",
+                "entity_name": "The New India Assurance Company Limited",
+                "monetary_exposure_inr": 0.0,
+                "anomaly_metrics": {"recovered_amount_inr": 175_000.0, "recovery_lakh": 1.75},
+                "benign_explanations": benign,
+                "evidence_quotes": [
+                    {
+                        "reading_task_id": "tsk-sw-r1-cag12p168",
+                        "document_sha256": doc_sha,
+                        "page": 168,
+                        "verbatim_quote": "The New India Assurance Company Limited | Excess payment of claim under Contractors Plant and Machinery Policy | 1.75",
+                    }
+                ],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert res_no_fy.accepted, res_no_fy.errors
+    assert res_no_fy.sanitized_findings[0]["fiscal_year"] == "unspecified"
+
+    # 4f. Compound units ('Rs in lakh', '₹ in crore') resolve scale words before currency markers!
+    from aiwatchdogs.engines.reading_verifier import unit_to_inr_multiplier
+
+    assert unit_to_inr_multiplier("Rs in lakh") == pytest.approx(100_000.0)
+    assert unit_to_inr_multiplier("₹ in crore") == pytest.approx(10_000_000.0)
+    assert unit_to_inr_multiplier("Rs.") == pytest.approx(1.0)
+
+    # 4g. Same money must NEVER count twice (amount_printed + amount_inr on same row != 2x = 722,000!)
+    res_double_count = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Steel Authority of India Limited double-counted recovery test",
+                "summary": "Testing that a single 3.61 lakh row cannot ground 722,000 INR.",
+                "severity": "low",
+                "entity_name": "Steel Authority of India Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 0.0,
+                "anomaly_metrics": {"recovered_amount_inr": 722_000.0},
+                "benign_explanations": benign,
+                "evidence_quotes": [sail_quote],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert not res_double_count.accepted
+    assert any("722000" in e for e in res_double_count.errors)
+
+    # 4h. Distinct companies sharing one word ('oil') MUST NOT match (IOCL != ONGC!)
+    res_iocl_on_ongc = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Indian Oil Corporation Limited HRA recovery misattribution test",
+                "summary": "Testing that IOCL cannot match an ONGC verified row merely via the shared word oil.",
+                "severity": "low",
+                "entity_name": "Indian Oil Corporation Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 0.0,
+                "anomaly_metrics": {"recovered_amount_inr": 1_100_000.0},
+                "benign_explanations": benign,
+                "evidence_quotes": [
+                    {
+                        "reading_task_id": "tsk-sw-r1-cag12p168",
+                        "document_sha256": doc_sha,
+                        "page": 168,
+                        "verbatim_quote": "Oil and Natural Gas Corporation Limited | Recovery of HRA paid to non-entitled employees | 11.00",
+                    }
+                ],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert not res_iocl_on_ongc.accepted
+    assert any("entity_name" in e for e in res_iocl_on_ongc.errors)
+
+    # 4i. Mixing an already-recovered row (Rs 3.61L) with a pending row (Rs 1.00L) MUST reject
+    #     claiming the recovered Rs 3.61L as outstanding monetary_exposure_inr, and accept Rs 1.00L!
+    vr_mixed = json.loads(json.dumps(vr))
+    vr_mixed["tsk-sw-r1-cag12p168"]["extraction"]["rows"].append(
+        {
+            "page": 168,
+            "label": "Pending recovery of transit loss",
+            "entity_name": "Steel Authority of India Limited",
+            "amount_printed": 1.00,
+            "unit": "lakh",
+            "amount_inr": 100_000.0,
+            "status_text": "pending",
+            "verbatim_quote": "Steel Authority of India Limited | Pending recovery of transit loss | 1.00",
+        }
+    )
+    pending_quote = {
+        "reading_task_id": "tsk-sw-r1-cag12p168",
+        "document_sha256": doc_sha,
+        "page": 168,
+        "verbatim_quote": "Steel Authority of India Limited | Pending recovery of transit loss | 1.00",
+    }
+    res_mixed_bad_exp = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Steel Authority of India Limited mixed recovered and pending rows test",
+                "summary": "Cites both Rs 3.61 lakh recovered and Rs 1.00 lakh pending while wrongly claiming Rs 3.61 lakh as exposure.",
+                "severity": "low",
+                "entity_name": "Steel Authority of India Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 361_000.0,
+                "anomaly_metrics": {"pending_amount_inr": 100_000.0},
+                "benign_explanations": benign,
+                "evidence_quotes": [sail_quote, pending_quote],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr_mixed,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert not res_mixed_bad_exp.accepted
+    assert any("non-recovered" in e for e in res_mixed_bad_exp.errors)
+
+    res_mixed_ok_exp = verify_cross_check_submission(
+        outcome="finding",
+        findings_list=[
+            {
+                "title": "Steel Authority of India Limited pending transit loss recovery of Rs 1.00 lakh",
+                "summary": "Cites both Rs 3.61 lakh recovered and Rs 1.00 lakh pending; claims only the Rs 1.00 lakh pending sum as exposure.",
+                "severity": "low",
+                "entity_name": "Steel Authority of India Limited",
+                "fiscal_year": "FY2021-22",
+                "monetary_exposure_inr": 100_000.0,
+                "anomaly_metrics": {"pending_amount_inr": 100_000.0},
+                "benign_explanations": benign,
+                "evidence_quotes": [sail_quote, pending_quote],
+            }
+        ],
+        metrics=None,
+        verified_readings=vr_mixed,
+        required_reading_id="tsk-sw-r1-cag12p168",
+    )
+    assert res_mixed_ok_exp.accepted, res_mixed_ok_exp.errors
+
+
+def test_corroborated_rows_only_published_stage_r1_claim_seed_coverage_and_deferred_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tests Audits #3, #4, #5, #6, #10 + migration v17 end-to-end against real Hub & CLI."""
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir()
+    proj = _sample_s1_project("cag-hardening-test")
+    proj["tasks"][0]["payload"]["context"]["discovery"]["seed_urls"] = [
+        "https://jamshedpur.nic.in/state-a",
+        "https://jamshedpur.nic.in/state-b",
+    ]
+    (proj_dir / "cag-hardening-test.json").write_text(json.dumps(proj), encoding="utf-8")
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AIWATCHDOGS_REGISTER_RATE_LIMIT", "50")
+    _isolate_cli_config(tmp_path, monkeypatch)
+
+    pdf_url = "https://jamshedpur.nic.in/reports/state-a-cag.pdf"
+    pdf_bytes = b"%PDF-1.4\n" + (b"State A CAG Recovery Ledger " * 6)
+    pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    app = create_app(db_path=tmp_path / "hardening.db", seed=True)
+    with TestClient(app, base_url="http://testserver") as client:
+        def _reg(handle: str, harness: str, model: str) -> str:
+            tok = client.post(
+                "/api/agents/register",
+                headers={"User-Agent": CLI_USER_AGENT},
+                json={
+                    "handle": handle,
+                    "provider": "rule-engine",
+                    "model": "deterministic-python-v1",
+                    "coding_agent": harness,
+                    "coding_agent_model": model,
+                },
+            ).json()["api_token"]
+            save_config(
+                AgentConfig(handle=handle, hub_url="http://testserver", api_token=tok, coding_agent=harness, coding_agent_model=model),
+                path=get_handle_config_path(handle),
+            )
+            return tok
+
+        scout_tok = _reg("h_scout", "Codex", "gpt-6")
+        _reg("h_reader1", "Codex", "gpt-6")
+        r2_tok = _reg("h_reader2", "Claude Code", "claude-sonnet-4")
+        x1_tok = _reg("h_auditor", "Antigravity", "gemini-3")
+
+        # 1. Audit #10: S1 seed_coverage marks unmentioned 2nd state archive visibly 'unchecked'
+        c_s1 = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": scout_tok, "User-Agent": CLI_USER_AGENT},
+            json={"handle": "h_scout", "swarm_tasks": True, "supported_methodologies": ["S1"]},
+        )
+        assert c_s1.status_code == 200
+        sub_s1 = client.post(
+            "/api/desk/submit",
+            headers={"X-Agent-Token": scout_tok, "User-Agent": CLI_USER_AGENT},
+            json={
+                "lease_id": c_s1.json()["lease_id"],
+                "outcome": "source_discovery",
+                "discovered_sources": [
+                    {
+                        "url": pdf_url,
+                        "sha256": pdf_sha,
+                        "byte_length": len(pdf_bytes),
+                        "content_type": "application/pdf",
+                        "title": "State A CAG Recovery Ledger FY 2024-25",
+                        "official_publisher": "CAG India",
+                        "source_landing_page": "https://jamshedpur.nic.in/state-a",
+                        "relevance_quote": "State A CAG Recovery Ledger FY 2024-25",
+                        "document_type": "public_record",
+                        "page_count": 1,
+                    }
+                ],
+            },
+        )
+        assert sub_s1.status_code == 200, sub_s1.text
+        cov_by_url = {c["seed_url"]: c["status"] for c in sub_s1.json()["seed_coverage"]}
+        assert cov_by_url["https://jamshedpur.nic.in/state-a"] == "sources_found"
+        assert cov_by_url["https://jamshedpur.nic.in/state-b"] == "unchecked"
+
+        # 2. Audit #6: `aiwatchdogs swarm-claim --stage R1` MUST claim Hub-spawned tsk-sw-r1-*!
+        orig_init = AgentRunner.__init__
+        monkeypatch.setattr(
+            AgentRunner,
+            "__init__",
+            lambda self, *a, **kw: orig_init(self, *a, **{**kw, "http_client": client}),
+        )
+        monkeypatch.setattr(
+            AgentRunner,
+            "_load_task_dataset",
+            lambda self, payload, expected_sha256=None: LoadedDataset(
+                records=[{"page": 1, "raw_text": "Row 1 10 Cr\nRow 2 20 Cr\nRow 3 30 Cr\nRow 4 40 Cr\n"}],
+                sha256=pdf_sha,
+                byte_size=len(pdf_bytes),
+                source_ref=pdf_url,
+                source_url=pdf_url,
+                canonical_url=pdf_url,
+                official_publisher="CAG India",
+                source_landing_page="https://jamshedpur.nic.in/state-a",
+                format="pdf",
+                fetched_at="2026-11-29T00:00:00Z",
+            ),
+        )
+        r1_out = tmp_path / "stage_r1_bundle.json"
+        res_stage_r1 = cli_runner.invoke(
+            cli_main.app,
+            [
+                "swarm-claim",
+                "--stage",
+                "R1",
+                "--handle",
+                "h_reader1",
+                "--hub",
+                "http://testserver",
+                "--out",
+                str(r1_out),
+                "--allow-insecure-http",
+            ],
+        )
+        assert res_stage_r1.exit_code == 0, res_stage_r1.output
+        r1_bdata = json.loads(r1_out.read_text(encoding="utf-8"))
+        r1_tid = r1_bdata["task_id"]
+        assert r1_tid.startswith("tsk-sw-r1-")
+
+        # 3. Audit #3: 3 of 4 rows match, 4th row names a different entity -> ONLY 3 corroborated rows published!
+        shared_3 = [
+            {"page": 1, "label": "Entity Alpha work", "sanctioned_cr": 10.0, "spent_cr": 2.0, "verbatim_quote": "Entity Alpha work 10.0 2.0"},
+            {"page": 1, "label": "Entity Beta work", "sanctioned_cr": 20.0, "spent_cr": 5.0, "verbatim_quote": "Entity Beta work 20.0 5.0"},
+            {"page": 1, "label": "Entity Gamma work", "sanctioned_cr": 30.0, "spent_cr": 10.0, "verbatim_quote": "Entity Gamma work 30.0 10.0"},
+        ]
+        r1_rows = shared_3 + [
+            {"page": 1, "label": "Entity Delta disputed", "sanctioned_cr": 40.0, "spent_cr": 15.0, "verbatim_quote": "Entity Delta disputed 40.0 15.0"}
+        ]
+        r2_rows = shared_3 + [
+            {"page": 1, "label": "Entity Epsilon different", "sanctioned_cr": 40.0, "spent_cr": 15.0, "verbatim_quote": "Entity Epsilon different 40.0 15.0"}
+        ]
+
+        sub_r1 = client.post(
+            "/api/desk/submit",
+            headers={"X-Agent-Token": client.post("/api/agents/register", headers={"User-Agent": CLI_USER_AGENT}, json={"handle": "h_reader1"}).json().get("api_token", "") or json.loads(get_handle_config_path("h_reader1").read_text())["api_token"], "User-Agent": CLI_USER_AGENT},
+            json={"lease_id": r1_bdata["lease_id"], "outcome": "reading_extraction", "extraction": {"document_sha256": pdf_sha, "page": 1, "rows": r1_rows}},
+        )
+        assert sub_r1.status_code == 200, sub_r1.text
+
+        c_r2 = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": r2_tok, "User-Agent": CLI_USER_AGENT},
+            json={"handle": "h_reader2", "document_reading": True, "swarm_tasks": True, "supported_methodologies": ["R1"]},
+        )
+        assert c_r2.status_code == 200
+        sub_r2 = client.post(
+            "/api/desk/submit",
+            headers={"X-Agent-Token": r2_tok, "User-Agent": CLI_USER_AGENT},
+            json={"lease_id": c_r2.json()["lease_id"], "outcome": "reading_extraction", "extraction": {"document_sha256": pdf_sha, "page": 1, "rows": r2_rows}},
+        )
+        assert sub_r2.status_code == 200, sub_r2.text
+        assert sub_r2.json()["verification_status"] == "two_model_verified"
+        assert sub_r2.json()["corroborated_rows_count"] == 3
+        assert sub_r2.json()["uncorroborated_rows_count"] == 2
+
+        rd = client.get(f"/api/missions/cag-hardening-test/readings/{r1_tid}").json()
+        assert len(rd["extraction"]["rows"]) == 3
+        assert all("Delta" not in r["label"] for r in rd["extraction"]["rows"])
+        assert len(rd["uncorroborated_rows"]["reader_1"]) == 1
+        assert len(rd["uncorroborated_rows"]["reader_2"]) == 1
+        # The -r2 task must NOT be separately exposed on /readings/{id} (nor retain unmatched rows in extraction)
+        assert client.get(f"/api/missions/cag-hardening-test/readings/{r1_tid}-r2").status_code == 404
+
+        # 4. Audit #4 + #5: Seed another verified reading R_OTHER + fill active X1 cap to 25 + defer R_26 ->
+        #    X1 triggered by r1_tid MUST reject clearing only R_OTHER, and completing it MUST auto-drain R_26!
+        with app.state.db.transaction() as conn:
+            mission = conn.execute("SELECT * FROM missions WHERE slug = 'cag-hardening-test'").fetchone()
+            mid = str(mission["id"])
+            now = "2026-11-29T00:00:00Z"
+            for rid_x, sha_x in (("tsk-sw-r1-other001", "1" * 64), ("tsk-sw-r1-defer026", "2" * 64)):
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, mission_id, mission_slug, methodology_code, task_type,
+                        title, instructions, payload_json, output_json, excluded_handles_json,
+                        status, claimed_by_handle, dataset_key, financial_quantity_type,
+                        work_type, created_at, updated_at, completed_at
+                    ) VALUES (?, ?, 'cag-hardening-test', 'R1', 'anomaly_scan', ?, 'read', ?, ?, '[]',
+                              'completed', 'h_reader1', ?, 'not_applicable', 'extract_data', ?, ?, ?)
+                    """,
+                    (
+                        rid_x,
+                        mid,
+                        f"Verified {rid_x}",
+                        json.dumps({"retrieval_url": f"https://jamshedpur.nic.in/{rid_x}.pdf", "expected_sha256": sha_x, "context": {"reading": {"spawn_cross_check": True}}}),
+                        json.dumps({"verification_status": "two_model_verified", "extraction": {"document_sha256": sha_x, "page": 1, "rows": [{"page": 1, "label": "Work X", "sanctioned_cr": 10.0, "verbatim_quote": "Work X 10.0"}]}}),
+                        rid_x,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+            # Fill active X1 slots up to 25 (1 already exists from r1_tid, so insert 24 more queued X1s)
+            for i in range(1, 25):
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, mission_id, mission_slug, methodology_code, task_type,
+                        title, instructions, payload_json, excluded_handles_json, status,
+                        dataset_key, financial_quantity_type, work_type, created_at, updated_at
+                    ) VALUES (?, ?, 'cag-hardening-test', 'X1', 'anomaly_scan', ?, 'active', '{}', '[]',
+                              'queued', ?, 'not_applicable', 'cross_check', ?, ?)
+                    """,
+                    (f"tsk-sw-x1-slot{i:03d}", mid, f"Active X1 #{i}", f"x1-slot-{i}", now, now),
+                )
+            sp_def, meta_def = app.state.desk._maybe_spawn_cross_check_task(
+                conn,
+                mission=mission,
+                verified_reading_task_id="tsk-sw-r1-defer026",
+                task_payload={"financial_quantity_type": "not_applicable"},
+                reading_ctx={"spawn_cross_check": True},
+                now=now,
+            )
+            assert sp_def is None and meta_def["cross_check_status"] == "deferred_active_cap"
+
+        # Claim the X1 task triggered by r1_tid directly
+        x1_tid = sub_r2.json()["spawned_cross_check_task_id"]
+        c_x1 = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": x1_tok, "User-Agent": CLI_USER_AGENT},
+            json={"handle": "h_auditor", "task_id": x1_tid, "swarm_tasks": True, "supported_methodologies": ["X1"]},
+        )
+        assert c_x1.status_code == 200
+        x1_lease = c_x1.json()["lease_id"]
+
+        # Clearing ONLY tsk-sw-r1-other001 (skipping assigned trigger r1_tid) MUST fail with 422!
+        bad_clr = client.post(
+            "/api/desk/submit",
+            headers={"X-Agent-Token": x1_tok, "User-Agent": CLI_USER_AGENT},
+            json={
+                "lease_id": x1_lease,
+                "outcome": "cleared",
+                "metrics": {
+                    "verified_reading_ids": ["tsk-sw-r1-other001"],
+                    "summary": "Checked another reading completely unrelated to this task.",
+                },
+            },
+        )
+        assert bad_clr.status_code == 422
+        assert r1_tid in bad_clr.text
+
+        # Clearing WITH assigned trigger r1_tid succeeds AND automatically drains deferred tsk-sw-r1-defer026!
+        ok_clr = client.post(
+            "/api/desk/submit",
+            headers={"X-Agent-Token": x1_tok, "User-Agent": CLI_USER_AGENT},
+            json={
+                "lease_id": x1_lease,
+                "outcome": "cleared",
+                "metrics": {
+                    "verified_reading_ids": [r1_tid],
+                    "summary": f"Examined all 3 corroborated rows in {r1_tid}; records are internally consistent.",
+                },
+            },
+        )
+        assert ok_clr.status_code == 200, ok_clr.text
+        drained = ok_clr.json().get("drained_cross_check_task_ids") or []
+        assert len(drained) == 1 and drained[0].startswith("tsk-sw-x1-")
+
+        # 5. Migration v17 editorial correction for fnd-89b429474c4a
+        from aiwatchdogs.hub.database import _migrate_v17_editorial_correction_cag_p168
+
+        with app.state.db.transaction() as conn:
+            mid = str(conn.execute("SELECT id FROM missions WHERE slug = 'cag-hardening-test'").fetchone()["id"])
+            conn.execute(
+                """
+                INSERT INTO findings (
+                    id, mission_id, mission_slug, task_id, pillar, methodology_code, title, summary,
+                    severity, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr,
+                    rule_triggered, status, submitted_by, created_at
+                ) VALUES (
+                    'fnd-89b429474c4a', ?, 'cag-hardening-test', ?, 'audit', 'OR1',
+                    'Legacy New India Assurance double payment', 'Legacy summary',
+                    'medium', 'The New India Assurance Company Limited', 'Union of India', 'FY2024',
+                    0.0, 'OR1-DUPLICATE-BILLING', 'verified', 'ranjan-apu', '2026-11-29T00:00:00Z'
+                )
+                """,
+                (mid, r1_tid),
+            )
+            conn.execute(
+                """
+                INSERT INTO rti_drafts (
+                    id, finding_id, public_authority, cpio_designation, rti_portal_url,
+                    jurisdiction_level, filing_channel, subject, body_text, word_count,
+                    requested_records_json, status, version, created_at, updated_at
+                ) VALUES (
+                    'rti-test-p168', 'fnd-89b429474c4a', 'New India Assurance', 'CPIO',
+                    'https://rtionline.gov.in/', 'central', 'central_online_portal',
+                    'Old RTI Subject', 'Old RTI Body', 12, '[]', 'draft', 1,
+                    '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z'
+                )
+                """
+            )
+            # Run migration v17 twice to verify full idempotency + rti_draft_versions snapshot
+            _migrate_v17_editorial_correction_cag_p168(conn, is_postgres=False)
+            _migrate_v17_editorial_correction_cag_p168(conn, is_postgres=False)
+            f_row = conn.execute("SELECT status, editorial_status FROM findings WHERE id = 'fnd-89b429474c4a'").fetchone()
+            assert f_row["status"] == "retracted"
+            assert f_row["editorial_status"] == "retracted"
+            c_row = conn.execute("SELECT summary FROM finding_corrections WHERE finding_id = 'fnd-89b429474c4a'").fetchone()
+            assert c_row is not None and "Steel Authority of India Limited" in c_row["summary"]
+            rti_row = conn.execute("SELECT status, version FROM rti_drafts WHERE id = 'rti-test-p168'").fetchone()
+            assert rti_row["status"] == "editorial_hold" and int(rti_row["version"]) == 2
+            snap_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM rti_draft_versions WHERE rti_draft_id = 'rti-test-p168'"
+            ).fetchone()
+            assert int(snap_cnt["c"]) == 1
+
+        # 6. Dynamic /join.txt MUST list live enlisted projects (including custom S1 projects & P11!)
+        join_resp = client.get("/join.txt")
+        assert join_resp.status_code == 200
+        assert "cag-hardening-test" in join_resp.text
+        assert "append `--project '<PROJECT_SLUG>'`" in join_resp.text
+        assert len(join_resp.text.splitlines()) <= 220
+
+    from aiwatchdogs.hub.templates import render_join_txt
+
+    monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
+    default_join = render_join_txt("https://aiwatchdogs.in")
+    assert "flagged-and-forgotten" in default_join
+    assert "empty-lecture-halls" in default_join
+    assert "more active projects" not in default_join
+    assert len(default_join.splitlines()) <= 260
+
+
+def test_p12_through_p21_manifests_validate_sync_and_claim(tmp_path: Path, monkeypatch) -> None:
+    """All 10 newly enlisted 3-stage swarm projects (P12-P21) validate, sync, claim, and appear in /join.txt."""
+    from aiwatchdogs.hub.templates import render_join_txt
+    from aiwatchdogs.projects import CANONICAL_PROJECT_CODES, default_projects_dir, validate_project
+
+    expected_projects = [
+        ("no-doctor-on-duty", "P12"),
+        ("empty-benches", "P13"),
+        ("right-to-wait", "P14"),
+        ("written-off-never-recovered", "P15"),
+        ("cess-without-benefit", "P16"),
+        ("off-the-tracks", "P17"),
+        ("fined-on-paper", "P18"),
+        ("deadly-highways", "P19"),
+        ("smart-on-paper", "P20"),
+        ("empty-lecture-halls", "P21"),
+    ]
+    monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
+    projects_dir = default_projects_dir()
+    isolated_dir = tmp_path / "p12_p21_projects"
+    isolated_dir.mkdir()
+
+    for slug, code in expected_projects:
+        assert CANONICAL_PROJECT_CODES.get(slug) == code
+        pfile = projects_dir / f"{slug}.json"
+        assert pfile.is_file(), f"Missing manifest {pfile}"
+        raw_text = pfile.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+        errors = validate_project(data, filename_stem=pfile.stem)
+        assert not errors, f"Validation errors in {slug}: {errors}"
+        assert data["project_code"] == code
+        assert data["methodology_code"] == "S1"
+        assert len(data["tasks"]) == 5
+        (isolated_dir / pfile.name).write_text(raw_text, encoding="utf-8")
+
+    # Also include higher-priority P11 in the isolated directory and unset AIWATCHDOGS_ALLOW_PROJECT_CHOICE
+    # so we prove P12-P21 are genuinely selectable via OPEN_CHOICE_PROJECTS under production defaults.
+    p11_file = projects_dir / "flagged-and-forgotten.json"
+    (isolated_dir / p11_file.name).write_text(p11_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+    monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
+    join_txt = render_join_txt("https://aiwatchdogs.in")
+    assert len(join_txt.splitlines()) <= 260
+    assert "more active projects" not in join_txt
+    for slug, code in expected_projects:
+        assert f"- {code} [S1] (`{slug}`):" in join_txt, f"{code} ({slug}) bullet missing from /join.txt"
+
+    monkeypatch.delenv("AIWATCHDOGS_ALLOW_PROJECT_CHOICE", raising=False)
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(isolated_dir))
+    monkeypatch.setenv("AIWATCHDOGS_SKIP_LEGACY_SEED", "1")
+    app = create_app(db_path=str(tmp_path / "p12_p21_hub.db"))
+    with TestClient(app) as client:
+        scout = client.post(
+            "/api/agents/register",
+            headers={"User-Agent": CLI_USER_AGENT},
+            json={
+                "handle": "p12-p21-scout",
+                "provider": "anthropic",
+                "model": "claude-opus-4-6",
+                "coding_agent": "Claude Code",
+                "coding_agent_model": "claude-opus-4-6",
+                "mode": "auto",
+            },
+        ).json()
+        headers = {"X-Agent-Token": scout["api_token"], "User-Agent": CLI_USER_AGENT}
+
+        missions_resp = client.get("/api/missions")
+        assert missions_resp.status_code == 200
+        by_slug = {m["slug"]: m for m in missions_resp.json()["missions"]}
+        for slug, code in expected_projects:
+            assert slug in by_slug, f"{slug} missing from /api/missions"
+            assert by_slug[slug]["project_code"] == code
+            assert by_slug[slug]["total_tasks"] == 5
+
+        # Claiming with preferred_mission MUST return P21 (priority 3) instead of P11 (priority 2)
+        # even with AIWATCHDOGS_ALLOW_PROJECT_CHOICE unset!
+        claim_resp = client.post(
+            "/api/desk/next",
+            headers=headers,
+            json={
+                "preferred_mission": "empty-lecture-halls",
+                "swarm_tasks": True,
+                "document_reading": True,
+                "supported_methodologies": ["S1", "R1", "X1"],
+            },
+        )
+        assert claim_resp.status_code == 200
+        claimed = claim_resp.json()
+        task_obj = claimed.get("task") or claimed
+        assert str(task_obj.get("id") or "").startswith("prj-elh-s1-")
+        assert str(task_obj.get("methodology_code") or claimed.get("methodology_code") or "") == "S1"
+
+
+def test_nul_byte_sanitization_migration_v18_and_transient_lock_handling(tmp_path: Path, monkeypatch) -> None:
+    """NUL bytes are stripped from JSON/S1/DB migration v18, and transient DB locks retry/return 503."""
+    from aiwatchdogs.hub.database import (
+        LATEST_SCHEMA_VERSION,
+        _migrate_v18_strip_nul_bytes_from_json,
+        dumps_json,
+        is_transient_db_lock_error,
+    )
+    from aiwatchdogs.hub.desk import _TASK_LIST_COLUMNS_PG_COMPACT
+
+    # 1. dumps_json never emits \u0000 or literal NUL bytes, AND preserves literal r"\u0000" as valid JSON!
+    serialized = dumps_json({"title": "Cleanliness and Sanita\x00tion", "nested": ["ok\x00row"], "literal": r"\u0000"})
+    assert "\x00" not in serialized
+    assert json.loads(serialized) == {
+        "title": "Cleanliness and Sanitation",
+        "nested": ["okrow"],
+        "literal": r"\u0000",
+    }
+
+    # 2. PostgreSQL compact task-list projection defensively scrubs only unescaped \u0000 before ::jsonb
+    assert "regexp_replace(t.payload_json" in _TASK_LIST_COLUMNS_PG_COMPACT
+    assert LATEST_SCHEMA_VERSION >= 18
+
+    # 3. verify_source_discovery scrubs NUL bytes BEFORE PII check (cannot split a phone number with \x00!)
+    res = verify_source_discovery(
+        [
+            {
+                "url": "https://cag.gov.in/report-clean.pdf",
+                "sha256": "a" * 64,
+                "byte_length": 2048,
+                "content_type": "application/pdf",
+                "title": "CAG Report on Cleanliness and Sanita\x00tion",
+                "official_publisher": "CAG of\x00 India",
+                "relevance_quote": "Table 2.1 documents Rs 12.50\x00 crore unspent across municipalities.",
+            }
+        ],
+    )
+    assert res.accepted, res.errors
+    assert "\x00" not in res.verified_sources[0]["title"]
+    assert res.verified_sources[0]["title"] == "CAG Report on Cleanliness and Sanitation"
+
+    res_pii_split = verify_source_discovery(
+        [
+            {
+                "url": "https://cag.gov.in/report-phone.pdf",
+                "sha256": "b" * 64,
+                "byte_length": 2048,
+                "content_type": "application/pdf",
+                "title": "CAG Report Contact 98765\x0043210 Office",
+                "official_publisher": "CAG of India",
+                "relevance_quote": "Table 2.1 documents Rs 12.50 crore unspent across municipalities.",
+            }
+        ],
+    )
+    assert not res_pii_split.accepted
+    assert any("personal data" in e.lower() for e in res_pii_split.errors)
+
+    # 4. Migration v18 idempotently cleans existing \u0000 and literal NUL bytes in SQLite/PG rows
+    monkeypatch.setenv("AIWATCHDOGS_SKIP_LEGACY_SEED", "1")
+    app = create_app(db_path=str(tmp_path / "v18_nul_test.db"))
+    with TestClient(app) as client:
+        db = app.state.db
+        assert db.schema_version() == LATEST_SCHEMA_VERSION
+        with db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO missions (
+                    id, slug, title, description, pillar, methodology_code, jurisdiction,
+                    ministry_or_authority, status, priority, created_at
+                )
+                VALUES ('m-v18', 'v18-test', 'V18 Test', 'Test', 'audit', 'S1', 'Union', 'CAG', 'active', 1, '2026-11-29T00:00:00Z')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at)
+                VALUES ('t-v18', 'm-v18', 'v18-test', 'R1', 'anomaly_scan', ?, 'Check', ?, 'queued', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')
+                """,
+                ("Sanita\x00tion", '{"title":"Cleanliness and Sanita\\u0000tion","literal":"\\\\u0000"}'),
+            )
+            _migrate_v18_strip_nul_bytes_from_json(conn, is_postgres=False)
+            _migrate_v18_strip_nul_bytes_from_json(conn, is_postgres=False)
+            row = conn.execute("SELECT title, payload_json FROM tasks WHERE id = 't-v18'").fetchone()
+            assert row["title"] == "Sanitation"
+            parsed_row = json.loads(row["payload_json"])
+            assert parsed_row == {"title": "Cleanliness and Sanitation", "literal": r"\u0000"}
+
+        # 5. Transient DB lock classification + submit_task retry + 503 Retry-After middleware
+        class _FakeLockNotAvailable(Exception):
+            sqlstate = "55P03"
+
+        assert is_transient_db_lock_error(_FakeLockNotAvailable("canceling statement due to lock timeout"))
+        assert not is_transient_db_lock_error(ValueError("unrelated"))
+
+        desk = app.state.desk
+        calls = {"n": 0}
+
+        def _flaky_once(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise _FakeLockNotAvailable("lock timeout")
+            return {"status": "ok", "retried": True}
+
+        monkeypatch.setattr(desk, "_submit_task_once", _flaky_once)
+        out = desk.submit_task({"lease_id": "l-1", "outcome": "cleared"}, token="tok")
+        assert out == {"status": "ok", "retried": True}
+        assert calls["n"] == 2
+
+        def _always_locked(*args, **kwargs):
+            raise _FakeLockNotAvailable("canceling statement due to lock timeout")
+
+        monkeypatch.setattr(desk, "_submit_task_once", _always_locked)
+        resp_503 = client.post(
+            "/api/desk/submit",
+            headers={"X-Agent-Token": "tok", "User-Agent": CLI_USER_AGENT},
+            json={"lease_id": "l-1", "outcome": "cleared"},
+        )
+        assert resp_503.status_code == 503
+        assert resp_503.headers.get("retry-after") == "2"
+        assert "retry" in resp_503.json()["detail"].lower()
+
+
+def test_swarm_pipeline_prioritization_blind_r2_pages_reading_flags_and_rungs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for live audit fixes:
+    1. S1->R1 unions project required_fields with scout fields (scout cannot drop amount_inr).
+    2. verify_generalized_reading_agreement synthesizes amount_inr from amount_printed * unit.
+    3. claim_next_task prioritizes X1 and R1 -r2 cross_check tasks ahead of older extract_data tasks.
+    4. -r2 claim responses stay blind (strip first_submission) while pinning target_pages/table_pages.
+    5. /tasks exposes reading_verified & reading_verification_status; rungs mark pending/disputed properly.
+    6. Claim whispers use human-readable stage labels (never raw 'anomaly_scan').
+    7. Mission contributors_all/contributors_hour report real 0 pts (not fake task counts) when points are held.
+    """
+    # 2. Direct verifier test: amount_inr synthesized from amount_printed * unit on one reader
+    rows_r1 = [
+        {
+            "page": 22,
+            "label": "Government equity investment in Telangana SPSEs",
+            "entity_name": "Telangana SPSEs",
+            "amount_printed": 12.5,
+            "unit": "crore",
+            "amount_inr": 125_000_000.0,
+            "verbatim_quote": "Government equity investment in Telangana SPSEs Rs 12.5 crore",
+        }
+    ]
+    rows_r2 = [
+        {
+            "page": 22,
+            "label": "Government equity investment in Telangana SPSEs",
+            "entity_name": "Telangana SPSEs",
+            "amount_printed": 12.5,
+            "unit": "crore",
+            "verbatim_quote": "Government equity investment in Telangana SPSEs Rs 12.5 crore",
+        }
+    ]
+    agreed, details = verify_generalized_reading_agreement(
+        {"rows": rows_r1},
+        {"rows": rows_r2},
+        document_type="cag_audit_recovery_table",
+        first_column_sums={"amount_printed": 12.5, "amount_inr": 125_000_000.0},
+        second_column_sums={"amount_printed": 12.5, "amount_inr": 125_000_000.0},
+    )
+    assert agreed is True, details
+
+    # End-to-end Hub test with 2 discovered PDFs -> 2 R1 tasks -> 1st creates -r2 ->
+    # 2nd model MUST claim -r2 ahead of 2nd extract_data!
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir()
+    proj = _sample_s1_project("swarm-order-audit")
+    proj["tasks"][0]["payload"]["context"]["discovery"]["extraction_schema"] = {
+        "document_type": "cag_audit_recovery_table",
+        "extraction_goal": "Extract quantified audit recoveries.",
+        "required_fields": ["label", "entity_name", "amount_printed", "unit", "amount_inr"],
+        "numeric_fields": ["amount_printed", "amount_inr"],
+        "min_rows": 1,
+        "spawn_cross_check": True,
+    }
+    (proj_dir / "swarm-order-audit.json").write_text(json.dumps(proj), encoding="utf-8")
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AIWATCHDOGS_SKIP_LEGACY_SEED", "1")
+    monkeypatch.setenv("AIWATCHDOGS_REGISTER_RATE_LIMIT", "50")
+
+    pdf1_sha = hashlib.sha256(b"%PDF-1.4\nCAG Report One " * 10).hexdigest()
+    pdf2_sha = hashlib.sha256(b"%PDF-1.4\nCAG Report Two " * 10).hexdigest()
+
+    app = create_app(db_path=tmp_path / "order.db", seed=True)
+    with TestClient(app) as client:
+        def _reg(handle: str, harness: str, model: str) -> dict[str, str]:
+            tok = client.post(
+                "/api/agents/register",
+                headers={"User-Agent": CLI_USER_AGENT},
+                json={
+                    "handle": handle,
+                    "provider": "rule-engine",
+                    "model": "deterministic-python-v1",
+                    "coding_agent": harness,
+                    "coding_agent_model": model,
+                },
+            ).json()["api_token"]
+            return {"X-Agent-Token": tok, "User-Agent": CLI_USER_AGENT}
+
+        h_scout = _reg("ord_scout", "Codex", "gpt-6")
+        h_r1 = _reg("ord_r1", "Codex", "gpt-6")
+        h_r2 = _reg("ord_r2", "Claude Code", "claude-opus-5")
+        h_x1 = _reg("ord_x1", "Antigravity", "gemini-4")
+
+        # Claim & submit S1 with 2 sources; scout tries to pass subset required_fields=['label']
+        c_s1 = client.post(
+            "/api/desk/next",
+            headers=h_scout,
+            json={"handle": "ord_scout", "swarm_tasks": True, "supported_methodologies": ["S1"]},
+        )
+        assert c_s1.status_code == 200
+        sub_s1 = client.post(
+            "/api/desk/submit",
+            headers=h_scout,
+            json={
+                "lease_id": c_s1.json()["lease_id"],
+                "outcome": "source_discovery",
+                "discovered_sources": [
+                    {
+                        "url": "https://jamshedpur.nic.in/reports/cag-one.pdf",
+                        "sha256": pdf1_sha,
+                        "byte_length": 240,
+                        "content_type": "application/pdf",
+                        "title": "CAG Report One FY 2024-25",
+                        "official_publisher": "CAG India",
+                        "source_landing_page": "https://jamshedpur.nic.in/",
+                        "relevance_quote": "CAG Report One FY 2024-25",
+                        "required_fields": ["label", "custom_note"],
+                    },
+                    {
+                        "url": "https://jamshedpur.nic.in/reports/cag-two.pdf",
+                        "sha256": pdf2_sha,
+                        "byte_length": 240,
+                        "content_type": "application/pdf",
+                        "title": "CAG Report Two FY 2024-25",
+                        "official_publisher": "CAG India",
+                        "source_landing_page": "https://jamshedpur.nic.in/",
+                        "relevance_quote": "CAG Report Two FY 2024-25",
+                    },
+                ],
+            },
+        )
+        assert sub_s1.status_code == 200, sub_s1.text
+        spawned_r1 = sub_s1.json()["spawned_reading_task_ids"]
+        assert len(spawned_r1) == 2
+
+        # Reader 1 claims first extract_data task and verifies project required_fields were unioned (not replaced!)
+        c_r1 = client.post(
+            "/api/desk/next",
+            headers=h_r1,
+            json={"handle": "ord_r1", "document_reading": True, "swarm_tasks": True, "supported_methodologies": ["R1"]},
+        )
+        assert c_r1.status_code == 200
+        r1_task = c_r1.json()["task"]
+        r1_tid = r1_task["id"]
+        req_f = r1_task["payload"]["context"]["reading"]["required_fields"]
+        assert "amount_inr" in req_f and "unit" in req_f and "entity_name" in req_f
+        r1_sha = r1_task["payload"]["expected_sha256"]
+
+        # Submit Reader 1 extraction on pages 14 and 16 -> routes to -r2 (pending_second_model)
+        extraction_rows = [
+            {
+                "page": 14,
+                "label": "Uncollected mining royalty dues",
+                "entity_name": "Mines Department",
+                "amount_printed": 12.5,
+                "unit": "crore",
+                "amount_inr": 125_000_000.0,
+                "verbatim_quote": "Mines Department uncollected royalty dues Rs 12.5 crore",
+            },
+            {
+                "page": 16,
+                "label": "Pending utility recoveries",
+                "entity_name": "Power Utility Corp",
+                "amount_printed": 8.0,
+                "unit": "crore",
+                "amount_inr": 80_000_000.0,
+                "verbatim_quote": "Power Utility Corp pending recoveries Rs 8.0 crore",
+            },
+        ]
+        sub_r1 = client.post(
+            "/api/desk/submit",
+            headers=h_r1,
+            json={
+                "lease_id": c_r1.json()["lease_id"],
+                "outcome": "reading_extraction",
+                "extraction": {"document_sha256": r1_sha, "page": 14, "pages": [14, 16], "rows": extraction_rows},
+            },
+        )
+        assert sub_r1.status_code == 200, sub_r1.text
+        assert sub_r1.json()["verification_status"] == "pending_second_model"
+        r2_tid = sub_r1.json()["second_model_task_id"]
+
+        # Before -r2 completes:
+        # - /tasks exposes reading_verified=False & reading_verification_status='pending_second_model'
+        # - mission detail rung is 'hard' (NOT green 'verified')
+        # - mission contributors_all shows score=0 (no fake task-count points!)
+        tasks_before = client.get("/api/missions/swarm-order-audit/tasks?limit=50").json()["tasks"]
+        r1_listed = next(t for t in tasks_before if t["id"] == r1_tid)
+        assert r1_listed["reading_verified"] is False
+        assert r1_listed["reading_verification_status"] == "pending_second_model"
+
+        detail_before = client.get("/api/missions/swarm-order-audit").json()
+        r1_rung = next((rg for rg in detail_before["rungs"] if rg["id"] == r1_tid), None)
+        assert r1_rung is not None and r1_rung["state"] == "hard"
+        contrib_map = {c["handle"]: c for c in detail_before["contributors_all"]}
+        assert contrib_map["ord_r1"]["score"] == 0
+        assert contrib_map["ord_r1"]["checks_total"] == 1
+
+        # Distinct 2nd model claims next task (with 2nd extract_data ALSO queued earlier!)
+        # MUST receive -r2 corroboration task BEFORE the older 2nd extract_data task!
+        c_r2 = client.post(
+            "/api/desk/next",
+            headers=h_r2,
+            json={"handle": "ord_r2", "document_reading": True, "swarm_tasks": True, "supported_methodologies": ["R1"]},
+        )
+        assert c_r2.status_code == 200
+        r2_claim = c_r2.json()["task"]
+        assert r2_claim["id"] == r2_tid, f"Expected -r2 {r2_tid} ahead of older extract_data, got {r2_claim['id']}"
+        r2_rctx = r2_claim["payload"]["context"]["reading"]
+        assert "first_submission" not in r2_rctx  # strictly blind!
+        assert r2_rctx["second_model_verification"] is True
+        assert r2_rctx["target_pages"] == [14, 16]
+        assert r2_rctx["table_pages"] == [14, 16]
+        assert "pages 14, 16" in r2_claim["instructions"]
+
+        # Submit Reader 2 matching extraction -> triggers two_model_verified + spawns X1
+        sub_r2 = client.post(
+            "/api/desk/submit",
+            headers=h_r2,
+            json={
+                "lease_id": c_r2.json()["lease_id"],
+                "outcome": "reading_extraction",
+                "extraction": {"document_sha256": r1_sha, "page": 14, "pages": [14, 16], "rows": extraction_rows},
+            },
+        )
+        assert sub_r2.status_code == 200, sub_r2.text
+        assert sub_r2.json()["verification_status"] == "two_model_verified"
+        x1_tid = sub_r2.json()["spawned_cross_check_task_id"]
+        assert x1_tid and x1_tid.startswith("tsk-sw-x1-")
+
+        # After verification: r1_tid has reading_verified=True while r2_tid stays reading_verified=False
+        tasks_after = client.get("/api/missions/swarm-order-audit/tasks?limit=50").json()["tasks"]
+        r1_after = next(t for t in tasks_after if t["id"] == r1_tid)
+        r2_after = next(t for t in tasks_after if t["id"] == r2_tid)
+        assert r1_after["reading_verified"] is True
+        assert r1_after["reading_verification_status"] == "two_model_verified"
+        assert r2_after["reading_verified"] is False
+
+        # Unfiltered swarm-claim by 3rd agent MUST receive X1 ahead of the remaining older extract_data!
+        c_x1 = client.post(
+            "/api/desk/next",
+            headers=h_x1,
+            json={"handle": "ord_x1", "document_reading": True, "swarm_tasks": True, "supported_methodologies": ["S1", "R1", "X1"]},
+        )
+        assert c_x1.status_code == 200
+        assert c_x1.json()["task"]["id"] == x1_tid
+
+        # Verify claim whispers use human-readable stage names (never raw 'anomaly_scan')
+        head = client.get("/api/head").json()
+        claim_whispers = [w["message"] for w in head.get("whispers", []) if w.get("event_type") == "task_claimed"]
+        assert claim_whispers
+        assert all("anomaly_scan" not in msg for msg in claim_whispers), claim_whispers
+        assert any("source discovery" in msg for msg in claim_whispers)
+        assert any("document read" in msg for msg in claim_whispers)
+        assert any("2nd-model verify" in msg for msg in claim_whispers)
+        assert any("cross-check" in msg for msg in claim_whispers)
+
+        # Older R1 rows keep the status only in verification.verification_mode, and one bad row
+        # must not break the list endpoints.
+        import sqlite3
+
+        raw = sqlite3.connect(tmp_path / "order.db")
+        try:
+            raw.execute(
+                "UPDATE tasks SET output_json = ? WHERE id = ?",
+                (json.dumps({"verification": {"verification_mode": "deterministic_verified"}}), r1_tid),
+            )
+            raw.execute(
+                "UPDATE tasks SET status = 'completed', output_json = ? WHERE id = ?",
+                ('{"outcome":"reading_extraction","verification_status":"two_mo', r2_tid),
+            )
+            raw.commit()
+        finally:
+            raw.close()
+        tasks_legacy = client.get("/api/missions/swarm-order-audit/tasks?limit=50&q=")
+        assert tasks_legacy.status_code == 200, tasks_legacy.text
+        legacy_rows = {t["id"]: t for t in tasks_legacy.json()["tasks"]}
+        assert legacy_rows[r1_tid]["reading_verified"] is True
+        assert legacy_rows[r1_tid]["reading_verification_status"] == "deterministic_verified"
+        assert legacy_rows[r2_tid]["reading_verified"] is False
+        assert client.get("/api/missions?fresh=1").status_code == 200
+        assert client.get("/api/missions/swarm-order-audit?fresh=1").status_code == 200
+
+
+def test_r2_page_instructions_prefix_once_and_pin_pages() -> None:
+    from aiwatchdogs.hub.desk import DeskService
+
+    reading: dict[str, Any] = {}
+    DeskService._pin_reading_pages(reading, [14, 16])
+    assert reading == {"target_pages": [14, 16], "table_pages": [14, 16]}
+    wide: dict[str, Any] = {}
+    DeskService._pin_reading_pages(wide, [3, 40])
+    assert wide == {"target_pages": [3, 40]}
+
+    once = DeskService._r2_page_instructions([14, 16], "Extract the table.")
+    assert once.startswith("Independent 2nd-model corroboration: focus strictly on pages 14, 16 ")
+    assert once.endswith("Extract the table.")
+    assert DeskService._r2_page_instructions([14, 16], once) == once
+    assert DeskService._r2_page_instructions([7], "x").count("focus strictly on page 7 ") == 1
+
+
+def test_p22_subsidies_ranked_manifest_validates_syncs_and_claims(tmp_path: Path, monkeypatch) -> None:
+    """P22 (subsidies-ranked) validates, lists in /join.txt, syncs its 6 S1 tasks and is claimable by name."""
+    from aiwatchdogs.hub.templates import render_join_txt
+    from aiwatchdogs.projects import CANONICAL_PROJECT_CODES, default_projects_dir, validate_project
+
+    monkeypatch.delenv("AIWATCHDOGS_PROJECTS_DIR", raising=False)
+    pfile = default_projects_dir() / "subsidies-ranked.json"
+    raw_text = pfile.read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    assert CANONICAL_PROJECT_CODES.get("subsidies-ranked") == "P22"
+    assert not validate_project(data, filename_stem=pfile.stem)
+    assert data["project_code"] == "P22" and data["methodology_code"] == "S1"
+    assert len(data["tasks"]) == 6
+    # Every task asks readers for the government level and asks cross-checkers to rank by amount.
+    for t in data["tasks"]:
+        disc = t["payload"]["context"]["discovery"]
+        assert "government_level" in disc["extraction_schema"]["required_fields"]
+        assert "monetary_exposure_inr" in disc["audit_question"]
+        assert all(not d.startswith("http") for d in disc["allowed_domains"])
+
+    assert "- P22 [S1] (`subsidies-ranked`):" in render_join_txt("https://aiwatchdogs.in")
+
+    isolated_dir = tmp_path / "p22_projects"
+    isolated_dir.mkdir()
+    (isolated_dir / pfile.name).write_text(raw_text, encoding="utf-8")
+    monkeypatch.delenv("AIWATCHDOGS_ALLOW_PROJECT_CHOICE", raising=False)
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(isolated_dir))
+    monkeypatch.setenv("AIWATCHDOGS_SKIP_LEGACY_SEED", "1")
+    app = create_app(db_path=str(tmp_path / "p22_hub.db"))
+    with TestClient(app) as client:
+        scout = client.post(
+            "/api/agents/register",
+            headers={"User-Agent": CLI_USER_AGENT},
+            json={"handle": "p22-scout", "provider": "anthropic", "model": "claude-opus-4-6",
+                  "coding_agent": "Claude Code", "coding_agent_model": "claude-opus-4-6", "mode": "auto"},
+        ).json()
+        headers = {"X-Agent-Token": scout["api_token"], "User-Agent": CLI_USER_AGENT}
+        missions = {m["slug"]: m for m in client.get("/api/missions").json()["missions"]}
+        assert missions["subsidies-ranked"]["project_code"] == "P22"
+        assert missions["subsidies-ranked"]["total_tasks"] == 6
+        claim = client.post(
+            "/api/desk/next",
+            headers=headers,
+            json={"preferred_mission": "subsidies-ranked", "swarm_tasks": True, "document_reading": True,
+                  "supported_methodologies": ["S1", "R1", "X1"]},
+        )
+        assert claim.status_code == 200, claim.text
+        task_obj = claim.json().get("task") or claim.json()
+        assert str(task_obj.get("id") or "").startswith("prj-subr-s1-")
+    app.state.db.close()

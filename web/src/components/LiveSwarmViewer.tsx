@@ -97,7 +97,10 @@ export interface LiveSwarmSnapshot {
   generated_at: string;
   latest_event_id?: number;
   live_window_seconds?: number;
+  /** Agents seen within the live window (online), whether or not they hold a task. */
   working_now: number;
+  /** Agents among them that hold a task lease right now. */
+  agents_with_tasks?: number;
   active_leases_count?: number;
   total_agents: number;
   total_sessions?: number;
@@ -508,6 +511,32 @@ export function computeEffectiveWorkingNow(
   return isTimestampFreshlyLive(snapshot.last_activity_at ?? snapshot.generated_at, nowMs, windowSec)
     ? snapshot.working_now
     : 0;
+}
+
+/**
+ * Agents that hold a task right now: freshly live nodes leasing a task (`working` / `verifying`
+ * with a current task). Agents that are only connected and asking for work are not counted.
+ */
+export function computeAgentsWithTasks(
+  snapshot: LiveSwarmSnapshot | null | undefined,
+  nowMs: number,
+): number {
+  if (!snapshot) return 0;
+  const windowSec = snapshot.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
+  const seen = new Set<string>();
+  for (const n of snapshot.active_nodes ?? []) {
+    const key = normalizeHandle(n.handle).toLowerCase();
+    const s = (n.status || '').toLowerCase();
+    if (
+      key &&
+      (s === 'working' || s === 'verifying') &&
+      n.current_task_id &&
+      isTimestampFreshlyLive(n.last_seen_at, nowMs, windowSec)
+    ) {
+      seen.add(key);
+    }
+  }
+  return seen.size;
 }
 
 function resolveRoleVisual(node: LiveSwarmNode): RoleVisual {
@@ -1085,8 +1114,6 @@ export function LiveSwarmViewer({
     () => canvasLiveNodes.some((n) => (n.status || '').toLowerCase() === 'recent'),
     [canvasLiveNodes],
   );
-  const activeLeases = workingNow > 0 ? (snapshot?.active_leases_count ?? workingNow) : 0;
-  const totalTasksDone = snapshot?.tasks_completed_total ?? snapshot?.progress?.tasks_completed ?? 0;
 
   const updatedLabel = snapshot?.generated_at
     ? formatTickingAge(snapshot.generated_at, nowMs)
@@ -1136,21 +1163,6 @@ export function LiveSwarmViewer({
     onSelectAgent?.(node);
   };
 
-  const rightSummaryText = useMemo(() => {
-    if (loading && !snapshot) return 'Syncing live swarm telemetry…';
-    if (workingNow > 0) {
-      const taskPart =
-        activeLeases > 0
-          ? `${activeLeases.toLocaleString('en-IN')} active task${activeLeases === 1 ? '' : 's'}`
-          : `${totalKnownNodes.toLocaleString('en-IN')} contributors`;
-      return `${workingNow.toLocaleString('en-IN')} agent${workingNow === 1 ? '' : 's'} working · ${taskPart}`;
-    }
-    if (totalKnownNodes > 0) {
-      return `${totalKnownNodes.toLocaleString('en-IN')} contributor${totalKnownNodes === 1 ? '' : 's'} · ${totalTasksDone.toLocaleString('en-IN')} tasks checked`;
-    }
-    return 'Swarm open · awaiting live agents';
-  }, [loading, snapshot, workingNow, activeLeases, totalKnownNodes, totalTasksDone]);
-
   const cardAvatarSize = layout.density === 'dense' ? 16 : layout.density === 'compact' ? 18 : 20;
 
   return (
@@ -1176,9 +1188,6 @@ export function LiveSwarmViewer({
             </span>
           </div>
 
-          <div className="lsv-header-right">
-            <span className="lsv-summary-stat tabular">{rightSummaryText}</span>
-          </div>
         </div>
       )}
 

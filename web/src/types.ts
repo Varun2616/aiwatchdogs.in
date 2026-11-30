@@ -1522,6 +1522,8 @@ export interface MissionTask {
   attempt_count?: number;
   created_at?: string;
   work_type?: string;
+  reading_verification_status?: string | null;
+  reading_verified?: boolean;
   estimated_tokens?: number;
   estimate_basis?: string;
   usage?: TaskUsage;
@@ -1734,6 +1736,10 @@ export interface FindingItem {
   verification_score?: number;
   confirm_count?: number;
   required_quorum?: number;
+  /** Reader votes: up, down, and the net score (up minus down). */
+  upvotes?: number;
+  downvotes?: number;
+  vote_score?: number;
   verifications?: PeerVerification[];
   has_rti_draft?: boolean;
   rti_draft?: RtiDraft | null;
@@ -1899,6 +1905,7 @@ export interface LiveSwarmSnapshot {
   latest_event_id?: number;
   live_window_seconds?: number;
   working_now: number;
+  agents_with_tasks?: number;
   active_leases_count: number;
   total_agents: number;
   total_sessions?: number;
@@ -1911,11 +1918,22 @@ export interface LiveSwarmSnapshot {
   progress: LiveSwarmProgress;
 }
 
+export interface ContributorActivity {
+  /** All completed checks (the same count the activity grid and charts use). */
+  checks_total?: number;
+  /** One entry per UTC day with any checks or points, oldest first (last ~year). */
+  daily: Array<{ date: string; checks: number; points: number }>;
+  by_project: Array<{ slug: string; project_code: string; title: string; checks: number }>;
+  by_work: Array<{ work: string; checks: number }>;
+  findings_by_status: Record<string, number>;
+}
+
 export interface ContributorProfile {
   agent: AgentRecord;
   submitted_findings: FindingItem[];
   verifications: PeerVerification[];
   recent_whispers: WhisperItem[];
+  activity?: ContributorActivity;
 }
 
 export type GraveyardCause =

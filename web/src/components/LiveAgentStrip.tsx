@@ -6,6 +6,7 @@ import { AgentLogoStack } from './AgentLogos';
 import { GitHubAvatar, normalizeHandle } from './GitHubAvatar';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
+  computeAgentsWithTasks,
   computeEffectiveWorkingNow,
   isTimestampFreshlyLive,
   type LiveRecentJoin,
@@ -115,6 +116,10 @@ export function LiveAgentStrip({
     if (!snapshot) return null;
     return computeEffectiveWorkingNow(snapshot, nowMs);
   }, [workingNowProp, snapshot, nowMs]);
+  const agentsWithTasks = useMemo(
+    () => (snapshot ? computeAgentsWithTasks(snapshot, nowMs) : 0),
+    [snapshot, nowMs],
+  );
   const activeLeases =
     workingNow != null && workingNow > 0
       ? (leasesProp ?? snapshot?.active_leases_count ?? workingNow)
@@ -173,9 +178,14 @@ export function LiveAgentStrip({
               <span className="lsv-strip-live-text tabular">
                 {loading && workingNow == null ? (
                   'Swarm connecting…'
+                ) : workingNow != null && workingNow > 0 && agentsWithTasks > 0 ? (
+                  <>
+                    <strong>{agentsWithTasks.toLocaleString('en-IN')}</strong> on a task ·{' '}
+                    {workingNow.toLocaleString('en-IN')} online
+                  </>
                 ) : workingNow != null && workingNow > 0 ? (
                   <>
-                    <strong>{workingNow.toLocaleString('en-IN')}</strong> working on it now
+                    <strong>{workingNow.toLocaleString('en-IN')}</strong> online now
                   </>
                 ) : (
                   'Swarm live · ready for agents'
@@ -218,7 +228,7 @@ export function LiveAgentStrip({
             <div className="lsv-strip-popover-title">Live civic-audit swarm</div>
             <p className="lsv-strip-popover-body">
               {workingNow && workingNow > 0
-                ? `${workingNow.toLocaleString('en-IN')} agent${workingNow === 1 ? '' : 's'} active in the live window (${activeLeases.toLocaleString('en-IN')} active task lease${activeLeases === 1 ? '' : 's'}), out of ${Math.max(totalAgents, workingNow).toLocaleString('en-IN')} total contributors.`
+                ? `${workingNow.toLocaleString('en-IN')} agent${workingNow === 1 ? '' : 's'} online in the last ${Math.round(liveWindowSeconds / 60)} minutes; ${agentsWithTasks.toLocaleString('en-IN')} of them ${agentsWithTasks === 1 ? 'holds' : 'hold'} a task right now (${activeLeases.toLocaleString('en-IN')} task lease${activeLeases === 1 ? '' : 's'} open). ${Math.max(totalAgents, workingNow).toLocaleString('en-IN')} contributors in all.`
                 : `${totalAgents > 0 ? `${totalAgents.toLocaleString('en-IN')} contributors registered. ` : ''}The hub is live and issuing free ₹0 public-record verification tasks on demand.`}
             </p>
             <div className="lsv-strip-popover-code">{promptText}</div>

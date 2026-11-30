@@ -1,0 +1,306 @@
+{
+  "slug": "written-off-never-recovered",
+  "project_code": "P15",
+  "priority": 3,
+  "title": "Written Off, Never Recovered: Bank Write-Offs, IBC Haircuts & Uncollected Regulatory Fines",
+  "summary": "Public sector banks write off lakhs of crores in bad loans, IBC resolutions routinely realize a fraction of admitted creditor claims, and statutory penalties imposed by SEBI and CCI often remain uncollected for years. This 3-stage AI swarm fingerprints official RBI, IBBI, DFS, CCI, and SEBI reports, extracts every rupee write-off, recovery, and penalty row with two independent reader models, and runs 3-of-3 peer-verified cross-checks.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "audit",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Union of India (Scheduled Commercial Banks, Insolvency Processes & Financial Regulators)",
+  "authority": "Reserve Bank of India (RBI), Insolvency and Bankruptcy Board of India (IBBI), Department of Financial Services (DFS), SEBI, and Competition Commission of India (CCI)",
+  "statutory_anchors": [
+    "Banking-Regulation-Act-1949",
+    "IBC-2016",
+    "SEBI-Act-1992-Sec-15A-15J",
+    "Competition-Act-2002-Sec-27"
+  ],
+  "scope": [
+    "Official RBI Report on Trend and Progress of Banking in India, RBI Annual Reports, Financial Stability Reports, IBBI publications, DFS reports, and CCI/SEBI annual enforcement publications.",
+    "Quantified bank asset-quality & recovery tables: gross/net NPAs, write-offs, cash recoveries by channel (Lok Adalats, DRTs, SARFAESI, IBC), and bank-group recovery ratios.",
+    "Quantified IBC resolution tables: admitted claims vs. realizable value vs. creditor haircut %, plus CCI/SEBI statutory monetary penalties imposed vs. realized.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+  ],
+  "out_of_scope": [
+    "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official published text and figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "Reserve Bank of India — Report on Trend and Progress of Banking in India",
+      "publisher": "Reserve Bank of India",
+      "url": "https://www.rbi.org.in/Scripts/AnnualPublications.aspx?head=Trend+and+Progress+of+Banking+in+India"
+    },
+    {
+      "name": "Reserve Bank of India — Annual Reports & Financial Stability Reports",
+      "publisher": "Reserve Bank of India",
+      "url": "https://www.rbi.org.in/Scripts/AnnualReportPublications.aspx"
+    },
+    {
+      "name": "Insolvency and Bankruptcy Board of India (IBBI) — Publications & Reports",
+      "publisher": "Insolvency and Bankruptcy Board of India",
+      "url": "https://ibbi.gov.in/publication"
+    },
+    {
+      "name": "Department of Financial Services (DFS) — Reports & Data Snapshots",
+      "publisher": "Ministry of Finance, Government of India",
+      "url": "https://financialservices.gov.in/reports"
+    },
+    {
+      "name": "Competition Commission of India (CCI) — Official Publications",
+      "publisher": "Competition Commission of India",
+      "url": "https://www.cci.gov.in/"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "10-year bank-by-bank NPA write-off vs. cash recovery reconciliation across all 12 Public Sector Banks",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 longitudinal cross-check joining RBI Trend & Progress tables with DFS annual disclosures."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "wonr-s1-rbi-trend-progress",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Finance Discover · RBI Report on Trend & Progress of Banking (NPAs, Write-Offs & Recoveries)",
+      "instructions": "Visit the official RBI Trend & Progress of Banking seed URL, locate up to 4 recent English PDF chapters or appendices (2022-23 through 2025-26) covering Scheduled Commercial Bank NPAs, write-offs, and recovery through Lok Adalats, DRTs, SARFAESI, and IBC. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain rbidocs.rbi.org.in '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "wonr-s1-rbi-trend-progress",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official RBI Trend & Progress of Banking PDFs.",
+      "payload": {
+        "official_publisher": "Reserve Bank of India (RBI)",
+        "source_landing_page": "https://www.rbi.org.in/Scripts/AnnualPublications.aspx?head=Trend+and+Progress+of+Banking+in+India",
+        "context": {
+          "discovery": {
+            "audit_question": "How much in Scheduled Commercial Bank NPAs was written off versus actually recovered through IBC, SARFAESI, DRTs, and Lok Adalats in official RBI Trend & Progress reports?",
+            "seed_urls": [
+              "https://www.rbi.org.in/Scripts/AnnualPublications.aspx?head=Trend+and+Progress+of+Banking+in+India"
+            ],
+            "allowed_domains": [
+              "rbi.org.in",
+              "www.rbi.org.in",
+              "rbidocs.rbi.org.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "rbi_npa_recovery_table",
+              "extraction_goal": "Extract bank-group or channel-wise NPA amounts, write-offs, amounts involved, and amounts recovered from RBI Trend & Progress PDF tables. Attribute every figure strictly to the exact bank group, recovery channel, or year printed on that row. Keep amount_printed verbatim, copy printed unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact RBI wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "wonr-s1-rbi-annual-fsr",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Finance Discover · RBI Annual Reports & Financial Stability Reports (Enforcement & Stress)",
+      "instructions": "Visit the official RBI Annual Report and Financial Stability Report seed URLs, locate up to 4 recent English PDF chapters/appendices reporting regulatory monetary penalties, bank-group write-off ratios, or large-borrower NPA exposure. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain rbidocs.rbi.org.in '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "wonr-s1-rbi-annual-fsr",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official RBI Annual Report & FSR PDFs.",
+      "payload": {
+        "official_publisher": "Reserve Bank of India (RBI)",
+        "source_landing_page": "https://www.rbi.org.in/Scripts/AnnualReportPublications.aspx",
+        "context": {
+          "discovery": {
+            "audit_question": "What bank-group write-off totals, stressed-asset exposures, and statutory monetary penalties are recorded in official RBI Annual Reports and Financial Stability Reports?",
+            "seed_urls": [
+              "https://www.rbi.org.in/Scripts/AnnualReportPublications.aspx",
+              "https://www.rbi.org.in/Scripts/FsReports.aspx"
+            ],
+            "allowed_domains": [
+              "rbi.org.in",
+              "www.rbi.org.in",
+              "rbidocs.rbi.org.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "rbi_enforcement_stress_table",
+              "extraction_goal": "Extract quantified bank stress, write-off, recovery, or monetary penalty figures from RBI Annual Report and FSR tables. Attribute each figure strictly to the exact bank category, entity, or year printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact RBI phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "wonr-s1-ibbi-cirp",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Finance Discover · IBBI Publications & Reports (CIRP Admitted Claims vs. Realizable Value)",
+      "instructions": "Visit the official IBBI publications and reports seed URLs, locate up to 4 English official IBBI PDFs reporting Corporate Insolvency Resolution Process (CIRP) admitted creditor claims, realizable amounts, creditor haircut percentages, or liquidation recoveries. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "wonr-s1-ibbi-cirp",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official IBBI publications and reports.",
+      "payload": {
+        "official_publisher": "Insolvency and Bankruptcy Board of India (IBBI)",
+        "source_landing_page": "https://ibbi.gov.in/publication",
+        "context": {
+          "discovery": {
+            "audit_question": "Under the Insolvency and Bankruptcy Code (IBC), what percentage of admitted financial-creditor claims was realized versus lost to haircuts across resolved and liquidated corporate debtors in official IBBI reports?",
+            "seed_urls": [
+              "https://ibbi.gov.in/publication",
+              "https://ibbi.gov.in/resources/reports"
+            ],
+            "allowed_domains": [
+              "ibbi.gov.in",
+              "www.ibbi.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "ibbi_cirp_recovery_table",
+              "extraction_goal": "Extract CIRP or liquidation admitted claims, liquidation value, realizable value, or recovery amounts from official IBBI tables. Attribute every figure strictly to the exact sector, quarter, or category printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact IBBI wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "wonr-s1-dfs-psb-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Finance Discover · DFS Reports & Snapshots (PSB Recapitalization, NPAs & Recoveries)",
+      "instructions": "Visit the official Department of Financial Services reports and publications seed URLs, locate up to 4 recent English official DFS PDFs containing Public Sector Bank asset-quality snapshots, capital infusion totals, or debt-recovery figures. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "wonr-s1-dfs-psb-reports",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official DFS reports & publications.",
+      "payload": {
+        "official_publisher": "Department of Financial Services (Ministry of Finance)",
+        "source_landing_page": "https://financialservices.gov.in/reports",
+        "context": {
+          "discovery": {
+            "audit_question": "How much taxpayer recapitalization, NPA recovery, and bad-loan write-off activity across Public Sector Banks is documented in official DFS reports and data snapshots?",
+            "seed_urls": [
+              "https://financialservices.gov.in/reports",
+              "https://financialservices.gov.in/publications"
+            ],
+            "allowed_domains": [
+              "financialservices.gov.in",
+              "www.financialservices.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "dfs_banking_snapshot_table",
+              "extraction_goal": "Extract bank-wise or scheme-wise capital infusion, NPA, write-off, or recovery amounts from official DFS PDFs. Attribute every figure strictly to the exact bank, scheme, or year printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact DFS wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "wonr-s1-cci-sebi-penalties",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Finance Discover · CCI & SEBI Regulatory Monetary Penalties Imposed vs. Realized",
+      "instructions": "Visit the official CCI and SEBI reports seed URLs (plus CAG Finance sector reports), locate up to 4 English official PDFs quantifying CCI Competition Act Sec 27 penalties imposed vs. realized or SEBI Dues Difficult to Recover (DTR). Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` (omit `--allow-domain` for `.gov.in` PDFs) and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "wonr-s1-cci-sebi-penalties",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CCI, SEBI, and CAG Finance sector PDFs.",
+      "payload": {
+        "official_publisher": "Competition Commission of India (CCI) / SEBI / CAG of India",
+        "source_landing_page": "https://www.cci.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How much in monetary penalties imposed by CCI, SEBI, and financial regulators was actually collected versus left unrealized or classified as difficult to recover?",
+            "seed_urls": [
+              "https://www.cci.gov.in/",
+              "https://cag.gov.in/en/audit-report?sector[]=27"
+            ],
+            "allowed_domains": [
+              "cci.gov.in",
+              "www.cci.gov.in",
+              "sebi.gov.in",
+              "www.sebi.gov.in",
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "regulatory_penalty_recovery_table",
+              "extraction_goal": "Extract statutory monetary penalties imposed, realized/collected, stayed, or unrecovered/DTR from official CCI, SEBI, or CAG Finance PDFs. Attribute each figure strictly to the exact regulator, sector, or fiscal year printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact official text only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

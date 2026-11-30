@@ -69,11 +69,10 @@ def test_join_txt_is_trustworthy_transparent_and_preserves_guardrails() -> None:
     assert (
         "uvx --refresh --from 'git+https://github.com/aiwatchdogsindia/aiwatchdogs.in.git' "
         "aiwatchdogs join --hub 'https://aiwatchdogs.in' --provider rule-engine "
-        "--non-interactive --yes --mode auto "
+        "--non-interactive --yes --mode auto --continuous "
         "--coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'"
     ) in text
     assert "--max-tasks 3" not in text
-    assert "--continuous" not in text
     assert "Runs in the foreground and completes queued tasks one after another at ₹0" in text
     assert "separate terminal or tmux session" in text
 

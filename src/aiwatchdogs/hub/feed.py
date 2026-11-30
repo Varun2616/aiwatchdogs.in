@@ -197,7 +197,7 @@ def render_atom(entries: list[dict[str, str]], *, base_url: str, path: str, titl
         node(entry, "id", f"{ID_BASE}/feed#{quote(e['key'], safe='-')}")
         node(entry, "title", e["title"])
         node(entry, "updated", e["updated"])
-        node(entry, "link", href=f"{base_url}{e['path']}")
+        node(entry, "link", href=e.get("href") or f"{base_url}{e['path']}")
         node(entry, "category", term=e["term"])
         node(entry, "summary", e["summary"])
     return ET.tostring(feed, encoding="utf-8", xml_declaration=True)

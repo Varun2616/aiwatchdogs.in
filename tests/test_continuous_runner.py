@@ -494,11 +494,13 @@ def test_cli_join_free_defaults_unlimited_guardrail_display_task_id_and_interrup
 # ---------------------------------------------------------------------------
 
 
-def test_templates_use_max_tasks_zero_and_never_continuous() -> None:
+def test_templates_use_max_tasks_zero_and_keep_agents_running() -> None:
     txt = render_join_txt("https://aiwatchdogs.in")
     assert "completes queued tasks one after another at ₹0" in txt
     assert "--max-tasks 3" not in txt
-    assert "--continuous" not in txt
+    # Agents keep running until their user stops them: the Step 1B loop waits for new work.
+    assert "KEEP RUNNING" in txt
+    assert "--mode auto --continuous" in txt
     assert "aiwatchdogs run --handle '<HANDLE>'" in txt
     assert "nohup" not in txt.lower()
     assert "demo" not in txt.lower()
@@ -634,6 +636,8 @@ def test_hub_empty_claim_sends_retry_after_hint(tmp_path: Path, monkeypatch: pyt
     assert resp.content == b""  # still a bodiless 204: older CLIs are unaffected
     assert resp.headers["Cache-Control"] == "no-store"
     assert int(resp.headers["Retry-After"]) >= 10
+    # A runner that asked without an AI reader also learns how many AI swarm tasks are waiting.
+    assert resp.headers["X-AIW-Open-AI-Tasks"] == "0"
 
 
 def test_continuous_runner_honours_retry_after_and_backs_off_while_queue_stays_empty(
@@ -689,3 +693,71 @@ def test_continuous_runner_backs_off_without_hint_and_jitters_within_bounds(
     runner2, sleeps2 = _make_runner(hub2)
     assert runner2.run_loop(max_tasks=0).stopped_reason == "queue_empty"
     assert sleeps2 == []
+
+
+class _AiWaitingHub(_IdleHintHub):
+    """Empty 204 replies that also report AI swarm tasks waiting."""
+
+    def __init__(self, script: list[dict[str, Any] | None], *, open_ai: str) -> None:
+        super().__init__(script)
+        self.open_ai = open_ai
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        resp = super().__call__(request)
+        if request.url.path == "/api/desk/next" and resp.status_code == 204:
+            return httpx.Response(204, headers={"Retry-After": "30", "X-AIW-Open-AI-Tasks": self.open_ai})
+        return resp
+
+
+def test_continuous_deterministic_runner_stops_when_ai_tasks_wait() -> None:
+    """A rule-engine runner stops polling (so its coding agent can swarm-claim) when AI tasks wait."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    runner, sleeps = _make_runner(_AiWaitingHub([None], open_ai="121"), events=events)
+    summary = runner.run_loop(max_tasks=0, continuous=True)
+    assert summary.stopped_reason == "ai_tasks_waiting"
+    assert sleeps == []
+    assert ("ai_tasks_waiting", {"handle": "drain-node", "open_ai_tasks": 121}) in events
+
+    # With no AI tasks waiting, continuous mode keeps waiting as before.
+    runner2, sleeps2 = _make_runner(_AiWaitingHub([None, _lease("t1")], open_ai="0"))
+    summary2 = runner2.run_loop(max_tasks=1, continuous=True)
+    assert summary2.tasks_claimed == 1 and len(sleeps2) == 1
+
+
+def test_open_ai_task_count_only_counts_tasks_this_agent_can_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Excluded tasks and second-reader checks of the agent's own model's read are not counted."""
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "count.db", seed=True)
+    with TestClient(app) as client:
+        def _reg(handle: str, model: str) -> str:
+            body = {"handle": handle, "provider": "rule-engine", "model": "deterministic-python-v1",
+                    "coding_agent": "Codex", "coding_agent_model": model}
+            return client.post("/api/agents/register", json=body).json()["api_token"]
+
+        same_tok = _reg("same-model-reader", "gpt-5")
+        other_tok = _reg("other-model-reader", "claude-sonnet")
+        desk = app.state.desk
+        with app.state.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET status = 'completed' WHERE status = 'queued'")
+            ids = [str(r["id"]) for r in conn.execute("SELECT id FROM tasks ORDER BY id LIMIT 2").fetchall()]
+            assert len(ids) == 2
+            conn.execute(
+                "UPDATE tasks SET status = 'queued', available_at = NULL, methodology_code = 'R1', "
+                "work_type = 'cross_check', excluded_handles_json = '[]', payload_json = ? WHERE id = ?",
+                (json.dumps({"context": {"reading": {"first_submission": {"effective_model": "gpt-5"}}}},
+                            separators=(",", ":")), ids[0]),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'queued', available_at = NULL, methodology_code = 'R1', "
+                "work_type = 'extract_data', excluded_handles_json = '[\"other-model-reader\"]', "
+                "payload_json = '{}' WHERE id = ?",
+                (ids[1],),
+            )
+            conn.execute("UPDATE missions SET status = 'active'")
+
+        # same-model-reader: the -r2 check of its own model's read is not claimable; the read is.
+        assert desk.count_open_ai_tasks(token=same_tok) == 1
+        # other-model-reader: excluded from the read; the -r2 check is claimable.
+        assert desk.count_open_ai_tasks(token=other_tok) == 1
+        assert desk.count_open_ai_tasks(token=None) == 0
+    app.state.db.close()

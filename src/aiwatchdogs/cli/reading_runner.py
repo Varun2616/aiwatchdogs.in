@@ -47,8 +47,9 @@ def extract_pdf_pages_for_reading(
     records: list[dict[str, Any]],
     *,
     table_pages: list[int] | None = None,
+    target_pages: list[int] | None = None,
 ) -> dict[int, str]:
-    """Build an ordered ``{page_no: text}`` map from PDF loader records, scoped to ``table_pages`` if set."""
+    """Build an ordered ``{page_no: text}`` map from PDF loader records, scoped to ``target_pages`` or ``table_pages``."""
     all_pages: dict[int, str] = {}
     for rec in records:
         if not isinstance(rec, dict):
@@ -57,6 +58,13 @@ def extract_pdf_pages_for_reading(
         if isinstance(raw_p, int) and not isinstance(raw_p, bool) and raw_p >= 1:
             txt = str(rec.get("raw_text") or "").replace("\ufffd", " ").strip()
             all_pages[raw_p] = txt
+
+    if isinstance(target_pages, list) and target_pages:
+        wanted = {p for p in target_pages if isinstance(p, int) and not isinstance(p, bool) and p >= 1}
+        if wanted:
+            scoped = {p: txt for p, txt in sorted(all_pages.items()) if p in wanted}
+            if scoped:
+                return scoped
 
     if (
         isinstance(table_pages, list)
@@ -468,6 +476,8 @@ def build_coding_agent_reading_bundle(
         )
         extraction_template["printed_grand_total"] = exp_gt
 
+    # Never expose first-reader numeric answers to a 2nd-model verifier (keeps corroboration strictly blind).
+    public_reading_ctx = {k: v for k, v in reading_ctx.items() if k != "first_submission"}
     return {
         "lease_id": lease.get("lease_id"),
         "lease_expires_at": lease.get("lease_expires_at"),
@@ -479,7 +489,7 @@ def build_coding_agent_reading_bundle(
         "document_sha256": sha256,
         "has_image_only_pages": bool(image_only_pages),
         "image_only_pages": image_only_pages,
-        "reading_context": reading_ctx,
+        "reading_context": public_reading_ctx,
         "extraction_template": extraction_template,
         "page_texts": {str(k): v for k, v in page_texts.items()},
         "page_images": {str(k): v for k, v in sorted((page_images or {}).items())},
@@ -522,6 +532,7 @@ def build_coding_agent_swarm_bundle(
     if method == "S1":
         disc_ctx = ctx.get("discovery") if isinstance(ctx.get("discovery"), dict) else {}
         ext_schema = disc_ctx.get("extraction_schema") if isinstance(disc_ctx.get("extraction_schema"), dict) else {}
+        seed_urls_list = disc_ctx.get("seed_urls") if isinstance(disc_ctx.get("seed_urls"), list) else []
         return {
             **common,
             "stage": "S1_source_discovery",
@@ -544,6 +555,14 @@ def build_coding_agent_swarm_bundle(
                         "document_type": str(ext_schema.get("document_type") or "public_record"),
                         "page_count": 1,
                     }
+                ],
+                "seed_outcomes": [
+                    {
+                        "seed_url": str(su),
+                        "status": "<sources_found | checked_no_qualifying_report | unchecked>",
+                        "notes": "",
+                    }
+                    for su in seed_urls_list
                 ],
                 "whisper": "<optional short public summary>",
             },
@@ -632,7 +651,8 @@ def build_coding_agent_swarm_bundle(
                 "title": "<neutral factual observation title (10..220 chars)>",
                 "summary": "<neutral plain-language summary of verified numbers/discrepancies (20..3000 chars)>",
                 "severity": "medium",
-                "entity_name": str(payload.get("official_publisher") or "<public body>"),
+                "entity_name": "<exact audited ministry, PSU, department, or body named on the cited verified row (NOT the report publisher)>",
+                "fiscal_year": "<fiscal year printed in the cited source, e.g. FY2021-22, or 'unspecified'>",
                 "monetary_exposure_inr": 0.0,
                 "anomaly_metrics": {
                     "metric_name": 0.0,

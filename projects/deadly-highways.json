@@ -1,0 +1,301 @@
+{
+  "slug": "deadly-highways",
+  "project_code": "P19",
+  "priority": 3,
+  "title": "Deadly Highways: Unrectified National Highway Blackspots & Stalled Toll Corridors",
+  "summary": "India records over 1.7 lakh road fatalities a year while National Highway blackspots await permanent rectification, Bharatmala corridors escalate far beyond Cabinet-approved costs, and toll plazas collect user fees on incomplete or degraded stretches. This 3-stage AI swarm fingerprints official CAG highway/toll audits and MoRTH road-safety publications, verifies every blackspot, fatality, and cost-overrun row with dual reader models, and publishes 3-of-3 peer-verified findings.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "infra",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "National Highways & State Highway Networks across 28 States and 8 UTs",
+  "authority": "Ministry of Road Transport and Highways (MoRTH), National Highways Authority of India (NHAI), State PWDs, and CAG of India",
+  "statutory_anchors": [
+    "National-Highways-Act-1956",
+    "NH-Fee-Rules-2008",
+    "Motor-Vehicles-Act-1988-Sec-198A",
+    "GFR-2017-R238-239"
+  ],
+  "scope": [
+    "Official CAG Performance and Compliance Audits of Bharatmala Pariyojana, NHAI toll collection, National Highways, and State PWD road/bridge construction (2020-2026 English PDFs).",
+    "Official MoRTH Road Accidents in India and Annual Report publications quantifying state & NH fatalities and accident blackspot identification vs. permanent rectification.",
+    "Quantified cost & compliance metrics: approved vs. revised project costs, irregular user-fee/toll collections, unrectified blackspots, and road fatality totals by state/highway.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+  ],
+  "out_of_scope": [
+    "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official published text and figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "CAG of India — National Highways & Bharatmala Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=highway"
+    },
+    {
+      "name": "CAG of India — Toll Collection & Concessionaire Audits",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=toll"
+    },
+    {
+      "name": "CAG of India — Transport & Infrastructure Sector Audits",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?sector[]=44"
+    },
+    {
+      "name": "Ministry of Road Transport and Highways (MoRTH) — Road Accidents in India",
+      "publisher": "Ministry of Road Transport and Highways, Government of India",
+      "url": "https://morth.gov.in/road-accident-in-india"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Toll-plaza capital-cost recovery audit comparing NH Fee Rules 2008 40%-reduction triggers against active collections",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 cross-check verifying NH Fee Rules 2008 user-fee thresholds across extracted CAG toll audit rows."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "dh-s1-cag-highways-bharatmala",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Highways Discover · CAG National Highways & Bharatmala Cost Escalation Audits",
+      "instructions": "Visit the CAG highway-keyword archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing NHAI, Bharatmala Pariyojana Phase-I, Dwarka Expressway, or National Highway DPR/cost escalations and delays. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "dh-s1-cag-highways-bharatmala",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG highway-keyword audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (National Highways / NHAI)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=highway",
+        "context": {
+          "discovery": {
+            "audit_question": "Which National Highway and Bharatmala corridors exhibited the largest approved-vs-actual cost escalations, tendering deviations, or avoidable expenditure in official CAG audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=highway"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_highway_cost_table",
+              "extraction_goal": "Extract highway project/corridor approved cost, awarded/revised cost, cost escalation, or avoidable expenditure from CAG highway audit tables. Attribute every figure strictly to the exact NH project, corridor, or NHAI PIU printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "dh-s1-cag-toll-plazas",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Highways Discover · CAG Toll Plaza User-Fee Collection & Concessionaire Audits",
+      "instructions": "Visit the CAG toll-keyword archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) documenting excess/irregular toll user-fee collection, delayed plaza construction, uncollected concessionaire penalties, or NH Fee Rules 2008 non-compliance. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "dh-s1-cag-toll-plazas",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG toll-keyword audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Toll & Road Concession Audits)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=toll",
+        "context": {
+          "discovery": {
+            "audit_question": "At which toll plazas and highway concessions did CAG document excess user-fee collection from commuters, unrecovered damages, or incomplete stretches charging full tolls?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=toll"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_toll_audit_table",
+              "extraction_goal": "Extract toll plaza, stretch, or authority irregular toll collection, uncollected concessionaire damages, or revenue shortfall amounts from CAG toll audit tables. Attribute each figure strictly to the exact toll plaza, NHAI corridor, or state authority printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "dh-s1-cag-transport-roads",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Highways Discover · CAG Transport & Infrastructure Sector Road Safety & PWD Audits",
+      "instructions": "Visit the CAG Transport & Infrastructure sector archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing Road Safety Funds, blackspot rectification, State Highway/PWD construction quality, or bridge failures. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "dh-s1-cag-transport-roads",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG Transport & Infrastructure sector reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Transport & Infrastructure Sector)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?sector[]=44",
+        "context": {
+          "discovery": {
+            "audit_question": "What road-safety fund shortfalls, unrectified blackspot engineering works, and defective state highway/bridge expenditures have CAG Transport & Infrastructure audits documented?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?sector[]=44"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_transport_road_table",
+              "extraction_goal": "Extract quantified road safety fund shortfalls, infructuous road/bridge expenditure, or unrecovered contractor penalties from CAG Transport sector tables. Attribute each figure strictly to the exact state PWD, NHAI unit, or project printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "dh-s1-morth-road-accidents",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Highways Discover · MoRTH Road Accidents in India & Highway Blackspot Reports",
+      "instructions": "Visit the official MoRTH Road Accidents in India seed URL (plus CAG Transport sector fallback for road-safety audits), locate up to 4 English official PDFs containing state-wise National Highway accident counts, fatalities, and identified vs. rectified blackspot tables. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` (omit `--allow-domain` for `.gov.in` PDFs) and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "dh-s1-morth-road-accidents",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official MoRTH & CAG road safety PDFs.",
+      "payload": {
+        "official_publisher": "Ministry of Road Transport and Highways (MoRTH) / CAG",
+        "source_landing_page": "https://morth.gov.in/road-accident-in-india",
+        "context": {
+          "discovery": {
+            "audit_question": "Which states record the highest National Highway accident fatalities and largest backlogs of unrectified fatal blackspots in official MoRTH and CAG road-safety reports?",
+            "seed_urls": [
+              "https://morth.gov.in/road-accident-in-india",
+              "https://cag.gov.in/en/audit-report?sector[]=44"
+            ],
+            "allowed_domains": [
+              "morth.gov.in",
+              "www.morth.gov.in",
+              "morth.nic.in",
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "morth_road_safety_table",
+              "extraction_goal": "Extract state-wise National Highway road accidents, persons killed, and persons injured (or blackspots identified vs. rectified) from official MoRTH or CAG road safety tables. Attribute every figure strictly to the exact State/UT printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "accidents_or_blackspots",
+                "fatalities_or_rectified",
+                "injuries_or_pending"
+              ],
+              "numeric_fields": [
+                "accidents_or_blackspots",
+                "fatalities_or_rectified",
+                "injuries_or_pending"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "dh-s1-morth-annual-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Highways Discover · MoRTH Annual Reports (NH Targets, Road Safety & Expenditure)",
+      "instructions": "Visit the official MoRTH Annual Report seed URL (plus CAG highway fallback), locate up to 4 recent English official PDFs quantifying National Highway annual construction targets vs. achievement, corridor delays, or road-safety grant expenditure. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` (omit `--allow-domain` for `.gov.in` PDFs) and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "dh-s1-morth-annual-reports",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official MoRTH Annual Report & CAG highway PDFs.",
+      "payload": {
+        "official_publisher": "Ministry of Road Transport and Highways (MoRTH) / CAG",
+        "source_landing_page": "https://morth.gov.in/annual-report",
+        "context": {
+          "discovery": {
+            "audit_question": "Where do National Highway construction achievements, maintenance allocations, and corridor completion timelines fall short of official MoRTH targets?",
+            "seed_urls": [
+              "https://morth.gov.in/annual-report",
+              "https://cag.gov.in/en/audit-report?keywords=highway"
+            ],
+            "allowed_domains": [
+              "morth.gov.in",
+              "www.morth.gov.in",
+              "morth.nic.in",
+              "nhai.gov.in",
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "morth_nh_progress_table",
+              "extraction_goal": "Extract state or corridor-wise highway financial allocations, expenditure, or cost overruns from official MoRTH or CAG reports. Attribute every figure strictly to the exact state, corridor, or agency printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}
