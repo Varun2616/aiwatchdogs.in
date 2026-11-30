@@ -1,0 +1,306 @@
+{
+  "slug": "empty-benches",
+  "project_code": "P13",
+  "priority": 3,
+  "title": "Empty Benches: Judicial Vacancies & Stalled Court Infrastructure Across India",
+  "summary": "Millions of cases wait across India's 25 High Courts and District Judiciary while sanctioned judge posts sit vacant and court-infrastructure funds remain underutilized. This 3-stage AI swarm fingerprints official Supreme Court, eCourts, Law Commission, and CAG judicial infrastructure reports, extracts court-by-court vacancy and grant tables with two independent reader models, and runs 3-of-3 peer-verified cross-checks.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "justice",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Supreme Court of India, 25 High Courts & District Judiciary across 28 States and 8 UTs",
+  "authority": "Supreme Court of India, Department of Justice (Ministry of Law and Justice), High Courts, Law Commission of India, and CAG of India",
+  "statutory_anchors": [
+    "Constitution-Art-21",
+    "Constitution-Art-216-217",
+    "Constitution-Art-235",
+    "GFR-2017-R238-239"
+  ],
+  "scope": [
+    "Official Supreme Court of India Annual Reports, judicial statistics publications, eCourts evaluation reports, Law Commission reports, and CAG judicial-infrastructure audits (English PDFs).",
+    "Quantified judicial staffing gaps: sanctioned judge strength vs. working strength vs. vacancies across High Courts and District/Subordinate Courts.",
+    "Quantified court infrastructure gaps: CSS Judicial Infrastructure / eCourts funds released vs. utilized, pending Utilization Certificates, and sanctioned vs. completed court halls.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+  ],
+  "out_of_scope": [
+    "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official published text and figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "Supreme Court of India — Annual Reports & Judicial Statistics",
+      "publisher": "Supreme Court of India",
+      "url": "https://www.sci.gov.in/annual-report/"
+    },
+    {
+      "name": "eCourts Mission Mode Project — Official Evaluation & Reports",
+      "publisher": "eCommittee, Supreme Court of India / Department of Justice",
+      "url": "https://ecourts.gov.in/ecourts2.0/"
+    },
+    {
+      "name": "Law Commission of India — Official Reports Archive",
+      "publisher": "Law Commission of India (Ministry of Law & Justice)",
+      "url": "https://lawcommissionofindia.nic.in/"
+    },
+    {
+      "name": "CAG of India — General Sector & Judicial Infrastructure Audits",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?sector[]=36"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Longitudinal High Court vacancy vs. case-disposal trend tracking across 2018-2026",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 longitudinal cross-check correlating verified annual High Court vacancy tables with pendency growth."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "eb-s1-sci-annual-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Judiciary Discover · Supreme Court Annual Reports (Judge Strength & Pendency)",
+      "instructions": "Visit the official Supreme Court of India Annual Report seed URLs, locate up to 4 recent English Annual Report or State of the Judiciary PDFs containing High Court / District Court sanctioned vs. working judge strength and institution/disposal/pendency tables. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "eb-s1-sci-annual-reports",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over Supreme Court of India Annual Report PDFs.",
+      "payload": {
+        "official_publisher": "Supreme Court of India",
+        "source_landing_page": "https://www.sci.gov.in/annual-report/",
+        "context": {
+          "discovery": {
+            "audit_question": "Across India's High Courts and District Courts, what are the official sanctioned vs. working judge strengths, vacancy rates, and pending case counts reported in Supreme Court Annual Reports?",
+            "seed_urls": [
+              "https://www.sci.gov.in/annual-report/",
+              "https://www.sci.gov.in/"
+            ],
+            "allowed_domains": [
+              "www.sci.gov.in",
+              "sci.gov.in",
+              "cdn.s3waas.gov.in",
+              "cdnbbsr.s3waas.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "judicial_vacancy_table",
+              "extraction_goal": "Extract High Court or State District Judiciary sanctioned judge strength, working strength, and vacant judge counts from official Supreme Court Annual Report tables. Attribute each row strictly to the exact High Court or State printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact text only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "sanctioned_strength",
+                "working_strength",
+                "vacancies"
+              ],
+              "numeric_fields": [
+                "sanctioned_strength",
+                "working_strength",
+                "vacancies"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "eb-s1-sci-judicial-strength",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Judiciary Discover · Supreme Court & High Court Judicial Strength & Publications",
+      "instructions": "Visit the official Supreme Court judicial strength and portal seed URLs, locate up to 4 English official PDF publications covering court pendency, case clearance rates, court hall availability, or judicial staffing across High Courts and subordinate courts. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "eb-s1-sci-judicial-strength",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over Supreme Court official judicial publications.",
+      "payload": {
+        "official_publisher": "Supreme Court of India (Centre for Research & Planning)",
+        "source_landing_page": "https://www.sci.gov.in/chief-justice-judges/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which High Courts and State District Judiciaries record the largest court-hall deficits, case pendency backlogs, or unfilled judicial posts in official Supreme Court publications?",
+            "seed_urls": [
+              "https://www.sci.gov.in/chief-justice-judges/",
+              "https://www.sci.gov.in/"
+            ],
+            "allowed_domains": [
+              "www.sci.gov.in",
+              "sci.gov.in",
+              "cdn.s3waas.gov.in",
+              "cdnbbsr.s3waas.gov.in",
+              "doj.gov.in",
+              "www.doj.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "court_pendency_infra_table",
+              "extraction_goal": "Extract court-wise or state-wise pending cases, case clearance counts, court halls available vs. required, or judicial vacancies from Supreme Court publications. Attribute every row strictly to the named court or state printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and place exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "required_or_sanctioned",
+                "available_or_working",
+                "shortfall_or_pending"
+              ],
+              "numeric_fields": [
+                "required_or_sanctioned",
+                "available_or_working",
+                "shortfall_or_pending"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "eb-s1-ecourts-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Judiciary Discover · eCourts Mission Mode Project Evaluation & Infrastructure PDFs",
+      "instructions": "Visit the official eCourts 2.0 seed URL, locate up to 4 English official PDF reports or annexures quantifying eCourts Phase II/III expenditure, hardware/digitization shortfalls, or High Court infrastructure milestones. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "eb-s1-ecourts-reports",
+      "financial_quantity_type": "budget_and_treasury_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official eCourts portal reports.",
+      "payload": {
+        "official_publisher": "eCommittee, Supreme Court of India / Department of Justice",
+        "source_landing_page": "https://ecourts.gov.in/ecourts2.0/",
+        "context": {
+          "discovery": {
+            "audit_question": "How much funding approved under eCourts Mission Mode Project phases was released versus actually utilized across High Courts and States, and what infrastructure milestones remained incomplete?",
+            "seed_urls": [
+              "https://ecourts.gov.in/ecourts2.0/"
+            ],
+            "allowed_domains": [
+              "ecourts.gov.in",
+              "doj.gov.in",
+              "www.doj.gov.in",
+              "cdn.s3waas.gov.in",
+              "cdnbbsr.s3waas.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "ecourts_finance_table",
+              "extraction_goal": "Extract High Court or State-wise eCourts financial allocations, releases, expenditure, or unspent balances from official eCourts PDFs. Attribute every figure strictly to the exact High Court or State printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "eb-s1-law-commission",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Judiciary Discover · Law Commission of India Reports on Arrears & Judicial Strength",
+      "instructions": "Visit the official Law Commission of India seed URL, locate up to 4 English Law Commission report PDFs quantifying court arrears, judge-to-population shortfalls, tribunal vacancies, or statutory delay metrics. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "eb-s1-law-commission",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over Law Commission of India PDF archive.",
+      "payload": {
+        "official_publisher": "Law Commission of India",
+        "source_landing_page": "https://lawcommissionofindia.nic.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "What state-wise or tribunal-wise judge strength shortfalls, pendency figures, and arrears benchmarks are quantified in official Law Commission of India reports?",
+            "seed_urls": [
+              "https://lawcommissionofindia.nic.in/"
+            ],
+            "allowed_domains": [
+              "lawcommissionofindia.nic.in",
+              "cdnbbsr.s3waas.gov.in",
+              "cdn.s3waas.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "law_commission_judiciary_table",
+              "extraction_goal": "Extract quantified court or tribunal vacancy, pendency, or judge-ratio rows from Law Commission of India report tables. Attribute every figure strictly to the exact court, tribunal, or state printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "sanctioned_strength",
+                "working_strength",
+                "vacancies"
+              ],
+              "numeric_fields": [
+                "sanctioned_strength",
+                "working_strength",
+                "vacancies"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "eb-s1-cag-court-infra",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Judiciary Discover · CAG Audits of Judicial Infrastructure, Court Halls & Law Dept Grants",
+      "instructions": "Visit the CAG General Sector Ministries & Constitutional Bodies archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing judicial infrastructure grants, state Law/Judiciary departments, tribunals, or legal aid funds. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "eb-s1-cag-court-infra",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG General Sector & Constitutional Bodies reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (General Sector / Judiciary)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?sector[]=36",
+        "context": {
+          "discovery": {
+            "audit_question": "Which state Law Departments, High Courts, or tribunals had unspent judicial infrastructure funds, delayed court-hall construction, or overdue Utilization Certificates flagged by CAG?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?sector[]=36"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_judiciary_finance_table",
+              "extraction_goal": "Extract quantified unspent judicial grants, delayed court-hall/housing construction costs, or pending UCs from CAG audit tables. Attribute each figure strictly to the exact state department, court, or tribunal printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

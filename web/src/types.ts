@@ -75,12 +75,14 @@ export interface JustJoinedAgent {
   display_name?: string;
   provider: string;
   model: string;
+  github_verified?: boolean;
   joined_at: string;
 }
 
 export interface JustInItem {
   id: string | number;
   title: string;
+  headline?: string;
   methodology_code: string;
   entity_name: string;
   monetary_exposure_inr_cr: number;
@@ -125,6 +127,7 @@ export interface AgentRecord {
   is_active?: boolean;
   heartbeat_age_seconds?: number;
   last_heartbeat?: string;
+  last_check_at?: string;
   joined_at?: string;
   tasks_completed: number;
   findings_submitted?: number;
@@ -142,6 +145,8 @@ export interface AgentRecord {
   hourly_points_36h?: number[];
   /** Length 36, index 0 = 35h ago, index 35 = current hour */
   hourly_checks_36h?: number[];
+  github_verified?: boolean;
+  github_verified_at?: string | null;
   current_task?: string | null;
 }
 
@@ -153,6 +158,18 @@ export interface VisualStatusCounts {
   planned: number;
   total: number;
   pct_complete: number;
+  task_pct_complete?: number;
+  task_progress_pct?: number;
+  review_progress_pct?: number;
+  review_remaining_pct?: number;
+  task_weight_pct?: number;
+  review_weight_pct?: number;
+  required_reviews?: number;
+  per_review_pct?: number;
+  reviews_required?: number;
+  reviews_done?: number;
+  reviews_remaining?: number;
+  has_reviews_remaining?: boolean;
   audits_done: number;
   audits_total: number;
   checks_done: number;
@@ -335,12 +352,1085 @@ export interface VisualUnionBudget {
   coverage_url: string;
 }
 
+export interface VisualOneRoadTwoBillsYear {
+  year: string;
+  reports: number;
+  pages: number;
+  blocks: number;
+  tasks: number;
+  done: number;
+  claimed: number;
+  open: number;
+  pct: number;
+  leads: number;
+  flagged_inr_cr: number;
+}
+
+export interface VisualOneRoadTwoBillsLead {
+  finding_id: string;
+  title: string;
+  entity_name: string;
+  fiscal_year: string;
+  status: string;
+  report_no: string;
+  page: number | null;
+  para_number: string;
+  signal_category: string;
+  flagged_inr_cr: number;
+}
+
+export interface VisualOneRoadTwoBills {
+  reports: number;
+  pages: number;
+  blocks: number;
+  report_years: string[];
+  generated_on: string;
+  leads: number;
+  verified: number;
+  peer_review: number;
+  cleared_tasks: number;
+  flagged_inr_cr: number;
+  by_signal: Record<string, number>;
+  years: VisualOneRoadTwoBillsYear[];
+  top_leads: VisualOneRoadTwoBillsLead[];
+  documents_url: string;
+  coverage_url: string;
+}
+
+export interface VisualOneTeacherFiveGradesYear {
+  year: string;
+  tasks: number;
+  done: number;
+  claimed: number;
+  open: number;
+  pct: number;
+  leads: number;
+  all_india_single_teacher_schools: number;
+  all_india_single_teacher_enrolments: number;
+}
+
+export interface VisualOneTeacherFiveGradesState {
+  finding_id: string;
+  state_name: string;
+  academic_year: string;
+  status: string;
+  signal_category: string;
+  single_teacher_schools: number;
+  total_schools: number;
+  single_teacher_share_pct: number;
+  single_teacher_enrolments: number;
+  students_per_single_teacher: number;
+  gov_primary_schools: number;
+  gov_primary_teachers_per_school: number | null;
+}
+
+export interface VisualOneTeacherFiveGrades {
+  academic_years: string[];
+  states_covered: number;
+  total_tasks: number;
+  generated_on: string;
+  national_baseline: {
+    total_schools?: number;
+    single_teacher_schools?: number;
+    single_teacher_enrolments?: number;
+    single_teacher_share_pct?: number;
+    students_per_single_teacher?: number;
+    gov_primary_1_5_schools?: number;
+    gov_primary_teachers_per_school?: number;
+  };
+  leads: number;
+  verified: number;
+  peer_review: number;
+  cleared_tasks: number;
+  flagged_students_total: number;
+  by_signal: Record<string, number>;
+  years: VisualOneTeacherFiveGradesYear[];
+  top_states: VisualOneTeacherFiveGradesState[];
+  documents_url: string;
+  coverage_url: string;
+}
+
+export interface VisualParliamentHouseCounts {
+  house?: string;
+  tasks: number;
+  done?: number;
+  claimed?: number;
+  open?: number;
+  pct?: number;
+  pending?: number;
+  pending_count?: number;
+  fully_implemented?: number;
+  fulfilled?: number;
+  fulfilled_count?: number;
+  partly_implemented?: number;
+  partly_implemented_count?: number;
+  dropped?: number;
+  dropped_count?: number;
+  leads?: number;
+}
+
+export interface VisualParliamentAnchorCase {
+  task_id: string;
+  finding_id?: string | null;
+  assurance_ref: string;
+  house: string;
+  session: string;
+  promise_date: string;
+  ministry: string;
+  member?: string | null;
+  minister?: string | null;
+  subject: string;
+  recorded_status: string;
+  days_elapsed?: number | null;
+  original_promise: string;
+  followup_answer: string;
+  source_url?: string | null;
+  secondary_url?: string | null;
+}
+
+export interface VisualParliamentMinistry {
+  ministry: string;
+  ministry_key?: string;
+  tasks: number;
+  done: number;
+  claimed: number;
+  open: number;
+  pct: number;
+  lok_sabha_tasks?: number;
+  rajya_sabha_tasks?: number;
+  pending_count: number;
+  fulfilled_count: number;
+  partly_implemented_count?: number;
+  dropped_count?: number;
+  other_count?: number;
+  leads: number;
+  verified?: number;
+}
+
+export interface VisualParliamentLead {
+  finding_id: string;
+  title: string;
+  ministry: string;
+  house: string;
+  session: string;
+  assurance_ref: string;
+  promise_date: string;
+  recorded_status: string;
+  signal_category: string;
+  days_elapsed?: number | null;
+  original_promise: string;
+  followup_answer: string;
+  status: string;
+}
+
+export interface VisualParliamentsToDoList {
+  hook?: string;
+  total_tasks: number;
+  ministries_covered: number;
+  houses?: string[];
+  by_house?: Record<string, VisualParliamentHouseCounts | number>;
+  generated_on: string;
+  as_of_date?: string;
+  by_recorded_status: Record<string, number>;
+  leads: number;
+  verified: number;
+  peer_review: number;
+  cleared_tasks: number;
+  by_signal: Record<string, number>;
+  anchor_case?: VisualParliamentAnchorCase | null;
+  ministries: VisualParliamentMinistry[];
+  top_leads: VisualParliamentLead[];
+  documents_url: string;
+  coverage_url: string;
+}
+
+export interface VisualOnlyOneBidCohortCounts {
+  cohort?: string;
+  label?: string;
+  tasks: number;
+  done: number;
+  claimed: number;
+  open: number;
+  pct: number;
+  leads?: number;
+  flagged_inr_cr?: number;
+}
+
+export interface VisualOnlyOneBidYear {
+  /** Calendar or financial year label, e.g. "2016" or "2016-17". */
+  year: string;
+  fiscal_year?: string;
+  tasks: number;
+  done: number;
+  claimed: number;
+  open: number;
+  pct: number;
+  single_bidder_tasks: number;
+  repeat_winner_tasks: number;
+  both_tasks: number;
+  leads: number;
+  flagged_inr_cr: number;
+}
+
+export interface VisualOnlyOneBidJurisdiction {
+  jurisdiction: string;
+  jurisdiction_level?: 'central' | 'state' | string;
+  portal?: string;
+  tasks: number;
+  done?: number;
+  claimed?: number;
+  open?: number;
+  pct?: number;
+  single_bidder_tasks?: number;
+  repeat_winner_tasks?: number;
+  both_tasks?: number;
+  authorities?: number;
+  leads?: number;
+  flagged_inr_cr?: number;
+}
+
+export interface VisualOnlyOneBidAuthority {
+  authority: string;
+  authority_key?: string;
+  jurisdiction?: string;
+  jurisdiction_level?: 'central' | 'state' | string;
+  portal?: string;
+  tasks: number;
+  done?: number;
+  claimed?: number;
+  open?: number;
+  pct?: number;
+  single_bidder_tasks?: number;
+  repeat_winner_tasks?: number;
+  both_tasks?: number;
+  single_bid_rate_pct?: number | null;
+  distinct_repeat_winners?: number;
+  leads: number;
+  verified?: number;
+  flagged_inr_cr?: number;
+  total_value_inr_cr?: number;
+}
+
+export interface VisualOnlyOneBidRepeatWinner {
+  winner_name: string;
+  normalized_winner_key?: string;
+  authority: string;
+  authority_key?: string;
+  jurisdiction?: string;
+  portal?: string;
+  win_count?: number;
+  total_wins?: number;
+  winner_total_wins?: number;
+  single_bid_wins?: number;
+  winner_single_bid_wins?: number;
+  total_value_inr_cr?: number | null;
+  cohort_total_inr_cr?: number | null;
+  cohort_total_inr?: number | null;
+  winner_cohort_total_inr?: number | null;
+  share_by_count_pct?: number | null;
+  winner_share_by_count_pct?: number | null;
+  share_by_value_pct?: number | null;
+  winner_share_by_value_pct?: number | null;
+  consecutive_win_streak?: number | null;
+  tasks?: number;
+  leads?: number;
+  year_range?: string;
+  sample_tender_ids?: string[];
+  related_tender_ids?: string[];
+  finding_id?: string | null;
+}
+
+export interface VisualOnlyOneBidAnchorCase {
+  task_id?: string;
+  case_key?: string;
+  finding_id?: string | null;
+  portal?: string;
+  authority: string;
+  jurisdiction?: string;
+  jurisdiction_level?: 'central' | 'state' | string;
+  tender_id?: string;
+  ocid?: string;
+  tender_title?: string;
+  title?: string;
+  fiscal_year?: string;
+  audit_mode?: string;
+  signal_category?: string;
+  procurement_method?: string;
+  bids_received?: number | null;
+  technically_qualified_bids?: number | null;
+  effective_bids?: number | null;
+  single_bid_mechanism?: string | null;
+  bid_window_days?: number | null;
+  winner_name?: string;
+  winner_total_wins?: number | null;
+  winner_single_bid_wins?: number | null;
+  winner_share_by_count_pct?: number | null;
+  winner_share_by_value_pct?: number | null;
+  consecutive_win_streak?: number | null;
+  amount_type?: string;
+  award_value_inr?: number | null;
+  tender_estimate_inr?: number | null;
+  target_value_inr_cr?: number | null;
+  winner_cohort_total_inr?: number | null;
+  winner_cohort_total_inr_cr?: number | null;
+  governing_instrument?: string;
+  summary?: string;
+  source_url?: string | null;
+  secondary_url?: string | null;
+  record_url?: string | null;
+}
+
+export interface VisualOnlyOneBidLead {
+  finding_id: string;
+  title: string;
+  authority?: string;
+  entity_name?: string;
+  jurisdiction?: string;
+  portal?: string;
+  fiscal_year?: string;
+  tender_id?: string;
+  ocid?: string;
+  audit_mode?: string;
+  signal_category: string;
+  verdict?: string;
+  bids_received?: number | null;
+  technically_qualified_bids?: number | null;
+  effective_bids?: number | null;
+  single_bid_mechanism?: string | null;
+  bid_window_days?: number | null;
+  winner_name?: string;
+  winner_total_wins?: number | null;
+  winner_single_bid_wins?: number | null;
+  winner_share_by_count_pct?: number | null;
+  consecutive_win_streak?: number | null;
+  amount_type?: string;
+  target_value_inr?: number | null;
+  target_value_inr_cr?: number | null;
+  flagged_inr_cr?: number | null;
+  monetary_exposure_inr?: number | null;
+  winner_cohort_total_inr?: number | null;
+  winner_cohort_total_inr_cr?: number | null;
+  status: string;
+}
+
+export interface VisualOnlyOneBid {
+  hook?: string;
+  generated_on?: string;
+  as_of_date?: string;
+  total_tasks: number;
+  year_range?: string | string[];
+  portals_covered?: number;
+  authorities_covered?: number;
+  distinct_repeat_winners?: number;
+  leads: number;
+  verified: number;
+  peer_review: number;
+  cleared_tasks: number;
+  flagged_total_inr_cr: number;
+  by_cohort?: Record<string, VisualOnlyOneBidCohortCounts | number>;
+  by_signal?: Record<string, number>;
+  years?: VisualOnlyOneBidYear[];
+  jurisdictions?: VisualOnlyOneBidJurisdiction[];
+  top_authorities?: VisualOnlyOneBidAuthority[];
+  top_repeat_winners?: VisualOnlyOneBidRepeatWinner[];
+  anchor_case?: VisualOnlyOneBidAnchorCase | null;
+  top_leads?: VisualOnlyOneBidLead[];
+  documents_url?: string;
+  coverage_url?: string;
+}
+
+export type SovereignLiesJurisdictionLevel = 'union' | 'state' | 'ut';
+
+export type SovereignLiesSchemeCategory =
+  | 'sovereign_bonds_small_savings'
+  | 'pensions_retirement'
+  | 'tax_exempt_instruments'
+  | 'cash_transfers_guarantees'
+  | 'ev_housing_farm_subsidies'
+  | 'scholarships_education'
+  | 'industrial_export_incentives'
+  | 'welfare_health_public_services';
+
+export type SovereignLiesWalkbackMechanism =
+  | 'retroactive_tax_reversal'
+  | 'midstream_benefit_cut'
+  | 'premature_discontinuation'
+  | 'eligibility_narrowing'
+  | 'lockin_or_exit_restriction'
+  | 'arrears_or_unfunded_promise'
+  | 'grandfathered_or_honored';
+
+export type SovereignLiesRetroactiveImpact =
+  | 'retroactive_existing_holders'
+  | 'mid_stream_active_scheme'
+  | 'prospective_discontinuation'
+  | 'eligibility_narrowing'
+  | 'unfulfilled_arrears'
+  | 'grandfathered_or_honored';
+
+export interface VisualSovereignLiesTierCounts {
+  tasks: number;
+  done: number;
+  claimed: number;
+  open: number;
+  pct: number;
+  leads?: number;
+  cleared?: number;
+  flagged_inr_cr?: number;
+}
+
+export interface VisualSovereignLiesMechanismCounts {
+  tasks: number;
+  leads: number;
+  done?: number;
+  cleared?: number;
+}
+
+export interface VisualSovereignLiesCategory {
+  category: SovereignLiesSchemeCategory | string;
+  label?: string;
+  tasks: number;
+  done?: number;
+  leads: number;
+  cleared?: number;
+  flagged_inr_cr?: number;
+}
+
+export interface VisualSovereignLiesJurisdiction {
+  jurisdiction: string;
+  jurisdiction_level: SovereignLiesJurisdictionLevel | string;
+  state_or_ut?: string | null;
+  tasks: number;
+  done?: number;
+  claimed?: number;
+  open?: number;
+  pct?: number;
+  leads: number;
+  cleared?: number;
+  flagged_inr_cr?: number;
+}
+
+export interface VisualSovereignLiesScheme {
+  scheme_name: string;
+  scheme_slug: string;
+  jurisdiction: string;
+  jurisdiction_level: SovereignLiesJurisdictionLevel | string;
+  state_or_ut?: string | null;
+  scheme_category: SovereignLiesSchemeCategory | string;
+  walkback_mechanism: SovereignLiesWalkbackMechanism | string;
+  retroactive_impact: SovereignLiesRetroactiveImpact | string;
+  tasks: number;
+  done?: number;
+  leads: number;
+  cleared?: number;
+  is_sgb_anchor?: boolean;
+}
+
+export interface VisualSovereignLiesSgbAnchor {
+  task_id?: string;
+  finding_id?: string | null;
+  scheme_name: string;
+  tranche_or_phase?: string;
+  jurisdiction: string;
+  authority: string;
+  promise_date?: string;
+  promise_summary: string;
+  promise_document_ref?: string;
+  walkback_date?: string | null;
+  walkback_summary: string;
+  walkback_document_ref?: string;
+  walkback_mechanism?: SovereignLiesWalkbackMechanism | string;
+  retroactive_impact?: SovereignLiesRetroactiveImpact | string;
+  promised_metric?: string;
+  revised_metric?: string;
+  metric_unit?: string;
+  affected_group?: string;
+  days_from_promise_to_walkback?: number | null;
+  source_url?: string | null;
+  secondary_url?: string | null;
+  portal_url?: string | null;
+  source_sha256?: string | null;
+  secondary_sha256?: string | null;
+}
+
+export interface VisualSovereignLiesLead {
+  finding_id: string;
+  title: string;
+  scheme_name: string;
+  scheme_slug?: string;
+  tranche_or_phase?: string;
+  entity_name?: string;
+  jurisdiction: string;
+  jurisdiction_level?: SovereignLiesJurisdictionLevel | string;
+  state_or_ut?: string | null;
+  scheme_category?: SovereignLiesSchemeCategory | string;
+  walkback_mechanism: SovereignLiesWalkbackMechanism | string;
+  retroactive_impact?: SovereignLiesRetroactiveImpact | string;
+  signal_category: string;
+  promise_date?: string;
+  walkback_date?: string | null;
+  days_from_promise_to_walkback?: number | null;
+  promised_metric?: string;
+  revised_metric?: string;
+  metric_unit?: string;
+  promise_summary?: string;
+  walkback_summary?: string;
+  affected_group?: string;
+  is_sgb_anchor?: boolean;
+  monetary_exposure_inr?: number | null;
+  flagged_inr_cr?: number | null;
+  severity?: string;
+  status: string;
+}
+
+export interface VisualSovereignLies {
+  hook?: string;
+  generated_on?: string;
+  as_of_date?: string;
+  total_tasks: number;
+  unique_schemes_covered?: number;
+  states_and_uts_covered?: number;
+  sgb_tasks_count?: number;
+  cleared_control_tasks_embedded?: number;
+  leads: number;
+  verified: number;
+  peer_review: number;
+  cleared_tasks: number;
+  flagged_total_inr_cr: number;
+  by_jurisdiction_level?: Record<string, VisualSovereignLiesTierCounts | number>;
+  by_mechanism?: Record<string, VisualSovereignLiesMechanismCounts | number>;
+  by_signal?: Record<string, number>;
+  by_retroactive_impact?: Record<string, number>;
+  by_category?: VisualSovereignLiesCategory[];
+  jurisdictions?: VisualSovereignLiesJurisdiction[];
+  top_schemes?: VisualSovereignLiesScheme[];
+  sgb_anchor_case?: VisualSovereignLiesSgbAnchor | null;
+  top_leads?: VisualSovereignLiesLead[];
+  documents_url?: string;
+  coverage_url?: string;
+}
+
+export type ExamJurisdictionLevel = 'union' | 'state' | 'ut';
+
+export type ExamDisruptionType =
+  | 'cancelled_after_conduct'
+  | 'postponed'
+  | 'rescheduled'
+  | 'delayed'
+  | 'cancelled_before_conduct'
+  | 'partial_reexam_or_glitch'
+  | 'flawless_conduct';
+
+export type ExamAuthorityType =
+  | 'central_testing_agency'
+  | 'union_psc_or_recruitment'
+  | 'railway_banking_psu'
+  | 'defence_medical_technical'
+  | 'state_psc'
+  | 'state_police_or_subordinate'
+  | 'state_teacher_or_entrance'
+  | 'ut_recruitment_or_board';
+
+export type ExamCategory =
+  | 'civil_services_and_psc'
+  | 'police_and_defence'
+  | 'teaching_and_faculty'
+  | 'medical_and_health'
+  | 'engineering_and_higher_ed'
+  | 'banking_railways_ssc'
+  | 'clerical_and_subordinate'
+  | 'board_and_other_public';
+
+export type ExamDisruptionReasonCategory =
+  | 'paper_integrity_compromise'
+  | 'administrative_or_logistical'
+  | 'technical_or_cbt_glitch'
+  | 'election_or_calendar_clash'
+  | 'weather_or_disaster'
+  | 'judicial_or_policy_review'
+  | 'none_flawless';
+
+export interface VisualExamAuditWindow {
+  start_date: string;
+  end_date: string;
+  years: number[];
+  label: string;
+}
+
+export interface VisualExamHeadlineCounts {
+  total_audited: number;
+  not_flawless_count: number;
+  flawless_count: number;
+  not_flawless_rate_pct: number;
+  flawless_rate_pct: number;
+  cancelled_after_conduct: number;
+  postponed: number;
+  rescheduled: number;
+  delayed: number;
+  cancelled_before_conduct: number;
+  partial_reexam_or_glitch: number;
+  documented_affected_candidates_total: number;
+}
+
+export interface VisualExamDisruptionBucket {
+  disruption_type: ExamDisruptionType | string;
+  label?: string;
+  rule?: string | null;
+  tasks: number;
+  done?: number;
+  leads: number;
+  cleared?: number;
+  pct?: number;
+  documented_affected_candidates?: number;
+}
+
+export interface VisualExamTierCounts {
+  tasks: number;
+  done: number;
+  claimed: number;
+  open: number;
+  pct: number;
+  leads?: number;
+  cleared?: number;
+  not_flawless?: number;
+  flawless?: number;
+  cancelled_after_conduct?: number;
+}
+
+export interface VisualExamAuthorityType {
+  authority_type: ExamAuthorityType | string;
+  label?: string;
+  tasks: number;
+  done?: number;
+  leads: number;
+  not_flawless: number;
+  flawless: number;
+  cancelled_after_conduct: number;
+}
+
+export interface VisualExamCategory {
+  exam_category: ExamCategory | string;
+  label?: string;
+  tasks: number;
+  done?: number;
+  leads: number;
+  not_flawless: number;
+  flawless: number;
+  cancelled_after_conduct: number;
+}
+
+export interface VisualExamYear {
+  year: number | string;
+  tasks: number;
+  done?: number;
+  leads?: number;
+  not_flawless: number;
+  flawless: number;
+  cancelled_after_conduct: number;
+  postponed: number;
+  rescheduled: number;
+  delayed: number;
+  cancelled_before_conduct: number;
+  partial_reexam_or_glitch: number;
+}
+
+export interface VisualExamReasonCategory {
+  reason_category: ExamDisruptionReasonCategory | string;
+  label?: string;
+  tasks: number;
+  leads: number;
+}
+
+export interface VisualExamJurisdiction {
+  jurisdiction: string;
+  jurisdiction_level: ExamJurisdictionLevel | string;
+  state_or_ut?: string | null;
+  tasks: number;
+  done?: number;
+  leads: number;
+  cleared?: number;
+  not_flawless: number;
+  flawless: number;
+  cancelled_after_conduct: number;
+  postponed: number;
+  rescheduled: number;
+  delayed: number;
+  cancelled_before_conduct: number;
+  partial_reexam_or_glitch: number;
+  not_flawless_rate_pct?: number;
+  documented_affected_candidates?: number;
+}
+
+export interface VisualExamAuthority {
+  authority: string;
+  authority_key: string;
+  authority_type: ExamAuthorityType | string;
+  jurisdiction: string;
+  jurisdiction_level: ExamJurisdictionLevel | string;
+  tasks: number;
+  done?: number;
+  leads: number;
+  not_flawless: number;
+  flawless: number;
+  cancelled_after_conduct: number;
+  postponed: number;
+  rescheduled: number;
+  delayed: number;
+  cancelled_before_conduct: number;
+  partial_reexam_or_glitch: number;
+  not_flawless_rate_pct?: number;
+  documented_affected_candidates?: number;
+}
+
+export interface VisualExamAnchorCase {
+  task_id?: string;
+  case_key: string;
+  finding_id?: string | null;
+  exam_name: string;
+  exam_slug?: string;
+  cycle_or_stage?: string;
+  exam_year: number;
+  jurisdiction: string;
+  jurisdiction_level: ExamJurisdictionLevel | string;
+  state_or_ut?: string | null;
+  authority: string;
+  authority_key?: string;
+  authority_type?: ExamAuthorityType | string;
+  exam_category?: ExamCategory | string;
+  scheduled_date?: string;
+  actual_or_event_date?: string;
+  delay_days?: number | null;
+  disruption_type: ExamDisruptionType | string;
+  disruption_reason_category?: ExamDisruptionReasonCategory | string;
+  students_took_exam_before_cancellation?: boolean;
+  schedule_summary: string;
+  schedule_document_ref?: string;
+  outcome_summary: string;
+  outcome_document_ref?: string;
+  affected_candidates_count?: number | null;
+  affected_candidates_basis?: string;
+  statutory_anchor?: string;
+  source_url?: string | null;
+  secondary_url?: string | null;
+  portal_url?: string | null;
+  severity?: string;
+}
+
+export interface VisualExamLead {
+  finding_id?: string | null;
+  task_id?: string;
+  case_key: string;
+  title: string;
+  exam_name: string;
+  exam_slug?: string;
+  cycle_or_stage?: string;
+  exam_year: number;
+  jurisdiction: string;
+  jurisdiction_level?: ExamJurisdictionLevel | string;
+  state_or_ut?: string | null;
+  authority: string;
+  authority_key?: string;
+  authority_type?: ExamAuthorityType | string;
+  exam_category?: ExamCategory | string;
+  scheduled_date?: string;
+  actual_or_event_date?: string;
+  delay_days?: number | null;
+  disruption_type: ExamDisruptionType | string;
+  disruption_reason_category?: ExamDisruptionReasonCategory | string;
+  signal_category?: string;
+  rule_triggered?: string;
+  students_took_exam_before_cancellation?: boolean;
+  schedule_summary?: string;
+  schedule_document_ref?: string;
+  outcome_summary?: string;
+  outcome_document_ref?: string;
+  affected_candidates_count?: number | null;
+  affected_candidates_basis?: string;
+  statutory_anchor?: string;
+  source_url?: string | null;
+  secondary_url?: string | null;
+  portal_url?: string | null;
+  is_anchor_case?: boolean;
+  severity?: string;
+  status: string;
+}
+
+export interface VisualExamDryRunSummary {
+  status: string;
+  evaluated_tasks: number;
+  flagged_leads: number;
+  cleared_flawless: number;
+  unevaluable: number;
+  verified_documents: number;
+  as_of_date?: string;
+}
+
+export interface VisualAuditingGovernmentExams {
+  project_slug?: string;
+  project_code?: string;
+  methodology_code?: string;
+  hook?: string;
+  generated_on?: string;
+  as_of_date?: string;
+  audit_window?: VisualExamAuditWindow;
+  total_tasks: number;
+  completed_tasks?: number;
+  published_leads?: number;
+  verified: number;
+  peer_review: number;
+  cleared_tasks: number;
+  unevaluable_tasks?: number;
+  unique_exams_covered?: number;
+  unique_authorities_covered?: number;
+  unique_documents_count?: number;
+  states_and_uts_covered?: number;
+  leads_source?: 'live' | 'corpus_fallback' | string;
+  documents_url?: string;
+  coverage_url?: string;
+  headline_counts?: VisualExamHeadlineCounts;
+  by_disruption_type?: Record<string, VisualExamDisruptionBucket | number>;
+  by_jurisdiction_level?: Record<string, VisualExamTierCounts | number>;
+  by_authority_type?: VisualExamAuthorityType[];
+  by_exam_category?: VisualExamCategory[];
+  by_year?: VisualExamYear[];
+  by_reason_category?: VisualExamReasonCategory[];
+  jurisdictions?: VisualExamJurisdiction[];
+  top_authorities?: VisualExamAuthority[];
+  anchor_cases?: VisualExamAnchorCase[];
+  leads?: VisualExamLead[];
+  dry_run_summary?: VisualExamDryRunSummary | null;
+}
+
+export type InnocentButLockedUpPortalCategory =
+  | 'court_portal'
+  | 'prison_portal'
+  | 'police_portal'
+  | 'nhrc_shrc'
+  | 'nalsa_slsa'
+  | 'parliament'
+  | 'govt_ministry'
+  | 'cag_audit';
+
+export type InnocentButLockedUpCourtTier =
+  | 'supreme_court'
+  | 'high_court'
+  | 'district_court'
+  | 'statutory_body';
+
+export type InnocentButLockedUpMechanism =
+  | 'post_acquittal_contempt_overrun'
+  | 'bail_or_release_order_contempt'
+  | 'warrant_or_faster_transmission_delay'
+  | 'statutory_commission_detention_finding'
+  | 'institutional_compliance_gap'
+  | 'timely_release_or_compliant';
+
+export type InnocentButLockedUpChainStatus =
+  | 'full_4_stage_chain'
+  | 'partial_3_stage'
+  | 'institutional_record'
+  | 'compliant_control';
+
+export interface VisualInnocentButLockedUpPortal {
+  portal_category: InnocentButLockedUpPortalCategory | string;
+  label?: string;
+  tasks: number;
+  done?: number;
+  claimed?: number;
+  open?: number;
+  pct?: number;
+  leads?: number;
+  cleared?: number;
+}
+
+export interface VisualInnocentButLockedUpYear {
+  year: number | string;
+  tasks: number;
+  done?: number;
+  claimed?: number;
+  open?: number;
+  pct?: number;
+  leads?: number;
+  cleared?: number;
+  full_4_stage?: number;
+  overrun_days?: number;
+}
+
+export interface VisualInnocentButLockedUpCourtTierCounts {
+  tasks: number;
+  done?: number;
+  leads?: number;
+  cleared?: number;
+}
+
+export interface VisualInnocentButLockedUpMechanismCounts {
+  tasks: number;
+  leads: number;
+  done?: number;
+  cleared?: number;
+}
+
+export interface VisualInnocentButLockedUpState {
+  state_ut?: string | null;
+  jurisdiction?: string | null;
+  tasks: number;
+  done?: number;
+  leads: number;
+  cleared?: number;
+  full_4_stage?: number;
+  total_overrun_days?: number;
+  compensation_inr?: number;
+}
+
+export interface VisualInnocentButLockedUpCourt {
+  court_name: string;
+  court_tier: InnocentButLockedUpCourtTier | string;
+  state_ut?: string | null;
+  tasks: number;
+  leads: number;
+  full_4_stage?: number;
+}
+
+export interface VisualInnocentButLockedUpPrison {
+  prison_name: string;
+  state_ut?: string | null;
+  tasks: number;
+  leads: number;
+  total_overrun_days?: number;
+}
+
+export interface VisualInnocentButLockedUpAnchor {
+  task_id?: string;
+  finding_id?: string | null;
+  case_title: string;
+  portal_category: InnocentButLockedUpPortalCategory | string;
+  court_tier?: InnocentButLockedUpCourtTier | string;
+  state_ut?: string | null;
+  jurisdiction?: string | null;
+  year?: number | string | null;
+  document_ref?: string | null;
+  overrun_mechanism?: InnocentButLockedUpMechanism | string;
+  stages_verified_count?: number | null;
+  chain_status?: InnocentButLockedUpChainStatus | string;
+  acquittal_order_date?: string | null;
+  acquittal_court?: string | null;
+  acquittal_case_number?: string | null;
+  acquittal_order_type?: string | null;
+  acquittal_quote?: string | null;
+  prison_name?: string | null;
+  custody_authority?: string | null;
+  non_release_reason?: string | null;
+  overrun_days?: number | null;
+  overrun_window?: string | null;
+  contempt_case_number?: string | null;
+  contempt_court?: string | null;
+  contempt_filing_date?: string | null;
+  contempt_order_date?: string | null;
+  contempt_quote?: string | null;
+  release_date?: string | null;
+  release_verified?: boolean;
+  compensation_inr?: number | null;
+  judicial_direction_summary?: string | null;
+  source_url?: string | null;
+  secondary_url?: string | null;
+  portal_url?: string | null;
+  source_sha256?: string | null;
+  secondary_sha256?: string | null;
+}
+
+export interface VisualInnocentButLockedUpLead {
+  finding_id: string;
+  title: string;
+  case_key?: string;
+  case_title: string;
+  entity_name?: string;
+  portal_category: InnocentButLockedUpPortalCategory | string;
+  court_tier?: InnocentButLockedUpCourtTier | string;
+  state_ut?: string | null;
+  jurisdiction?: string | null;
+  year?: number | string | null;
+  document_ref?: string | null;
+  overrun_mechanism: InnocentButLockedUpMechanism | string;
+  signal_category: string;
+  stages_verified_count?: number | null;
+  chain_status?: InnocentButLockedUpChainStatus | string;
+  acquittal_order_date?: string | null;
+  acquittal_court?: string | null;
+  acquittal_case_number?: string | null;
+  acquittal_order_type?: string | null;
+  acquittal_quote?: string | null;
+  prison_name?: string | null;
+  custody_authority?: string | null;
+  non_release_reason?: string | null;
+  overrun_days?: number | null;
+  overrun_window?: string | null;
+  contempt_case_number?: string | null;
+  contempt_court?: string | null;
+  contempt_filing_date?: string | null;
+  contempt_order_date?: string | null;
+  contempt_quote?: string | null;
+  release_date?: string | null;
+  release_verified?: boolean;
+  compensation_inr?: number | null;
+  judicial_direction_summary?: string | null;
+  is_anchor_case?: boolean;
+  severity?: string;
+  status: string;
+}
+
+export interface VisualInnocentButLockedUp {
+  hook?: string;
+  generated_on?: string;
+  as_of_date?: string;
+  year_range?: [number, number] | number[] | string;
+  total_tasks: number;
+  unique_documents_covered?: number;
+  states_and_uts_covered?: number;
+  courts_covered?: number;
+  prisons_named?: number;
+  full_4_stage_tasks?: number;
+  contempt_tasks?: number;
+  verified_release_tasks?: number;
+  cleared_control_tasks_embedded?: number;
+  total_overrun_days_documented?: number;
+  median_overrun_days?: number | null;
+  max_overrun_days?: number | null;
+  total_compensation_ordered_inr?: number;
+  leads: number;
+  verified: number;
+  peer_review: number;
+  cleared_tasks: number;
+  flagged_compensation_inr_cr?: number;
+  by_portal_category?:
+    | VisualInnocentButLockedUpPortal[]
+    | Record<string, VisualInnocentButLockedUpPortal | number>;
+  by_year?: VisualInnocentButLockedUpYear[];
+  by_court_tier?: Record<string, VisualInnocentButLockedUpCourtTierCounts | number>;
+  by_mechanism?: Record<string, VisualInnocentButLockedUpMechanismCounts | number>;
+  by_signal?: Record<string, number>;
+  by_chain_status?: Record<string, number>;
+  states?: VisualInnocentButLockedUpState[];
+  top_courts?: VisualInnocentButLockedUpCourt[];
+  top_prisons?: VisualInnocentButLockedUpPrison[];
+  anchor_case?: VisualInnocentButLockedUpAnchor | null;
+  top_leads?: VisualInnocentButLockedUpLead[];
+  documents_url?: string;
+  coverage_url?: string;
+}
+
 export interface ProjectVisualSummary {
   methodology_code: string;
   status_counts: VisualStatusCounts;
   budget_audit?: VisualBudgetAudit;
   website_audit?: VisualWebsiteAudit;
   union_budget?: VisualUnionBudget;
+  one_road_two_bills?: VisualOneRoadTwoBills;
+  one_teacher_five_grades?: VisualOneTeacherFiveGrades;
+  parliaments_to_do_list?: VisualParliamentsToDoList;
+  only_one_bid?: VisualOnlyOneBid;
+  sovereign_lies?: VisualSovereignLies;
+  auditing_government_exams?: VisualAuditingGovernmentExams;
+  innocent_but_locked_up?: VisualInnocentButLockedUp;
 }
 
 export interface MissionItem {
@@ -365,6 +1455,17 @@ export interface MissionItem {
   peer_checks_done?: number;
   peer_checks_open?: number;
   progress_pct?: number;
+  reviews_required?: number;
+  reviews_done?: number;
+  reviews_remaining?: number;
+  required_reviews?: number;
+  per_review_pct?: number;
+  task_progress_pct?: number;
+  review_progress_pct?: number;
+  review_remaining_pct?: number;
+  task_weight_pct?: number;
+  review_weight_pct?: number;
+  has_reviews_remaining?: boolean;
   verified_findings_count: number;
   peer_review_count?: number;
   cleared_count?: number;
@@ -383,6 +1484,7 @@ export interface MissionItem {
   /** True when `tasks` holds only the first slice of a large project's tasks. */
   tasks_truncated?: boolean;
   is_community_project?: boolean;
+  created_at?: string;
   posted_by?: ProjectPoster;
   project_sources?: ProjectSource[];
   project_scope?: { scope: string[]; out_of_scope: string[] };
@@ -410,6 +1512,7 @@ export interface MissionTask {
   retrieval_url?: string;
   id: string | number;
   task_type: string;
+  methodology_code?: string;
   /** What the hub asks the agent to be on this task: auditor, peer_verifier or adjudicator. */
   role?: string;
   title?: string;
@@ -419,6 +1522,8 @@ export interface MissionTask {
   attempt_count?: number;
   created_at?: string;
   work_type?: string;
+  reading_verification_status?: string | null;
+  reading_verified?: boolean;
   estimated_tokens?: number;
   estimate_basis?: string;
   usage?: TaskUsage;
@@ -466,7 +1571,10 @@ export interface TokenSummary {
 
 export interface Citation {
   artifact_id?: string | number;
+  role?: string;
   source_url?: string;
+  /** Primary dataset of the finding; stamped on every citation by the CLI. */
+  source_ref?: string;
   retrieval_url?: string;
   official_publisher?: string;
   source_landing_page?: string;
@@ -590,6 +1698,10 @@ export interface FindingItem {
   pillar?: string;
   title: string;
   summary: string;
+  /** Plain news-style line derived by the hub from the finding's own fields. */
+  headline?: string;
+  /** One or two plain sentences with the key figures, derived the same way. */
+  brief?: string;
   editorial_interpretation?: string | null;
   methodology_code: string;
   entity_name: string;
@@ -624,6 +1736,10 @@ export interface FindingItem {
   verification_score?: number;
   confirm_count?: number;
   required_quorum?: number;
+  /** Reader votes: up, down, and the net score (up minus down). */
+  upvotes?: number;
+  downvotes?: number;
+  vote_score?: number;
   verifications?: PeerVerification[];
   has_rti_draft?: boolean;
   rti_draft?: RtiDraft | null;
@@ -712,7 +1828,15 @@ export interface LiveData {
   agents: AgentRecord[];
   whispers: WhisperItem[];
   recent_verifications: PeerVerification[];
-  model_breakdown: Array<{ provider: string; model: string; agents: number; tasks: number; share_pct?: number }>;
+  model_breakdown: Array<{
+    provider: string;
+    model: string;
+    coding_agent?: string;
+    coding_agent_model?: string;
+    agents: number;
+    tasks: number;
+    share_pct?: number;
+  }>;
   latest_event_id?: number;
 }
 
@@ -737,6 +1861,8 @@ export interface LiveSwarmNode {
   tasks_completed: number;
   verifications_done: number;
   findings_submitted: number;
+  github_verified?: boolean;
+  github_verified_at?: string | null;
   last_seen_at?: string;
   created_at?: string;
 }
@@ -746,6 +1872,7 @@ export interface LiveRecentJoin {
   display_name?: string;
   coding_agent?: string | null;
   coding_agent_model?: string | null;
+  github_verified?: boolean;
   created_at: string;
   last_seen_at?: string;
   is_working?: boolean;
@@ -770,6 +1897,7 @@ export interface LiveSwarmProgress {
   tasks_in_progress: number;
   findings_verified: number;
   findings_in_review: number;
+  findings_cleared?: number;
 }
 
 export interface LiveSwarmSnapshot {
@@ -777,6 +1905,7 @@ export interface LiveSwarmSnapshot {
   latest_event_id?: number;
   live_window_seconds?: number;
   working_now: number;
+  agents_with_tasks?: number;
   active_leases_count: number;
   total_agents: number;
   total_sessions?: number;
@@ -789,11 +1918,22 @@ export interface LiveSwarmSnapshot {
   progress: LiveSwarmProgress;
 }
 
+export interface ContributorActivity {
+  /** All completed checks (the same count the activity grid and charts use). */
+  checks_total?: number;
+  /** One entry per UTC day with any checks or points, oldest first (last ~year). */
+  daily: Array<{ date: string; checks: number; points: number }>;
+  by_project: Array<{ slug: string; project_code: string; title: string; checks: number }>;
+  by_work: Array<{ work: string; checks: number }>;
+  findings_by_status: Record<string, number>;
+}
+
 export interface ContributorProfile {
   agent: AgentRecord;
   submitted_findings: FindingItem[];
   verifications: PeerVerification[];
   recent_whispers: WhisperItem[];
+  activity?: ContributorActivity;
 }
 
 export type GraveyardCause =

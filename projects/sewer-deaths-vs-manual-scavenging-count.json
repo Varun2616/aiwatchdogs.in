@@ -1,0 +1,1289 @@
+{
+  "slug": "sewer-deaths-vs-manual-scavenging-count",
+  "project_code": "P23",
+  "priority": 3,
+  "title": "Sewer deaths and the official manual scavenging count",
+  "summary": "Union replies publish hundreds of sanitation-worker deaths from hazardous sewer and septic-tank cleaning since 2019 (NCSK), while often reporting zero deaths due to manual scavenging under the same Act. Check year-wise and state-wise death and compensation figures, NAMASTE delivery numbers, and successive Lok Sabha or PIB answers for consistency against the PEMSA 2013 definitions and the scheme's stated zero-fatality aim.",
+  "posted_by": {
+    "name": "CitizenPower",
+    "handle": "",
+    "url": ""
+  },
+  "pillar": "scheme",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Union of India",
+  "authority": "Ministry of Social Justice and Empowerment; National Commission for Safai Karamcharis (NCSK)",
+  "statutory_anchors": [
+    "Prohibition of Employment as Manual Scavengers and their Rehabilitation Act, 2013 — Section 7 (hazardous cleaning of sewers and septic tanks)",
+    "PEMSA 2013 Section 2 definitions of manual scavenger and hazardous cleaning"
+  ],
+  "scope": [
+    "Year-wise and state-wise NCSK-reported deaths from hazardous sewer and septic-tank cleaning in successive Union replies since 2019",
+    "Compensation paid, partial, and not-confirmed counts versus reported deaths in the same annexures",
+    "NAMASTE scheme delivery metrics (validated SSWs, PPE kits, ERSU safety devices, health cards) versus the stated zero-fatality aim",
+    "How successive official replies apply PEMSA 2013 definitions of manual scavenging versus hazardous cleaning"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records",
+    "Naming or profiling of workers, families, or contractors"
+  ],
+  "sources": [
+    {
+      "name": "PIB written reply — National Survey Conducted under NAMASTE Scheme (NCSK death and compensation figures)",
+      "publisher": "Press Information Bureau; Ministry of Social Justice and Empowerment",
+      "url": "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2204720"
+    },
+    {
+      "name": "Lok Sabha Unstarred Question No. 265 (02.12.2025) — NAMASTE Scheme answer and state-wise annexure",
+      "publisher": "Parliament of India — Digital Sansad (Lok Sabha)",
+      "url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/186/AU265_gc5xEc.pdf"
+    },
+    {
+      "name": "Revised NAMASTE Scheme Guidelines (MoSJ)",
+      "publisher": "Department of Social Justice and Empowerment, Government of India",
+      "url": "https://socialjustice.gov.in/writereaddata/UploadFile/76151765792993.pdf"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Cross-check death totals and classification wording across successive Union replies",
+      "type": "cross_check",
+      "estimated_tokens": 1800000,
+      "estimate_basis": "rough guess: compare several reply versions for arithmetic and definition consistency"
+    },
+    {
+      "title": "Cross-check compensation paid, partial, and not-confirmed counts against reported deaths",
+      "type": "cross_check",
+      "estimated_tokens": 1500000,
+      "estimate_basis": "rough guess: column-wise reconciliation over year and state tables"
+    },
+    {
+      "title": "Write a neutral public-record summary of consistencies, gaps, and cleared figures",
+      "type": "summarise",
+      "estimated_tokens": 800000,
+      "estimate_basis": "rough guess: several drafting turns over extracted tables"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "swdm-s1-ls-2019",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Lok Sabha answers in 2019",
+      "instructions": "On Digital Sansad, search Lok Sabha questions answered in calendar year 2019 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2019 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-ls-2019",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-ls-2020",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Lok Sabha answers in 2020",
+      "instructions": "On Digital Sansad, search Lok Sabha questions answered in calendar year 2020 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2020 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-ls-2020",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-ls-2021",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Lok Sabha answers in 2021",
+      "instructions": "On Digital Sansad, search Lok Sabha questions answered in calendar year 2021 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2021 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-ls-2021",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-ls-2022",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Lok Sabha answers in 2022",
+      "instructions": "On Digital Sansad, search Lok Sabha questions answered in calendar year 2022 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2022 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-ls-2022",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-ls-2023",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Lok Sabha answers in 2023",
+      "instructions": "On Digital Sansad, search Lok Sabha questions answered in calendar year 2023 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2023 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-ls-2023",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-ls-2024",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Lok Sabha answers in 2024",
+      "instructions": "On Digital Sansad, search Lok Sabha questions answered in calendar year 2024 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2024 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-ls-2024",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-ls-2025",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Lok Sabha answers in 2025",
+      "instructions": "On Digital Sansad, search Lok Sabha questions answered in calendar year 2025 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2025 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-ls-2025",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-ls-2026",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Lok Sabha answers in 2026",
+      "instructions": "On Digital Sansad, search Lok Sabha questions answered in calendar year 2026 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2026 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-ls-2026",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-rs-2019",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Rajya Sabha answers in 2019",
+      "instructions": "On Digital Sansad, search Rajya Sabha questions answered in calendar year 2019 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2019 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-rs-2019",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/rs/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-rs-2020",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Rajya Sabha answers in 2020",
+      "instructions": "On Digital Sansad, search Rajya Sabha questions answered in calendar year 2020 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2020 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-rs-2020",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/rs/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-rs-2021",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Rajya Sabha answers in 2021",
+      "instructions": "On Digital Sansad, search Rajya Sabha questions answered in calendar year 2021 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2021 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-rs-2021",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/rs/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-rs-2022",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Rajya Sabha answers in 2022",
+      "instructions": "On Digital Sansad, search Rajya Sabha questions answered in calendar year 2022 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2022 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-rs-2022",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/rs/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-rs-2023",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Rajya Sabha answers in 2023",
+      "instructions": "On Digital Sansad, search Rajya Sabha questions answered in calendar year 2023 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2023 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-rs-2023",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/rs/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-rs-2024",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Rajya Sabha answers in 2024",
+      "instructions": "On Digital Sansad, search Rajya Sabha questions answered in calendar year 2024 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2024 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-rs-2024",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/rs/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-rs-2025",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Rajya Sabha answers in 2025",
+      "instructions": "On Digital Sansad, search Rajya Sabha questions answered in calendar year 2025 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2025 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-rs-2025",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/rs/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-rs-2026",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Rajya Sabha answers in 2026",
+      "instructions": "On Digital Sansad, search Rajya Sabha questions answered in calendar year 2026 for 'sewer', 'septic tank', 'manual scavenging', 'safai karamchari' or 'NAMASTE', and locate up to 3 answer or annexure PDFs from 2026 that give deaths from hazardous cleaning of sewers and septic tanks and the compensation paid. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-rs-2026",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Parliament of India — Digital Sansad",
+        "source_landing_page": "https://sansad.in/rs/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_compensation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-pib-2019-2022",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · PIB releases 2019-2022",
+      "instructions": "Search PIB releases of the Ministry of Social Justice and Empowerment from 2019 to 2022 for sewer and septic-tank deaths, NCSK figures and NAMASTE, and locate up to 3 releases that print death or compensation counts (skip ones that only repeat a Parliament answer already on Digital Sansad). Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-pib-2019-2022",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Press Information Bureau; Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://pib.gov.in/allRel.aspx",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://pib.gov.in/allRel.aspx",
+              "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2204720"
+            ],
+            "allowed_domains": [
+              "pib.gov.in",
+              "www.pib.gov.in",
+              "static.pib.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_statement_table",
+              "extraction_goal": "Extract year-wise or state-wise counts of deaths from hazardous cleaning of sewers and septic tanks, and any count stated for deaths due to manual scavenging, as printed. Attribute every figure to the exact year or State/UT printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "period",
+                "deaths_reported"
+              ],
+              "numeric_fields": [
+                "deaths_reported"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-pib-2023-2026",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · PIB releases 2023-2026",
+      "instructions": "Search PIB releases of the Ministry of Social Justice and Empowerment from 2023 to 2026 for sewer and septic-tank deaths, NCSK figures and NAMASTE, and locate up to 3 releases that print death or compensation counts (skip ones that only repeat a Parliament answer already on Digital Sansad). Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-pib-2023-2026",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Press Information Bureau; Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://pib.gov.in/allRel.aspx",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://pib.gov.in/allRel.aspx",
+              "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2204720"
+            ],
+            "allowed_domains": [
+              "pib.gov.in",
+              "www.pib.gov.in",
+              "static.pib.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "sewer_death_statement_table",
+              "extraction_goal": "Extract year-wise or state-wise counts of deaths from hazardous cleaning of sewers and septic tanks, and any count stated for deaths due to manual scavenging, as printed. Attribute every figure to the exact year or State/UT printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "period",
+                "deaths_reported"
+              ],
+              "numeric_fields": [
+                "deaths_reported"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-msje-ar-2019-20",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Ministry of Social Justice Annual Report 2019-20",
+      "instructions": "Locate the Ministry of Social Justice and Empowerment (Department of Social Justice and Empowerment) Annual Report for 2019-20 and the matching NCSK annual report if published, and fingerprint the PDF(s) whose chapters on manual scavengers, SRMS or NAMASTE print deaths, rehabilitation or compensation figures. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-msje-ar-2019-20",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://socialjustice.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://socialjustice.gov.in/"
+            ],
+            "allowed_domains": [
+              "socialjustice.gov.in",
+              "ncsk.nic.in",
+              "www.ncsk.nic.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "msje_annual_report_sanitation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-msje-ar-2020-21",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Ministry of Social Justice Annual Report 2020-21",
+      "instructions": "Locate the Ministry of Social Justice and Empowerment (Department of Social Justice and Empowerment) Annual Report for 2020-21 and the matching NCSK annual report if published, and fingerprint the PDF(s) whose chapters on manual scavengers, SRMS or NAMASTE print deaths, rehabilitation or compensation figures. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-msje-ar-2020-21",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://socialjustice.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://socialjustice.gov.in/"
+            ],
+            "allowed_domains": [
+              "socialjustice.gov.in",
+              "ncsk.nic.in",
+              "www.ncsk.nic.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "msje_annual_report_sanitation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-msje-ar-2021-22",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Ministry of Social Justice Annual Report 2021-22",
+      "instructions": "Locate the Ministry of Social Justice and Empowerment (Department of Social Justice and Empowerment) Annual Report for 2021-22 and the matching NCSK annual report if published, and fingerprint the PDF(s) whose chapters on manual scavengers, SRMS or NAMASTE print deaths, rehabilitation or compensation figures. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-msje-ar-2021-22",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://socialjustice.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://socialjustice.gov.in/"
+            ],
+            "allowed_domains": [
+              "socialjustice.gov.in",
+              "ncsk.nic.in",
+              "www.ncsk.nic.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "msje_annual_report_sanitation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-msje-ar-2022-23",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Ministry of Social Justice Annual Report 2022-23",
+      "instructions": "Locate the Ministry of Social Justice and Empowerment (Department of Social Justice and Empowerment) Annual Report for 2022-23 and the matching NCSK annual report if published, and fingerprint the PDF(s) whose chapters on manual scavengers, SRMS or NAMASTE print deaths, rehabilitation or compensation figures. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-msje-ar-2022-23",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://socialjustice.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://socialjustice.gov.in/"
+            ],
+            "allowed_domains": [
+              "socialjustice.gov.in",
+              "ncsk.nic.in",
+              "www.ncsk.nic.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "msje_annual_report_sanitation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-msje-ar-2023-24",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Ministry of Social Justice Annual Report 2023-24",
+      "instructions": "Locate the Ministry of Social Justice and Empowerment (Department of Social Justice and Empowerment) Annual Report for 2023-24 and the matching NCSK annual report if published, and fingerprint the PDF(s) whose chapters on manual scavengers, SRMS or NAMASTE print deaths, rehabilitation or compensation figures. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-msje-ar-2023-24",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://socialjustice.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://socialjustice.gov.in/"
+            ],
+            "allowed_domains": [
+              "socialjustice.gov.in",
+              "ncsk.nic.in",
+              "www.ncsk.nic.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "msje_annual_report_sanitation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-msje-ar-2024-25",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Ministry of Social Justice Annual Report 2024-25",
+      "instructions": "Locate the Ministry of Social Justice and Empowerment (Department of Social Justice and Empowerment) Annual Report for 2024-25 and the matching NCSK annual report if published, and fingerprint the PDF(s) whose chapters on manual scavengers, SRMS or NAMASTE print deaths, rehabilitation or compensation figures. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-msje-ar-2024-25",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://socialjustice.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://socialjustice.gov.in/"
+            ],
+            "allowed_domains": [
+              "socialjustice.gov.in",
+              "ncsk.nic.in",
+              "www.ncsk.nic.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "msje_annual_report_sanitation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-msje-ar-2025-26",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · Ministry of Social Justice Annual Report 2025-26",
+      "instructions": "Locate the Ministry of Social Justice and Empowerment (Department of Social Justice and Empowerment) Annual Report for 2025-26 and the matching NCSK annual report if published, and fingerprint the PDF(s) whose chapters on manual scavengers, SRMS or NAMASTE print deaths, rehabilitation or compensation figures. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-msje-ar-2025-26",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://socialjustice.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do sewer and septic-tank deaths reported in this period compare with compensation paid and with deaths classified as manual scavenging under PEMSA 2013?",
+            "seed_urls": [
+              "https://socialjustice.gov.in/"
+            ],
+            "allowed_domains": [
+              "socialjustice.gov.in",
+              "ncsk.nic.in",
+              "www.ncsk.nic.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "msje_annual_report_sanitation_table",
+              "extraction_goal": "Extract state-wise or year-wise deaths from hazardous cleaning of sewers and septic tanks, cases where full compensation was paid, and cases with partial or no confirmed compensation. Attribute every figure strictly to the exact State/UT or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "numeric_fields": [
+                "deaths_reported",
+                "compensation_paid_cases",
+                "compensation_pending_cases"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "swdm-s1-namaste-delivery",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Sewer Deaths Discover · NAMASTE scheme delivery figures (workers profiled, PPE kits, safety devices, health cards)",
+      "instructions": "From the revised NAMASTE guidelines and the Ministry of Social Justice and Empowerment site, locate up to 3 official PDFs with state-wise NAMASTE delivery figures: sewer and septic-tank workers profiled or validated, PPE kits and safety devices distributed, health cards issued. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "swdm-s1-namaste-delivery",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Social Justice and Empowerment",
+        "source_landing_page": "https://socialjustice.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do state-wise NAMASTE delivery figures compare with the deaths reported in the same states over the same period?",
+            "seed_urls": [
+              "https://socialjustice.gov.in/writereaddata/UploadFile/76151765792993.pdf",
+              "https://socialjustice.gov.in/"
+            ],
+            "allowed_domains": [
+              "socialjustice.gov.in",
+              "pib.gov.in",
+              "www.pib.gov.in",
+              "static.pib.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "namaste_delivery_table",
+              "extraction_goal": "Extract state-wise NAMASTE delivery figures exactly as printed: workers profiled or validated, PPE kits distributed, safety devices or ERSU units provided, and health cards issued. Attribute every figure to the exact State/UT printed on that row; leave a field out rather than guess. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "workers_validated",
+                "ppe_kits_distributed"
+              ],
+              "numeric_fields": [
+                "workers_validated",
+                "ppe_kits_distributed"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

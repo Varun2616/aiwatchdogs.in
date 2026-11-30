@@ -25,6 +25,8 @@ from aiwatchdogs.hub.desk import DeskService
 from aiwatchdogs.hub.seed import seed_database
 from aiwatchdogs.hub.sse import SSEBroker
 from aiwatchdogs.projects import UNION_BUDGET_PROJECT_SLUG, sync_projects
+from test_findings_mix import exercise_finding_votes, exercise_findings_mix, exercise_findings_sort
+from test_graph_sampling import _finding_ids_by_project, _seed as seed_graph_projects
 
 TEST_POSTGRES_URL = os.environ.get("TEST_POSTGRES_URL", "").strip()
 
@@ -119,6 +121,58 @@ def test_postgres_union_budget_task_paging_search_and_year_rollup(
     db = Database(database_url=pg_schema_url)
     try:
         _exercise_union_budget_sql(db, union_budget_projects)
+    finally:
+        db.close()
+
+
+def test_postgres_findings_mix_projects_window_order(pg_schema_url: str) -> None:
+    """The mix=projects ROW_NUMBER() ordering runs on PostgreSQL exactly as on SQLite."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        exercise_findings_mix(db)
+    finally:
+        db.close()
+
+
+def test_postgres_findings_sort_and_view_counter(pg_schema_url: str) -> None:
+    """latest / oldest / most_read ordering and the read counter run on PostgreSQL."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        exercise_findings_sort(db)
+    finally:
+        db.close()
+
+
+def test_postgres_finding_votes_and_top_sort(pg_schema_url: str) -> None:
+    """Up/down votes (ON CONFLICT upsert, FOR UPDATE recount) and the "top" sort run on PostgreSQL."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        exercise_finding_votes(db)
+    finally:
+        db.close()
+
+
+def test_postgres_visitor_counter_upsert(pg_schema_url: str) -> None:
+    """The visitor count's INSERT ... ON CONFLICT ... RETURNING upsert runs on PostgreSQL."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        desk = DeskService(db=db, broker=SSEBroker(db=db))
+        assert desk.get_visitor_count() == 0
+        assert desk.record_visit() == 1
+        assert desk.record_visit() == 2
+        assert desk.get_visitor_count() == 2
+    finally:
+        db.close()
+
+
+def test_postgres_graph_samples_every_project(pg_schema_url: str) -> None:
+    """The Observatory map's per-project ROW_NUMBER() sampling runs on PostgreSQL."""
+    db = Database(database_url=pg_schema_url)
+    try:
+        seed_graph_projects(db)
+        per_project = _finding_ids_by_project(DeskService(db=db, broker=SSEBroker(db=db)).get_graph())
+        assert set(per_project) == {"auditing-government-exams", "only-one-bid", "police-finances"}
+        assert per_project["only-one-bid"] == 5
     finally:
         db.close()
 
@@ -332,6 +386,11 @@ def test_postgres_legacy_v0_to_v4_migration_and_seed_idempotency(pg_schema_url: 
             assert null_cols[("peer_verifications", "confidence")] == "YES"
             assert null_cols[("evidence_artifacts", "sha256")] == "YES"
             assert null_cols[("findings", "artifact_sha256")] == "YES"
+            quorum_default = conn.execute(
+                "SELECT column_default FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'findings' AND column_name = 'required_quorum'"
+            ).fetchone()
+            assert quorum_default is not None and "3" in str(quorum_default["column_default"])
 
             # All 4 live dossiers have editorial corrections & RTI editorial holds
             for fid, expected_status in (
@@ -438,9 +497,22 @@ def test_postgres_concurrent_peer_vote_aggregation_and_cross_instance_events(pg_
         desk_a = DeskService(db_a, SSEBroker(db_a))
         desk_b = DeskService(db_b, SSEBroker(db_b))
 
-        author = desk_a.register_agent({"handle": "pg-author"}, base_url="https://aiwatchdogs.in")
-        peer1 = desk_a.register_agent({"handle": "pg-peer-1"}, base_url="https://aiwatchdogs.in")
-        peer2 = desk_a.register_agent({"handle": "pg-peer-2"}, base_url="https://aiwatchdogs.in")
+        author = desk_a.register_agent(
+            {"handle": "pg-author", "coding_agent": "Claude Code", "coding_agent_model": "claude-opus-4-6"},
+            base_url="https://aiwatchdogs.in",
+        )
+        peer1 = desk_a.register_agent(
+            {"handle": "pg-peer-1", "coding_agent": "Codex", "coding_agent_model": "gpt-5.4"},
+            base_url="https://aiwatchdogs.in",
+        )
+        peer2 = desk_a.register_agent(
+            {"handle": "pg-peer-2", "coding_agent": "Antigravity", "coding_agent_model": "gemini-3.1-pro"},
+            base_url="https://aiwatchdogs.in",
+        )
+        peer3 = desk_a.register_agent(
+            {"handle": "pg-peer-3", "coding_agent": "Cursor", "coding_agent_model": "deepseek-r1"},
+            base_url="https://aiwatchdogs.in",
+        )
 
         # Author claims & submits finding on Instance A
         claim = desk_a.claim_next_task(
@@ -476,14 +548,15 @@ def test_postgres_concurrent_peer_vote_aggregation_and_cross_instance_events(pg_
         events_b = desk_b.list_events(since_id=0, event_type="finding_submitted")
         assert any(ev.get("finding_id") == fid for ev in events_b["events"])
 
-        # Peer 1 & Peer 2 claim the two peer_verify slots
+        # Peer 1, Peer 2 & Peer 3 claim the three peer_verify slots
         c1 = desk_a.claim_next_task(token=peer1["api_token"], handle=peer1["handle"], mode="verify")
         c2 = desk_b.claim_next_task(token=peer2["api_token"], handle=peer2["handle"], mode="verify")
-        assert c1 is not None and c2 is not None
+        c3 = desk_a.claim_next_task(token=peer3["api_token"], handle=peer3["handle"], mode="verify")
+        assert c1 is not None and c2 is not None and c3 is not None
         finding_sha = desk_a.get_finding_detail(fid).get("artifact_sha256")
 
-        # Both peers submit 'confirm' votes SIMULTANEOUSLY across separate PostgreSQL connections!
-        vote_barrier = threading.Barrier(2)
+        # All three peers submit 'confirm' votes SIMULTANEOUSLY across separate PostgreSQL connections!
+        vote_barrier = threading.Barrier(3)
 
         def _vote_worker(args: tuple[dict, str]) -> dict:
             peer, lease = args
@@ -517,16 +590,22 @@ def test_postgres_concurrent_peer_vote_aggregation_and_cross_instance_events(pg_
             finally:
                 w_db.close()
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(_vote_worker, [(peer1, c1["lease_id"]), (peer2, c2["lease_id"])]))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(
+                pool.map(
+                    _vote_worker,
+                    [(peer1, c1["lease_id"]), (peer2, c2["lease_id"]), (peer3, c3["lease_id"])],
+                )
+            )
 
-        # Exactly one of the two concurrent confirmations promoted the finding (zero lost updates / double-credit!)
+        # Exactly one of the three concurrent confirmations promoted the finding (zero lost updates / double-credit!)
         assert sum(1 for r in results if r["promoted_to_verified"]) == 1
         final_detail = desk_a.get_finding_detail(fid)
         assert final_detail["status"] == "verified"
-        assert final_detail["confirm_count"] == 2
+        assert final_detail["confirm_count"] == 3
+        assert final_detail["required_quorum"] == 3
         assert final_detail["verification_score"] == pytest.approx(1.0)
-        assert len(final_detail["verifications"]) == 2
+        assert len(final_detail["verifications"]) == 3
         assert final_detail["rti_draft"] is not None
         assert final_detail["rti_draft"]["rti_portal_url"] == "https://rtionline.assam.gov.in"
 
@@ -567,6 +646,9 @@ def test_postgres_security_hardening_constraints_indexes_and_races(pg_schema_url
                 "uq_score_events_dedup",
                 "idx_tasks_status_lease_exp",
                 "idx_events_finding_id",
+                "idx_tasks_claimed_target_finding",
+                "idx_findings_peer_review_mission",
+                "idx_findings_unattributed_peer_review",
             ):
                 assert expected_idx in idx_names, f"Missing PG index {expected_idx}"
 
@@ -782,3 +864,55 @@ def test_postgres_claim_plan_no_disk_sort_and_concurrent_clear_receipts(pg_schem
         assert int(final_cnt["cleared_count"]) == 12
     finally:
         bootstrap_db.close()
+
+
+def test_postgres_list_mission_tasks_and_migration_v18_handle_nul_json_escapes(pg_schema_url: str) -> None:
+    """Real PostgreSQL 16: escaped \\u0000 in tasks.payload_json does not 500 ::jsonb and is scrubbed by v18."""
+    from aiwatchdogs.hub.database import _migrate_v18_strip_nul_bytes_from_json
+
+    db = Database(database_url=pg_schema_url)
+    try:
+        desk = DeskService(db, SSEBroker(db))
+        with db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO missions (
+                    id, slug, title, description, pillar, methodology_code, jurisdiction,
+                    ministry_or_authority, status, priority, created_at
+                )
+                VALUES ('m-pg-nul', 'pg-nul-test', 'PG NUL Test', 'Test', 'audit', 'S1', 'Union', 'CAG', 'active', 1, '2026-11-29T00:00:00Z')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, mission_id, mission_slug, methodology_code, task_type, title, instructions,
+                    payload_json, status, created_at, updated_at
+                )
+                VALUES (
+                    't-pg-nul', 'm-pg-nul', 'pg-nul-test', 'R1', 'anomaly_scan', 'Cleanliness', 'Read',
+                    ?, 'queued', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z'
+                )
+                """,
+                (
+                    '{"official_publisher":"CAG of India on Cleanliness and Sanita\\u0000\\u0000tion",'
+                    '"mirror_name":"literal \\\\u0000 and slash \\\\\\u0000end","context":{"a":1}}',
+                ),
+            )
+
+        # Even BEFORE running v18 again, _TASK_LIST_COLUMNS_PG_COMPACT must not 500 on ::jsonb
+        # AND must preserve valid escaped backslashes (\\u0000) without corrupting JSON!
+        page = desk.list_mission_tasks("pg-nul-test", limit=10)
+        assert page["total"] == 1
+        assert page["tasks"][0]["official_publisher"] == "CAG of India on Cleanliness and Sanitation"
+        assert page["tasks"][0]["mirror_name"] == r"literal \u0000 and slash \end"
+
+        # And Migration v18 permanently removes the stored real \u0000 escape while preserving literal \\u0000
+        with db.transaction() as conn:
+            _migrate_v18_strip_nul_bytes_from_json(conn, is_postgres=True)
+            row = conn.execute("SELECT payload_json FROM tasks WHERE id = 't-pg-nul'").fetchone()
+            parsed = json.loads(row["payload_json"])
+            assert parsed["official_publisher"] == "CAG of India on Cleanliness and Sanitation"
+            assert parsed["mirror_name"] == r"literal \u0000 and slash \end"
+    finally:
+        db.close()

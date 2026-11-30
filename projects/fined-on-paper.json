@@ -1,0 +1,297 @@
+{
+  "slug": "fined-on-paper",
+  "project_code": "P18",
+  "priority": 3,
+  "title": "Fined on Paper: Uncollected NGT Pollution Penalties & Missed River/Air Cleanup Deadlines",
+  "summary": "The National Green Tribunal (NGT) and pollution control boards impose crores in Environmental Compensation on industrial polluters and municipalities while clean-air (NCAP) and compensatory afforestation (CAMPA) funds accumulate — yet penalties often go uncollected and cleanup deadlines slip. This 3-stage AI swarm fingerprints official NGT orders, compliance reports, and CAG environment audits, verifies every rupee penalty and unspent grant with dual reader models, and publishes 3-of-3 peer-verified findings.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "audit",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Union of India, 28 States, Union Territories & Polluted River/Air Basins",
+  "authority": "National Green Tribunal (NGT), Ministry of Environment, Forest and Climate Change (MoEFCC), CPCB/SPCBs, CAMPA Authorities, and CAG of India",
+  "statutory_anchors": [
+    "NGT-Act-2010-Sec-15-20",
+    "Environment-Protection-Act-1986",
+    "Water-Act-1974",
+    "Air-Act-1981",
+    "CAF-Act-2016"
+  ],
+  "scope": [
+    "Official NGT Principal and Zonal Bench orders and state compliance/status report PDFs on greentribunal.gov.in.",
+    "Official CAG Environment & Sustainable Development and pollution-control audit reports covering uncollected Environmental Compensation, sewage treatment gaps, CAMPA funds, and NCAP grants.",
+    "Quantified enforcement & spending gaps: Environmental Compensation imposed vs. realized, sewage/solid-waste treatment capacity deficit, and CAMPA/NCAP funds released vs. unspent.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+  ],
+  "out_of_scope": [
+    "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official published text and figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "National Green Tribunal (NGT) — Important Orders & Compliance Reports",
+      "publisher": "National Green Tribunal, Government of India",
+      "url": "https://www.greentribunal.gov.in/important-orders"
+    },
+    {
+      "name": "CAG of India — Pollution Control & Water/Air Enforcement Audits",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=pollution"
+    },
+    {
+      "name": "CAG of India — Environment & Sustainable Development (CAMPA / Rivers / Air)",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?sector[]=26"
+    },
+    {
+      "name": "MoEFCC — Annual & State of Environment Reports",
+      "publisher": "Ministry of Environment, Forest and Climate Change",
+      "url": "https://moef.gov.in/annual-report"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "City-by-city NCAP (131 non-attainment cities) grant release vs. air-quality PM10/PM2.5 reduction audit",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 cross-check linking verified NCAP municipal spending tables to statutory reduction targets."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "fop-s1-ngt-important-orders",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Environment Discover · NGT Important Orders (Environmental Compensation Imposed)",
+      "instructions": "Visit the official NGT Important Orders seed URL, locate up to 4 English NGT order PDFs that quantify Environmental Compensation (EC), municipal solid-waste or sewage-treatment penalties, or restoration deposits imposed on states, municipalities, or industrial bodies. Percent-encode spaces in URLs as %20, fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "fop-s1-ngt-important-orders",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official NGT Important Orders PDFs.",
+      "payload": {
+        "official_publisher": "National Green Tribunal (NGT)",
+        "source_landing_page": "https://www.greentribunal.gov.in/important-orders",
+        "context": {
+          "discovery": {
+            "audit_question": "What Environmental Compensation amounts and remediation deposits have NGT orders imposed on states, urban local bodies, and industrial polluters, and what compliance status is recorded?",
+            "seed_urls": [
+              "https://www.greentribunal.gov.in/important-orders"
+            ],
+            "allowed_domains": [
+              "greentribunal.gov.in",
+              "www.greentribunal.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "ngt_compensation_order_table",
+              "extraction_goal": "Extract state, municipality, SPCB, or institutional entity Environmental Compensation imposed, deposited/recovered, or pending from NGT order PDFs. Attribute every figure strictly to the exact institutional entity printed on that row (never name private individuals). Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact NGT wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "fop-s1-ngt-compliance-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Environment Discover · NGT State Compliance & SPCB Status Report Filings",
+      "instructions": "Visit the official NGT portal seed URL, locate up to 4 recent English Compliance Report or Status Report PDFs filed by SPCBs, District Magistrates, or State Governments documenting EC realization, sewage/effluent gaps, or groundwater extraction penalties. Percent-encode spaces as %20, fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "fop-s1-ngt-compliance-reports",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official NGT compliance/status report PDFs.",
+      "payload": {
+        "official_publisher": "National Green Tribunal (NGT) — State Compliance Filings",
+        "source_landing_page": "https://www.greentribunal.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "In official NGT compliance and status reports, how much assessed Environmental Compensation was realized versus remaining uncollected, and what remediation targets remain unmet?",
+            "seed_urls": [
+              "https://www.greentribunal.gov.in/"
+            ],
+            "allowed_domains": [
+              "greentribunal.gov.in",
+              "www.greentribunal.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "ngt_compliance_status_table",
+              "extraction_goal": "Extract assessed vs. collected Environmental Compensation, remediation expenditure, or non-compliant institutional totals from NGT compliance report PDFs. Attribute every amount strictly to the exact institutional authority or body printed on that row (zero PII). Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "fop-s1-cag-pollution-audits",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Environment Discover · CAG Pollution Control, River Cleanup & SPCB Enforcement Audits",
+      "instructions": "Visit the CAG pollution-keyword archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing air/water pollution control, river rejuvenation (Namami Gange / state rivers), STP gaps, or SPCB consent/penalty recovery. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "fop-s1-cag-pollution-audits",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG pollution-keyword audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Pollution Audits)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=pollution",
+        "context": {
+          "discovery": {
+            "audit_question": "What quantified unspent river/air cleanup funds, uncollected pollution penalties, and non-functional STP/CETP investments have CAG pollution audits documented?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=pollution"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_pollution_audit_table",
+              "extraction_goal": "Extract quantified unspent pollution-control funds, uncollected SPCB/EC penalties, or idle STP/CETP expenditure from CAG pollution audit tables. Attribute every figure strictly to the exact state, SPCB, or urban body printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "fop-s1-cag-campa-environment",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Environment Discover · CAG Environment Sector Audits (CAMPA Funds & Forest Conservation)",
+      "instructions": "Visit the CAG Environment & Sustainable Development sector archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing Compensatory Afforestation Fund (CAMPA) utilization, forest diversion compliance, coastal/wetland protection, or climate/clean-air schemes. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "fop-s1-cag-campa-environment",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG Environment & Sustainable Development reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Environment & Forests Sector)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?sector[]=26",
+        "context": {
+          "discovery": {
+            "audit_question": "How much Compensatory Afforestation Fund (CAMPA) and state environment grant money went unspent, short-transferred, or diverted from statutory afforestation works in CAG audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?sector[]=26"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "moef.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_campa_environment_table",
+              "extraction_goal": "Extract state CAMPA receipts, interest accrued, actual afforestation spending, unspent balances, or irregular diversions from CAG Environment sector audit tables. Attribute each figure strictly to the exact state, CAMPA authority, or division printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "fop-s1-moefcc-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Environment Discover · MoEFCC Annual & State of Environment Financial/Compliance Reports",
+      "instructions": "Visit the official MoEFCC reports seed URLs (plus CAG Environment sector fallback), locate up to 4 recent English official PDFs quantifying National Clean Air Programme (NCAP) city allocations vs. utilization, CAMPA state transfers, or pollution-abatement targets. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` (omit `--allow-domain` for `.gov.in` PDFs) and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "fop-s1-moefcc-reports",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official MoEFCC & CAG environment reports.",
+      "payload": {
+        "official_publisher": "Ministry of Environment, Forest and Climate Change (MoEFCC) / CAG",
+        "source_landing_page": "https://moef.gov.in/annual-report",
+        "context": {
+          "discovery": {
+            "audit_question": "Which states and non-attainment cities show the largest gaps between NCAP / environmental grant releases and actual utilization in MoEFCC and CAG reports?",
+            "seed_urls": [
+              "https://moef.gov.in/annual-report",
+              "https://moef.gov.in/state-of-environment-report",
+              "https://cag.gov.in/en/audit-report?sector[]=26"
+            ],
+            "allowed_domains": [
+              "moef.gov.in",
+              "www.moef.gov.in",
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "moefcc_ncap_grant_table",
+              "extraction_goal": "Extract state or city-wise NCAP, river-conservation, or CAMPA funds released vs. utilized vs. unspent from official MoEFCC or CAG tables. Attribute every figure strictly to the exact state, city, or authority printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact official phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

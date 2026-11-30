@@ -1,4 +1,16 @@
-/* AI Watchdogs · India — Tiranga Tricolour Broadsheet + Navy Observatory Tokens (Vercel Geist Serif) */
+/* AI Watchdogs · India — White Broadsheet Tokens with Tiranga accents (Vercel Geist Serif + Geist Sans) */
+
+/* Geist Serif ships in one weight (400); its only variable axis is ELSH, the dot shape. It is the
+   display face: headings, titles and large numbers, always at 400. Asking it for 500-700 makes the
+   browser fake a bold by smearing the outlines, which glows on the dark theme, so weight synthesis
+   is switched off below. Running text, labels and controls use Geist Sans, which has real weights. */
+@font-face {
+  font-family: 'Geist Sans';
+  src: url('/fonts/GeistSans-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
 
 @font-face {
   font-family: 'Geist Serif';
@@ -17,21 +29,28 @@
 }
 
 :root {
+  color-scheme: light;
   /* ===== Tiranga (Indian Tricolour) Brand Palette =====
      Saffron (courage) · White (truth) · India Green (growth) · Ashoka Chakra Navy (law)
-     Page order top to bottom: white, saffron, green, then a navy footer.
-     Bands are carried by whole page zones (see the "TIRANGA ZONES" block at
-     the end of global.css). Navy appears only in the footer and the emblem. */
+     The whole site is white paper. Saffron, green and navy appear only as
+     small marks: dots, rings, hairlines, codes and underlines. No surface
+     larger than a pill is ever filled with a flag colour.
+       saffron = in progress / attention
+       green   = verified / live
+       navy    = structure: project codes, sources, end markers, focus */
   --flag-saffron: #FF9933;
   --flag-white: #FFFFFF;
   --flag-green: #138808;
   --flag-navy: #000080;
   --flag-green-deep: #0F7306;   /* same hue as India green, deep enough for AA white text */
   --flag-green-card: #0C6305;
-  --tricolor-band: linear-gradient(180deg,
+  --tricolor-band: linear-gradient(90deg,
     var(--flag-saffron) 0 33.333%,
     var(--flag-white) 33.333% 66.666%,
     var(--flag-green) 66.666% 100%);
+  /* Text-safe tints of the flag colours (AA on white) for codes and labels */
+  --saffron-ink: #B85C00;
+  --navy-ink: #000080;
 
   /* White Paper Surface Hierarchy (the white band of the flag) */
   --paper: #FFFFFF;
@@ -54,6 +73,7 @@
   --ink-4: #635E54;
   --ink-5: #9E988B;
   --ink-6: #C9C3B5;
+  --ink-rgb: 27, 26, 23;   /* ink as a triplet, for rgba(var(--ink-rgb), a) */
   --avatar-wash: #EDEDED;
   --avatar-ink: #3F3B34;
 
@@ -61,7 +81,7 @@
   --green: #138808;
   --green-bg: #E8F5E6;
   --live: #1FA319;
-  --green-on-dark: #5FD35A;
+  --green-on-dark: #138808;
 
   --in-work-ink: #8A4200;
   --in-work-ring: #FFB866;
@@ -71,7 +91,7 @@
   --red: #A2321F;
   --red-bg: #F7E4E0;
   --mid: #C2412D;
-  --red-on-dark: #E0705C;
+  --red-on-dark: #A2321F;
   --red-edge: #4A2622;
 
   --public: #3F3B34;
@@ -84,26 +104,26 @@
   --accent-flash: #FFD9B3;
   --accent-deep: #A84F00;
 
-  /* Race band & Observatory — saffron field (middle band of the page) */
-  --race-bg: #FF9933;
-  --obs-bg: #FF9933;
-  --obs-radial: radial-gradient(75% 75% at 40% 50%, #FFAD5C 0%, #FF9933 55%, #F28A1E 100%);
+  /* Race band & Observatory — white field, tricolour marks only */
+  --race-bg: #FFFFFF;
+  --obs-bg: #FFFFFF;
+  --obs-radial: #FFFFFF;
   --obs-surface: #FFFFFF;
   --obs-surface-raised: #F4F4F4;
-  --obs-border: rgba(27, 26, 23, 0.18);
+  --obs-border: rgba(27, 26, 23, 0.14);
   --obs-ink: #1B1A17;
-  --obs-mist: #3A2E1E;
-  --obs-muted: #45351F;
-  --obs-dead: #6E4A1C;
-  --obs-edge-solid: rgba(27, 26, 23, 0.42);
-  --obs-edge-open: rgba(27, 26, 23, 0.2);
+  --obs-mist: #575249;
+  --obs-muted: #635E54;
+  --obs-dead: #9E988B;
+  --obs-edge-solid: rgba(27, 26, 23, 0.22);
+  --obs-edge-open: rgba(27, 26, 23, 0.12);
   --obs-edge-disputed: #8A1C0C;
   --obs-cream: #FFFFFF;
   --obs-amber: #1B1A17;
   --obs-emerald: #0F7306;
   --obs-cobalt: #1B1A17;
   --obs-terracotta: #8A1C0C;
-  --obs-slate: #45351F;
+  --obs-slate: #635E54;
 
   /* Cluster / Pillar Hues — drawn from the tricolour */
   --pillar-procurement: #FF9933;
@@ -115,8 +135,8 @@
 
   /* Typography — Vercel Geist Serif across the entire website; Geist Mono strictly for raw code/terminal blocks */
   --font-serif: 'Geist Serif', 'Times New Roman', Times, Georgia, serif;
-  --font-sans: 'Geist Serif', 'Times New Roman', Times, Georgia, serif;
-  --font-mono: 'Geist Serif', 'Times New Roman', Times, Georgia, serif;
+  --font-sans: 'Geist Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif;
+  --font-mono: var(--font-sans); /* small uppercase labels and tabular figures */
   --font-code: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* Edge-to-Edge Banding Geometry & Spacing Scale */
@@ -194,6 +214,549 @@
   --radius-sm: var(--r-4);
   --radius-md: var(--r-6);
   --radius-pill: var(--r-999);
+}
+
+/* ===== One-off colours =====
+   Colours used by a single component, named after their light-mode value
+   (--x-<hex>, -aNN = alpha, -sh = soft drop shadow) so each can carry a
+   dark-mode counterpart below. Prefer the semantic tokens above for new work. */
+:root {
+  --x-000000: #000000;
+  --x-000000-a12-sh: rgba(0, 0, 0, 0.12);
+  --x-000000-a16: rgba(0, 0, 0, 0.16);
+  --x-0e3a63: #0E3A63;
+  --x-0e6a06: #0E6A06;
+  --x-0e6b06: #0E6B06;
+  --x-138808: #138808;
+  --x-181715: #181715;
+  --x-1a4580: #1A4580;
+  --x-1b1a17: #1B1A17;
+  --x-1b1a17-a03-sh: rgba(27, 26, 23, 0.03);
+  --x-1b1a17-a04-sh: rgba(27, 26, 23, 0.04);
+  --x-1b1a17-a045-sh: rgba(27, 26, 23, 0.045);
+  --x-1b1a17-a06-sh: rgba(27, 26, 23, 0.06);
+  --x-1b1a17-a07-sh: rgba(27, 26, 23, 0.07);
+  --x-1b1a17-a08: rgba(27, 26, 23, 0.08);
+  --x-1b1a17-a08-sh: rgba(27, 26, 23, 0.08);
+  --x-1b1a17-a09: rgba(27, 26, 23, 0.09);
+  --x-1b1a17-a09-sh: rgba(27, 26, 23, 0.09);
+  --x-1b1a17-a1: rgba(27, 26, 23, 0.1);
+  --x-1b1a17-a11-sh: rgba(27, 26, 23, 0.11);
+  --x-1b1a17-a12-sh: rgba(27, 26, 23, 0.12);
+  --x-1b1a17-a14: rgba(27, 26, 23, 0.14);
+  --x-1b1a17-a14-sh: rgba(27, 26, 23, 0.14);
+  --x-1b1a17-a15: rgba(27, 26, 23, 0.15);
+  --x-1b1a17-a16: rgba(27, 26, 23, 0.16);
+  --x-1b1a17-a18-sh: rgba(27, 26, 23, 0.18);
+  --x-1b1a17-a24: rgba(27, 26, 23, 0.24);
+  --x-1b1a17-a3: rgba(27, 26, 23, 0.3);
+  --x-1b1a17-a32: rgba(27, 26, 23, 0.32);
+  --x-1b1a17-a34: rgba(27, 26, 23, 0.34);
+  --x-1b1a17-a42: rgba(27, 26, 23, 0.42);
+  --x-1b1a17-a56: rgba(27, 26, 23, 0.56);
+  --x-1b4b7a: #1B4B7A;
+  --x-1d4ed8: #1D4ED8;
+  --x-1fa319-a0: rgba(31, 163, 25, 0);
+  --x-1fa319-a5: rgba(31, 163, 25, 0.5);
+  --x-1fa319-a55: rgba(31, 163, 25, 0.55);
+  --x-22a559: #22A559;
+  --x-22a559-a0: rgba(34, 165, 89, 0);
+  --x-22a559-a18: rgba(34, 165, 89, 0.18);
+  --x-22a559-a22: rgba(34, 165, 89, 0.22);
+  --x-22a559-a5: rgba(34, 165, 89, 0.5);
+  --x-23533c: #23533C;
+  --x-2563eb: #2563EB;
+  --x-2563eb-a09: rgba(37, 99, 235, 0.09);
+  --x-2a2620: #2A2620;
+  --x-2a2f5a: #2A2F5A;
+  --x-2a8c55: #2A8C55;
+  --x-2a8c55-a24: rgba(42, 140, 85, 0.24);
+  --x-2b4275: #2B4275;
+  --x-2c2924: #2C2924;
+  --x-2f6b4f: #2F6B4F;
+  --x-3b5998: #3B5998;
+  --x-3f3b34: #3F3B34;
+  --x-444444: #444444;
+  --x-4a3519: #4A3519;
+  --x-4a463e: #4A463E;
+  --x-575249: #575249;
+  --x-5e3a00: #5E3A00;
+  --x-635e54: #635E54;
+  --x-6b3410: #6B3410;
+  --x-6b655b: #6B655B;
+  --x-6b665c: #6B665C;
+  --x-6d5029: #6D5029;
+  --x-6e4200: #6E4200;
+  --x-6e685d: #6E685D;
+  --x-756f64: #756F64;
+  --x-78736a: #78736A;
+  --x-7a3a00: #7A3A00;
+  --x-7d2618: #7D2618;
+  --x-7d776d: #7D776D;
+  --x-7ee081: #1B7A1F;
+  --x-8a1c0c: #8A1C0C;
+  --x-8a2c17: #8A2C17;
+  --x-8a5a00: #8A5A00;
+  --x-8a8478: #8A8478;
+  --x-8a8479: #8A8479;
+  --x-8f350e: #8F350E;
+  --x-8f897d: #8F897D;
+  --x-93b4f5: #93B4F5;
+  --x-962917: #962917;
+  --x-9c4a1a: #9C4A1A;
+  --x-9e978b: #9E978B;
+  --x-9e988b: #9E988B;
+  --x-a8a296: #A8A296;
+  --x-a8b0df: #A8B0DF;
+  --x-a9d8a3: #A9D8A3;
+  --x-aca69b: #ACA69B;
+  --x-b3cbe8: #B3CBE8;
+  --x-b4ddaf: #B4DDAF;
+  --x-b4e5be: #B4E5BE;
+  --x-b57600: #B57600;
+  --x-b83724: #B83724;
+  --x-b8b2a6: #B8B2A6;
+  --x-b8b2a7: #B8B2A7;
+  --x-b96b16: #B96B16;
+  --x-b9b2a5: #B9B2A5;
+  --x-b9dfb4: #B9DFB4;
+  --x-bde2b8: #BDE2B8;
+  --x-bfc4e6: #BFC4E6;
+  --x-bfe3ba: #BFE3BA;
+  --x-c2593f: #C2593F;
+  --x-c2d4e6: #C2D4E6;
+  --x-c2e3be: #C2E3BE;
+  --x-c4beb3: #C4BEB3;
+  --x-c4dfc0: #C4DFC0;
+  --x-c5bfb3: #C5BFB3;
+  --x-c5cae8: #C5CAE8;
+  --x-c7771e: #C7771E;
+  --x-c7c0b3: #C7C0B3;
+  --x-c7c1b6: #C7C1B6;
+  --x-c8a96e: #C8A96E;
+  --x-c98a00: #C98A00;
+  --x-cebc96: #CEBC96;
+  --x-cfc9be: #CFC9BE;
+  --x-cfcbc2: #CFCBC2;
+  --x-d5d0c6: #D5D0C6;
+  --x-d8c7a8: #D8C7A8;
+  --x-d98a2b: #D98A2B;
+  --x-d99b90: #D99B90;
+  --x-d9a298: #D9A298;
+  --x-d9d3c7: #D9D3C7;
+  --x-da8e36: #DA8E36;
+  --x-dce4f8: #DCE4F8;
+  --x-ddd8ce: #DDD8CE;
+  --x-dec1a8: #DEC1A8;
+  --x-dfc58a: #DFC58A;
+  --x-dfcfaf: #DFCFAF;
+  --x-dfdbd0: #DFDBD0;
+  --x-dfe2f8: #DFE2F8;
+  --x-e2b8b0: #E2B8B0;
+  --x-e3dfd7: #E3DFD7;
+  --x-e4e1da: #E4E1DA;
+  --x-e5b97e: #E5B97E;
+  --x-e5b9b0: #E5B9B0;
+  --x-e5bfb8: #E5BFB8;
+  --x-e5c168: #E5C168;
+  --x-e5c887: #E5C887;
+  --x-e5e1d9: #E5E1D9;
+  --x-e5e2dc: #E5E2DC;
+  --x-e5e5ea: #E5E5EA;
+  --x-e7e3da: #E7E3DA;
+  --x-e8bba3: #E8BBA3;
+  --x-e8f3ec: #E8F3EC;
+  --x-e8f5e6: #E8F5E6;
+  --x-eae6de: #EAE6DE;
+  --x-eaf6e8: #EAF6E8;
+  --x-ebf0fa: #EBF0FA;
+  --x-ebf7ea: #EBF7EA;
+  --x-ece8e0: #ECE8E0;
+  --x-ece9e2: #ECE9E2;
+  --x-edeae1: #EDEAE1;
+  --x-edf3fc: #EDF3FC;
+  --x-eef0fa: #EEF0FA;
+  --x-eef4fa: #EEF4FA;
+  --x-efece6: #EFECE6;
+  --x-f0ede6: #F0EDE6;
+  --x-f1efea: #F1EFEA;
+  --x-f2efea: #F2EFEA;
+  --x-f3f2ee: #F3F2EE;
+  --x-f4f2ec: #F4F2EC;
+  --x-f4f2ed: #F4F2ED;
+  --x-f4f3f0: #F4F3F0;
+  --x-f4fbf3: #F4FBF3;
+  --x-f7f2e7: #F7F2E7;
+  --x-f7f2e8: #F7F2E8;
+  --x-f7f5f0: #F7F5F0;
+  --x-f7f6f3: #F7F6F3;
+  --x-f7fcf7: #F7FCF7;
+  --x-faf2eb: #FAF2EB;
+  --x-faf8f4: #FAF8F4;
+  --x-faf9f6: #FAF9F6;
+  --x-fafafa: #FAFAFA;
+  --x-fafbfd: #FAFBFD;
+  --x-fbeae7: #FBEAE7;
+  --x-fbfdfb: #FBFDFB;
+  --x-fceeeb: #FCEEEB;
+  --x-fcfcfa: #FCFCFA;
+  --x-fdf1ea: #FDF1EA;
+  --x-fdf1ee: #FDF1EE;
+  --x-fdf2f0: #FDF2F0;
+  --x-fdf3e7: #FDF3E7;
+  --x-fdf7e7: #FDF7E7;
+  --x-ff9933-a0: rgba(255, 153, 51, 0);
+  --x-ff9933-a12: rgba(255, 153, 51, 0.12);
+  --x-ff9933-a18: rgba(255, 153, 51, 0.18);
+  --x-ff9933-a22: rgba(255, 153, 51, 0.22);
+  --x-ff9933-a25: rgba(255, 153, 51, 0.25);
+  --x-ff9933-a35: rgba(255, 153, 51, 0.35);
+  --x-ff9933-a5: rgba(255, 153, 51, 0.5);
+  --x-ff9933-a55: rgba(255, 153, 51, 0.55);
+  --x-ffcb94: #FFCB94;
+  --x-fff0ed: #FFF0ED;
+  --x-fff4e6: #FFF4E6;
+  --x-fff6dd: #FFF6DD;
+  --x-fff6e8: #FFF6E8;
+  --x-fff6eb: #FFF6EB;
+  --x-fff9ee: #FFF9EE;
+  --x-fff9f8: #FFF9F8;
+  --x-fffbf9: #FFFBF9;
+  --x-fffdf7: #FFFDF7;
+  --x-fffdfb: #FFFDFB;
+  --x-ffffff: #FFFFFF;
+  --x-ffffff-a12: rgba(255, 255, 255, 0.12);
+  --x-ffffff-a56: rgba(255, 255, 255, 0.56);
+  --x-ffffff-a62: rgba(255, 255, 255, 0.62);
+  --x-ffffff-a68: rgba(255, 255, 255, 0.68);
+  --x-ffffff-a72: rgba(255, 255, 255, 0.72);
+  --x-ffffff-a78: rgba(255, 255, 255, 0.78);
+  --x-ffffff-a8: rgba(255, 255, 255, 0.8);
+  --x-ffffff-a84: rgba(255, 255, 255, 0.84);
+  --x-ffffff-a85: rgba(255, 255, 255, 0.85);
+  --x-ffffff-a86: rgba(255, 255, 255, 0.86);
+  --x-ffffff-a88: rgba(255, 255, 255, 0.88);
+  --x-ffffff-a9: rgba(255, 255, 255, 0.9);
+  --x-ffffff-a92: rgba(255, 255, 255, 0.92);
+  --x-ffffff-a94: rgba(255, 255, 255, 0.94);
+  --x-ffffff-a96: rgba(255, 255, 255, 0.96);
+}
+
+/* ===== Dark theme =====
+   Set by <html data-theme="dark"> (see public/theme-init.js and lib/theme.ts).
+   Lightness flipped onto true black: neutral greys (no warm cast), near-white
+   ink, deep tints for washes. Saffron, India green and the white of the flag stay the flag's own
+   colours. Values follow lib/themeColor.ts so canvas drawing matches. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink-rgb: 236, 236, 236;
+  --flag-saffron: #FF9933;
+  --flag-green: #349F2C;
+  --flag-navy: #C8DBFF;
+  --flag-green-deep: #55AD4D;
+  --flag-green-card: #6BB963;
+  --saffron-ink: #BE610D;
+  --navy-ink: #C8DBFF;
+  --paper: #000000;
+  --raised: #000000;
+  --sunk: #0A0A0A;
+  --sunk-2: #0A0A0A;
+  --plain: #0A0A0A;
+  --warm: #000000;
+  --rule: #1F1F1F;
+  --rule-soft: #111111;
+  --rule-strong: #2F2F2F;
+  --rule-verify: #062E02;
+  --ink: #ECECEC;
+  --ink-2: #BEBEBE;
+  --ink-3: #A1A1A1;
+  --ink-4: #969696;
+  --ink-5: #636363;
+  --ink-6: #393939;
+  --avatar-wash: #121212;
+  --avatar-ink: #BEBEBE;
+  --green: #349F2C;
+  --green-bg: #081E06;
+  --live: #1FA319;
+  --green-on-dark: #349F2C;
+  --in-work-ink: #D48552;
+  --in-work-ring: #D38F3A;
+  --conjecture-ink: #A1A1A1;
+  --conjecture-stroke: #868686;
+  --red: #E36E58;
+  --red-bg: #2A0F0A;
+  --mid: #D5523D;
+  --red-on-dark: #E36E58;
+  --red-edge: #EDBEB8;
+  --public: #BEBEBE;
+  --public-bg: #0A0A0A;
+  --accent: #FF9933;
+  --accent-light: #D38F3A;
+  --accent-core: #0A0A0A;
+  --accent-flash: #321B00;
+  --accent-deep: #C96D30;
+  --race-bg: #000000;
+  --obs-bg: #000000;
+  --obs-radial: #000000;
+  --obs-surface: #000000;
+  --obs-surface-raised: #0A0A0A;
+  --obs-border: rgba(236, 236, 236, 0.14);
+  --obs-ink: #ECECEC;
+  --obs-mist: #A1A1A1;
+  --obs-muted: #969696;
+  --obs-dead: #636363;
+  --obs-edge-solid: rgba(236, 236, 236, 0.22);
+  --obs-edge-open: rgba(236, 236, 236, 0.12);
+  --obs-edge-disputed: #F9836E;
+  --obs-cream: #000000;
+  --obs-amber: #ECECEC;
+  --obs-emerald: #55AD4D;
+  --obs-cobalt: #ECECEC;
+  --obs-terracotta: #F9836E;
+  --obs-slate: #969696;
+  --pillar-procurement: #FF9933;
+  --pillar-audit: #ECECEC;
+  --pillar-budget: #349F2C;
+  --pillar-infra: #D48552;
+  --pillar-scheme: #E06A10;
+  --pillar-disclosure: #4FA83E;
+  --shadow-float: 0 1px 2px rgba(0, 0, 0, 0.27), 0 4px 14px rgba(0, 0, 0, 0.36);
+  --shadow-pop: 0 4px 20px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --ep-verified-fg: #60B358;
+  --ep-verified-bg: #081E06;
+  --ep-verified-bd: #2A5425;
+  --ep-review-fg: #BEBEBE;
+  --ep-review-bg: #070707;
+  --ep-review-bd: #868686;
+  --ep-cleared-fg: #BEBEBE;
+  --ep-cleared-bg: #0C0C0C;
+  --ep-cleared-bd: #3D3D3D;
+  --ep-disputed-fg: #EC7862;
+  --ep-disputed-bg: #29100D;
+  --ep-disputed-bd: #512F2A;
+  --ep-rti-bg: #0A0A0A;
+  --ep-contrib-bd: #2F2F2F;
+
+  /* One-off colours */
+  --x-000000: #FFFFFF;
+  --x-000000-a12-sh: rgba(0, 0, 0, 0.48);
+  --x-000000-a16: rgba(255, 255, 255, 0.16);
+  --x-0e3a63: #98C6F8;
+  --x-0e6a06: #61B459;
+  --x-0e6b06: #60B358;
+  --x-138808: #349F2C;
+  --x-181715: #EEEEEE;
+  --x-1a4580: #83B2F6;
+  --x-1b1a17: #ECECEC;
+  --x-1b1a17-a03-sh: rgba(0, 0, 0, 0.21);
+  --x-1b1a17-a04-sh: rgba(0, 0, 0, 0.24);
+  --x-1b1a17-a045-sh: rgba(0, 0, 0, 0.26);
+  --x-1b1a17-a06-sh: rgba(0, 0, 0, 0.3);
+  --x-1b1a17-a07-sh: rgba(0, 0, 0, 0.33);
+  --x-1b1a17-a08: rgba(236, 236, 236, 0.08);
+  --x-1b1a17-a08-sh: rgba(0, 0, 0, 0.36);
+  --x-1b1a17-a09: rgba(236, 236, 236, 0.09);
+  --x-1b1a17-a09-sh: rgba(0, 0, 0, 0.39);
+  --x-1b1a17-a1: rgba(236, 236, 236, 0.1);
+  --x-1b1a17-a11-sh: rgba(0, 0, 0, 0.45);
+  --x-1b1a17-a12-sh: rgba(0, 0, 0, 0.48);
+  --x-1b1a17-a14: rgba(236, 236, 236, 0.14);
+  --x-1b1a17-a14-sh: rgba(0, 0, 0, 0.54);
+  --x-1b1a17-a15: rgba(236, 236, 236, 0.15);
+  --x-1b1a17-a16: rgba(236, 236, 236, 0.16);
+  --x-1b1a17-a18-sh: rgba(0, 0, 0, 0.66);
+  --x-1b1a17-a24: rgba(236, 236, 236, 0.24);
+  --x-1b1a17-a3: rgba(236, 236, 236, 0.3);
+  --x-1b1a17-a32: rgba(236, 236, 236, 0.32);
+  --x-1b1a17-a34: rgba(236, 236, 236, 0.34);
+  --x-1b1a17-a42: rgba(236, 236, 236, 0.42);
+  --x-1b1a17-a56: rgba(0, 0, 0, 0.66);   /* modal and drawer scrim stays dark */
+  --x-1b4b7a: #7FB1E7;
+  --x-1d4ed8: #5D8EFF;
+  --x-1fa319-a0: rgba(31, 163, 25, 0);
+  --x-1fa319-a5: rgba(31, 163, 25, 0.5);
+  --x-1fa319-a55: rgba(31, 163, 25, 0.55);
+  --x-22a559: #22A559;
+  --x-22a559-a0: rgba(34, 165, 89, 0);
+  --x-22a559-a18: rgba(34, 165, 89, 0.18);
+  --x-22a559-a22: rgba(34, 165, 89, 0.22);
+  --x-22a559-a5: rgba(34, 165, 89, 0.5);
+  --x-23533c: #89BBA0;
+  --x-2563eb: #3D7BFF;
+  --x-2563eb-a09: rgba(61, 123, 255, 0.09);
+  --x-2a2620: #DADADA;
+  --x-2a2f5a: #BAC4FA;
+  --x-2a8c55: #34945D;
+  --x-2a8c55-a24: rgba(52, 148, 93, 0.24);
+  --x-2b4275: #95B2EE;
+  --x-2c2924: #D6D6D6;
+  --x-2f6b4f: #6AA687;
+  --x-3b5998: #7698DC;
+  --x-3f3b34: #BEBEBE;
+  --x-444444: #B3B3B3;
+  --x-4a3519: #D6BC9C;
+  --x-4a463e: #B0B0B0;
+  --x-575249: #A1A1A1;
+  --x-5e3a00: #D6AC7A;
+  --x-635e54: #969696;
+  --x-6b3410: #E1A17D;
+  --x-6b655b: #8F8F8F;
+  --x-6b665c: #8E8E8E;
+  --x-6d5029: #B8986F;
+  --x-6e4200: #CE9D66;
+  --x-6e685d: #8C8C8C;
+  --x-756f64: #868686;
+  --x-78736a: #828282;
+  --x-7a3a00: #DC9364;
+  --x-7d2618: #F28F7D;
+  --x-7d776d: #7F7F7F;
+  --x-7ee081: #1B7A1F;   /* count on the ivory swarm hub disc */
+  --x-8a1c0c: #F9836E;
+  --x-8a2c17: #EA836B;
+  --x-8a5a00: #B7843C;
+  --x-8a8478: #737373;
+  --x-8a8479: #737373;
+  --x-8f350e: #E2805C;
+  --x-8f897d: #6F6F6F;
+  --x-93b4f5: #5E7CB9;
+  --x-962917: #EC7862;
+  --x-9c4a1a: #CD7649;
+  --x-9e978b: #636363;
+  --x-9e988b: #636363;
+  --x-a8a296: #585858;
+  --x-a8b0df: #3F456D;
+  --x-a9d8a3: #2A5425;
+  --x-aca69b: #545454;
+  --x-b3cbe8: #23364D;
+  --x-b4ddaf: #023C00;
+  --x-b4e5be: #003314;
+  --x-b57600: #B57600;
+  --x-b83724: #DE5A45;
+  --x-b8b2a6: #494949;
+  --x-b8b2a7: #494949;
+  --x-b96b16: #B96B16;
+  --x-b9b2a5: #494949;
+  --x-b9dfb4: #023700;
+  --x-bde2b8: #023400;
+  --x-bfc4e6: #31344F;
+  --x-bfe3ba: #023300;
+  --x-c2593f: #C2593F;
+  --x-c2d4e6: #0A2F4E;
+  --x-c2e3be: #013200;
+  --x-c4beb3: #3E3E3E;
+  --x-c4dfc0: #033400;
+  --x-c5bfb3: #3D3D3D;
+  --x-c5cae8: #2D3047;
+  --x-c7771e: #C7771E;
+  --x-c7c0b3: #3C3C3C;
+  --x-c7c1b6: #3B3B3B;
+  --x-c8a96e: #73571A;
+  --x-c98a00: #C98A00;
+  --x-cebc96: #4B3C19;
+  --x-cfc9be: #343434;
+  --x-cfcbc2: #323232;
+  --x-d5d0c6: #2E2E2E;
+  --x-d8c7a8: #403217;
+  --x-d98a2b: #D98A2B;
+  --x-d99b90: #764038;
+  --x-d9a298: #6A3C34;
+  --x-d9d3c7: #2B2B2B;
+  --x-da8e36: #DA8E36;
+  --x-dce4f8: #111B3B;
+  --x-ddd8ce: #272727;
+  --x-dec1a8: #48311B;
+  --x-dfc58a: #513C00;
+  --x-dfcfaf: #3C2B00;
+  --x-dfdbd0: #252525;
+  --x-dfe2f8: #19193C;
+  --x-e2b8b0: #512F2A;
+  --x-e3dfd7: #222222;
+  --x-e4e1da: #202020;
+  --x-e5b97e: #7C5516;
+  --x-e5b9b0: #502E27;
+  --x-e5bfb8: #492B26;
+  --x-e5c168: #BB983D;
+  --x-e5c887: #5A4300;
+  --x-e5e1d9: #202020;
+  --x-e5e2dc: #202020;
+  --x-e5e5ea: #1C1C1C;
+  --x-e7e3da: #1F1F1F;
+  --x-e8bba3: #502D18;
+  --x-e8f3ec: #0A1D13;
+  --x-e8f5e6: #081E06;
+  --x-eae6de: #1B1B1B;
+  --x-eaf6e8: #0A1E07;
+  --x-ebf0fa: #111827;
+  --x-ebf7ea: #091E09;
+  --x-ece8e0: #181818;
+  --x-ece9e2: #171717;
+  --x-edeae1: #161616;
+  --x-edf3fc: #0F1826;
+  --x-eef0fa: #141725;
+  --x-eef4fa: #080C0F;
+  --x-efece6: #131313;
+  --x-f0ede6: #121212;
+  --x-f1efea: #101010;
+  --x-f2efea: #0F0F0F;
+  --x-f3f2ee: #0C0C0C;
+  --x-f4f2ec: #0C0C0C;
+  --x-f4f2ed: #0C0C0C;
+  --x-f4f3f0: #0B0B0B;
+  --x-f4fbf3: #0F190E;
+  --x-f7f2e7: #0C0C0C;
+  --x-f7f2e8: #0C0C0C;
+  --x-f7f5f0: #070707;
+  --x-f7f6f3: #050505;
+  --x-f7fcf7: #010101;
+  --x-faf2eb: #0B0B0B;
+  --x-faf8f4: #020202;
+  --x-faf9f6: #020202;
+  --x-fafafa: #010101;
+  --x-fafbfd: #000000;
+  --x-fbeae7: #29100D;
+  --x-fbfdfb: #000000;
+  --x-fceeeb: #26120E;
+  --x-fcfcfa: #000000;
+  --x-fdf1ea: #251308;
+  --x-fdf1ee: #24130F;
+  --x-fdf2f0: #1B0F0C;
+  --x-fdf3e7: #090909;
+  --x-fdf7e7: #040404;
+  --x-ff9933-a0: rgba(255, 153, 51, 0);
+  --x-ff9933-a12: rgba(255, 153, 51, 0.12);
+  --x-ff9933-a18: rgba(255, 153, 51, 0.18);
+  --x-ff9933-a22: rgba(255, 153, 51, 0.22);
+  --x-ff9933-a25: rgba(255, 153, 51, 0.25);
+  --x-ff9933-a35: rgba(255, 153, 51, 0.35);
+  --x-ff9933-a5: rgba(255, 153, 51, 0.5);
+  --x-ff9933-a55: rgba(255, 153, 51, 0.55);
+  --x-ffcb94: #472800;
+  --x-fff0ed: #27110E;
+  --x-fff4e6: #060606;
+  --x-fff6dd: #1D1500;
+  --x-fff6e8: #040404;
+  --x-fff6eb: #030303;
+  --x-fff9ee: #010101;
+  --x-fff9f8: #010101;
+  --x-fffbf9: #000000;
+  --x-fffdf7: #000000;
+  --x-fffdfb: #000000;
+  --x-ffffff: #000000;
+  --x-ffffff-a12: rgba(0, 0, 0, 0.12);
+  --x-ffffff-a56: rgba(0, 0, 0, 0.56);
+  --x-ffffff-a62: rgba(0, 0, 0, 0.62);
+  --x-ffffff-a68: rgba(0, 0, 0, 0.68);
+  --x-ffffff-a72: rgba(0, 0, 0, 0.72);
+  --x-ffffff-a78: rgba(0, 0, 0, 0.78);
+  --x-ffffff-a8: rgba(0, 0, 0, 0.8);
+  --x-ffffff-a84: rgba(0, 0, 0, 0.84);
+  --x-ffffff-a85: rgba(0, 0, 0, 0.85);
+  --x-ffffff-a86: rgba(0, 0, 0, 0.86);
+  --x-ffffff-a88: rgba(0, 0, 0, 0.88);
+  --x-ffffff-a9: rgba(0, 0, 0, 0.9);
+  --x-ffffff-a92: rgba(0, 0, 0, 0.92);
+  --x-ffffff-a94: rgba(0, 0, 0, 0.94);
+  --x-ffffff-a96: rgba(0, 0, 0, 0.96);
 }
 
 @media (min-width: 1920px) {

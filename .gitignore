@@ -49,3 +49,6 @@ Thumbs.db
 *.swp
 *.swo
 .env*
+
+# Hypothesis example database (tests/property thorough profile)
+.hypothesis/

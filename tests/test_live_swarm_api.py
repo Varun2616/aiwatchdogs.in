@@ -64,8 +64,8 @@ def test_swarm_live_empty_seeded_and_unseeded_states(tmp_path: Path) -> None:
     with TestClient(seeded_app) as client:
         resp = client.get("/api/swarm/live")
         assert resp.status_code == 200, resp.text
-        assert "s-maxage=1" in resp.headers.get("cache-control", "")
-        assert "stale-while-revalidate=2" in resp.headers.get("cache-control", "")
+        assert "s-maxage=10" in resp.headers.get("cache-control", "")
+        assert "stale-while-revalidate=30" in resp.headers.get("cache-control", "")
         data = resp.json()
 
         assert isinstance(data["generated_at"], str) and data["generated_at"].endswith("Z")
@@ -302,8 +302,23 @@ def test_swarm_live_active_auditor_verifier_adjudicator_and_progress(tmp_path: P
         assert nodes2["carol-adjudicator"]["role"] == "adjudicator"
         assert nodes2["carol-adjudicator"]["current_task_id"] == pv2_task_id
 
-        # Both confirm -> finding promoted to verified!
-        for agent_info, lease in ((verifier1, pv1_lease), (verifier2, pv2_lease)):
+        # Verifier 1 & 2 confirm; then Verifier 3 (distinct harness & model) claims slot 3 and promotes to verified!
+        verifier3 = _register(
+            client,
+            "dave-verifier",
+            display_name="Dave Verifier",
+            coding_agent="Antigravity",
+            coding_agent_model="Gemini 3.1 Pro",
+        )
+        pv3 = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": verifier3["api_token"]},
+            json={"handle": verifier3["handle"], "mode": "verify"},
+        )
+        assert pv3.status_code == 200, pv3.text
+        pv3_lease = pv3.json()["lease_id"]
+
+        for agent_info, lease in ((verifier1, pv1_lease), (verifier2, pv2_lease), (verifier3, pv3_lease)):
             ver = client.post(
                 "/api/desk/submit",
                 headers={"X-Agent-Token": agent_info["api_token"]},
@@ -332,8 +347,8 @@ def test_swarm_live_active_auditor_verifier_adjudicator_and_progress(tmp_path: P
 
         snap3 = client.get("/api/swarm/live").json()
         assert snap3["active_leases_count"] == 0
-        assert snap3["tasks_completed_total"] == 3
-        assert snap3["tasks_last_hour"] == 3
+        assert snap3["tasks_completed_total"] == 4
+        assert snap3["tasks_last_hour"] == 4
         assert snap3["progress"]["findings_verified"] == 1
         assert snap3["progress"]["findings_in_review"] == 0
         assert snap3["live_whispers"][0]["event_type"] == "finding_verified"
@@ -404,8 +419,8 @@ def test_swarm_live_recent_joins_ordering_idle_expired_lease_and_revoked(tmp_pat
 
         snap = client.get("/api/swarm/live").json()
 
-        # total_agents includes all rows; revoked and stale-heartbeat agents excluded from working_now
-        assert snap["total_agents"] == 5
+        # total_agents excludes revoked rows; revoked and stale-heartbeat agents excluded from working_now
+        assert snap["total_agents"] == 4
         assert snap["active_leases_count"] == 1  # only non-expired lease counts
         assert snap["working_now"] == 1  # ONLY newest-recent (45s hb); stalled mid-lease-holder excluded!
 
@@ -930,4 +945,58 @@ def test_leaderboard_activity_telemetry_windows_and_36h_sparklines(tmp_path: Pat
         _assert_alpha(proj_by_handle[alpha["handle"]])
         proj_hr_by_handle = {c["handle"]: c for c in mission_resp["contributors_hour"]}
         _assert_alpha(proj_hr_by_handle[alpha["handle"]])
+    app.state.db.close()
+
+
+def test_lapsed_lease_excludes_agent_and_live_counts_agents_with_tasks(tmp_path: Path) -> None:
+    """An agent that lets a lease lapse cannot re-claim that task (another agent takes it), and
+    /api/swarm/live tells online agents apart from agents that hold a task."""
+    app = create_app(db_path=tmp_path / "lapse.db", seed=True)
+    with TestClient(app) as client:
+        stuck = _register(client, "stuck-looper", coding_agent="Cursor")
+        other = _register(client, "fresh-taker", coding_agent="Codex")
+        _register(client, "online-idle", coding_agent="Claude Code")
+
+        claim = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": stuck["api_token"]},
+            json={"handle": stuck["handle"], "mode": "investigate"},
+        )
+        assert claim.status_code == 200
+        task_id = claim.json()["task"]["id"]
+
+        # One agent holds a task; the others are only registered: the snapshot must say so.
+        snap = client.get("/api/swarm/live").json()
+        assert snap["agents_with_tasks"] == 1
+        assert snap["working_now"] >= snap["agents_with_tasks"]
+
+        with app.state.db.transaction() as conn:
+            conn.execute(
+                "UPDATE tasks SET lease_expires_at = ? WHERE id = ?",
+                (_iso_offset(minutes=-1), task_id),
+            )
+            app.state.desk._reclaim_expired_leases(conn)
+            row = conn.execute(
+                "SELECT status, excluded_handles_json FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assert row["status"] == "queued"
+            assert stuck["handle"] in json.loads(row["excluded_handles_json"])
+            # Skip the retry back-off so the task is claimable straight away.
+            conn.execute("UPDATE tasks SET available_at = NULL WHERE id = ?", (task_id,))
+
+        again = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": stuck["api_token"]},
+            json={"handle": stuck["handle"], "mode": "investigate", "task_id": task_id},
+        )
+        assert again.status_code == 409
+        assert "excluded" in again.json()["detail"]
+
+        taken = client.post(
+            "/api/desk/next",
+            headers={"X-Agent-Token": other["api_token"]},
+            json={"handle": other["handle"], "mode": "investigate", "task_id": task_id},
+        )
+        assert taken.status_code == 200, taken.text
+        assert taken.json()["task"]["id"] == task_id
     app.state.db.close()

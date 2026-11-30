@@ -1,0 +1,300 @@
+{
+  "slug": "no-doctor-on-duty",
+  "project_code": "P12",
+  "priority": 3,
+  "title": "No Doctor on Duty: Vacant Doctors, Specialists & Unspent NHM Health Funds Across India",
+  "summary": "Public health centres, community health centres, district hospitals, and central institutes across India report severe doctor and specialist shortages alongside unspent National Health Mission (NHM) allocations. This 3-stage AI swarm fingerprints official MoHFW, NHM, NHSRC, and CAG health reports, extracts every state and hospital staffing or rupee row with two independent reader models, and runs 3-of-3 peer-verified cross-checks.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "scheme",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Union of India, 28 States & 8 Union Territories",
+  "authority": "Ministry of Health and Family Welfare (MoHFW), National Health Mission (NHM), NHSRC, State Health Departments, and CAG of India",
+  "statutory_anchors": [
+    "Constitution-Art-21",
+    "Constitution-Art-47",
+    "IPHS-2022-Norms",
+    "GFR-2017-R238-239"
+  ],
+  "scope": [
+    "Official NHM, MoHFW, NHSRC, and CAG public health reports (English PDFs) publishing state-wise doctor, specialist, nurse, and equipment staffing tables or NHM financial releases and expenditure.",
+    "Quantified staffing shortfalls: sanctioned posts vs. in-position vs. vacant counts across Sub-Centres, PHCs, CHCs, District Hospitals, and central hospitals.",
+    "Quantified NHM financial gaps: approved outlay, central/state releases, actual utilization, unspent balances, and pending Utilization Certificates.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+  ],
+  "out_of_scope": [
+    "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official published text and figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "National Health Mission (NHM) — Official Reports & Publications",
+      "publisher": "Ministry of Health and Family Welfare, Government of India",
+      "url": "https://nhm.gov.in/"
+    },
+    {
+      "name": "National Health Systems Resource Centre (NHSRC) — Public Health Publications",
+      "publisher": "NHSRC (MoHFW, Government of India)",
+      "url": "https://nhsrcindia.org/practice-areas/kmd/publications"
+    },
+    {
+      "name": "CAG of India — Public Health, NHM & Hospital Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=health"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "State-by-state NHM Record of Proceedings (ROP) budget vs. actual utilization reconciliation",
+      "type": "find_sources",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Follow-on Wave 2 discovery across state NHM financial management reports once the national baseline is verified."
+    },
+    {
+      "title": "Cross-report reconciliation linking PHC/CHC specialist vacancies to unspent NHM human-resource funds",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 cross-check comparing verified staffing shortfall tables against verified NHM unspent balances."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "ndod-s1-nhm-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Health Discover · National Health Mission (NHM) Reports & State HR / Financial Tables",
+      "instructions": "Visit the official NHM seed URLs, locate up to 4 recent English official PDFs (Common Review Mission, National Health Accounts, NHM progress, or state HR/financial reports) with state-wise health staffing or expenditure tables. Percent-encode spaces as %20, fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ndod-s1-nhm-reports",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official NHM portal PDF publications.",
+      "payload": {
+        "official_publisher": "National Health Mission (MoHFW, Government of India)",
+        "source_landing_page": "https://nhm.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which states and UTs show the largest NHM fund utilization gaps or public health expenditure shortfalls in official NHM and National Health Accounts reports?",
+            "seed_urls": [
+              "https://nhm.gov.in/",
+              "https://nhm.gov.in/index4.php?lang=1&level=0&linkid=445&lid=38"
+            ],
+            "allowed_domains": [
+              "nhm.gov.in",
+              "www.nhm.gov.in",
+              "www.mohfw-dohfw.gov.in",
+              "mohfw.gov.in",
+              "www.mohfw.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "nhm_health_finance_table",
+              "extraction_goal": "Extract state-wise or programme-wise NHM allocations, releases, expenditure, or unspent balances. Attribute each figure strictly to the named state/UT or programme on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ndod-s1-nhsrc-publications",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Health Discover · NHSRC Public Health Systems & Human Resources Publications",
+      "instructions": "Visit the official NHSRC publications seed URL, locate up to 4 recent English PDF reports quantifying PHC/CHC/District Hospital doctor, specialist, or nurse staffing gaps, infrastructure availability, or health-system utilization. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain nhsrcindia.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ndod-s1-nhsrc-publications",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official NHSRC public health publications.",
+      "payload": {
+        "official_publisher": "National Health Systems Resource Centre (NHSRC, MoHFW)",
+        "source_landing_page": "https://nhsrcindia.org/practice-areas/kmd/publications",
+        "context": {
+          "discovery": {
+            "audit_question": "Where are sanctioned doctor, specialist, and nursing posts vacant or below IPHS norms across Indian states in official NHSRC health systems reports?",
+            "seed_urls": [
+              "https://nhsrcindia.org/practice-areas/kmd/publications"
+            ],
+            "allowed_domains": [
+              "nhsrcindia.org",
+              "www.nhsrcindia.org",
+              "nhm.gov.in",
+              "www.mohfw-dohfw.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "health_staffing_vacancy_table",
+              "extraction_goal": "Extract state, district, or facility-tier doctor, specialist, nurse, or health-facility staffing rows with sanctioned, in-position, and vacant counts. Attribute every row strictly to the exact state/entity printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact report wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "sanctioned_posts",
+                "in_position",
+                "vacant_posts"
+              ],
+              "numeric_fields": [
+                "sanctioned_posts",
+                "in_position",
+                "vacant_posts"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ndod-s1-cag-health-staffing",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Health Discover · CAG Public Health Staffing & PHC/CHC Shortfall Audits",
+      "instructions": "Visit the CAG health audit search seed URL, locate up to 4 recent English CAG Performance or Compliance Audit PDFs (2020-2026) auditing Public Health Infrastructure, PHCs/CHCs, or Health & Family Welfare staffing shortfalls. Percent-encode spaces as %20, fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ndod-s1-cag-health-staffing",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG health-keyword audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Health Audits)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=health",
+        "context": {
+          "discovery": {
+            "audit_question": "What doctor, specialist, paramedical, and bed-capacity shortfalls have CAG public health performance audits documented across Union and State health departments?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=health"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_health_staffing_table",
+              "extraction_goal": "Extract state, district, or cadre-wise sanctioned, in-position, and vacant doctor/specialist/nurse/bed figures from CAG public health audit tables. Attribute each row strictly to the exact state, cadre, or hospital printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "sanctioned_posts",
+                "in_position",
+                "vacant_posts"
+              ],
+              "numeric_fields": [
+                "sanctioned_posts",
+                "in_position",
+                "vacant_posts"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ndod-s1-cag-nhm-unspent",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Health Discover · CAG Health & Family Welfare Unspent Funds & Equipment Audits",
+      "instructions": "Visit the CAG Education, Health & Family Welfare sector archive seed URL, locate up to 4 recent English Health & Family Welfare / NHM audit PDFs (2020-2026) documenting unspent NHM balances, idle medical equipment, or drug procurement lapses. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ndod-s1-cag-nhm-unspent",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG Health & Family Welfare sector audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Health & Family Welfare Sector)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?sector[]=35",
+        "context": {
+          "discovery": {
+            "audit_question": "How much NHM and State Health Department funding remained unspent, blocked in idle equipment, or backed by overdue Utilization Certificates in CAG audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?sector[]=35"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_health_finance_table",
+              "extraction_goal": "Extract quantified unspent NHM funds, idle medical equipment costs, pending UCs, or avoidable expenditure from CAG health audit tables. Attribute every figure strictly to the exact state, health society, or hospital printed on that row. Keep amount_printed verbatim, copy printed unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ndod-s1-cag-hospitals",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Health Discover · CAG District Hospital, Medical College & Central Hospital Audits",
+      "instructions": "Visit the CAG hospital audit search seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) examining District Hospitals, Medical Colleges, ESIC Hospitals, or AIIMS/central hospitals. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ndod-s1-cag-hospitals",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG hospital-keyword audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Hospital Audits)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=hospital",
+        "context": {
+          "discovery": {
+            "audit_question": "Which district hospitals, medical colleges, and central hospitals had quantified unspent grants, non-functional diagnostic equipment, or delayed hospital construction in CAG audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=hospital"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_hospital_audit_table",
+              "extraction_goal": "Extract quantified hospital construction delays, idle diagnostic equipment values, or unspent hospital grants from CAG audit tables. Attribute every amount strictly to the named hospital, medical college, or state printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

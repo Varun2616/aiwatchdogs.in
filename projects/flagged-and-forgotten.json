@@ -1,0 +1,1190 @@
+{
+  "slug": "flagged-and-forgotten",
+  "project_code": "P11",
+  "priority": 2,
+  "title": "Flagged & Forgotten: Quantified CAG Audit Losses, Overpayments & Uncollected Recoveries Across India",
+  "summary": "Every year CAG tables Union, PSU, tax, railway, defence, state, and local-body audit reports documenting thousands of crores in irregular payments, revenue shortfalls, pending Utilization Certificates, and recommended recoveries. This nationwide 3-stage AI swarm dispatches Scouts across 24 official CAG archives to fingerprint PDFs, pairs two Reader models to extract every entity-attributed rupee row verbatim, and runs 3-of-3 peer-verified Cross-Checks to track what was recovered versus left pending.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "audit",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Union of India, 28 States, Union Territories & Local Bodies",
+  "authority": "Comptroller and Auditor General of India (CAG), Union Ministries, CPSEs, State Governments, Local Bodies, and Public Accounts Committees (PAC)",
+  "statutory_anchors": [
+    "Constitution-Art-148-151",
+    "CAG-DPC-Act-1971",
+    "GFR-2017-R238-239",
+    "Lok-Sabha-Rule-308"
+  ],
+  "scope": [
+    "Official CAG Compliance, Financial, and Performance Audit Reports (2021-2026 English PDFs) on cag.gov.in and CAG's CDN, plus PAC Action Taken Reports on elibrary.sansad.in.",
+    "Quantified observations: irregular or avoidable expenditure, tax/revenue shortfalls, unrecovered PSU dues, recoveries effected at audit instance, overdue UCs, AC bills, and pending ATNs.",
+    "Strict entity attribution: every amount matches the exact ministry, department, PSU, or local body printed on that row, preserving printed units, page numbers, and verbatim quotes.",
+    "Three-stage swarm verification: S1 Scouts fingerprint official PDFs, two distinct R1 models verify every row, and X1 cross-checks publish only after 3-of-3 pairwise independent peer quorum."
+  ],
+  "out_of_scope": [
+    "Any private individual, individual taxpayer, beneficiary, or named officer (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official CAG text and printed figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "CAG of India — Official Audit Reports Archive (Union, States & Local Bodies)",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report"
+    },
+    {
+      "name": "CAG of India — Official Audit Report PDF Distribution CDN (linked from cag.gov.in)",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://d1jmc0u14z2tmp.cloudfront.net/uploads/download_audit_report/"
+    },
+    {
+      "name": "CAG of India — State Accounts & Finance Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/state-accounts-report"
+    },
+    {
+      "name": "Parliament Digital Library — Public Accounts Committee (PAC) Action Taken Reports",
+      "publisher": "Parliament of India (Lok Sabha Secretariat)",
+      "url": "https://elibrary.sansad.in/"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Longitudinal ATN follow-up across 2014-2020 Union & State CAG compliance reports",
+      "type": "find_sources",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Follow-on Stage 1 swarm wave once the 2021-2026 national baseline across all 24 buckets is extracted and verified."
+    },
+    {
+      "title": "Cross-report PAC Action Taken Report (ATR) reconciliation linking CAG paras to ministry compliance timelines",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 cross-check wave joining verified Stage 2 CAG recovery tables with Parliamentary PAC ATR extractions."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "ff-s1-union-civil",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Union Government (Civil Ministries) Compliance & Recovery Reports",
+      "instructions": "Visit the official CAG Union Civil archive seed URL, locate up to 4 recent English Compliance or Performance Audit Report PDFs (prefer 2021-2026) containing quantified monetary observations, recommended recoveries, or pending Action Taken Notes (ATNs). Percent-encode any spaces in PDF URLs as %20, fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit verified sources via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-union-civil",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Union Civil audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Union Government — Civil)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=50&udt=55",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Union Civil ministries and autonomous bodies have quantified irregular/avoidable expenditure, unrecovered dues, or pending ATNs documented in CAG audit reports, and how much was actually recovered?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=50&udt=55"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "sansad.in",
+              "elibrary.sansad.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified audit findings, monetary impact, recommended recoveries, actual recoveries, and ATN status from summary tables, chapter paras, and annexures. Attribute each amount strictly to the exact named ministry/body on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-union-commercial-cpse",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Union Commercial & Central PSUs (CPSEs) Compliance & Recovery Annexures",
+      "instructions": "Visit the official CAG Union Commercial (CPSEs) archive seed URL, locate up to 4 recent English Compliance Audit Report PDFs (prefer 2021-2026, including general-purpose CPSE compliance reports with recovery annexures such as Report No. 12 of 2024). Percent-encode any spaces in PDF URLs as %20, fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit verified sources via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-union-commercial-cpse",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Union Commercial (CPSE) audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Union Government — Commercial / CPSEs)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=50&udt=56",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Central Public Sector Enterprises (CPSEs) had quantified losses, avoidable expenditure, or audit-recommended recoveries flagged by CAG (including PSU recovery annexures), and what share was recovered?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=50&udt=56"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "sansad.in",
+              "elibrary.sansad.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified CPSE audit paras and recovery annexure rows. Attribute every amount strictly to the exact named PSU/CPSE printed on that row (never swap rows across PSUs). Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-union-direct-taxes",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Union Direct Taxes (Income Tax / CBDT) Audit Observations & Tax Effect",
+      "instructions": "Visit the official CAG Direct Taxes archive seed URL, locate up to 4 recent English Compliance or Performance Audit Report PDFs (prefer 2021-2026) reporting aggregate/category-level tax effect, under-assessments, irregular exemptions, and remedial recoveries. Exclude any individual taxpayer PII. Percent-encode any spaces in PDF URLs as %20, fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-union-direct-taxes",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Direct Taxes audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Union Government — Direct Taxes)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=50&udt=57",
+        "context": {
+          "discovery": {
+            "audit_question": "What aggregate tax effect, under-assessments, uncollected tax demands, and audit-remedial recoveries were documented by CAG in Union Direct Taxes reports (institutional/commissionerate aggregates only, zero individual taxpayer PII)?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=50&udt=57"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "sansad.in",
+              "elibrary.sansad.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract institutional/category-level Direct Tax audit summary tables (tax effect flagged, cases accepted by department, remedial demand raised, actual recovery effected) without naming any private individual. Keep. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-union-indirect-taxes",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Union Indirect Taxes (GST & Customs / CBIC) Revenue Shortfalls & Recoveries",
+      "instructions": "Visit the official CAG Indirect Taxes archive seed URL, locate up to 4 recent English Compliance or Performance Audit Report PDFs (prefer 2021-2026) covering GST, Customs, and Central Excise revenue shortfalls, short levies, irregular input tax credits, and recoveries effected. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-union-indirect-taxes",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Indirect Taxes audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Union Government — Indirect Taxes)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=50&udt=58",
+        "context": {
+          "discovery": {
+            "audit_question": "What aggregate GST, Customs, and Excise revenue shortfalls, short levies, and audit-triggered recoveries were documented by CAG in Indirect Taxes reports, and how much remained unrecovered?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=50&udt=58"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "sansad.in",
+              "elibrary.sansad.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract aggregate/commissionerate-level GST, Customs, and Excise audit observations, revenue effect flagged, department acceptance, and recoveries effected (no personal PII). Keep amount_printed verbatim with unit (copy unit. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-union-railways",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Indian Railways Compliance Audit Losses, Overpayments & Unrecovered Dues",
+      "instructions": "Visit the official CAG Railways archive seed URL, locate up to 4 recent English Compliance or Performance Audit Report PDFs (prefer 2021-2026) documenting zonal railway losses, freight/land dues not recovered, avoidable payments, and pending railway ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-union-railways",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Indian Railways audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Union Government — Railways)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=50&udt=59",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Zonal Railways, Railway PSUs, and Ministry of Railways projects had quantified avoidable expenditure, unrecovered freight/commercial dues, or losses flagged by CAG, and how much was recovered?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=50&udt=59"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "sansad.in",
+              "elibrary.sansad.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Indian Railways audit paras and annexure tables attributing each amount strictly to the exact named Zonal Railway, Production Unit, or Railway PSU on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-union-defence",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Union Defence Services (Army, Navy, Air Force, Ordnance & DRDO) Audit Paras",
+      "instructions": "Visit the official CAG Defence Services archive seed URL, locate up to 4 English Compliance or Performance Audit Report PDFs (prefer the most recent available reports) documenting avoidable procurement expenditure, unrecovered liquidated damages, idle assets, or pending ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-union-defence",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Defence Services audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Union Government — Defence Services)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=50&udt=61",
+        "context": {
+          "discovery": {
+            "audit_question": "What quantified avoidable expenditure, unrecovered liquidated damages, irregular payments, and pending audit recoveries were documented by CAG across Defence Services, Ordnance Factories, MES, and DRDO?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=50&udt=61"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "sansad.in",
+              "elibrary.sansad.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Defence Services audit paras and summary tables attributing every amount strictly to the exact named service branch, command, DRDO lab, or defence PSU printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-union-comm-scientific",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Communications, IT, Posts & Scientific/Environment Ministries",
+      "instructions": "Visit the official CAG seed URLs for Communications & IT (udt=62), Posts & Telecom (udt=60), and Scientific Departments (udt=63), locate up to 4 recent English audit report PDFs documenting uncollected telecom/spectrum dues, avoidable expenditure, or unrecovered balances. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-union-comm-scientific",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Communications, Posts, and Scientific audit archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Union Government — Communications, IT, Posts & Scientific)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=50&udt=62",
+        "context": {
+          "discovery": {
+            "audit_question": "What quantified revenue shortfalls, uncollected spectrum/licence dues, avoidable outlays, and unrecovered sums were flagged by CAG in Communications, IT, Posts, and Scientific/Environmental ministries?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=50&udt=62",
+              "https://cag.gov.in/en/audit-report?gt=50&udt=60",
+              "https://cag.gov.in/en/audit-report?gt=50&udt=63"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "sansad.in",
+              "elibrary.sansad.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified audit findings and recovery tables attributing each amount strictly to the named ministry, department, or autonomous institute on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-union-financial-pac",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Union Financial Audit Reports (Pending UCs, Excess Spend) & PAC Action Taken Reports",
+      "instructions": "Visit the official CAG Union Financial Audits archive and Parliament Digital Library seed URLs, locate up to 4 recent English PDFs (prefer 2021-2026) reporting pending Utilization Certificates (UCs), unregularized excess expenditure, unadjusted advances, or Lok Sabha Public Accounts Committee (PAC) Action Taken Reports on CAG paras. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-union-financial-pac",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Union Financial Audits and Parliament PAC archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India & Parliament of India (Public Accounts Committee)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=50&report_type%5B%5D=53",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Union Ministries have the largest backlogs of overdue Utilization Certificates (UCs), unregularized excess expenditure, unadjusted advances, or pending PAC Action Taken Notes?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=50&report_type%5B%5D=53",
+              "https://elibrary.sansad.in/"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "sansad.in",
+              "elibrary.sansad.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract ministry-wise pending Utilization Certificates (UCs), unregularized excess expenditure, unadjusted advances, or PAC Action Taken recovery rows. Keep amount_printed verbatim with unit (copy unit exactly as printed on the. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-maharashtra",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Maharashtra State Compliance, PSU & Finance Audit Recoveries",
+      "instructions": "Visit the official CAG Maharashtra archive seed URL, locate up to 4 recent English (or bilingual English) CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) containing quantified audit paras, unrecovered dues, or pending UCs/ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-state-maharashtra",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Maharashtra audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Government of Maharashtra)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=79",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Maharashtra state departments, state PSUs, and agencies have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=79"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Maharashtra CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department, corporation, or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-uttar-pradesh",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Uttar Pradesh State Compliance, PSU & Finance Audit Recoveries",
+      "instructions": "Visit the official CAG Uttar Pradesh archive seed URL, locate up to 4 recent English CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) containing quantified audit paras, unrecovered dues, or pending UCs/ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-state-uttar-pradesh",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Uttar Pradesh audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Government of Uttar Pradesh)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=90",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Uttar Pradesh state departments, state PSUs, and agencies have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=90"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Uttar Pradesh CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-bihar-jharkhand",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Bihar & Jharkhand State Compliance, PSU & Finance Audit Recoveries",
+      "instructions": "Visit the official CAG Bihar and Jharkhand archive seed URLs, locate up to 4 recent English CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) with quantified audit paras, unadjusted AC bills, pending UCs, or unrecovered dues. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-state-bihar-jharkhand",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Bihar and Jharkhand audit report archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Governments of Bihar & Jharkhand)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=67",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Bihar and Jharkhand state departments and PSUs have quantified audit losses, unadjusted AC bills, overdue UCs, or unrecovered dues documented in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=67",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Bihar and Jharkhand CAG audit paras, recovery rows, and pending UC/AC-bill tables attributing every amount strictly to the exact named state department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-tamil-nadu-puducherry",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Tamil Nadu & Puducherry Compliance, PSU & Finance Audit Recoveries",
+      "instructions": "Visit the official CAG Tamil Nadu and Puducherry archive seed URLs, locate up to 4 recent English CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) with quantified audit paras, revenue shortfalls, or unrecovered dues. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-state-tamil-nadu-puducherry",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Tamil Nadu and Puducherry audit archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Tamil Nadu & Puducherry)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=88",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Tamil Nadu and Puducherry departments and state PSUs have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs documented by CAG?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=88",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=366"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Tamil Nadu and Puducherry CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-karnataka",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Karnataka State Compliance, PSU & Finance Audit Recoveries",
+      "instructions": "Visit the official CAG Karnataka archive seed URL, locate up to 4 recent English CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) containing quantified audit paras, irregular payments, unrecovered dues, or pending UCs/ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-state-karnataka",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Karnataka audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Government of Karnataka)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=76",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Karnataka state departments, state PSUs, and agencies have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs documented in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=76"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Karnataka CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-gujarat-goa",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Gujarat & Goa State Compliance, PSU & Finance Audit Recoveries",
+      "instructions": "Visit the official CAG Gujarat and Goa archive seed URLs, locate up to 4 recent English CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) with quantified audit paras, revenue shortfalls, or unrecovered dues. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-state-gujarat-goa",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Gujarat and Goa audit archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Governments of Gujarat & Goa)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=71",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Gujarat and Goa state departments and PSUs have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=71",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=70"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Gujarat and Goa CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-rajasthan",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Rajasthan State Compliance, PSU & Finance Audit Recoveries",
+      "instructions": "Visit the official CAG Rajasthan archive seed URL, locate up to 4 recent English CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) with quantified audit paras, revenue shortfalls, or unrecovered dues. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-state-rajasthan",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Rajasthan audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Government of Rajasthan)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=86",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Rajasthan state departments and PSUs have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=86"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Rajasthan CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-mp-chhattisgarh",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Madhya Pradesh & Chhattisgarh State Compliance, PSU & Finance Audits",
+      "instructions": "Visit the official CAG Madhya Pradesh and Chhattisgarh archive seed URLs, locate up to 4 recent English CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) with quantified audit paras, unrecovered dues, or pending UCs/ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-state-mp-chhattisgarh",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Madhya Pradesh and Chhattisgarh audit archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Madhya Pradesh & Chhattisgarh)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=78",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Madhya Pradesh and Chhattisgarh state departments and PSUs have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=78",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=68"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Madhya Pradesh and Chhattisgarh CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-wb-odisha",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · West Bengal & Odisha State Compliance, PSU & Finance Audit Recoveries",
+      "instructions": "Visit the official CAG West Bengal and Odisha archive seed URLs, locate up to 4 recent English CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) with quantified audit paras, unrecovered dues, or pending UCs/ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-state-wb-odisha",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG West Bengal and Odisha audit archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (West Bengal & Odisha)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=92",
+        "context": {
+          "discovery": {
+            "audit_question": "Which West Bengal and Odisha state departments and PSUs have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=92",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=84"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified West Bengal and Odisha CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-ap-telangana",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Andhra Pradesh & Telangana State Compliance, PSU & Finance Audits",
+      "instructions": "Visit the official CAG Andhra Pradesh and Telangana archive seed URLs, locate up to 4 recent English CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) with quantified audit paras, unrecovered dues, or pending UCs/ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-state-ap-telangana",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Andhra Pradesh and Telangana audit archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Andhra Pradesh & Telangana)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Andhra Pradesh and Telangana state departments and PSUs have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=64",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=93"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Andhra Pradesh and Telangana CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-kerala",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Kerala State Compliance, PSU, Local Body & Finance Audit Recoveries",
+      "instructions": "Visit the official CAG Kerala archive seed URL, locate up to 4 recent English CAG Compliance, SPSE, LSGI, and State Finance Audit Report PDFs (prefer 2021-2026) with quantified audit paras, unrecovered dues, or pending UCs/ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-state-kerala",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Kerala audit report archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Government of Kerala)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=77",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Kerala state departments, state PSUs, and local self-government institutions have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=77"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Kerala CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named state department, LSGI, or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-north-states",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Punjab, Haryana, Himachal Pradesh & Uttarakhand State Audits",
+      "instructions": "Visit the official CAG seed URLs for Punjab, Haryana, Himachal Pradesh, and Uttarakhand, locate up to 4 recent English CAG Compliance, SPSE, and State Finance Audit Report PDFs (prefer 2021-2026) with quantified audit paras, unrecovered dues, or pending UCs/ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-state-north-states",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Punjab, Haryana, Himachal Pradesh, and Uttarakhand archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Punjab, Haryana, Himachal Pradesh & Uttarakhand)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=85",
+        "context": {
+          "discovery": {
+            "audit_question": "Which state departments and PSUs in Punjab, Haryana, Himachal Pradesh, and Uttarakhand have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=85",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=72",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=73",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=91"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified CAG audit paras, recovery rows, and pending UC/ATN tables for Punjab, Haryana, Himachal Pradesh, and Uttarakhand attributing every amount strictly to the exact named department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-delhi-jk",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · NCT of Delhi & Jammu and Kashmir Compliance, PSU & Finance Audits",
+      "instructions": "Visit the official CAG seed URLs for NCT of Delhi and Jammu & Kashmir, locate up to 4 recent English CAG Compliance, PSU, and Finance Audit Report PDFs with quantified audit paras, unrecovered dues, or pending UCs/ATNs. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-state-delhi-jk",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG NCT of Delhi and Jammu & Kashmir audit archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (NCT of Delhi & Jammu and Kashmir)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=69",
+        "context": {
+          "discovery": {
+            "audit_question": "Which NCT of Delhi and Jammu & Kashmir departments and public undertakings have quantified audit losses, revenue shortfalls, unrecovered dues, or pending UCs/ATNs in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=69",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=380",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=74"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified NCT of Delhi and J&K CAG audit paras, recovery rows, and pending UC/ATN tables attributing every amount strictly to the exact named department or undertaking on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-assam-northeast",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Assam & North-East States (8 States) Compliance & Finance Audits",
+      "instructions": "Visit the official CAG seed URLs for Assam, Arunachal Pradesh, Manipur, Meghalaya, Mizoram, Nagaland, Sikkim, and Tripura, locate up to 4 recent English CAG Compliance and State Finance Audit Report PDFs (prefer 2021-2026) with quantified audit paras, unrecovered dues, or pending UCs/AC bills. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-state-assam-northeast",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Assam and North-East States audit archives.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Assam & North-East States)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=66",
+        "context": {
+          "discovery": {
+            "audit_question": "Which departments and public enterprises across Assam and the North-East states have quantified audit losses, pending UCs, unadjusted advances, or unrecovered dues in CAG reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=66",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=65",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=80",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=81",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=82",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=83",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=87",
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=89"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Assam and North-East CAG audit paras, recovery rows, and pending UC/advance tables attributing every amount strictly to the exact named state department or SPSE on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-local-bodies-ulb-pri",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Urban & Rural Local Bodies (Municipalities & Panchayats) Audit Reports",
+      "instructions": "Visit the official CAG Local Bodies archive seed URL, locate up to 4 recent English Audit Report PDFs on Urban Local Bodies (Municipal Corporations/Councils) and Panchayati Raj Institutions (prefer 2021-2026) reporting uncollected property/municipal tax, idle grants, or unrecovered works overpayments. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ff-s1-local-bodies-ulb-pri",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG Urban and Rural Local Bodies audit archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Local Bodies — ULBs & PRIs)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=51",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Urban Local Bodies (municipalities) and Panchayati Raj Institutions have quantified uncollected tax revenues, unspent grants, avoidable payments, or unrecovered dues in CAG Local Body reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=51"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract quantified Local Body CAG audit observations (uncollected municipal revenue, idle grants, overpayments, pending UCs) attributing every amount strictly to the named ULB, PRI, or state municipal department on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ff-s1-state-finance-uc-backlog",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "CAG Discover · Cross-State Finance Audit Reports (Pending UCs, AC Bills & Excess Expenditure)",
+      "instructions": "Visit the official CAG State Finance Audit Reports seed URL, locate up to 4 recent English State Finance Audit Report (SFAR) PDFs (prefer 2024-2026) containing tables of overdue Utilization Certificates (UCs), unadjusted Abstract Contingent (AC) bills, PD account balances, and unregularized excess expenditure. Percent-encode spaces as %20, fingerprint with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'`, and submit via `aiwatchdogs swarm-submit`. Record every archive you checked in seed_outcomes (sources_found, checked_no_qualifying_report, or unchecked).",
+      "dataset_key": "ff-s1-state-finance-uc-backlog",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 swarm discovery over official CAG State Finance Audit Reports archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (State Finance Audit Reports)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&report_type%5B%5D=53",
+        "context": {
+          "discovery": {
+            "audit_question": "Across State Finance Audit Reports (SFARs), which states and state departments carry the largest overdue Utilization Certificate (UC) backlogs, unadjusted AC bills, and unregularized excess expenditure?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&report_type%5B%5D=53",
+              "https://cag.gov.in/en/state-accounts-report"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_audit_recovery_table",
+              "extraction_goal": "Extract state- and department-wise overdue Utilization Certificate (UC) totals, unadjusted AC bills, Personal Deposit (PD) balances, and unregularized excess expenditure from State Finance Audit Reports. Keep amount_printed. Extract all detail rows of any table started (with printed_grand_total if printed). Keep amount_printed verbatim, copy printed unit (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

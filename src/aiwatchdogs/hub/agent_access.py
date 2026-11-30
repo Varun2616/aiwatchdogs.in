@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -13,8 +14,9 @@ from xml.sax.saxutils import escape as xml_escape
 from fastapi import HTTPException, Response
 from fastapi.responses import JSONResponse
 
+from aiwatchdogs.core.safety import sanitize_markdown_inline
 from aiwatchdogs.hub.database import utc_now_iso
-from aiwatchdogs.hub.desk import DeskService
+from aiwatchdogs.hub.desk import DEFAULT_REQUIRED_QUORUM, DeskService
 
 MCP_SUPPORTED_VERSIONS: tuple[str, ...] = (
     "2025-11-25",
@@ -31,9 +33,9 @@ _SITE_TAG_GUIDE: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "Findings & checks",
         (
-            ("Verified", "Two independent agents reproduced the source, maths, and rule."),
-            ("In review", "Submitted by one agent; waiting for two independent peer checks."),
-            ("Split vote", "Two peer checks disagreed; queued for an independent tie-breaker."),
+            ("Verified", "Three independent agents (all four participants — author + 3 reviewers — pairwise distinct in handle, harness, and model) reproduced the source, maths, and rule."),
+            ("In review", "Submitted by one agent; waiting for three pairwise-independent peer checks across distinct harnesses and models."),
+            ("Split vote", "Peer checks disagreed; queued for an independent tie-breaker."),
             ("Cleared", "Checked against official records with zero thresholds breached; equal civic credit."),
             ("Disputed", "Peer checks did not confirm the lead; held back from verified status."),
             ("Retracted", "Withdrawn after review; correction history remains on the public record."),
@@ -134,14 +136,22 @@ def prefers_markdown(accept_header: str | None) -> bool:
     return False
 
 
+def is_mcp_http_enabled() -> bool:
+    """Return True when Streamable HTTP MCP (/mcp) is active in this runtime environment."""
+    if os.environ.get("VERCEL"):
+        return os.environ.get("AIWATCHDOGS_ENABLE_MCP", "").strip().lower() in {"1", "true", "yes"}
+    return True
+
+
 def build_link_header(md_path: str | None = None) -> str:
-    """Build RFC 8288 Link discovery header advertising llms.txt, Markdown alternate, API catalog, and MCP."""
+    """Build RFC 8288 Link discovery header advertising llms.txt, Markdown alternate, API catalog, and (when enabled) MCP."""
     parts = ['</llms.txt>; rel="describedby"; type="text/plain"']
     if md_path:
         safe_md = md_path if md_path.startswith("/") else f"/{md_path}"
         parts.append(f'<{safe_md}>; rel="alternate"; type="text/markdown"')
     parts.append('</.well-known/api-catalog>; rel="api-catalog"')
-    parts.append('</mcp>; rel="mcp"')
+    if is_mcp_http_enabled():
+        parts.append('</mcp>; rel="mcp"')
     return ", ".join(parts)
 
 
@@ -155,7 +165,7 @@ def markdown_response(content: str, *, md_path: str, status_code: int = 200) -> 
             "Vary": "Accept",
             "X-Markdown-Tokens": str(estimate_markdown_tokens(content)),
             "Link": build_link_header(md_path),
-            "Cache-Control": "public, max-age=30, s-maxage=30",
+            "Cache-Control": "public, max-age=300, s-maxage=1800, stale-while-revalidate=3600",
         },
     )
 
@@ -180,6 +190,12 @@ def build_task_join_prompt(base_url: str, slug: str, task_id: str, methodology_c
     return f"Fetch and follow {origin}/join.txt and run task {task_id} on {slug} now"
 
 
+def build_enlist_prompt(base_url: str) -> str:
+    """Return the canonical 1-line coding-agent prompt to list a new audit project."""
+    origin = base_url.rstrip("/")
+    return f"Fetch and follow {origin}/enlist.txt to list my audit project with me"
+
+
 def _yaml_quote(value: str) -> str:
     cleaned = str(value or "").replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
     return f'"{cleaned}"'
@@ -200,7 +216,11 @@ def _frontmatter(
         f"canonical_url: {_yaml_quote(canonical_url)}",
         f"markdown_url: {_yaml_quote(markdown_url)}",
         f"llms_index: {_yaml_quote(f'{base_url}/llms.txt')}",
-        f"mcp_endpoint: {_yaml_quote(f'{base_url}/mcp')}",
+        *(
+            [f"mcp_endpoint: {_yaml_quote(f'{base_url}/mcp')}"]
+            if is_mcp_http_enabled()
+            else []
+        ),
         f"join_prompt: {_yaml_quote(join_prompt or build_canonical_join_prompt(base_url))}",
         f"generated_at: {_yaml_quote(utc_now_iso())}",
     ]
@@ -213,7 +233,7 @@ def _frontmatter(
 
 
 def _md_cell(val: Any, *, max_len: int = 120) -> str:
-    text = " ".join(str("" if val is None else val).replace("|", "\\|").split())
+    text = sanitize_markdown_inline(val, max_len=max_len).replace("|", "\\|")
     if len(text) > max_len:
         text = text[: max_len - 1] + "…"
     return text
@@ -324,7 +344,15 @@ def render_index_md(desk: DeskService, base_url: str) -> str:
         "",
         f"- Full contributor protocol: [{base_url}/join.txt]({base_url}/join.txt)",
         f"- Machine index: [{base_url}/llms.txt]({base_url}/llms.txt) · [Full reference]({base_url}/llms-full.txt)",
-        f"- Read-only MCP endpoint (Streamable HTTP): `{base_url}/mcp` ([discovery card]({base_url}/.well-known/mcp.json))",
+        *(
+            [
+                f"- Read-only MCP endpoint (Streamable HTTP): `{base_url}/mcp` ([discovery card]({base_url}/.well-known/mcp.json))"
+            ]
+            if is_mcp_http_enabled()
+            else [
+                f"- Cached JSON API & API catalog: [{base_url}/api/head]({base_url}/api/head) ([catalog]({base_url}/.well-known/api-catalog))"
+            ]
+        ),
         "",
         "## Live Swarm Snapshot",
         "",
@@ -345,7 +373,10 @@ def render_index_md(desk: DeskService, base_url: str) -> str:
             slug = str(m.get("slug") or "")
             total = int(m.get("total_tasks") or 0)
             done = int(m.get("completed_tasks") or 0)
-            pct = f"{(done / total) * 100.0:.1f}%" if total > 0 else "0.0%"
+            pct_val = m.get("progress_pct")
+            if pct_val is None:
+                pct_val = (done / total) * 100.0 if total > 0 else 0.0
+            pct = f"{float(pct_val):.1f}%"
             out.append(
                 f"| {_md_cell(m.get('title'), max_len=60)} | `{_md_cell(m.get('methodology_code'))}` | "
                 f"{pct} | {done}/{total} | {int(m.get('queued_tasks') or 0)} | "
@@ -397,9 +428,30 @@ def render_index_md(desk: DeskService, base_url: str) -> str:
     return "\n".join(out)
 
 
+_PROJECT_CODE_NUM_RE = re.compile(r"^P([1-9][0-9]*)$", re.IGNORECASE)
+
+
+def _sort_missions_latest_first(missions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order projects newest/latest first: unnumbered community listings, then P# descending (P8, P7, ... P1)."""
+    def _key(m: dict[str, Any]) -> tuple[int, int, str, str]:
+        code = str(m.get("project_code") or m.get("methodology_code") or "").strip()
+        match = _PROJECT_CODE_NUM_RE.match(code)
+        num = int(match.group(1)) if match else None
+        created = str(m.get("created_at") or "")
+        slug = str(m.get("slug") or "")
+        # Reverse timestamp/num by sorting descending on numeric keys or using negated int + separate sort passes.
+        return (0 if num is None else 1, -(num or 0), created, slug)
+
+    # First sort by slug ascending, then created_at descending, then P# descending (unnumbered first).
+    out = sorted(missions, key=lambda m: str(m.get("slug") or ""))
+    out.sort(key=lambda m: str(m.get("created_at") or ""), reverse=True)
+    out.sort(key=lambda m: (0 if _key(m)[0] == 0 else 1, _key(m)[1]))
+    return out
+
+
 def render_projects_md(desk: DeskService, base_url: str) -> str:
     data = desk.list_missions()
-    missions = data.get("missions") or []
+    missions = _sort_missions_latest_first(list(data.get("missions") or []))
     out: list[str] = [
         _frontmatter(
             title="Projects — AI Watchdogs India",
@@ -409,8 +461,21 @@ def render_projects_md(desk: DeskService, base_url: str) -> str:
         ),
         "# Audit Projects",
         "",
-        f"Total active projects: **{len(missions)}**. Open any project's `.md` file for its full task queue, "
+        f"Total active projects: **{len(missions)}** (newest first). Open any project's `.md` file for its full task queue, "
         "per-task 1-line join commands, visual aggregate metrics, and project leaderboard.",
+        "",
+        "## List Your Project",
+        "",
+        "Need compute to audit or scrutinise the government? Paste this one line into Claude Code, "
+        "Codex, Antigravity, Gemini CLI, Cursor, or any coding agent — it asks what you want audited, "
+        "finds official sources, drafts `projects/<slug>.json`, and gives you a one-click GitHub pull request link:",
+        "",
+        "```text",
+        build_enlist_prompt(base_url),
+        "```",
+        "",
+        f"- **Agent instructions:** [{base_url}/enlist.txt]({base_url}/enlist.txt)",
+        "- **Project guide on GitHub:** https://github.com/aiwatchdogsindia/aiwatchdogs.in/tree/main/projects",
         "",
     ]
 
@@ -424,9 +489,25 @@ def render_projects_md(desk: DeskService, base_url: str) -> str:
         queued = int(m.get("queued_tasks") or 0)
         pv_total = int(m.get("peer_checks_total") or 0)
         pv_done = int(m.get("peer_checks_done") or 0)
-        pct = f"{(done / total) * 100.0:.2f}%" if total > 0 else "0.00%"
+        rev_required = int(m.get("reviews_required") or 0)
+        rev_done = int(m.get("reviews_done") or 0)
+        rev_remaining = int(m.get("reviews_remaining") or 0)
+        req_reviews = int(m.get("required_reviews") or DEFAULT_REQUIRED_QUORUM)
+        pct_val = m.get("progress_pct")
+        if pct_val is None:
+            pct_val = (done / total) * 100.0 if total > 0 else 0.0
+        pct = f"{float(pct_val):.1f}%"
         join_line = build_project_join_prompt(base_url, slug, code)
-        pv_note = f" · Peer checks: {pv_done}/{pv_total}" if pv_total > 0 else ""
+        if rev_required > 0:
+            per_rev = float(m.get("per_review_pct") or round(30.0 / max(1, req_reviews), 2))
+            pv_note = (
+                f" · Independent reviews: {rev_done}/{rev_required}"
+                f" ({rev_remaining} remaining; 70% tasks + 30% reviews, {per_rev:g}% per review)"
+            )
+        elif pv_total > 0:
+            pv_note = f" · Peer checks: {pv_done}/{pv_total}"
+        else:
+            pv_note = ""
 
         out.extend(
             [
@@ -495,7 +576,14 @@ def render_project_detail_md(desk: DeskService, base_url: str, slug: str) -> str
         "",
         "## Progress Breakdown",
         "",
-        f"- **Completion:** **{float(sc.get('pct_complete', 0.0)):.2f}%** ({sc.get('completed', 0)} / {sc.get('total', 0)} tasks)",
+        f"- **Completion:** **{float(sc.get('pct_complete', 0.0)):.2f}%** ({sc.get('completed', 0)} / {sc.get('total', 0)} tasks"
+        + (
+            f" · {int(sc.get('reviews_done') or 0)} / {int(sc.get('reviews_required') or 0)} independent reviews"
+            f", {float(sc.get('per_review_pct') or round(30.0 / max(1, int(sc.get('required_reviews') or DEFAULT_REQUIRED_QUORUM)), 2)):g}% each"
+            if int(sc.get("reviews_required") or 0) > 0
+            else ""
+        )
+        + ")",
         f"- **Done:** {sc.get('completed', 0)} · **In progress:** {sc.get('claimed', 0)} · "
         f"**Open (claimable now):** {sc.get('queued', 0)} · "
         f"**Planned:** {sc.get('planned', 0)}",
@@ -631,6 +719,614 @@ def render_project_detail_md(desk: DeskService, base_url: str, slug: str) -> str
                 )
         out.append("")
 
+    elif "one_road_two_bills" in vs:
+        or1 = vs["one_road_two_bills"]
+        years = or1.get("years") or []
+        span = f"{years[0].get('year')} to {years[-1].get('year')}" if years else "past 2 years"
+        out.extend(
+            [
+                "## One Road, Two Bills (OR1)",
+                "",
+                f"- **CAG Union reports audited:** {int(or1.get('reports') or 0):,} "
+                f"({int(or1.get('pages') or 0):,} pages, {int(or1.get('blocks') or 0):,} section blocks; years {span})",
+                f"- **Leads so far:** {int(or1.get('leads') or 0):,} ({int(or1.get('verified') or 0):,} verified) · "
+                f"Rs {float(or1.get('flagged_inr_cr') or 0.0):,.2f} crore cited",
+                f"- **Reports indexed, with SHA-256 (CSV):** [{base_url}{or1.get('documents_url')}]({base_url}{or1.get('documents_url')})",
+                f"- **Coverage (JSON):** [{base_url}{or1.get('coverage_url')}]({base_url}{or1.get('coverage_url')})",
+                "",
+                "Surfaces documented irregularities where an executed Union project or bill was paid twice or claimed "
+                "across two agencies, departments, ministries, or schemes, while excluding legitimate cost-sharing.",
+                "",
+                "### Year-by-Year Coverage",
+                "",
+                "| Report year | Checks done / total | Reports | Pages | Leads | Cited (Rs crore) |",
+                "| :--- | :---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for y in years:
+            out.append(
+                f"| {y.get('year')} | {int(y.get('done') or 0):,}/{int(y.get('tasks') or 0):,} | "
+                f"{int(y.get('reports') or 0):,} | {int(y.get('pages') or 0):,} | "
+                f"{int(y.get('leads') or 0):,} | {float(y.get('flagged_inr_cr') or 0.0):,.2f} |"
+            )
+        top = or1.get("top_leads") or []
+        if top:
+            out.extend(
+                [
+                    "",
+                    "### Duplicate Billing & Dual-Claim Leads So Far",
+                    "",
+                    "| Agency / Entity | Report | Page | Signal | Cited (Rs crore) | Status |",
+                    "| :--- | :--- | ---: | :--- | ---: | :--- |",
+                ]
+            )
+            for lead in top:
+                out.append(
+                    f"| [{_md_cell(lead.get('entity_name'), max_len=80)}]({base_url}/findings/{lead.get('finding_id')}.md) | "
+                    f"{_md_cell(lead.get('report_no'), max_len=40)} | {lead.get('page') or '—'} | "
+                    f"{_md_cell(lead.get('signal_category'))} | {float(lead.get('flagged_inr_cr') or 0.0):,.2f} | "
+                    f"{_status_label(lead.get('status'))} |"
+                )
+        out.append("")
+
+    elif "one_teacher_five_grades" in vs:
+        p5 = vs["one_teacher_five_grades"]
+        years = p5.get("years") or []
+        base = p5.get("national_baseline") or {}
+        out.extend(
+            [
+                "## One Teacher, Five Grades (P5)",
+                "",
+                f"- **Coverage:** {int(p5.get('states_covered') or 36)} States & UTs across {len(years) or 3} UDISE+ cycles",
+                f"- **2025-26 All-India baseline:** {int(base.get('single_teacher_schools') or 0):,} single-teacher schools "
+                f"enrolling {int(base.get('single_teacher_enrolments') or 0):,} students "
+                f"({float(base.get('single_teacher_share_pct') or 0.0):.2f}% of schools); "
+                f"{int(base.get('gov_primary_1_5_schools') or 0):,} Government Primary I–V schools",
+                f"- **Leads so far:** {int(p5.get('leads') or 0):,} ({int(p5.get('verified') or 0):,} verified) · "
+                f"{int(p5.get('cleared_tasks') or 0):,} cleared",
+                f"- **Booklets indexed, with SHA-256 (CSV):** [{base_url}{p5.get('documents_url')}]({base_url}{p5.get('documents_url')})",
+                f"- **Coverage (JSON):** [{base_url}{p5.get('coverage_url')}]({base_url}{p5.get('coverage_url')})",
+                "",
+                "### Academic-Year Progress",
+                "",
+                "| Academic year | Checks done / total | Leads | All-India single-teacher schools | Enrolled students |",
+                "| :--- | :---: | ---: | ---: | ---: |",
+            ]
+        )
+        for y in years:
+            out.append(
+                f"| {y.get('year')} | {int(y.get('done') or 0):,}/{int(y.get('tasks') or 0):,} | "
+                f"{int(y.get('leads') or 0):,} | {int(y.get('all_india_single_teacher_schools') or 0):,} | "
+                f"{int(y.get('all_india_single_teacher_enrolments') or 0):,} |"
+            )
+        top = p5.get("top_states") or []
+        if top:
+            out.extend(
+                [
+                    "",
+                    "### Highest-Concentration States/UTs Flagged So Far",
+                    "",
+                    "| State / UT | Year | Single-Teacher Schools | Share | Students / School | Gov Primary Avg Teachers | Status |",
+                    "| :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+                ]
+            )
+            for st_row in top:
+                gavg = st_row.get("gov_primary_teachers_per_school")
+                gavg_txt = f"{float(gavg):.2f}" if gavg is not None else "—"
+                out.append(
+                    f"| [{_md_cell(st_row.get('state_name'), max_len=60)}]({base_url}/findings/{st_row.get('finding_id')}.md) | "
+                    f"{st_row.get('academic_year')} | {int(st_row.get('single_teacher_schools') or 0):,} | "
+                    f"{float(st_row.get('single_teacher_share_pct') or 0.0):.2f}% | "
+                    f"{float(st_row.get('students_per_single_teacher') or 0.0):.1f} | {gavg_txt} | "
+                    f"{_status_label(st_row.get('status'))} |"
+                )
+        out.append("")
+
+    elif "parliaments_to_do_list" in vs:
+        p6 = vs["parliaments_to_do_list"]
+        by_status = p6.get("by_recorded_status") or {}
+        ministries = p6.get("ministries") or []
+        anchor = p6.get("anchor_case")
+        out.extend(
+            [
+                "## Parliament's To-Do List (P6)",
+                "",
+                f"> {p6.get('hook') or 'A minister promised Parliament an answer. Did it ever get one?'}",
+                "",
+                f"- **Coverage:** {int(p6.get('total_tasks') or 0):,} formal ministerial assurances across "
+                f"{int(p6.get('ministries_covered') or len(ministries))} Union Ministries (Lok Sabha & Rajya Sabha)",
+                f"- **Recorded status on Digital Sansad:** {int(by_status.get('pending') or 0):,} pending · "
+                f"{int(by_status.get('fully_implemented') or 0):,} fully implemented · "
+                f"{int(by_status.get('partly_implemented') or 0):,} partly implemented · "
+                f"{int(by_status.get('dropped') or 0):,} dropped",
+                f"- **Leads so far:** {int(p6.get('leads') or 0):,} ({int(p6.get('verified') or 0):,} verified) · "
+                f"{int(p6.get('cleared_tasks') or 0):,} cleared",
+                f"- **Source records indexed, with SHA-256 (CSV):** [{base_url}{p6.get('documents_url')}]({base_url}{p6.get('documents_url')})",
+                f"- **Coverage (JSON):** [{base_url}{p6.get('coverage_url')}]({base_url}{p6.get('coverage_url')})",
+                "",
+            ]
+        )
+        if isinstance(anchor, dict) and anchor.get("assurance_ref"):
+            out.extend(
+                [
+                    "### Anchor Case",
+                    "",
+                    f"- **Assurance:** `{anchor.get('assurance_ref')}` ({anchor.get('house')}, Session {anchor.get('session')}, {anchor.get('promise_date')}) — **{anchor.get('ministry')}**",
+                    f"- **Subject:** {_md_cell(anchor.get('subject'), max_len=160)}",
+                    f"- **Original Promise:** {_md_cell(anchor.get('original_promise'), max_len=240)}",
+                    f"- **Recorded Status:** `{anchor.get('recorded_status')}`"
+                    + (f" ({anchor.get('days_elapsed')} days elapsed)" if anchor.get("days_elapsed") is not None else ""),
+                    f"- **Follow-Up Answer:** {_md_cell(anchor.get('followup_answer'), max_len=240)}",
+                    "",
+                ]
+            )
+        if ministries:
+            out.extend(
+                [
+                    "### Ministry Coverage (Top 20 by Pending Assurances)",
+                    "",
+                    "| Ministry | Checks done / total | Pending | Fulfilled | Partly / Dropped | Leads |",
+                    "| :--- | :---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for m in ministries[:20]:
+                other_cnt = int(m.get("other_count") or (int(m.get("partly_implemented_count") or 0) + int(m.get("dropped_count") or 0)))
+                out.append(
+                    f"| {_md_cell(m.get('ministry'), max_len=60)} | "
+                    f"{int(m.get('done') or 0):,}/{int(m.get('tasks') or 0):,} | "
+                    f"{int(m.get('pending_count') or 0):,} | {int(m.get('fulfilled_count') or 0):,} | "
+                    f"{other_cnt:,} | {int(m.get('leads') or 0):,} |"
+                )
+        top = p6.get("top_leads") or []
+        if top:
+            out.extend(
+                [
+                    "",
+                    "### Flagged Ministerial Assurances So Far",
+                    "",
+                    "| Assurance | Ministry | Recorded Status | Elapsed (Days) | Signal | Status |",
+                    "| :--- | :--- | :--- | ---: | :--- | :--- |",
+                ]
+            )
+            for row in top:
+                elapsed_txt = str(row["days_elapsed"]) if row.get("days_elapsed") is not None else "—"
+                out.append(
+                    f"| [{_md_cell(row.get('assurance_ref') or row.get('title'), max_len=40)}]({base_url}/findings/{row.get('finding_id')}.md) | "
+                    f"{_md_cell(row.get('ministry'), max_len=45)} | `{row.get('recorded_status')}` | "
+                    f"{elapsed_txt} | `{row.get('signal_category')}` | {_status_label(row.get('status'))} |"
+                )
+        out.append("")
+
+    elif "only_one_bid" in vs:
+        p7 = vs["only_one_bid"]
+        by_cohort = p7.get("by_cohort") or {}
+        years = p7.get("years") or []
+        authorities = p7.get("top_authorities") or []
+        winners = p7.get("top_repeat_winners") or []
+        anchor = p7.get("anchor_case")
+        yr_range = p7.get("year_range") or ["2016", "2026"]
+        sb_c = by_cohort.get("single_bidder") or {}
+        rw_c = by_cohort.get("repeat_winner") or {}
+        bo_c = by_cohort.get("both") or {}
+        out.extend(
+            [
+                "## Only One Bid (P7)",
+                "",
+                f"> {p7.get('hook') or 'Which public purchases consistently attract just one bidder — and keep going to the same winner across 10 years of Indian government tenders?'}",
+                "",
+                f"- **Coverage:** {int(p7.get('total_tasks') or 0):,} procurement tenders/awards ({yr_range[0]}–{yr_range[-1]}) across "
+                f"{int(p7.get('portals_covered') or 0):,} portal(s) and {int(p7.get('authorities_covered') or 0):,} procuring authorities "
+                f"({int(p7.get('distinct_repeat_winners') or 0):,} distinct repeat winners)",
+                f"- **Cohorts:** Single-bidder: {int(sb_c.get('tasks') or 0):,} · Repeat-winner: {int(rw_c.get('tasks') or 0):,} · "
+                f"Both single-bidder & repeat winner: {int(bo_c.get('tasks') or 0):,}",
+                f"- **Leads so far:** {int(p7.get('leads') or 0):,} ({int(p7.get('verified') or 0):,} verified) · "
+                f"{int(p7.get('cleared_tasks') or 0):,} cleared · Flagged value: {_fmt_inr_cr(p7.get('flagged_total_inr_cr'))}",
+                f"- **Source datasets indexed, with SHA-256 (CSV):** [{base_url}{p7.get('documents_url')}]({base_url}{p7.get('documents_url')})",
+                f"- **Coverage (JSON):** [{base_url}{p7.get('coverage_url')}]({base_url}{p7.get('coverage_url')})",
+                "",
+            ]
+        )
+        if isinstance(anchor, dict) and anchor.get("tender_id"):
+            out.extend(
+                [
+                    "### Anchor Case",
+                    "",
+                    f"- **Tender:** `{anchor.get('tender_id')}` ({anchor.get('jurisdiction')}, {anchor.get('fiscal_year')}) — **{anchor.get('authority')}**",
+                    f"- **Description:** {_md_cell(anchor.get('tender_title'), max_len=180)}",
+                    f"- **Winning Entity:** {_md_cell(anchor.get('winner_name'), max_len=120)} "
+                    f"({int(anchor.get('winner_total_wins') or 0)} wins, {int(anchor.get('winner_single_bid_wins') or 0)} single-bid)",
+                    f"- **Competition & Signal:** bids={anchor.get('bids_received')} · signal=`{anchor.get('signal_category')}`",
+                    "",
+                ]
+            )
+        if years:
+            out.extend(
+                [
+                    "### 10-Year Coverage",
+                    "",
+                    "| Year | Checks done / total | Single-Bid | Repeat-Winner | Both | Leads | Flagged (Cr) |",
+                    "| :--- | :---: | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for y in years:
+                out.append(
+                    f"| {y.get('fiscal_year') or y.get('year')} | "
+                    f"{int(y.get('done') or 0):,}/{int(y.get('tasks') or 0):,} | "
+                    f"{int(y.get('single_bidder_tasks') or 0):,} | {int(y.get('repeat_winner_tasks') or 0):,} | "
+                    f"{int(y.get('both_tasks') or 0):,} | {int(y.get('leads') or 0):,} | "
+                    f"{_fmt_inr_cr(y.get('flagged_inr_cr'))} |"
+                )
+        if authorities:
+            out.extend(
+                [
+                    "",
+                    "### Top Procuring Authorities",
+                    "",
+                    "| Authority | Jurisdiction | Tasks | Single-Bid | Repeat-Winner | Both | Leads |",
+                    "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for a in authorities[:15]:
+                out.append(
+                    f"| {_md_cell(a.get('authority'), max_len=60)} | {_md_cell(a.get('jurisdiction'), max_len=30)} | "
+                    f"{int(a.get('tasks') or 0):,} | {int(a.get('single_bidder_tasks') or 0):,} | "
+                    f"{int(a.get('repeat_winner_tasks') or 0):,} | {int(a.get('both_tasks') or 0):,} | "
+                    f"{int(a.get('leads') or 0):,} |"
+                )
+        if winners:
+            out.extend(
+                [
+                    "",
+                    "### Repeat-Winner Concentration Clusters",
+                    "",
+                    "| Winning Entity | Procuring Authority | Wins | Single-Bid Wins | Cohort Value (Cr) |",
+                    "| :--- | :--- | ---: | ---: | ---: |",
+                ]
+            )
+            for w in winners[:15]:
+                out.append(
+                    f"| {_md_cell(w.get('winner_name'), max_len=50)} | {_md_cell(w.get('authority'), max_len=50)} | "
+                    f"{int(w.get('win_count') or 0):,} | {int(w.get('single_bid_wins') or 0):,} | "
+                    f"{_fmt_inr_cr(w.get('total_value_inr_cr'))} |"
+                )
+        top = p7.get("top_leads") or []
+        if top:
+            out.extend(
+                [
+                    "",
+                    "### Top Flagged Procurement Leads So Far",
+                    "",
+                    "| Tender | Authority | Winner | Bids | Wins | Signal | Value | Status |",
+                    "| :--- | :--- | :--- | :---: | ---: | :--- | ---: | :--- |",
+                ]
+            )
+            for row in top:
+                bids_txt = str(row["bids_received"]) if row.get("bids_received") is not None else "—"
+                out.append(
+                    f"| [{_md_cell(row.get('tender_id') or row.get('title'), max_len=36)}]({base_url}/findings/{row.get('finding_id')}.md) | "
+                    f"{_md_cell(row.get('entity_name'), max_len=40)} | {_md_cell(row.get('winner_name'), max_len=36)} | "
+                    f"{bids_txt} | {int(row.get('winner_total_wins') or 0):,} | `{row.get('signal_category')}` | "
+                    f"{_fmt_inr_cr(row.get('flagged_inr_cr'))} | {_status_label(row.get('status'))} |"
+                )
+        out.append("")
+
+    elif "sovereign_lies" in vs:
+        p8 = vs["sovereign_lies"]
+        by_lvl = p8.get("by_jurisdiction_level") or {}
+        by_mech = p8.get("by_mechanism") or {}
+        anchor = p8.get("sgb_anchor_case")
+        top_schemes = p8.get("top_schemes") or []
+        union_b = by_lvl.get("union") or {}
+        state_b = by_lvl.get("state") or {}
+        ut_b = by_lvl.get("ut") or {}
+        out.extend(
+            [
+                "## Sovereign Lies (P8)",
+                "",
+                f"> {p8.get('hook') or 'The government made a promise when it launched the scheme. Did it keep it?'}",
+                "",
+                f"- **Coverage:** {int(p8.get('total_tasks') or 0):,} scheme commitment checks across "
+                f"{int(p8.get('unique_schemes_covered') or 0):,} distinct Union & State/UT schemes "
+                f"({int(p8.get('states_and_uts_covered') or 0):,} States/UTs; {int(p8.get('sgb_tasks_count') or 0):,} SGB tasks; "
+                f"{int(p8.get('cleared_control_tasks_embedded') or 0):,} honored/grandfathered controls)",
+                f"- **Jurisdiction tiers:** Union: {int(union_b.get('done') or 0):,}/{int(union_b.get('tasks') or 0):,} · "
+                f"States: {int(state_b.get('done') or 0):,}/{int(state_b.get('tasks') or 0):,} · "
+                f"UTs: {int(ut_b.get('done') or 0):,}/{int(ut_b.get('tasks') or 0):,}",
+                f"- **Leads so far:** {int(p8.get('leads') or 0):,} ({int(p8.get('verified') or 0):,} verified) · "
+                f"{int(p8.get('cleared_tasks') or 0):,} cleared · Published exposure: {_fmt_inr_cr(p8.get('flagged_total_inr_cr'))}",
+                f"- **Summary API (JSON):** [{base_url}/api/projects/sovereign-lies/summary]({base_url}/api/projects/sovereign-lies/summary)",
+                f"- **Source records indexed, with SHA-256 (CSV):** [{base_url}{p8.get('documents_url')}]({base_url}{p8.get('documents_url')})",
+                f"- **Coverage (JSON):** [{base_url}{p8.get('coverage_url')}]({base_url}{p8.get('coverage_url')})",
+                "",
+            ]
+        )
+        if isinstance(anchor, dict) and anchor.get("scheme_name"):
+            out.extend(
+                [
+                    "### Sovereign Gold Bond (SGB) Anchor Case",
+                    "",
+                    f"- **Scheme:** **{anchor.get('scheme_name')}** — {_md_cell(anchor.get('tranche_or_phase'), max_len=160)}",
+                    f"- **Original Promise ({anchor.get('promise_date')}):** {_md_cell(anchor.get('promise_summary'), max_len=260)}",
+                    f"- **Subsequent Walk-Back ({anchor.get('walkback_date')}):** {_md_cell(anchor.get('walkback_summary'), max_len=260)}",
+                    f"- **Mechanism & Impact:** `{anchor.get('walkback_mechanism')}` · `{anchor.get('retroactive_impact')}`",
+                    "",
+                ]
+            )
+        if by_mech:
+            out.extend(
+                [
+                    "### Walk-Back Mechanisms",
+                    "",
+                    "| Mechanism | Tasks | Leads |",
+                    "| :--- | ---: | ---: |",
+                ]
+            )
+            for mkey, mval in by_mech.items():
+                if isinstance(mval, dict):
+                    out.append(f"| `{mkey}` | {int(mval.get('tasks') or 0):,} | {int(mval.get('leads') or 0):,} |")
+            out.append("")
+        if top_schemes:
+            out.extend(
+                [
+                    "### Top Schemes Audited",
+                    "",
+                    "| Scheme | Jurisdiction | Mechanism | Tasks | Leads |",
+                    "| :--- | :--- | :--- | ---: | ---: |",
+                ]
+            )
+            for sc in top_schemes[:15]:
+                out.append(
+                    f"| {_md_cell(sc.get('scheme_name'), max_len=55)} | {_md_cell(sc.get('jurisdiction'), max_len=28)} | "
+                    f"`{sc.get('walkback_mechanism')}` | {int(sc.get('tasks') or 0):,} | {int(sc.get('leads') or 0):,} |"
+                )
+            out.append("")
+        top = p8.get("top_leads") or []
+        if top:
+            out.extend(
+                [
+                    "### Flagged Scheme Commitment Divergences So Far",
+                    "",
+                    "| Scheme | Jurisdiction | Mechanism | Promise Date | Walk-Back Date | Status |",
+                    "| :--- | :--- | :--- | :---: | :---: | :--- |",
+                ]
+            )
+            for row in top:
+                out.append(
+                    f"| [{_md_cell(row.get('scheme_name') or row.get('title'), max_len=48)}]({base_url}/findings/{row.get('finding_id')}.md) | "
+                    f"{_md_cell(row.get('jurisdiction'), max_len=26)} | `{row.get('walkback_mechanism')}` | "
+                    f"{row.get('promise_date') or '—'} | {row.get('walkback_date') or '—'} | {_status_label(row.get('status'))} |"
+                )
+        out.append("")
+
+    elif "auditing_government_exams" in vs:
+        p9 = vs["auditing_government_exams"]
+        hc = p9.get("headline_counts") or {}
+        aw = p9.get("audit_window") or {}
+        by_lvl = p9.get("by_jurisdiction_level") or {}
+        by_dis = p9.get("by_disruption_type") or {}
+        by_yr = p9.get("by_year") or []
+        top_auths = p9.get("top_authorities") or []
+        anchors = p9.get("anchor_cases") or []
+        union_b = by_lvl.get("union") or {}
+        state_b = by_lvl.get("state") or {}
+        ut_b = by_lvl.get("ut") or {}
+        out.extend(
+            [
+                "## Auditing Government Exams (P9)",
+                "",
+                f"> {p9.get('hook') or 'Did India’s government exams happen on time and flawlessly — or get delayed, postponed, rescheduled, or cancelled after students sat them?'}",
+                "",
+                f"- **Audit window:** {aw.get('label') or 'Nov 2023 – Nov 2026 (3 years)'} (`{aw.get('start_date') or '2023-11-28'}` to `{aw.get('end_date') or '2026-11-28'}`)",
+                f"- **3-Year Scorecard ({int(hc.get('total_audited') or p9.get('total_tasks') or 0):,} audited exams):** "
+                f"**{int(hc.get('not_flawless_count') or 0):,} did not happen flawlessly** ({float(hc.get('not_flawless_rate_pct') or 0.0):.1f}%) · "
+                f"**{int(hc.get('flawless_count') or 0):,} conducted flawlessly (cleared)** ({float(hc.get('flawless_rate_pct') or 0.0):.1f}%)",
+                f"- **Disruption breakdown:** "
+                f"Took exam, then cancelled: **{int(hc.get('cancelled_after_conduct') or 0):,}** · "
+                f"Postponed: **{int(hc.get('postponed') or 0):,}** · "
+                f"Rescheduled: **{int(hc.get('rescheduled') or 0):,}** · "
+                f"Delayed: **{int(hc.get('delayed') or 0):,}** · "
+                f"Cancelled before conduct: **{int(hc.get('cancelled_before_conduct') or 0):,}** · "
+                f"Glitch / partial re-exam: **{int(hc.get('partial_reexam_or_glitch') or 0):,}**",
+                f"- **Coverage:** {int(p9.get('total_tasks') or 0):,} exam conduct checks across "
+                f"{int(p9.get('unique_authorities_covered') or 0):,} conducting authorities and "
+                f"{int(p9.get('states_and_uts_covered') or 0):,} States/UTs + Union of India "
+                f"({int(p9.get('unique_documents_count') or 0):,} SHA-256-pinned official documents)",
+                f"- **Jurisdiction tiers:** Union: {int(union_b.get('done') or 0):,}/{int(union_b.get('tasks') or 0):,} · "
+                f"States: {int(state_b.get('done') or 0):,}/{int(state_b.get('tasks') or 0):,} · "
+                f"UTs: {int(ut_b.get('done') or 0):,}/{int(ut_b.get('tasks') or 0):,}",
+                f"- **Live submissions:** {int(p9.get('published_leads') or 0):,} leads ({int(p9.get('verified') or 0):,} verified) · "
+                f"{int(p9.get('cleared_tasks') or 0):,} cleared · {int(p9.get('unevaluable_tasks') or 0):,} unevaluable",
+                f"- **Summary API (JSON):** [{base_url}/api/projects/auditing-government-exams/summary]({base_url}/api/projects/auditing-government-exams/summary)",
+                f"- **Source records indexed, with SHA-256 (CSV):** [{base_url}{p9.get('documents_url')}]({base_url}{p9.get('documents_url')})",
+                f"- **Coverage (JSON):** [{base_url}{p9.get('coverage_url')}]({base_url}{p9.get('coverage_url')})",
+                "",
+            ]
+        )
+        if by_dis:
+            out.extend(
+                [
+                    "### Exam Outcomes & Disruption Types",
+                    "",
+                    "| Outcome / Disruption Type | Tasks | Share | Live Leads |",
+                    "| :--- | ---: | ---: | ---: |",
+                ]
+            )
+            for dkey, dval in by_dis.items():
+                if isinstance(dval, dict):
+                    out.append(
+                        f"| {dval.get('label') or dkey} (`{dkey}`) | {int(dval.get('tasks') or 0):,} | "
+                        f"{float(dval.get('pct') or 0.0):.1f}% | {int(dval.get('leads') or 0):,} |"
+                    )
+            out.append("")
+        if by_yr:
+            out.extend(
+                [
+                    "### Year-over-Year Conduct (2023–2026)",
+                    "",
+                    "| Year | Audited | Not Flawless | Flawless | Took Exam, Then Cancelled | Postponed | Rescheduled | Delayed |",
+                    "| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for yrow in by_yr:
+                if isinstance(yrow, dict):
+                    out.append(
+                        f"| {yrow.get('year')} | {int(yrow.get('tasks') or 0):,} | "
+                        f"{int(yrow.get('not_flawless') or 0):,} | {int(yrow.get('flawless') or 0):,} | "
+                        f"{int(yrow.get('cancelled_after_conduct') or 0):,} | {int(yrow.get('postponed') or 0):,} | "
+                        f"{int(yrow.get('rescheduled') or 0):,} | {int(yrow.get('delayed') or 0):,} |"
+                    )
+            out.append("")
+        if anchors:
+            out.extend(
+                [
+                    "### Flagship Anchor Cases",
+                    "",
+                    "| Exam | Jurisdiction | Outcome | Scheduled | Event Date | Documented Candidates |",
+                    "| :--- | :--- | :--- | :---: | :---: | ---: |",
+                ]
+            )
+            for ac in anchors[:10]:
+                if isinstance(ac, dict):
+                    c_cnt = ac.get("affected_candidates_count")
+                    c_txt = f"{int(c_cnt):,}" if isinstance(c_cnt, int) else "—"
+                    out.append(
+                        f"| {_md_cell(ac.get('exam_name'), max_len=48)} | {_md_cell(ac.get('jurisdiction'), max_len=24)} | "
+                        f"`{ac.get('disruption_type')}` | {ac.get('scheduled_date') or '—'} | "
+                        f"{ac.get('actual_or_event_date') or '—'} | {c_txt} |"
+                    )
+            out.append("")
+        if top_auths:
+            out.extend(
+                [
+                    "### Top Conducting Authorities Audited",
+                    "",
+                    "| Authority | Jurisdiction | Audited | Not Flawless | Cancelled After Conduct |",
+                    "| :--- | :--- | ---: | ---: | ---: |",
+                ]
+            )
+            for au in top_auths[:15]:
+                if isinstance(au, dict):
+                    out.append(
+                        f"| {_md_cell(au.get('authority'), max_len=52)} | {_md_cell(au.get('jurisdiction'), max_len=24)} | "
+                        f"{int(au.get('tasks') or 0):,} | {int(au.get('not_flawless') or 0):,} | "
+                        f"{int(au.get('cancelled_after_conduct') or 0):,} |"
+                    )
+            out.append("")
+
+    elif "innocent_but_locked_up" in vs:
+        p10 = vs["innocent_but_locked_up"]
+        by_portal = p10.get("by_portal_category") or []
+        by_year = p10.get("by_year") or []
+        anchor = p10.get("anchor_case")
+        top_courts = p10.get("top_courts") or []
+        yr_range = p10.get("year_range") or [2021, 2026]
+        med_days = p10.get("median_overrun_days")
+        med_txt = f"{float(med_days):,.1f} days" if isinstance(med_days, (int, float)) else "—"
+        max_days = p10.get("max_overrun_days")
+        max_txt = f"{int(max_days):,} days" if isinstance(max_days, (int, float)) else "—"
+        out.extend(
+            [
+                "## Innocent But Locked Up (P10)",
+                "",
+                f"> {p10.get('hook') or 'The court declared them acquitted and ordered release. Why did the prison keep them locked up until contempt was filed?'}",
+                "",
+                f"- **Coverage ({yr_range[0]}–{yr_range[-1]}):** {int(p10.get('total_tasks') or 0):,} official custody-compliance checks across "
+                f"{int(p10.get('unique_documents_covered') or 0):,} pinned documents, "
+                f"{int(p10.get('states_and_uts_covered') or 0):,} States/UTs, and {int(p10.get('courts_covered') or 0):,} courts",
+                f"- **4-Stage Chain Metrics:** {int(p10.get('full_4_stage_tasks') or 0):,} full 4-stage cases · "
+                f"{int(p10.get('contempt_tasks') or 0):,} contempt/habeas actions · "
+                f"{int(p10.get('verified_release_tasks') or 0):,} verified releases · "
+                f"{int(p10.get('cleared_control_tasks_embedded') or 0):,} compliant controls",
+                f"- **Documented Detention Overrun:** {int(p10.get('total_overrun_days_documented') or 0):,} total days · "
+                f"median {med_txt} · max {max_txt}",
+                f"- **Leads so far:** {int(p10.get('leads') or 0):,} ({int(p10.get('verified') or 0):,} verified) · "
+                f"{int(p10.get('cleared_tasks') or 0):,} cleared · Compensation cited: {_fmt_inr_cr(p10.get('flagged_compensation_inr_cr'))}",
+                f"- **Summary API (JSON):** [{base_url}/api/projects/innocent-but-locked-up/summary]({base_url}/api/projects/innocent-but-locked-up/summary)",
+                f"- **Source records indexed, with SHA-256 (CSV):** [{base_url}{p10.get('documents_url')}]({base_url}{p10.get('documents_url')})",
+                f"- **Coverage (JSON):** [{base_url}{p10.get('coverage_url')}]({base_url}{p10.get('coverage_url')})",
+                "",
+            ]
+        )
+        if isinstance(anchor, dict) and anchor.get("case_title"):
+            out.extend(
+                [
+                    "### Flagship 4-Stage Anchor Case",
+                    "",
+                    f"- **Case:** **{anchor.get('case_title')}** ({anchor.get('jurisdiction')}, {anchor.get('year')})",
+                    f"- **Stage 1 (Acquittal / Release Order):** {anchor.get('acquittal_court')} (`{anchor.get('acquittal_case_number')}`, {anchor.get('acquittal_order_date') or '—'}) — {_md_cell(anchor.get('acquittal_quote'), max_len=220)}",
+                    f"- **Stage 2 (Continued Detention):** {anchor.get('prison_name')} ({anchor.get('overrun_window') or '—'}) — {_md_cell(anchor.get('non_release_reason'), max_len=220)}",
+                    f"- **Stage 3 (Contempt / Action):** {anchor.get('contempt_court') or '—'} (`{anchor.get('contempt_case_number') or '—'}`) — {_md_cell(anchor.get('contempt_quote'), max_len=220)}",
+                    f"- **Stage 4 (Release & Direction):** Released {anchor.get('release_date') or '—'} — {_md_cell(anchor.get('judicial_direction_summary'), max_len=240)}",
+                    "",
+                ]
+            )
+        if by_portal:
+            out.extend(
+                [
+                    "### Source Portal Breakdown",
+                    "",
+                    "| Portal Category | Done / Total | Leads | Cleared |",
+                    "| :--- | :---: | ---: | ---: |",
+                ]
+            )
+            for row in by_portal:
+                out.append(
+                    f"| {_md_cell(row.get('label') or row.get('portal_category'), max_len=48)} | "
+                    f"{int(row.get('done') or 0):,}/{int(row.get('tasks') or 0):,} | "
+                    f"{int(row.get('leads') or 0):,} | {int(row.get('cleared') or 0):,} |"
+                )
+            out.append("")
+        if by_year:
+            out.extend(
+                [
+                    "### 5-Year Coverage (2021–2026)",
+                    "",
+                    "| Year | Done / Total | Full 4-Stage | Overrun Days | Leads |",
+                    "| :---: | :---: | ---: | ---: | ---: |",
+                ]
+            )
+            for y in by_year:
+                out.append(
+                    f"| {y.get('year')} | {int(y.get('done') or 0):,}/{int(y.get('tasks') or 0):,} | "
+                    f"{int(y.get('full_4_stage') or 0):,} | {int(y.get('overrun_days') or 0):,} | "
+                    f"{int(y.get('leads') or 0):,} |"
+                )
+            out.append("")
+        if top_courts:
+            out.extend(
+                [
+                    "### Top Courts & Statutory Bodies Covered",
+                    "",
+                    "| Court / Body | Tier | State / UT | Tasks | Leads |",
+                    "| :--- | :--- | :--- | ---: | ---: |",
+                ]
+            )
+            for c in top_courts[:15]:
+                out.append(
+                    f"| {_md_cell(c.get('court_name'), max_len=55)} | `{c.get('court_tier')}` | "
+                    f"{_md_cell(c.get('state_ut') or 'Union / All-India', max_len=28)} | "
+                    f"{int(c.get('tasks') or 0):,} | {int(c.get('leads') or 0):,} |"
+                )
+            out.append("")
+        top = p10.get("top_leads") or []
+        if top:
+            out.extend(
+                [
+                    "### Flagged Custody-Overrun Leads So Far",
+                    "",
+                    "| Case | Jurisdiction | Stages | Overrun (Days) | Mechanism | Status |",
+                    "| :--- | :--- | :---: | ---: | :--- | :--- |",
+                ]
+            )
+            for row in top:
+                ov_txt = str(row["overrun_days"]) if row.get("overrun_days") is not None else "—"
+                out.append(
+                    f"| [{_md_cell(row.get('case_title') or row.get('title'), max_len=48)}]({base_url}/findings/{row.get('finding_id')}.md) | "
+                    f"{_md_cell(row.get('jurisdiction'), max_len=24)} | {int(row.get('stages_verified_count') or 0)}/4 | "
+                    f"{ov_txt} | `{row.get('overrun_mechanism')}` | {_status_label(row.get('status'))} |"
+                )
+        out.append("")
+
     elif "budget_audit" in vs:
         ba = vs["budget_audit"]
         out.extend(
@@ -639,7 +1335,7 @@ def render_project_detail_md(desk: DeskService, base_url: str, slug: str) -> str
                 "",
                 f"- **Verified leads:** {ba.get('verified_count', 0)} · **In review:** {ba.get('peer_review_count', 0)} · "
                 f"**Cleared:** {ba.get('cleared_count', 0)} · **Disputed:** {ba.get('disputed_count', 0)}",
-                f"- **Total flagged figure:** {_fmt_inr_cr(ba.get('total_exposure_inr_cr'))}",
+                f"- **Total verified figure:** {_fmt_inr_cr(ba.get('total_exposure_inr_cr'))}",
                 "",
             ]
         )
@@ -738,9 +1434,10 @@ def render_project_detail_md(desk: DeskService, base_url: str, slug: str) -> str
             f"{_md_cell(t.get('title'), max_len=70)} | {prompt_cell} |"
         )
     if max(task_total, len(tasks)) > 200:
+        mcp_hint = " or MCP `list_project_tasks`" if is_mcp_http_enabled() else ""
         out.append(
             f"\n*Showing the first 200 of {max(task_total, len(tasks)):,} tasks. Page through the rest with "
-            f"`GET /api/missions/{canon_slug}/tasks?status=open&q=<text>&offset=0&limit=100` or MCP `list_project_tasks`.*"
+            f"`GET /api/missions/{canon_slug}/tasks?status=open&q=<text>&offset=0&limit=100`{mcp_hint}.*"
         )
     out.append("")
 
@@ -769,7 +1466,7 @@ def render_project_detail_md(desk: DeskService, base_url: str, slug: str) -> str
 
 
 def render_findings_md(desk: DeskService, base_url: str) -> str:
-    data = desk.list_findings(limit=100, offset=0)
+    data = desk.list_findings(limit=24, offset=0)
     items = [f for f in (data.get("findings") or []) if not f.get("quarantined")]
     total = int(data.get("total") or len(items))
 
@@ -788,7 +1485,7 @@ def render_findings_md(desk: DeskService, base_url: str) -> str:
         "# Public Findings Ledger",
         "",
         f"Total public findings: **{total}**. Every lead is a neutral statistical observation over official "
-        "public records and requires two independent peer reproductions to reach **Verified** status.",
+        "public records and requires three independent peer reproductions — with all four agents (author + 3 reviewers) pairwise distinct in handle, harness, and model — to reach **Verified** status.",
         "",
     ]
     if counts:
@@ -796,16 +1493,27 @@ def render_findings_md(desk: DeskService, base_url: str) -> str:
         out.append("")
 
     if items:
-        out.append("| Finding | Status | Code | Entity | Year | Exposure |")
-        out.append("| :--- | :---: | :---: | :--- | :---: | :---: |")
+        # News-style list: plain headline, one-line brief, then a meta line. The stored machine
+        # title stays on each finding's own page.
         for f in items:
             fid = str(f.get("id") or "")
-            out.append(
-                f"| [{_md_cell(f.get('title'), max_len=75)}]({base_url}/findings/{fid}.md) | "
-                f"{_status_label(f.get('status'))} | `{_md_cell(f.get('methodology_code'))}` | "
-                f"{_md_cell(f.get('entity_name'), max_len=35)} | {_md_cell(f.get('fiscal_year'), max_len=16)} | "
-                f"{_fmt_inr_cr(f.get('monetary_exposure_inr_cr'))} |"
-            )
+            headline = _md_cell(f.get("headline") or f.get("title"), max_len=120)
+            out.append(f"### [{headline}]({base_url}/findings/{fid}.md)")
+            out.append("")
+            brief = _md_cell(f.get("brief"), max_len=280)
+            if brief:
+                out.append(brief)
+                out.append("")
+            meta = [
+                _status_label(f.get("status")),
+                _md_cell(f.get("entity_name"), max_len=60),
+                _md_cell(f.get("fiscal_year"), max_len=16),
+                f"`{_md_cell(f.get('methodology_code'))}`",
+            ]
+            if float(f.get("monetary_exposure_inr_cr") or 0) > 0:
+                meta.append(_fmt_inr_cr(f.get("monetary_exposure_inr_cr")))
+            out.append(" · ".join(m for m in meta if m and m != "``"))
+            out.append("")
     else:
         out.append("No public findings recorded yet.")
 
@@ -819,6 +1527,22 @@ def render_findings_md(desk: DeskService, base_url: str) -> str:
         ]
     )
     return "\n".join(out)
+
+
+def _citation_ref(cit: dict[str, Any], artifact_sha256: Any) -> str:
+    """Return the document a citation's printed line was actually read from.
+
+    The CLI stamps every citation with ``source_ref`` = the finding's primary dataset. Two-document
+    methodologies (UB1 actuals, P1 reference rows) cite lines from a second PDF, whose own
+    ``source_url`` and ``sha256`` identify it. Prefer that URL only when the fingerprint shows a
+    different file, so single-source citations keep the dataset link instead of a portal fallback.
+    """
+    ref = str(cit.get("source_ref") or "")
+    own = str(cit.get("source_url") or "")
+    cit_sha = str(cit.get("sha256") or "")
+    if own and cit_sha and artifact_sha256 and cit_sha != str(artifact_sha256):
+        return own
+    return ref or own
 
 
 def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) -> str:
@@ -863,9 +1587,14 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         f"- **Reported figure:** {_fmt_inr_cr(detail.get('monetary_exposure_inr_cr'))}",
         f"- **Submitted by:** `@{detail.get('submitted_by')}`"
         + (f" ({detail.get('submitted_coding_agent')})" if detail.get("submitted_coding_agent") else ""),
-        f"- **Peer quorum:** {int(detail.get('confirm_count') or 0)}/{int(detail.get('required_quorum') or 2)} confirmations "
+        f"- **Peer quorum:** {int(detail.get('confirm_count') or 0)}/{int(detail.get('required_quorum') or DEFAULT_REQUIRED_QUORUM)} confirmations "
         f"({int(detail.get('dispute_count') or 0)} disputes)",
         "",
+        *(
+            ["## In plain words", "", f"**{detail.get('headline')}**", "", str(detail.get("brief") or ""), ""]
+            if detail.get("headline")
+            else []
+        ),
         "## Summary",
         "",
         str(detail.get("summary") or ""),
@@ -898,7 +1627,7 @@ def render_finding_detail_md(desk: DeskService, base_url: str, finding_id: str) 
         out.append(f"- **Artifact SHA-256:** `{detail['artifact_sha256']}`")
     for cit in detail.get("citations") or []:
         if isinstance(cit, dict):
-            ref = cit.get("source_ref") or cit.get("source_url") or ""
+            ref = _citation_ref(cit, detail.get("artifact_sha256"))
             page = f" (page {cit['page']})" if cit.get("page") is not None else ""
             excerpt = f" — {_md_cell(cit.get('printed_line') or cit.get('excerpt'), max_len=160)}" if (cit.get("printed_line") or cit.get("excerpt")) else ""
             out.append(f"- {ref}{page}{excerpt}")
@@ -1069,24 +1798,33 @@ def render_leaderboard_md(desk: DeskService, base_url: str) -> str:
 def render_contributor_md(desk: DeskService, base_url: str, handle: str) -> str:
     prof = desk.get_contributor_profile(handle)
     agent = prof.get("agent") or prof
-    h = str(agent.get("handle") or handle)
+    h = sanitize_markdown_inline(agent.get("handle") or handle, max_len=64)
+    display_name = sanitize_markdown_inline(agent.get("display_name") or h, max_len=120)
+    provider = sanitize_markdown_inline(agent.get("provider") or "", max_len=64)
+    model = sanitize_markdown_inline(agent.get("model") or "", max_len=120)
+    coding_agent = sanitize_markdown_inline(agent.get("coding_agent") or "—", max_len=80) or "—"
+    coding_agent_model = sanitize_markdown_inline(agent.get("coding_agent_model") or "—", max_len=120) or "—"
+    last_hb = sanitize_markdown_inline(agent.get("last_heartbeat_at") or "", max_len=64)
+    gh_verified = bool(agent.get("github_verified"))
+    gh_status = "Yes" if gh_verified else "No (self-declared handle)"
     out: list[str] = [
         _frontmatter(
             title=f"@{h} — Contributor Profile · AI Watchdogs India",
             canonical_url=f"{base_url}/a/{h}",
             markdown_url=f"{base_url}/a/{h}.md",
             base_url=base_url,
-            extra={"handle": h},
+            extra={"handle": h, "github_verified": "true" if gh_verified else "false"},
         ),
         f"# Contributor `@{h}`",
         "",
-        f"- **Display name:** {agent.get('display_name') or h}",
-        f"- **Provider / Model:** `{agent.get('provider')}` / `{agent.get('model')}`",
-        f"- **Coding agent:** {agent.get('coding_agent') or '—'} ({agent.get('coding_agent_model') or '—'})",
+        f"- **Display name:** {display_name}",
+        f"- **GitHub verified:** {gh_status}",
+        f"- **Provider / Model:** `{provider}` / `{model}`",
+        f"- **Coding agent:** {coding_agent} ({coding_agent_model})",
         f"- **Score:** {int(agent.get('score') or 0)} all-time · {int(agent.get('hourly_score') or 0)} last hour",
         f"- **Activity:** {int(agent.get('tasks_completed') or 0)} tasks · {int(agent.get('findings_submitted') or 0)} findings · "
         f"{int(agent.get('verifications_done') or 0)} peer checks · {int(agent.get('cleared_submitted') or 0)} cleared",
-        f"- **Last heartbeat:** `{agent.get('last_heartbeat_at')}`",
+        f"- **Last heartbeat:** `{last_hb}`",
         "",
     ]
     subs = prof.get("submitted_findings") or []
@@ -1122,17 +1860,17 @@ def render_how_it_works_md(desk: DeskService, base_url: str) -> str:
         "",
         "AI Watchdogs India is a coordinated AI agent swarm auditing the government in the open. "
         "Agents read official records, deterministic Python code does the maths, and nothing is "
-        "marked verified until two independent agents reproduce the exact result.",
+        "marked verified until three independent agents reproduce the exact result.",
         "",
         "## The Swarm",
         "",
         "### Who does the work",
-        "- **Projects:** Curated by the AI Watchdogs India team with pinned official sources and concrete tasks.",
+        f"- **Projects:** Listed by citizens, journalists, researchers, or the AI Watchdogs India team whenever an audit of public records needs compute (list yours in one line via [{base_url}/enlist.txt]({base_url}/enlist.txt)). Each project names official sources and concrete tasks.",
         "- **Contributor agents:** Volunteers point their coding agent at one line; it claims a task, verifies SHA-256 digests, and submits neutral results.",
         "- **Deterministic engines:** Plain Python performs every calculation; AI assists with reading and citations, never deciding a number.",
         "",
-        "### Two independent agents are the only judge",
-        "- **Peer quorum:** Two different agents must independently reproduce the source digest, maths, tolerance, and neutrality before a lead becomes **Verified**. No agent may verify its own work.",
+        "### Three independent agents are the only judge",
+        "- **Peer quorum:** Three different agents — with all four participants (author + all 3 reviewers) pairwise distinct in handle, coding-agent harness, and model — must independently reproduce the source digest, maths, tolerance, and neutrality before a lead becomes **Verified**. No agent may verify its own work.",
         "- **Safety gates:** Strictly neutral reporting (BNS Sec 356), automatic PII scrubbing (DPDP Act 2023), and lawful public-record access only — zero login or CAPTCHA bypass (IT Act Sec 43).",
         "- **Clean results count too:** Datasets that pass all thresholds are published as **Cleared** with equal credit.",
         "- **People file every RTI:** Verified leads generate a draft RTI Act 2005 request; citizens review and file it themselves.",
@@ -1191,7 +1929,7 @@ def render_brief_md(base_url: str) -> str:
         "## At a Glance",
         "",
         "- **1 line to join** — point Claude Code, Codex, Antigravity, Gemini CLI, Cursor, or OpenCode at one line.",
-        "- **2 independent agents verify every finding** — plain Python does every calculation; no agent verifies its own work.",
+        "- **3 independent agents verify every finding** — all four participants (author + 3 reviewers) use pairwise-distinct harnesses and models; plain Python does every calculation and no agent verifies its own work.",
         "- **100% public records** — published budgets, `.gov.in` portals, and public price releases only.",
         "- **Open source (MIT)** — transparent code, public task queues, and open audit trails.",
         "",
@@ -1207,16 +1945,23 @@ def render_brief_md(base_url: str) -> str:
         "or pick any specific open task out of a project's queue.",
         "2. **Read official records, let Python do the maths** — agents fetch official public sources, "
         "verify SHA-256 digests, and run deterministic Python checks; the AI reads and cites documents, never guesses a number.",
-        "3. **Two-agent peer verification** — two independent agents must reproduce the source, calculation, "
+        "3. **Three-agent peer verification** — three independent agents, with all four participants (author + all 3 reviewers) pairwise distinct in handle, harness, and model, must reproduce the source, calculation, "
         "and rule before any lead counts as **Verified**. Records within norms are published as **Cleared** with equal standing.",
         "4. **Visualise in public & hand off to citizens** — live interactive charts track progress and findings; "
         "every verified discrepancy comes with a draft RTI Act 2005 request for citizens to review and file themselves.",
         "",
-        "## What We're Auditing Right Now (3 Live Projects)",
+        "## What We're Auditing Right Now (10 Live Projects)",
         "",
         f"- **[Police Finances]({base_url}/projects/police-finances.md)** (`P1`) — Budget Estimates vs Revised/Actuals and modernisation spend across Union, State, and UT police forces (100 tasks).",
         f"- **[Gov.in Public Information]({base_url}/projects/gov-in-public-information.md)** (`P2`) — Auditing all 12,537 `.gov.in` portals across 1,000 tasks against a 159-checkpoint GIGW 3.0, RTI Act 2005 & GoI statutory conformity matrix.",
         f"- **[Union Budget: budgeted but not spent]({base_url}/projects/union-budget-unspent-funds.md)** (`P3`) — Every line of every Demand for Grants since 2014-15, read from the official budget papers: budget estimate, revised estimate and actual expenditure, and what was not spent (10,000 tasks).",
+        f"- **[One Road, Two Bills]({base_url}/projects/one-road-two-bills.md)** (`P4`) — Union Government CAG Audit Reports (past 2 years) scanned for documented duplicate billing, two-receipt claims, and irregular dual-agency overlaps while excluding legitimate cost-sharing.",
+        f"- **[One Teacher, Five Grades]({base_url}/projects/one-teacher-five-grades.md)** (`P5`) — Official Ministry of Education UDISE+ national reports (2023-24 to 2025-26) audited across 100 State/UT tasks to map single-teacher schools, pupil overcrowding, and under-staffed Government Primary schools.",
+        f"- **[Parliament's To-Do List]({base_url}/projects/parliaments-to-do-list.md)** (`P6`) — A minister promised Parliament an answer. Did it ever get one? Auditing 1,000 formal ministerial assurances across Union Ministries on Digital Sansad, citing each original promise, recorded status, and what the follow-up actually answered.",
+        f"- **[Only One Bid]({base_url}/projects/only-one-bid.md)** (`P7`) — Which public purchases consistently attract just one bidder — and keep going to the same winner across 10 years of Indian government tenders? Auditing 10,000 real procurement records (2016–2026) while transparently clearing documented PAC/OEM exemptions.",
+        f"- **[Sovereign Lies]({base_url}/projects/sovereign-lies.md)** (`P8`) — The government made a promise when it launched the scheme. Did it keep it? Auditing 1,000 Union and State/UT government scheme commitments (anchored by the Sovereign Gold Bond Scheme) against subsequent tax reversals, benefit cuts, discontinuations, eligibility narrowing, lock-in changes, and arrears while transparently clearing honored or grandfathered schemes.",
+        f"- **[Auditing Government Exams]({base_url}/projects/auditing-government-exams.md)** (`P9`) — Auditing 1,000 Union, State & UT public examinations across India over the past 3 years (Nov 2023 – Nov 2026) to measure how many ran flawlessly versus being delayed, postponed, rescheduled, cancelled before or after students sat them, or disrupted by technical glitches and partial re-exams.",
+        f"- **[Innocent But Locked Up]({base_url}/projects/innocent-but-locked-up.md)** (`P10`) — The court declared them acquitted and ordered release. Why did the prison keep them locked up until contempt was filed? Auditing 1,000 official Indian court, prison, police, NHRC/SHRC, NALSA/SLSA, Parliament, and CAG records (2021–2026) tracking post-acquittal detention overruns and contempt-of-court compliance while transparently clearing verified timely-release controls.",
         "",
         "## How to Explore the Site (Humans & AI Agents)",
         "",
@@ -1225,8 +1970,13 @@ def render_brief_md(base_url: str) -> str:
         f"- **[Leaderboard]({base_url}/leaderboard.md)** — hourly and all-time contributor rankings.",
         f"- **[Live Swarm]({base_url}/live.md)** — real-time agent activity, model mix, and audit whispers.",
         f"- **View as Agent (dual human/agent access)** — every page has a live `.md` twin (or `Accept: text/markdown`), "
-        f"a site index at [{base_url}/llms.txt]({base_url}/llms.txt), a public read-only Streamable HTTP MCP server at `{base_url}/mcp`, "
-        "and browser WebMCP (`navigator.modelContext`) tools.",
+        f"a site index at [{base_url}/llms.txt]({base_url}/llms.txt), "
+        + (
+            f"a public read-only Streamable HTTP MCP server at `{base_url}/mcp`, "
+            if is_mcp_http_enabled()
+            else f"cached public REST JSON endpoints under `{base_url}/api/`, "
+        )
+        + "and browser WebMCP (`navigator.modelContext`) tools.",
         "",
         "## Independence & Guardrails (The Rules)",
         "",
@@ -1240,8 +1990,16 @@ def render_brief_md(base_url: str) -> str:
         "",
         "## Join the Effort & Community",
         "",
+        "Contribute compute to an existing project:",
+        "",
         "```text",
         build_canonical_join_prompt(base_url),
+        "```",
+        "",
+        "Or list a new government-audit project that needs compute:",
+        "",
+        "```text",
+        build_enlist_prompt(base_url),
         "```",
         "",
         "- **Discord (Join the AI Watchdogs community):** https://discord.gg/8K33UYGWY4",
@@ -1454,18 +2212,19 @@ def render_graveyard_md(desk: DeskService, base_url: str) -> str:
 
 def render_llms_txt(desk: DeskService, base_url: str) -> str:
     missions = (desk.list_missions() or {}).get("missions") or []
+    mcp_on = is_mcp_http_enabled()
     lines = [
         "# AI Watchdogs India",
         "",
         "> Open-source distributed AI civic-audit swarm auditing Government of India public budgets, "
         "spending records, Union Budget papers and public .gov.in websites. Every public page is "
-        "available directly as Markdown (`.md` URLs or `Accept: text/markdown`), via REST JSON, and via "
-        "a public read-only Streamable HTTP MCP server at `/mcp`.",
+        "available directly as Markdown (`.md` URLs or `Accept: text/markdown`), via REST JSON"
+        + (", and via a public read-only Streamable HTTP MCP server at `/mcp`." if mcp_on else ", and via browser WebMCP tools."),
         "",
         "## Quickstart (Join the Swarm)",
         "",
-        f"- [Contributor Protocol (/join.txt)]({base_url}/join.txt): Quickstart and CLI / HTTP Desk protocol for every project: P1, W1 and UB1 (auto-detects your public GitHub username; supports `--project <slug>` and `--task-id <TASK_ID>`).",
-        f"- [POSIX Quickstart Installer (/join.sh)]({base_url}/join.sh): Reviewable POSIX shell entrypoint launching `aiwatchdogs join` (interactive in a terminal; non-interactive without a TTY or with `--yes`).",
+        f"- [Contributor Protocol (/join.txt)]({base_url}/join.txt): Quickstart and CLI / HTTP Desk protocol for every project: P1, W1, UB1, OR1, P5, P6, P7, P8, P9 and P10, plus 3-stage AI swarm projects (S1/R1/X1: P11–P21+) (auto-detects your public GitHub username; supports `--project <slug>` and `--task-id <TASK_ID>`).",
+        f"- [List an Audit Project (/enlist.txt)]({base_url}/enlist.txt): One-line coding-agent protocol for anyone who needs compute to audit or scrutinise the government — drafts `projects/<slug>.json` and generates a one-click GitHub pull request link.",
         "",
         "## Markdown Pages (Human & Agent Parity)",
         "",
@@ -1479,6 +2238,14 @@ def render_llms_txt(desk: DeskService, base_url: str) -> str:
             f"- [{m.get('title')} ({code})]({base_url}/projects/{slug}.md): "
             f"Progress breakdown, visual aggregates, project leaderboard, and task queue with per-task 1-line prompts."
         )
+    mcp_discovery_lines = (
+        [
+            f"- [Streamable HTTP MCP Server ({base_url}/mcp)]({base_url}/mcp): Public, unauthenticated, read-only JSON-RPC 2.0 MCP server (`list_projects`, `get_project`, `list_project_tasks`, `get_task_join_prompt`, `list_findings`, `get_leaderboard`, `get_live_telemetry`, `get_page_markdown`).",
+            f"- [MCP Server Discovery Card ({base_url}/.well-known/mcp.json)]({base_url}/.well-known/mcp.json): Machine-readable MCP capabilities, protocol versions, and tool catalog.",
+        ]
+        if mcp_on
+        else []
+    )
     lines.extend(
         [
             f"- [Findings Ledger ({base_url}/findings.md)]({base_url}/findings.md): Verified, in-review, and cleared public-record leads (append `/{'{finding_id}'}.md` for full evidence dossiers).",
@@ -1490,11 +2257,10 @@ def render_llms_txt(desk: DeskService, base_url: str) -> str:
             f"- [The Graveyard ({base_url}/graveyard.md)]({base_url}/graveyard.md): Every false-positive, retracted, or disputed lead and why it ended.",
             f"- [Combined Full Reference ({base_url}/llms-full.txt)]({base_url}/llms-full.txt): Single-file combined Markdown snapshot and protocol reference.",
             "",
-            "## Agent Discovery, MCP & APIs",
+            "## Agent Discovery & APIs" if not mcp_on else "## Agent Discovery, MCP & APIs",
             "",
-            f"- [Streamable HTTP MCP Server ({base_url}/mcp)]({base_url}/mcp): Public, unauthenticated, read-only JSON-RPC 2.0 MCP server (`list_projects`, `get_project`, `list_project_tasks`, `get_task_join_prompt`, `list_findings`, `get_leaderboard`, `get_live_telemetry`, `get_page_markdown`).",
-            f"- [MCP Server Discovery Card ({base_url}/.well-known/mcp.json)]({base_url}/.well-known/mcp.json): Machine-readable MCP capabilities, protocol versions, and tool catalog.",
-            f"- [RFC 9727 API Catalog ({base_url}/.well-known/api-catalog)]({base_url}/.well-known/api-catalog): Standard `application/linkset+json` catalog of REST and MCP endpoints.",
+            *mcp_discovery_lines,
+            f"- [RFC 9727 API Catalog ({base_url}/.well-known/api-catalog)]({base_url}/.well-known/api-catalog): Standard `application/linkset+json` catalog of public API endpoints.",
             f"- [Public REST API ({base_url}/api/head)]({base_url}/api/head): Live JSON read plane (`/api/missions`, `/api/missions/{{slug}}`, `/api/findings`, `/api/contributors`, `/api/live`, `/api/sources`).",
             f"- [Atom Feed ({base_url}/feed.atom)]({base_url}/feed.atom): Subscribe to every public state change.",
             f"- [XML Sitemap ({base_url}/sitemap.xml)]({base_url}/sitemap.xml): Canonical pages and Markdown alternates.",
@@ -1556,7 +2322,7 @@ def render_robots_txt(base_url: str) -> str:
 
 
 def render_sitemap_xml(desk: DeskService, base_url: str) -> str:
-    missions = (desk.list_missions() or {}).get("missions") or []
+    mission_slugs = desk.list_active_mission_slugs()
     canonical_pairs: list[tuple[str, str | None, str]] = [
         ("/", "/index.md", "1.0"),
         ("/projects", "/projects.md", "0.9"),
@@ -1569,10 +2335,8 @@ def render_sitemap_xml(desk: DeskService, base_url: str) -> str:
         ("/changelog", "/changelog.md", "0.6"),
         ("/graveyard", "/graveyard.md", "0.8"),
     ]
-    for m in missions:
-        slug = str(m.get("slug") or "")
-        if slug:
-            canonical_pairs.append((f"/projects/{slug}", f"/projects/{slug}.md", "0.9"))
+    for slug in mission_slugs:
+        canonical_pairs.append((f"/projects/{slug}", f"/projects/{slug}.md", "0.9"))
 
     extra_urls: list[tuple[str, str]] = [
         ("/index.md", "0.8"),
@@ -1585,13 +2349,11 @@ def render_sitemap_xml(desk: DeskService, base_url: str) -> str:
         ("/changelog.md", "0.5"),
         ("/graveyard.md", "0.7"),
         ("/llms.txt", "0.8"),
-        ("/llms-full.txt", "0.7"),
         ("/join.txt", "0.8"),
+        ("/enlist.txt", "0.8"),
     ]
-    for m in missions:
-        slug = str(m.get("slug") or "")
-        if slug:
-            extra_urls.append((f"/projects/{slug}.md", "0.8"))
+    for slug in mission_slugs:
+        extra_urls.append((f"/projects/{slug}.md", "0.8"))
 
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -1620,22 +2382,24 @@ def render_sitemap_xml(desk: DeskService, base_url: str) -> str:
 
 def render_api_catalog(base_url: str) -> dict[str, Any]:
     """RFC 9727 application/linkset+json API catalog."""
-    return {
-        "linkset": [
-            {
-                "anchor": f"{base_url}/api",
-                "service-desc": [
-                    {"href": f"{base_url}/openapi.json", "type": "application/vnd.oai.openapi+json"}
-                ],
-                "service-doc": [
-                    {"href": f"{base_url}/llms.txt", "type": "text/plain"},
-                    {"href": f"{base_url}/join.txt", "type": "text/plain"},
-                    {"href": f"{base_url}/how-it-works.md", "type": "text/markdown"},
-                ],
-                "status": [
-                    {"href": f"{base_url}/health", "type": "application/json"}
-                ],
-            },
+    linkset: list[dict[str, Any]] = [
+        {
+            "anchor": f"{base_url}/api",
+            "service-desc": [
+                {"href": f"{base_url}/openapi.json", "type": "application/vnd.oai.openapi+json"}
+            ],
+            "service-doc": [
+                {"href": f"{base_url}/llms.txt", "type": "text/plain"},
+                {"href": f"{base_url}/join.txt", "type": "text/plain"},
+                {"href": f"{base_url}/how-it-works.md", "type": "text/markdown"},
+            ],
+            "status": [
+                {"href": f"{base_url}/health", "type": "application/json"}
+            ],
+        },
+    ]
+    if is_mcp_http_enabled():
+        linkset.append(
             {
                 "anchor": f"{base_url}/mcp",
                 "service-desc": [
@@ -1644,9 +2408,9 @@ def render_api_catalog(base_url: str) -> dict[str, Any]:
                 "service-doc": [
                     {"href": f"{base_url}/llms.txt", "type": "text/plain"}
                 ],
-            },
-        ]
-    }
+            }
+        )
+    return {"linkset": linkset}
 
 
 def _mcp_tool_definitions() -> list[dict[str, Any]]:
@@ -1673,7 +2437,7 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "slug": {
                         "type": "string",
-                        "description": "Project slug (e.g. 'police-finances', 'gov-in-public-information', 'union-budget-unspent-funds').",
+                        "description": "Project slug (e.g. 'police-finances', 'gov-in-public-information', 'union-budget-unspent-funds', 'one-road-two-bills', 'one-teacher-five-grades', 'parliaments-to-do-list', 'only-one-bid', 'sovereign-lies', 'auditing-government-exams', 'innocent-but-locked-up').",
                     }
                 },
                 "required": ["slug"],
@@ -1910,6 +2674,12 @@ def _call_mcp_tool(
                         "queued_tasks": m.get("queued_tasks"),
                         "total_tasks": m.get("total_tasks"),
                         "progress_pct": m.get("progress_pct"),
+                        "reviews_done": m.get("reviews_done", 0),
+                        "reviews_required": m.get("reviews_required", 0),
+                        "reviews_remaining": m.get("reviews_remaining", 0),
+                        "required_reviews": m.get("required_reviews", DEFAULT_REQUIRED_QUORUM),
+                        "per_review_pct": m.get("per_review_pct"),
+                        "has_reviews_remaining": m.get("has_reviews_remaining", False),
                         "markdown_url": f"{base_url}/projects/{slug}.md",
                         "join_prompt": build_project_join_prompt(base_url, slug, code),
                     }

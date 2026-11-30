@@ -1,0 +1,304 @@
+{
+  "slug": "cess-without-benefit",
+  "project_code": "P16",
+  "priority": 3,
+  "title": "Cess Without Benefit: Idle Construction Worker (BoCW) & District Mineral (DMF) Welfare Funds",
+  "summary": "Indian law collects tens of thousands of crores in dedicated statutory cesses and levies — Construction Workers Welfare Cess (BoCW), District Mineral Foundation (DMF / PMKKKY) royalties, and earmarked Union cesses — legally bound for specific beneficiaries, yet vast sums sit unspent or short-transferred. This 3-stage AI swarm fingerprints official CAG, ESIC, VVGNLI, and IBM reports, verifies every rupee collected vs. spent with dual reader models, and publishes 3-of-3 peer-verified findings.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "budget",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Union of India, 28 States & Mining-Affected Districts",
+  "authority": "Ministry of Labour & Employment, State BoCW Welfare Boards, Ministry of Mines, District Mineral Foundations (DMFs), ESIC, and CAG of India",
+  "statutory_anchors": [
+    "BOCW-Welfare-Cess-Act-1996",
+    "MMDR-Act-1957-Sec-9B",
+    "Constitution-Art-266",
+    "GFR-2017-R238-239"
+  ],
+  "scope": [
+    "Official CAG audits on statutory cesses, Building & Other Construction Workers (BoCW) Welfare Boards, District Mineral Foundation (DMF / PMKKKY) trusts, and ESIC/labour welfare publications.",
+    "Quantified cess collection vs. transfer to designated reserve funds vs. actual welfare expenditure vs. idle balances.",
+    "Quantified beneficiary coverage gaps: registered construction workers vs. beneficiaries aided, and DMF high-priority sector (drinking water, health, education) spending compliance.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+  ],
+  "out_of_scope": [
+    "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official published text and figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "CAG of India — Statutory Cess, BoCW & Reserve Fund Audits",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=cess"
+    },
+    {
+      "name": "CAG of India — Social Welfare & BoCW Board Audits",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?sector[]=32"
+    },
+    {
+      "name": "Employees' State Insurance Corporation (ESIC) — Official Reports",
+      "publisher": "ESIC (Ministry of Labour & Employment)",
+      "url": "https://esic.gov.in/"
+    },
+    {
+      "name": "V.V. Giri National Labour Institute (VVGNLI) — Labour Welfare Studies",
+      "publisher": "VVGNLI (Ministry of Labour & Employment)",
+      "url": "https://vvgnli.gov.in/"
+    },
+    {
+      "name": "Indian Bureau of Mines (IBM) — Official Mining Publications",
+      "publisher": "Ministry of Mines, Government of India",
+      "url": "https://ibm.gov.in/"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "District-by-district DMF trust expenditure vs. 70% PMKKKY high-priority statutory mandate check",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 cross-check testing verified state DMF tables against MMDR Act Sec 9B / PMKKKY 70% high-priority norms."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "cwb-s1-cag-cess-short-transfer",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Welfare Cess Discover · CAG Audits of Statutory Cess Collection vs. Fund Transfers",
+      "instructions": "Visit the CAG cess-keyword archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing Union or State statutory cesses collected vs. short-transferred to designated reserve funds or left unutilized. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cwb-s1-cag-cess-short-transfer",
+      "financial_quantity_type": "budget_and_treasury_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG cess-keyword audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Cess & Reserve Fund Audits)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=cess",
+        "context": {
+          "discovery": {
+            "audit_question": "How much statutory cess collected by the Union and State Governments was short-transferred to designated reserve funds or left sitting unspent in CAG audit reports?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=cess"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_cess_transfer_table",
+              "extraction_goal": "Extract cess/levy name, collections, transfers to reserve fund, actual expenditure, or unspent/short-transferred amounts from CAG cess audit tables. Attribute every figure strictly to the exact cess, state, or board printed on that row. Keep amount_printed verbatim, copy printed unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cwb-s1-cag-bocw-boards",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Welfare Cess Discover · CAG Social Welfare & Construction Worker (BoCW) Board Audits",
+      "instructions": "Visit the CAG Social Welfare sector archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) examining State Building & Other Construction Workers (BoCW) Welfare Boards or worker welfare funds. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cwb-s1-cag-bocw-boards",
+      "financial_quantity_type": "budget_and_treasury_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG Social Welfare sector audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Social Welfare Sector)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?sector[]=32",
+        "context": {
+          "discovery": {
+            "audit_question": "Across State BoCW Welfare Boards and social welfare funds, how much construction-worker cess was collected versus disbursed to registered workers, and how much remained idle?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?sector[]=32"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_bocw_cess_table",
+              "extraction_goal": "Extract State BoCW Welfare Board or social welfare fund cess collections, welfare benefit spending, administrative spending, or unspent closing balances. Attribute each figure strictly to the named State or Welfare Board on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cwb-s1-cag-dmf-mining",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Welfare Cess Discover · CAG Industry & Mining Audits (DMF Trusts & Mineral Royalties)",
+      "instructions": "Visit the CAG Industry & Commerce sector archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing District Mineral Foundations (DMFs), PMKKKY welfare trusts, or mineral royalty/cess collection and utilization. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cwb-s1-cag-dmf-mining",
+      "financial_quantity_type": "budget_and_treasury_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG Industry & Mining sector audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Industry & Mining Audits)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?sector[]=29",
+        "context": {
+          "discovery": {
+            "audit_question": "How much District Mineral Foundation (DMF) and mineral-cess revenue collected from mining leaseholders was left unspent, diverted outside PMKKKY priority sectors, or short-assessed in CAG audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?sector[]=29"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "mines.gov.in",
+              "ibm.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_dmf_mining_table",
+              "extraction_goal": "Extract state or district DMF trust collections, allocations, actual expenditure, unspent balances, or short-collected mineral royalties from CAG audit tables. Attribute every figure strictly to the exact state, district DMF, or PSU printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cwb-s1-esic-vvgnli-labour",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Welfare Cess Discover · ESIC & VVGNLI Official Worker Welfare & Social Security PDFs",
+      "instructions": "Visit the official ESIC and V.V. Giri National Labour Institute seed URLs, locate up to 4 English official PDF reports or statistical publications quantifying worker welfare corpus receipts, benefit payouts, construction-worker coverage, or medical/cash benefit utilization. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cwb-s1-esic-vvgnli-labour",
+      "financial_quantity_type": "budget_and_treasury_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official ESIC and VVGNLI PDF archives.",
+      "payload": {
+        "official_publisher": "ESIC / V.V. Giri National Labour Institute (Ministry of Labour & Employment)",
+        "source_landing_page": "https://vvgnli.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "What gaps between statutory worker-welfare contributions/cess collections and actual benefit delivery to workers are documented in official ESIC and VVGNLI publications?",
+            "seed_urls": [
+              "https://vvgnli.gov.in/",
+              "https://esic.gov.in/"
+            ],
+            "allowed_domains": [
+              "vvgnli.gov.in",
+              "esic.gov.in",
+              "portal.esic.gov.in",
+              "labour.gov.in",
+              "www.labour.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "labour_welfare_corpus_table",
+              "extraction_goal": "Extract worker welfare fund or ESIC contribution receipts, benefit expenditures, or surplus/unspent balances from official ESIC and VVGNLI PDFs. Attribute every figure strictly to the exact state, scheme, or year printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cwb-s1-ibm-mining-levies",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Welfare Cess Discover · Indian Bureau of Mines (IBM) Official Mineral Levy & Royalty PDFs",
+      "instructions": "Visit the official Indian Bureau of Mines portal seed URL, locate up to 4 English official IBM PDF publications detailing state-wise mineral production values, royalty collections, or statutory DMF/NMET contributions. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cwb-s1-ibm-mining-levies",
+      "financial_quantity_type": "budget_and_treasury_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official Indian Bureau of Mines publications.",
+      "payload": {
+        "official_publisher": "Indian Bureau of Mines (Ministry of Mines)",
+        "source_landing_page": "https://ibm.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "What state-wise mineral royalty, NMET, and DMF-linked statutory levy totals are reported in official Indian Bureau of Mines publications?",
+            "seed_urls": [
+              "https://ibm.gov.in/"
+            ],
+            "allowed_domains": [
+              "ibm.gov.in",
+              "mines.gov.in",
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "ibm_mineral_royalty_table",
+              "extraction_goal": "Extract state-wise or mineral-wise royalty, NMET, DMF, or mineral production value figures from official IBM PDFs. Attribute every figure strictly to the exact state or mineral printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

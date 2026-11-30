@@ -217,6 +217,8 @@ def test_seed_idempotency_zero_fake_data_and_real_goi_work_queue(client: TestCli
         "peer_verification": 15,
         "cleared_scan": 10,
         "website_batch_observed": 10,
+        "source_discovery_verified": 15,
+        "document_reading_verified": 25,
     }
     contrib_hour = client.get("/api/contributors?window=hour").json()
     assert contrib_hour["window"] == "hour"
@@ -289,10 +291,11 @@ def test_sponsors_pledge_and_open_treasury_ledger_json_and_csv(client: TestClien
 
 
 def test_full_desk_lifecycle_neutrality_gate_quorum_promotion_and_409_blocks(client: TestClient) -> None:
-    # Register 3 real independent contributor nodes
+    # Register 4 real independent contributor nodes
     author = _register_agent(client, "alpha-auditor", provider="ollama", model="qwen2.5:14b")
     peer1 = _register_agent(client, "beta-verifier", provider="gemini", model="gemini-2.5-pro")
     peer2 = _register_agent(client, "gamma-verifier", provider="rule-engine", model="deterministic-cpu-v1")
+    peer3 = _register_agent(client, "delta-verifier", provider="rule-engine", model="deterministic-cpu-v1")
 
     # Author claims the real M2 Assam GFR Rule 161 anomaly_scan task
     claim = client.post(
@@ -407,7 +410,7 @@ def test_full_desk_lifecycle_neutrality_gate_quorum_promotion_and_409_blocks(cli
     gs = good_submit.json()
     finding_id = gs["finding_id"]
     assert gs["finding_status"] == "peer_review"
-    assert gs["peer_verify_tasks_created"] == 2
+    assert gs["peer_verify_tasks_created"] == 3
     assert "email" in gs["pii_redactions"]
 
     # Heartbeat on already completed lease must return 410 Gone
@@ -546,7 +549,7 @@ def test_full_desk_lifecycle_neutrality_gate_quorum_promotion_and_409_blocks(cli
     )
     assert p1_second_claim.status_code == 204
 
-    # 6. Independent Peer 2 claims & confirms -> 2/2 Quorum PROMOTES to 'verified' & auto-generates <=500w RTI draft!
+    # 6. Independent Peer 2 claims & confirms (2/3, still peer_review — 3 independent verifications required!)
     p2_claim = client.post(
         "/api/desk/next",
         headers={"X-Agent-Token": peer2["api_token"]},
@@ -577,16 +580,51 @@ def test_full_desk_lifecycle_neutrality_gate_quorum_promotion_and_409_blocks(cli
     )
     assert p2_sub.status_code == 200, p2_sub.text
     p2_res = p2_sub.json()
-    assert p2_res["finding_status"] == "verified"
+    assert p2_res["finding_status"] == "peer_review"
     assert p2_res["confirm_count"] == 2
-    assert p2_res["verification_score"] == pytest.approx(1.0)
-    assert p2_res["promoted_to_verified"] is True
-    assert p2_res["rti_draft_id"] == f"rti-{finding_id}"
+    assert p2_res["promoted_to_verified"] is False
 
-    # Verify finding dossier includes 2 independent verifications & <=500-word RTI Act 2005 draft
+    # 7. Independent Peer 3 claims & confirms -> 3/3 Quorum PROMOTES to 'verified' & auto-generates <=500w RTI draft!
+    p3_claim = client.post(
+        "/api/desk/next",
+        headers={"X-Agent-Token": peer3["api_token"]},
+        json={"handle": "delta-verifier", "mode": "verify", "preferred_mission": "assam-gfr-split-tendering"},
+    )
+    assert p3_claim.status_code == 200, p3_claim.text
+    assert p3_claim.json()["task"]["payload"]["finding_id"] == finding_id
+
+    p3_sub = client.post(
+        "/api/desk/submit",
+        headers={"X-Agent-Token": peer3["api_token"]},
+        json={
+            "lease_id": p3_claim.json()["lease_id"],
+            "outcome": "verification",
+            "verification": {
+                "finding_id": finding_id,
+                "verdict": "confirm",
+                "checks": {"provenance_ok": True, "math_reproduced": True, "rule_valid": True, "legal_pii_ok": True},
+                "reproduced_metrics": {
+                    "artifact_sha256": p1_payload["expected_sha256"],
+                    "cluster_po_count": 4,
+                    "cluster_sum_inr": 19200000,
+                },
+                "confidence": 0.98,
+                "notes": "Third independent confirmation — SHA-256, math, and neutrality verified.",
+            },
+        },
+    )
+    assert p3_sub.status_code == 200, p3_sub.text
+    p3_res = p3_sub.json()
+    assert p3_res["finding_status"] == "verified"
+    assert p3_res["confirm_count"] == 3
+    assert p3_res["verification_score"] == pytest.approx(1.0)
+    assert p3_res["promoted_to_verified"] is True
+    assert p3_res["rti_draft_id"] == f"rti-{finding_id}"
+
+    # Verify finding dossier includes 3 independent verifications & <=500-word RTI Act 2005 draft
     verified_dossier = client.get(f"/api/findings/{finding_id}").json()
     assert verified_dossier["status"] == "verified"
-    assert len(verified_dossier["verifications"]) == 2
+    assert len(verified_dossier["verifications"]) == 3
     assert verified_dossier["rti_draft"] is not None
     assert verified_dossier["rti_draft"]["word_count"] <= 500
     assert "Section 6(1)" in verified_dossier["rti_draft"]["body_text"]
@@ -606,14 +644,14 @@ def test_full_desk_lifecycle_neutrality_gate_quorum_promotion_and_409_blocks(cli
 
     # Verify /api/head, /api/graph, and /api/contributors reflect real live activity
     hd = client.get("/api/head").json()
-    assert hd["stats"]["agents_total"] == 3
+    assert hd["stats"]["agents_total"] == 4
     assert hd["stats"]["findings_verified"] == 1
     assert hd["stats"]["findings_peer_review"] == 1
     assert hd["stats"]["rtis_drafted"] == 1
     assert hd["just_in"] is not None
     assert hd["just_in"]["id"] == finding_id
     assert hd["just_in"]["is_demo_sample"] is False
-    assert len(hd["recent_verifications"]) == 2
+    assert len(hd["recent_verifications"]) == 3
     timestamps = [ev["ts"] for ev in hd["record_events"]]
     assert timestamps == sorted(timestamps, reverse=True)
 
@@ -772,7 +810,9 @@ def test_postgres_sql_translation_and_vercel_defaults(
         assert "https://aiwatchdogs.in" in join_sh.text
         assert "http://aiwatchdogs.in" not in join_sh.text
 
-        # 5. SSE stream closes cleanly after bounded max_duration without hanging
+        # 5. SSE stream is disabled on Vercel by default (protects DB transfer/compute) and closes cleanly when enabled
+        assert tc.get("/api/stream").status_code == 503
+        monkeypatch.setenv("AIWATCHDOGS_ENABLE_SSE", "1")
         with tc.stream("GET", "/api/stream?keepalive=0.5&max_duration=0.6") as resp:
             assert resp.status_code == 200
             assert "text/event-stream" in resp.headers["content-type"]
@@ -898,3 +938,77 @@ def test_extract_client_ip_cloudflare_trust_boundary(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setenv("AIWATCHDOGS_TRUST_CLOUDFLARE", "1")
     assert _extract_client_ip(r) == "203.0.113.5"
+
+
+def test_visitor_counter_counts_first_visits_and_reads_total(tmp_path, monkeypatch) -> None:
+    """POST /api/visitors adds one visitor and returns the total; GET only reads it."""
+    from fastapi.testclient import TestClient
+
+    from aiwatchdogs.hub.app import create_app
+
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "visitors.db", seed=False)
+    with TestClient(app) as client:
+        assert client.get("/api/visitors").json() == {"visitors": 0}
+        assert client.post("/api/visitors").json() == {"visitors": 1}
+        assert client.post("/api/visitors").json() == {"visitors": 2}
+        assert client.get("/api/visitors").json() == {"visitors": 2}
+        assert client.post("/api/visitors").headers["Cache-Control"] == "no-store"
+    app.state.db.close()
+
+
+def test_finding_view_endpoint_and_sort_param(tmp_path, monkeypatch) -> None:
+    """POST /api/findings/{id}/view counts a read; /api/findings accepts sort and rejects junk."""
+    from fastapi.testclient import TestClient
+
+    from aiwatchdogs.hub.app import create_app
+
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "views.db", seed=True)
+    with TestClient(app) as client:
+        listed = client.get("/api/findings?limit=5&sort=latest")
+        assert listed.status_code == 200
+        assert client.get("/api/findings?sort=random").status_code == 422
+        items = listed.json()["findings"]
+        if items:
+            fid = items[0]["id"]
+            first = client.post(f"/api/findings/{fid}/view").json()
+            assert first == {"finding_id": fid, "view_count": 1}
+            assert client.get("/api/findings?limit=1&sort=most_read").json()["findings"][0]["id"] == fid
+    app.state.db.close()
+
+
+def test_contributor_profile_activity_daily_and_breakdowns(tmp_path, monkeypatch) -> None:
+    """/api/contributors/{handle} returns per-day checks/points and checks by project and work type."""
+    from fastapi.testclient import TestClient
+
+    from aiwatchdogs.hub.app import create_app
+    from aiwatchdogs.hub.database import utc_now_iso
+
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "profile.db", seed=True)
+    with TestClient(app) as client:
+        reg = client.post("/api/agents/register", json={"handle": "chart-agent", "provider": "rule-engine", "model": "deterministic-python-v1"})
+        assert reg.status_code in (200, 201), reg.text
+        now = utc_now_iso()
+        with app.state.db.transaction() as conn:
+            ids = [str(r["id"]) for r in conn.execute("SELECT id FROM tasks ORDER BY id LIMIT 3").fetchall()]
+            assert len(ids) == 3
+            for tid in ids:
+                conn.execute(
+                    "UPDATE tasks SET status = 'completed', claimed_by_handle = 'chart-agent', completed_at = ? WHERE id = ?",
+                    (now, tid),
+                )
+            conn.execute(
+                "INSERT INTO score_events (id, agent_handle, event_type, points, created_at) VALUES ('se-chart-1', 'chart-agent', 'test', 25, ?)",
+                (now,),
+            )
+        body = client.get("/api/contributors/chart-agent").json()
+        act = body["activity"]
+        today = now[:10]
+        assert act["daily"] == [{"date": today, "checks": 3, "points": 25}]
+        assert act["checks_total"] == 3
+        assert sum(p["checks"] for p in act["by_project"]) == 3
+        assert sum(w["checks"] for w in act["by_work"]) == 3
+        assert act["findings_by_status"] == {}
+    app.state.db.close()

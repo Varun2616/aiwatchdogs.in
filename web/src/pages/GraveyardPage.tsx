@@ -2,56 +2,89 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { FINDING_TAGS, getFindingTag } from '../lib/tags';
 import { Link, useRouter } from '../router';
-import '../styles/graveyard.css';
 import type { GraveyardCause, GraveyardEntry } from '../types';
-import { safeExternalUrl } from '../utils';
+import { formatRelativeTime, safeExternalUrl } from '../utils';
 
 interface GraveyardPageProps {
   onSelectFinding: (id: string | number) => void;
   refreshTick: number;
 }
 
-const CAUSE_PILLS: Array<{ key: '' | GraveyardCause; label: string }> = [
-  { key: '', label: 'All' },
+const PAGE_SIZE = 30;
+
+const CAUSE_OPTIONS: Array<{ key: '' | GraveyardCause; label: string }> = [
+  { key: '', label: 'Every cause' },
   { key: 'false_positive', label: 'False positive' },
   { key: 'editorial_retraction', label: 'Retracted' },
   { key: 'peer_dispute', label: 'Peer dispute' },
   { key: 'withdrawn_review', label: 'Withdrawn for review' },
 ];
 
-function isWideViewport(): boolean {
-  if (typeof window === 'undefined' || !window.matchMedia) return true;
-  return !window.matchMedia('(max-width: 760px)').matches;
+function clip(text: string, max: number): string {
+  const clean = (text || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max - 1);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
-function formatDayTime(iso: string): string {
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return iso || '—';
-  return new Date(ts).toLocaleString('en-IN', {
-    day: 'numeric',
-    month: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+/** Short project name, the way the Projects page and Findings trending line name it. */
+function shortProject(title: string, slug: string): string {
+  return (title || slug).split(':')[0].trim();
 }
 
-function formatLivedSpan(seconds: number): string {
-  const s = Math.max(0, Math.floor(seconds));
-  if (s < 60) return `${s}s`;
-  const mins = Math.floor(s / 60);
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 48) return `${hrs}h`;
-  const days = Math.floor(hrs / 24);
-  return `${days}d`;
+/** Lead with what tells leads apart: many titles share a long "Category (kind):" prefix. */
+function headlineOf(title: string): string {
+  const clean = (title || '').replace(/\s+/g, ' ').trim();
+  const cut = clean.indexOf(': ');
+  return cut >= 20 && clean.length - cut > 12 ? clean.slice(cut + 2) : clean;
 }
 
-function chipForCause(entry: GraveyardEntry) {
-  if (entry.cause === 'withdrawn_review') {
-    return FINDING_TAGS.in_review;
-  }
-  return getFindingTag(entry.status);
+/** A reason reads better without raw URLs in it; the source link sits in the meta line. */
+function plainReason(text: string): string {
+  return (text || '').replace(/https?:\/\/\S+/g, 'the official source');
+}
+
+function causeTag(entry: GraveyardEntry) {
+  return entry.cause === 'withdrawn_review' ? FINDING_TAGS.in_review : getFindingTag(entry.status);
+}
+
+/** One retired lead: what it claimed, why it ended, and where the evidence is. */
+function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: string) => void }) {
+  const evidence = safeExternalUrl(entry.source_evidence_url);
+  const tag = causeTag(entry);
+  return (
+    <li className="pulse-item" title={entry.title}>
+      <a
+        className="pulse-headline"
+        href={`/findings/${encodeURIComponent(entry.id)}`}
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+          e.preventDefault();
+          onSelect(entry.id);
+        }}
+      >
+        {clip(headlineOf(entry.title), 90)}
+      </a>
+      {entry.cause_detail && <p className="pulse-brief">{clip(plainReason(entry.cause_detail), 160)}</p>}
+      <div className="pulse-meta">
+        <span className="pulse-when">
+          {formatRelativeTime(entry.ended_at)} —{' '}
+          <Link to={`/projects/${encodeURIComponent(entry.mission_slug)}`}>
+            {shortProject(entry.project_title, entry.mission_slug)}
+          </Link>
+        </span>
+        <span className="pulse-status" title={tag.description}>
+          {entry.cause_label}
+        </span>
+        {evidence && (
+          <a href={evidence} target="_blank" rel="noopener noreferrer" className="pulse-source">
+            Source evidence
+          </a>
+        )}
+      </div>
+    </li>
+  );
 }
 
 export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPageProps) {
@@ -75,7 +108,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
   const abortRef = useRef<AbortController | null>(null);
 
   const loadPage = useCallback(
-    async (offset: number, limit: number, append: boolean) => {
+    async (offset: number, append: boolean) => {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -90,26 +123,19 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
       setError(null);
       try {
         const res = await api.getGraveyard(
-          {
-            cause: cause || undefined,
-            project: project || undefined,
-            limit,
-            offset,
-          },
+          { cause: cause || undefined, project: project || undefined, limit: PAGE_SIZE, offset },
           { signal: controller.signal },
         );
         if (reqId !== requestSeqRef.current) return;
         setEntries((prev) => (append ? [...prev, ...res.entries] : res.entries));
         setTotal(res.total);
         setHasMore(res.has_more);
-        if (res.projects.length > 0) {
-          setProjects(res.projects);
-        }
+        if (res.projects.length > 0) setProjects(res.projects);
       } catch (err) {
         if (reqId !== requestSeqRef.current || (err instanceof Error && err.name === 'AbortError')) {
           return;
         }
-        setError(err instanceof Error ? err.message : 'Failed to load graveyard');
+        setError(err instanceof Error ? err.message : 'Failed to load the graveyard');
       } finally {
         if (reqId === requestSeqRef.current) {
           setLoading(false);
@@ -121,130 +147,81 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
   );
 
   useEffect(() => {
-    const initialLimit = isWideViewport() ? 6 : 2;
-    void loadPage(0, initialLimit, false);
+    void loadPage(0, false);
     return () => {
       requestSeqRef.current += 1;
       abortRef.current?.abort();
     };
   }, [loadPage, refreshTick]);
 
-  const handleLoadMore = () => {
-    const step = isWideViewport() ? 12 : 6;
-    void loadPage(entries.length, step, true);
-  };
+  const filtered = Boolean(cause || project);
 
   return (
-    <div className="container graveyard-page">
-      <div className="section-kicker">The graveyard</div>
-      <h1 className="graveyard-title">Every lead that didn&apos;t survive, and why.</h1>
-      <p className="graveyard-lead">
-        A dead end is on the record too. Each one here names what the lead claimed, the peer check
-        or editorial audit that ended it, and what stays on the public record so nobody repeats it.
+    <div className="container pulse-page">
+      <header className="pulse-header">
+        <h1 className="pulse-title">Graveyard</h1>
+        <p className="pulse-tagline">
+          Leads that did not survive a check, one line each, with the reason. They stay on the
+          record so nobody repeats them.
+        </p>
+        <div className="pulse-tools">
+          <select
+            className="select-field pulse-status-filter"
+            value={project}
+            onChange={(e) => setProject(e.target.value)}
+            aria-label="Filter the graveyard by project"
+          >
+            <option value="">All projects</option>
+            {projects.map((p) => (
+              <option key={p.slug} value={p.slug}>
+                {shortProject(p.title, p.slug)}
+              </option>
+            ))}
+          </select>
+          <select
+            className="select-field pulse-status-filter"
+            value={cause}
+            onChange={(e) => setCause(e.target.value as '' | GraveyardCause)}
+            aria-label="Filter the graveyard by cause"
+          >
+            {CAUSE_OPTIONS.map((opt) => (
+              <option key={opt.key || 'all'} value={opt.key}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      </header>
+
+      <p className="pulse-count" aria-live="polite">
+        {loading
+          ? 'Loading…'
+          : `${total.toLocaleString('en-IN')} retired lead${total === 1 ? '' : 's'}${filtered ? ' match' : ''}`}
       </p>
 
-      <div className="graveyard-filters">
-        <div className="graveyard-pills" role="group" aria-label="Cause">
-          <span className="graveyard-filter-label">Cause</span>
-          {CAUSE_PILLS.map((pill) => (
-            <button
-              key={pill.key || 'all'}
-              type="button"
-              aria-pressed={cause === pill.key}
-              onClick={() => setCause(pill.key)}
-            >
-              {pill.label}
-            </button>
+      {error && <div className="state-banner">Failed to load the graveyard: {error}</div>}
+
+      {!loading && !error && entries.length === 0 && (
+        <div className="state-banner">
+          {filtered ? 'Nothing matches these filters.' : 'No lead has been retired yet.'}
+        </div>
+      )}
+
+      {!error && entries.length > 0 && (
+        <ul className={loading ? 'pulse-list is-loading' : 'pulse-list'}>
+          {entries.map((entry) => (
+            <GraveItem key={entry.id} entry={entry} onSelect={onSelectFinding} />
           ))}
-        </div>
-
-        <div className="graveyard-picks">
-          <label className="graveyard-pick">
-            <span className="graveyard-filter-label">Project</span>
-            <span className="graveyard-select-wrap">
-              <select
-                value={project}
-                onChange={(e) => setProject(e.target.value)}
-                aria-label="Filter graveyard by project"
-              >
-                <option value="">All projects</option>
-                {projects.map((p) => (
-                  <option key={p.slug} value={p.slug}>
-                    {p.title}
-                  </option>
-                ))}
-              </select>
-            </span>
-          </label>
-          <span className="graveyard-count">
-            {loading ? 'Loading…' : `${entries.length.toLocaleString('en-IN')} of ${total.toLocaleString('en-IN')}`}
-          </span>
-        </div>
-      </div>
-
-      {error ? (
-        <div className="state-banner">Failed to load graveyard: {error}</div>
-      ) : loading ? (
-        <div className="state-banner">Reading retired leads from the public record…</div>
-      ) : entries.length === 0 ? (
-        <p className="graveyard-empty">Nothing of this kind has died yet.</p>
-      ) : (
-        <ul className="graves">
-          {entries.map((entry) => {
-            const chip = chipForCause(entry);
-            const safeEvidence = safeExternalUrl(entry.source_evidence_url);
-            return (
-              <li key={entry.id} className={`grave is-${entry.status}`}>
-                <p className="grave-top">
-                  <span className={chip.badgeClass}>{entry.cause_label}</span>
-                  <span className="grave-dates">
-                    {formatDayTime(entry.proposed_at)} to {formatDayTime(entry.ended_at)} · lived{' '}
-                    {formatLivedSpan(entry.lived_seconds)}
-                  </span>
-                </p>
-                <h2>
-                  <button
-                    type="button"
-                    className="grave-title-btn"
-                    onClick={() => onSelectFinding(entry.id)}
-                  >
-                    {entry.id} · {entry.title}
-                  </button>
-                </h2>
-                <p className="grave-claimed">Claimed: {entry.claimed}</p>
-                <p className="grave-cause">
-                  {entry.cause_detail}
-                  {safeEvidence ? (
-                    <>
-                      {' '}
-                      (
-                      <a href={safeEvidence} target="_blank" rel="noopener noreferrer">
-                        source evidence
-                      </a>
-                      )
-                    </>
-                  ) : null}
-                </p>
-                <p className="grave-survived">{entry.survived}</p>
-                <Link
-                  className="grave-prog"
-                  to={`/projects/${encodeURIComponent(entry.mission_slug)}`}
-                >
-                  {entry.project_title}
-                </Link>
-              </li>
-            );
-          })}
         </ul>
       )}
 
-      <div className="graveyard-foot">
+      <nav className="pagination-bar" aria-label="Graveyard pages">
         {hasMore && !loading ? (
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn btn-secondary btn-sm"
             disabled={loadingMore}
-            onClick={handleLoadMore}
+            onClick={() => void loadPage(entries.length, true)}
           >
             {loadingMore ? 'Loading…' : 'Load more'}
           </button>
@@ -252,7 +229,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
         <a href="/graveyard.atom" className="inline-link">
           Follow the graveyard
         </a>
-      </div>
+      </nav>
     </div>
   );
 }

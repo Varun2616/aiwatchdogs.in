@@ -1,0 +1,660 @@
+{
+  "slug": "east-singhbhum-public-spending",
+  "project_code": "P26",
+  "priority": 3,
+  "title": "East Singhbhum District Public Spending and Development Works Audit",
+  "summary": "Auditing public expenditure allocations, District Mineral Foundation Trust (DMFT) development disbursements, and local infrastructure tenders across East Singhbhum district (Jharkhand) to verify delivery milestones, expenditure tracking, and procurement compliance using official public records.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "budget",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum, Jharkhand",
+  "authority": "Office of the Deputy Commissioner, East Singhbhum and District Administration, Jamshedpur",
+  "statutory_anchors": [
+    "Mines and Minerals (Development and Regulation) Act, 1957 Section 9B",
+    "Pradhan Mantri Khanij Kshetra Kalyan Yojana (PMKKKY) Guidelines",
+    "Jharkhand Financial Rules and Public Procurement Principles"
+  ],
+  "scope": [
+    "Reconciliation of annual district plan allocations against actual public expenditure reports",
+    "Tracking District Mineral Foundation Trust (DMFT) project sanctions and fund utilization across high-priority sectors",
+    "Comparison of approved municipal and rural development tender estimates against final work order disbursements"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records"
+  ],
+  "sources": [
+    {
+      "name": "East Singhbhum District Official Portal",
+      "publisher": "District Administration, East Singhbhum",
+      "url": "https://jamshedpur.nic.in"
+    },
+    {
+      "name": "East Singhbhum District Tenders and Procurement Notices",
+      "publisher": "District Administration, East Singhbhum",
+      "url": "https://jamshedpur.nic.in/notice_category/tenders/"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Run deterministic arithmetic reconciliation on district expenditure allocations",
+      "type": "run_check",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Executing zero-dollar Python check script reconciling sub-project disbursements against head totals (3 turns x 50,000 context)"
+    },
+    {
+      "title": "Cross-check tender award amounts against completed work inspection reports",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Cross-referencing portal tender awards with physical completion certificates (approx 50 pages x 1,500 tokens   turns context)"
+    },
+    {
+      "title": "Compile neutral public record anomaly report for East Singhbhum public spending",
+      "type": "summarise",
+      "estimated_tokens": 100000,
+      "estimate_basis": "Synthesizing verified factual observations with benign explanations (2 turns x 50,000 context)"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "esps-s1-dmft-sanctions",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · District Mineral Foundation Trust sanctions and fund utilisation",
+      "instructions": "From the East Singhbhum DMFT page and the district portal, locate up to 3 official PDFs listing DMFT / PMKKKY project sanctions, amounts released and amounts spent by sector or block. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-dmft-sanctions",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "District Administration, East Singhbhum",
+        "source_landing_page": "https://jamshedpur.nic.in/dmft/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://jamshedpur.nic.in/dmft/",
+              "https://jamshedpur.nic.in/"
+            ],
+            "allowed_domains": [
+              "jamshedpur.nic.in",
+              "cdn.s3waas.gov.in",
+              "jharkhand.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "dmft_sanction_utilisation_table",
+              "extraction_goal": "Extract DMFT / PMKKKY projects or sectors with the amount sanctioned and, where printed, the amount released or spent. Attribute every figure strictly to the exact project, sector or block printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-tenders-2023",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · District tender notices published in 2023",
+      "instructions": "From the East Singhbhum tenders page, locate up to 3 official tender or work-order PDFs published in 2023 for public works in the district that print each work's estimated cost (and the awarded amount where published). Do not log in or solve CAPTCHAs. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-tenders-2023",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "District Administration, East Singhbhum",
+        "source_landing_page": "https://jamshedpur.nic.in/notice_category/tenders/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://jamshedpur.nic.in/notice_category/tenders/"
+            ],
+            "allowed_domains": [
+              "jamshedpur.nic.in",
+              "cdn.s3waas.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "district_tender_value_table",
+              "extraction_goal": "Extract each work with its estimated cost (and awarded or work-order amount where printed). Attribute every figure strictly to the exact work and issuing office printed; name institutions only, never private bidders. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-tenders-2024",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · District tender notices published in 2024",
+      "instructions": "From the East Singhbhum tenders page, locate up to 3 official tender or work-order PDFs published in 2024 for public works in the district that print each work's estimated cost (and the awarded amount where published). Do not log in or solve CAPTCHAs. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-tenders-2024",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "District Administration, East Singhbhum",
+        "source_landing_page": "https://jamshedpur.nic.in/notice_category/tenders/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://jamshedpur.nic.in/notice_category/tenders/"
+            ],
+            "allowed_domains": [
+              "jamshedpur.nic.in",
+              "cdn.s3waas.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "district_tender_value_table",
+              "extraction_goal": "Extract each work with its estimated cost (and awarded or work-order amount where printed). Attribute every figure strictly to the exact work and issuing office printed; name institutions only, never private bidders. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-tenders-2025",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · District tender notices published in 2025",
+      "instructions": "From the East Singhbhum tenders page, locate up to 3 official tender or work-order PDFs published in 2025 for public works in the district that print each work's estimated cost (and the awarded amount where published). Do not log in or solve CAPTCHAs. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-tenders-2025",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "District Administration, East Singhbhum",
+        "source_landing_page": "https://jamshedpur.nic.in/notice_category/tenders/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://jamshedpur.nic.in/notice_category/tenders/"
+            ],
+            "allowed_domains": [
+              "jamshedpur.nic.in",
+              "cdn.s3waas.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "district_tender_value_table",
+              "extraction_goal": "Extract each work with its estimated cost (and awarded or work-order amount where printed). Attribute every figure strictly to the exact work and issuing office printed; name institutions only, never private bidders. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-tenders-2026",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · District tender notices published in 2026",
+      "instructions": "From the East Singhbhum tenders page, locate up to 3 official tender or work-order PDFs published in 2026 for public works in the district that print each work's estimated cost (and the awarded amount where published). Do not log in or solve CAPTCHAs. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-tenders-2026",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "District Administration, East Singhbhum",
+        "source_landing_page": "https://jamshedpur.nic.in/notice_category/tenders/",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://jamshedpur.nic.in/notice_category/tenders/"
+            ],
+            "allowed_domains": [
+              "jamshedpur.nic.in",
+              "cdn.s3waas.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "district_tender_value_table",
+              "extraction_goal": "Extract each work with its estimated cost (and awarded or work-order amount where printed). Attribute every figure strictly to the exact work and issuing office printed; name institutions only, never private bidders. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-cag-2018",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · CAG Jharkhand reports tabled in 2018",
+      "instructions": "From the CAG Jharkhand report archive, locate up to 2 English audit report PDFs tabled in 2018 with quantified observations on District Mineral Foundation Trusts, district works, or test-checked units in East Singhbhum. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-cag-2018",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Jharkhand)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+              "https://cag.gov.in/en/audit-report?keywords=DMFT"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_jharkhand_district_table",
+              "extraction_goal": "Extract quantified observations on DMFT funds or district works. Attribute each figure strictly to the exact district, trust or department printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-cag-2019",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · CAG Jharkhand reports tabled in 2019",
+      "instructions": "From the CAG Jharkhand report archive, locate up to 2 English audit report PDFs tabled in 2019 with quantified observations on District Mineral Foundation Trusts, district works, or test-checked units in East Singhbhum. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-cag-2019",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Jharkhand)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+              "https://cag.gov.in/en/audit-report?keywords=DMFT"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_jharkhand_district_table",
+              "extraction_goal": "Extract quantified observations on DMFT funds or district works. Attribute each figure strictly to the exact district, trust or department printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-cag-2020",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · CAG Jharkhand reports tabled in 2020",
+      "instructions": "From the CAG Jharkhand report archive, locate up to 2 English audit report PDFs tabled in 2020 with quantified observations on District Mineral Foundation Trusts, district works, or test-checked units in East Singhbhum. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-cag-2020",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Jharkhand)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+              "https://cag.gov.in/en/audit-report?keywords=DMFT"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_jharkhand_district_table",
+              "extraction_goal": "Extract quantified observations on DMFT funds or district works. Attribute each figure strictly to the exact district, trust or department printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-cag-2021",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · CAG Jharkhand reports tabled in 2021",
+      "instructions": "From the CAG Jharkhand report archive, locate up to 2 English audit report PDFs tabled in 2021 with quantified observations on District Mineral Foundation Trusts, district works, or test-checked units in East Singhbhum. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-cag-2021",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Jharkhand)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+              "https://cag.gov.in/en/audit-report?keywords=DMFT"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_jharkhand_district_table",
+              "extraction_goal": "Extract quantified observations on DMFT funds or district works. Attribute each figure strictly to the exact district, trust or department printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-cag-2022",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · CAG Jharkhand reports tabled in 2022",
+      "instructions": "From the CAG Jharkhand report archive, locate up to 2 English audit report PDFs tabled in 2022 with quantified observations on District Mineral Foundation Trusts, district works, or test-checked units in East Singhbhum. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-cag-2022",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Jharkhand)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+              "https://cag.gov.in/en/audit-report?keywords=DMFT"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_jharkhand_district_table",
+              "extraction_goal": "Extract quantified observations on DMFT funds or district works. Attribute each figure strictly to the exact district, trust or department printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-cag-2023",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · CAG Jharkhand reports tabled in 2023",
+      "instructions": "From the CAG Jharkhand report archive, locate up to 2 English audit report PDFs tabled in 2023 with quantified observations on District Mineral Foundation Trusts, district works, or test-checked units in East Singhbhum. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-cag-2023",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Jharkhand)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+              "https://cag.gov.in/en/audit-report?keywords=DMFT"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_jharkhand_district_table",
+              "extraction_goal": "Extract quantified observations on DMFT funds or district works. Attribute each figure strictly to the exact district, trust or department printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-cag-2024",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · CAG Jharkhand reports tabled in 2024",
+      "instructions": "From the CAG Jharkhand report archive, locate up to 2 English audit report PDFs tabled in 2024 with quantified observations on District Mineral Foundation Trusts, district works, or test-checked units in East Singhbhum. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-cag-2024",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Jharkhand)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+              "https://cag.gov.in/en/audit-report?keywords=DMFT"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_jharkhand_district_table",
+              "extraction_goal": "Extract quantified observations on DMFT funds or district works. Attribute each figure strictly to the exact district, trust or department printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "esps-s1-cag-2025",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "East Singhbhum Discover · CAG Jharkhand reports tabled in 2025",
+      "instructions": "From the CAG Jharkhand report archive, locate up to 2 English audit report PDFs tabled in 2025 with quantified observations on District Mineral Foundation Trusts, district works, or test-checked units in East Singhbhum. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "esps-s1-cag-2025",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Principal Accountant General, Jharkhand)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+        "context": {
+          "discovery": {
+            "audit_question": "How do public funds sanctioned for East Singhbhum works (DMFT, district works) compare with amounts released, spent and audited in official records?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=49&state%5B%5D=75",
+              "https://cag.gov.in/en/audit-report?keywords=DMFT"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "cag_jharkhand_district_table",
+              "extraction_goal": "Extract quantified observations on DMFT funds or district works. Attribute each figure strictly to the exact district, trust or department printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

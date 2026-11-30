@@ -1,0 +1,60 @@
+name: Announce live PRs on Discord
+
+# When Vercel finishes a production deployment of a commit on main, post the pull request it
+# came from to Discord. Fires on Vercel's commit status, so a PR is announced only once it is
+# actually live on aiwatchdogs.in, not merely merged.
+on:
+  status:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: announce-live-${{ github.event.sha }}
+  cancel-in-progress: false
+
+jobs:
+  announce:
+    name: Post the live PR to Discord
+    if: github.event.context == 'Vercel' && github.event.state == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Post to Discord
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_DEPLOY_WEBHOOK }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WEBHOOK}" ]; then
+            echo "DISCORD_DEPLOY_WEBHOOK is not set; nothing to post."
+            exit 0
+          fi
+          # Production deploys come only from main: skip preview deployments of PR branches.
+          rel=$(gh api "repos/${REPO}/compare/main...${SHA}" --jq '.status')
+          if [ "${rel}" != "identical" ] && [ "${rel}" != "behind" ]; then
+            echo "Commit ${SHA} is not on main (${rel}); preview deployment, skipping."
+            exit 0
+          fi
+          pr=$(gh api "repos/${REPO}/commits/${SHA}/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0] // empty')
+          if [ -z "${pr}" ]; then
+            echo "No merged pull request for ${SHA}; skipping."
+            exit 0
+          fi
+          number=$(jq -r '.number' <<<"${pr}")
+          title=$(jq -r '.title' <<<"${pr}")
+          url=$(jq -r '.html_url' <<<"${pr}")
+          author=$(jq -r '.user.login' <<<"${pr}")
+          # The bot's own changelog syncs are not news.
+          if [[ "${title}" == chore\(changelog\)* ]] || [[ "${author}" == "github-actions[bot]" ]]; then
+            echo "Changelog sync PR; skipping."
+            exit 0
+          fi
+          content=$(printf '🚀 **Live on aiwatchdogs.in:** #%s %s\nby %s · %s' "${number}" "${title}" "${author}" "${url}")
+          jq -n --arg c "${content:0:1900}" '{content: $c, allowed_mentions: {parse: []}}' \
+            | curl -fsS -H "Content-Type: application/json" -d @- "${WEBHOOK}" >/dev/null
+          echo "Announced #${number}."

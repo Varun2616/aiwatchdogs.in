@@ -1,0 +1,1319 @@
+{
+  "slug": "chennai-metro-phase-2-porur-connectivity",
+  "project_code": "P27",
+  "priority": 3,
+  "title": "Chennai Metro Phase II lines through Porur: open stretches, timelines and funds",
+  "summary": "Chennai Metro Phase II (118.9 km, Rs 63,246 crore) is being built by CMRL. Using published records, check the two corridors through Porur, Corridor 4 (Light House to Poonamallee Bypass) and Corridor 5 (Madhavaram to Sholinganallur): what is open, what remains, how stated target dates have changed, and how funds released compare with reported progress.",
+  "posted_by": {
+    "name": "JamesKevinJones",
+    "handle": "",
+    "url": ""
+  },
+  "pillar": "infra",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Chennai, Tamil Nadu",
+  "authority": "Chennai Metro Rail Limited (CMRL); Union Ministry of Housing and Urban Affairs; Government of Tamil Nadu",
+  "statutory_anchors": [],
+  "scope": [
+    "Corridor 4 and Corridor 5 stretches and stations open to passengers, against their sanctioned lengths and station counts",
+    "Completion target dates in successive official records, with the source and date of each and any change",
+    "Sanctioned cost, central, state and lender funds, and reported spending, against reported physical progress",
+    "Published milestones on sections linking Porur to Poonamallee, Vadapalani, Light House, Koyambedu and Alandur"
+  ],
+  "out_of_scope": [
+    "Anything about private individuals",
+    "Investigations beyond published public records",
+    "Engineering safety assessments or site inspections"
+  ],
+  "sources": [
+    {
+      "name": "Project Status: Phase II",
+      "publisher": "Chennai Metro Rail Limited",
+      "url": "https://chennaimetrorail.org/project-status-2/"
+    },
+    {
+      "name": "Lok Sabha Unstarred Q.3073, 6 August 2026",
+      "publisher": "Ministry of Housing and Urban Affairs",
+      "url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU3073_pCo7mR.pdf"
+    },
+    {
+      "name": "Lok Sabha Unstarred Q.1943, 30 July 2026",
+      "publisher": "Ministry of Housing and Urban Affairs",
+      "url": "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU1943_vmUqd2.pdf"
+    },
+    {
+      "name": "Press Release 66/2026: Corridor 4 Stage 1A passenger service",
+      "publisher": "Chennai Metro Rail Limited",
+      "url": "https://chennaimetrorail.org/wp-content/uploads/2026/10/Press-Release-10.10.2026-English.pdf"
+    },
+    {
+      "name": "Press Release 76/2026: Corridor 5 girders, Koyambedu to Alandur",
+      "publisher": "Chennai Metro Rail Limited",
+      "url": "https://chennaimetrorail.org/wp-content/uploads/2026/11/Press-Release-23.11.2026-English.pdf"
+    },
+    {
+      "name": "Chennai Metro Rail Phase I and II route map",
+      "publisher": "Chennai Metro Rail Limited",
+      "url": "https://chennaimetrorail.org/wp-content/uploads/2026/11/Phase-I-II-Updated-Map_Name-change-28.07.2026.pdf"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Compare target dates, open stretches and stations for Corridors 4 and 5 across official records",
+      "type": "cross_check",
+      "estimated_tokens": 900000,
+      "estimate_basis": "rough guess: 15 turns x 50k + 40 pages x 1,500 x 2"
+    },
+    {
+      "title": "Compare central releases in Parliament answers and Union Budget lines with CMRL accounts",
+      "type": "cross_check",
+      "estimated_tokens": 1200000,
+      "estimate_basis": "rough guess: 20 turns x 50k + 60 pages x 1,500 x 2"
+    },
+    {
+      "title": "Write a neutral summary of progress, open stretches and remaining work on the lines through Porur",
+      "type": "summarise",
+      "estimated_tokens": 450000,
+      "estimate_basis": "rough guess: 8 turns x 50k + 10 pages x 1,500"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "cmp2-s1-cmrl-status",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · CMRL Phase II project status pages",
+      "instructions": "Fingerprint the CMRL Phase II project-status page and up to 2 linked official CMRL status documents giving Corridor 4 and Corridor 5 stretches, lengths, stations and progress. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-cmrl-status",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Chennai Metro Rail Limited",
+        "source_landing_page": "https://chennaimetrorail.org/project-status-2/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://chennaimetrorail.org/project-status-2/"
+            ],
+            "allowed_domains": [
+              "chennaimetrorail.org"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "cmrl_corridor_progress_table",
+              "extraction_goal": "Extract each Corridor 4 or 5 stretch with its length in km, number of stations, status and stated target date, exactly as printed. Attribute every figure strictly to the exact corridor and stretch printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "length_km",
+                "stations"
+              ],
+              "numeric_fields": [
+                "length_km",
+                "stations"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-press-2023-h1",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · CMRL press releases, January-June 2023",
+      "instructions": "From the CMRL press releases page, locate up to 3 English press-release PDFs issued in January-June 2023 about Phase II Corridor 4 or 5 (openings, trial runs, girder and station milestones, target dates). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-press-2023-h1",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Chennai Metro Rail Limited",
+        "source_landing_page": "https://chennaimetrorail.org/press-releases/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://chennaimetrorail.org/press-releases/"
+            ],
+            "allowed_domains": [
+              "chennaimetrorail.org"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "cmrl_press_release_milestone_table",
+              "extraction_goal": "Extract each Corridor 4 or 5 stretch with its length in km, number of stations, status and stated target date, exactly as printed. Attribute every figure strictly to the exact corridor and stretch printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "length_km",
+                "stations"
+              ],
+              "numeric_fields": [
+                "length_km",
+                "stations"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-press-2023-h2",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · CMRL press releases, July-December 2023",
+      "instructions": "From the CMRL press releases page, locate up to 3 English press-release PDFs issued in July-December 2023 about Phase II Corridor 4 or 5 (openings, trial runs, girder and station milestones, target dates). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-press-2023-h2",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Chennai Metro Rail Limited",
+        "source_landing_page": "https://chennaimetrorail.org/press-releases/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://chennaimetrorail.org/press-releases/"
+            ],
+            "allowed_domains": [
+              "chennaimetrorail.org"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "cmrl_press_release_milestone_table",
+              "extraction_goal": "Extract each Corridor 4 or 5 stretch with its length in km, number of stations, status and stated target date, exactly as printed. Attribute every figure strictly to the exact corridor and stretch printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "length_km",
+                "stations"
+              ],
+              "numeric_fields": [
+                "length_km",
+                "stations"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-press-2024-h1",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · CMRL press releases, January-June 2024",
+      "instructions": "From the CMRL press releases page, locate up to 3 English press-release PDFs issued in January-June 2024 about Phase II Corridor 4 or 5 (openings, trial runs, girder and station milestones, target dates). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-press-2024-h1",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Chennai Metro Rail Limited",
+        "source_landing_page": "https://chennaimetrorail.org/press-releases/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://chennaimetrorail.org/press-releases/"
+            ],
+            "allowed_domains": [
+              "chennaimetrorail.org"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "cmrl_press_release_milestone_table",
+              "extraction_goal": "Extract each Corridor 4 or 5 stretch with its length in km, number of stations, status and stated target date, exactly as printed. Attribute every figure strictly to the exact corridor and stretch printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "length_km",
+                "stations"
+              ],
+              "numeric_fields": [
+                "length_km",
+                "stations"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-press-2024-h2",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · CMRL press releases, July-December 2024",
+      "instructions": "From the CMRL press releases page, locate up to 3 English press-release PDFs issued in July-December 2024 about Phase II Corridor 4 or 5 (openings, trial runs, girder and station milestones, target dates). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-press-2024-h2",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Chennai Metro Rail Limited",
+        "source_landing_page": "https://chennaimetrorail.org/press-releases/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://chennaimetrorail.org/press-releases/"
+            ],
+            "allowed_domains": [
+              "chennaimetrorail.org"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "cmrl_press_release_milestone_table",
+              "extraction_goal": "Extract each Corridor 4 or 5 stretch with its length in km, number of stations, status and stated target date, exactly as printed. Attribute every figure strictly to the exact corridor and stretch printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "length_km",
+                "stations"
+              ],
+              "numeric_fields": [
+                "length_km",
+                "stations"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-press-2025",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · CMRL press releases, 2025",
+      "instructions": "From the CMRL press releases page, locate up to 3 English press-release PDFs issued in 2025 about Phase II Corridor 4 or 5 (openings, trial runs, girder and station milestones, target dates). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-press-2025",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Chennai Metro Rail Limited",
+        "source_landing_page": "https://chennaimetrorail.org/press-releases/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://chennaimetrorail.org/press-releases/"
+            ],
+            "allowed_domains": [
+              "chennaimetrorail.org"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "cmrl_press_release_milestone_table",
+              "extraction_goal": "Extract each Corridor 4 or 5 stretch with its length in km, number of stations, status and stated target date, exactly as printed. Attribute every figure strictly to the exact corridor and stretch printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "length_km",
+                "stations"
+              ],
+              "numeric_fields": [
+                "length_km",
+                "stations"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-press-2026",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · CMRL press releases, 2026",
+      "instructions": "From the CMRL press releases page, locate up to 3 English press-release PDFs issued in 2026 about Phase II Corridor 4 or 5 (openings, trial runs, girder and station milestones, target dates). Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-press-2026",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Chennai Metro Rail Limited",
+        "source_landing_page": "https://chennaimetrorail.org/press-releases/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://chennaimetrorail.org/press-releases/"
+            ],
+            "allowed_domains": [
+              "chennaimetrorail.org"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "cmrl_press_release_milestone_table",
+              "extraction_goal": "Extract each Corridor 4 or 5 stretch with its length in km, number of stations, status and stated target date, exactly as printed. Attribute every figure strictly to the exact corridor and stretch printed. Keep optional status_text neutral and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "length_km",
+                "stations"
+              ],
+              "numeric_fields": [
+                "length_km",
+                "stations"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-cmrl-annual-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · CMRL annual reports and financial statements",
+      "instructions": "From the CMRL site, locate up to 3 official CMRL annual reports or audited financial statements (2020-21 to 2024-25) with Phase II capital expenditure and funding received by source. Fingerprint each file with `aiwatchdogs fetch-source --allow-domain chennaimetrorail.org '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-cmrl-annual-reports",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Chennai Metro Rail Limited",
+        "source_landing_page": "https://chennaimetrorail.org/annual-report/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://chennaimetrorail.org/annual-report/",
+              "https://chennaimetrorail.org/"
+            ],
+            "allowed_domains": [
+              "chennaimetrorail.org"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "cmrl_annual_report_phase2_table",
+              "extraction_goal": "Extract Phase II capital expenditure and funding received by source for each year, exactly as printed. Attribute every figure strictly to the exact year and source printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-parliament-2020",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Parliament answers on Chennai Metro Phase II in 2020",
+      "instructions": "On Digital Sansad, search Lok Sabha and Rajya Sabha questions answered in calendar year 2020 for 'Chennai Metro' and locate up to 3 answer or annexure PDFs from 2020 giving Phase II sanctioned cost, central, state and lender shares, funds released or completion targets. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-parliament-2020",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Housing and Urban Affairs (via Digital Sansad)",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers",
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in",
+              "mohua.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "metro_phase2_funding_table",
+              "extraction_goal": "Extract Chennai Metro Phase II sanctioned cost and funds released or committed, by source (central, state, lender) and year, exactly as printed. Attribute every figure strictly to the exact source and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-parliament-2021",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Parliament answers on Chennai Metro Phase II in 2021",
+      "instructions": "On Digital Sansad, search Lok Sabha and Rajya Sabha questions answered in calendar year 2021 for 'Chennai Metro' and locate up to 3 answer or annexure PDFs from 2021 giving Phase II sanctioned cost, central, state and lender shares, funds released or completion targets. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-parliament-2021",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Housing and Urban Affairs (via Digital Sansad)",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers",
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in",
+              "mohua.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "metro_phase2_funding_table",
+              "extraction_goal": "Extract Chennai Metro Phase II sanctioned cost and funds released or committed, by source (central, state, lender) and year, exactly as printed. Attribute every figure strictly to the exact source and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-parliament-2022",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Parliament answers on Chennai Metro Phase II in 2022",
+      "instructions": "On Digital Sansad, search Lok Sabha and Rajya Sabha questions answered in calendar year 2022 for 'Chennai Metro' and locate up to 3 answer or annexure PDFs from 2022 giving Phase II sanctioned cost, central, state and lender shares, funds released or completion targets. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-parliament-2022",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Housing and Urban Affairs (via Digital Sansad)",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers",
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in",
+              "mohua.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "metro_phase2_funding_table",
+              "extraction_goal": "Extract Chennai Metro Phase II sanctioned cost and funds released or committed, by source (central, state, lender) and year, exactly as printed. Attribute every figure strictly to the exact source and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-parliament-2023",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Parliament answers on Chennai Metro Phase II in 2023",
+      "instructions": "On Digital Sansad, search Lok Sabha and Rajya Sabha questions answered in calendar year 2023 for 'Chennai Metro' and locate up to 3 answer or annexure PDFs from 2023 giving Phase II sanctioned cost, central, state and lender shares, funds released or completion targets. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-parliament-2023",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Housing and Urban Affairs (via Digital Sansad)",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers",
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in",
+              "mohua.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "metro_phase2_funding_table",
+              "extraction_goal": "Extract Chennai Metro Phase II sanctioned cost and funds released or committed, by source (central, state, lender) and year, exactly as printed. Attribute every figure strictly to the exact source and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-parliament-2024",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Parliament answers on Chennai Metro Phase II in 2024",
+      "instructions": "On Digital Sansad, search Lok Sabha and Rajya Sabha questions answered in calendar year 2024 for 'Chennai Metro' and locate up to 3 answer or annexure PDFs from 2024 giving Phase II sanctioned cost, central, state and lender shares, funds released or completion targets. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-parliament-2024",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Housing and Urban Affairs (via Digital Sansad)",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers",
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in",
+              "mohua.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "metro_phase2_funding_table",
+              "extraction_goal": "Extract Chennai Metro Phase II sanctioned cost and funds released or committed, by source (central, state, lender) and year, exactly as printed. Attribute every figure strictly to the exact source and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-parliament-2025",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Parliament answers on Chennai Metro Phase II in 2025",
+      "instructions": "On Digital Sansad, search Lok Sabha and Rajya Sabha questions answered in calendar year 2025 for 'Chennai Metro' and locate up to 3 answer or annexure PDFs from 2025 giving Phase II sanctioned cost, central, state and lender shares, funds released or completion targets. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-parliament-2025",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Housing and Urban Affairs (via Digital Sansad)",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://sansad.in/ls/questions/questions-and-answers",
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in",
+              "mohua.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "metro_phase2_funding_table",
+              "extraction_goal": "Extract Chennai Metro Phase II sanctioned cost and funds released or committed, by source (central, state, lender) and year, exactly as printed. Attribute every figure strictly to the exact source and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-parliament-2026",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Parliament answers on Chennai Metro Phase II in 2026",
+      "instructions": "On Digital Sansad, search Lok Sabha and Rajya Sabha questions answered in calendar year 2026 for 'Chennai Metro' and locate up to 3 answer or annexure PDFs from 2026 giving Phase II sanctioned cost, central, state and lender shares, funds released or completion targets. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-parliament-2026",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 3 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Housing and Urban Affairs (via Digital Sansad)",
+        "source_landing_page": "https://sansad.in/ls/questions/questions-and-answers",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU3073_pCo7mR.pdf",
+              "https://sansad.in/getFile/lsapps/loksabhaquestions/annex/188/AU1943_vmUqd2.pdf",
+              "https://sansad.in/ls/questions/questions-and-answers",
+              "https://sansad.in/rs/questions/questions-and-answers"
+            ],
+            "allowed_domains": [
+              "sansad.in",
+              "loksabha.nic.in",
+              "rajyasabha.nic.in",
+              "mohua.gov.in"
+            ],
+            "max_sources": 3,
+            "extraction_schema": {
+              "document_type": "metro_phase2_funding_table",
+              "extraction_goal": "Extract Chennai Metro Phase II sanctioned cost and funds released or committed, by source (central, state, lender) and year, exactly as printed. Attribute every figure strictly to the exact source and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-tn-budget-2021-22",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Tamil Nadu Budget 2021-22 (CMRL allocations)",
+      "instructions": "From the Tamil Nadu Finance Department budget page, locate up to 2 Budget 2021-22 PDFs (budget speech, demand for grants of the department funding CMRL, or budget at a glance) that print allocations to Chennai Metro Rail Phase II. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-tn-budget-2021-22",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Tamil Nadu",
+        "source_landing_page": "https://financedept.tn.gov.in/en/budget",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://financedept.tn.gov.in/en/budget"
+            ],
+            "allowed_domains": [
+              "financedept.tn.gov.in",
+              "tn.gov.in",
+              "www.tn.gov.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "tn_budget_cmrl_allocation_table",
+              "extraction_goal": "Extract budget estimates, revised estimates or actuals for Chennai Metro Rail Phase II (equity, loans, grants), exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-tn-budget-2022-23",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Tamil Nadu Budget 2022-23 (CMRL allocations)",
+      "instructions": "From the Tamil Nadu Finance Department budget page, locate up to 2 Budget 2022-23 PDFs (budget speech, demand for grants of the department funding CMRL, or budget at a glance) that print allocations to Chennai Metro Rail Phase II. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-tn-budget-2022-23",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Tamil Nadu",
+        "source_landing_page": "https://financedept.tn.gov.in/en/budget",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://financedept.tn.gov.in/en/budget"
+            ],
+            "allowed_domains": [
+              "financedept.tn.gov.in",
+              "tn.gov.in",
+              "www.tn.gov.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "tn_budget_cmrl_allocation_table",
+              "extraction_goal": "Extract budget estimates, revised estimates or actuals for Chennai Metro Rail Phase II (equity, loans, grants), exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-tn-budget-2023-24",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Tamil Nadu Budget 2023-24 (CMRL allocations)",
+      "instructions": "From the Tamil Nadu Finance Department budget page, locate up to 2 Budget 2023-24 PDFs (budget speech, demand for grants of the department funding CMRL, or budget at a glance) that print allocations to Chennai Metro Rail Phase II. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-tn-budget-2023-24",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Tamil Nadu",
+        "source_landing_page": "https://financedept.tn.gov.in/en/budget",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://financedept.tn.gov.in/en/budget"
+            ],
+            "allowed_domains": [
+              "financedept.tn.gov.in",
+              "tn.gov.in",
+              "www.tn.gov.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "tn_budget_cmrl_allocation_table",
+              "extraction_goal": "Extract budget estimates, revised estimates or actuals for Chennai Metro Rail Phase II (equity, loans, grants), exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-tn-budget-2024-25",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Tamil Nadu Budget 2024-25 (CMRL allocations)",
+      "instructions": "From the Tamil Nadu Finance Department budget page, locate up to 2 Budget 2024-25 PDFs (budget speech, demand for grants of the department funding CMRL, or budget at a glance) that print allocations to Chennai Metro Rail Phase II. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-tn-budget-2024-25",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Tamil Nadu",
+        "source_landing_page": "https://financedept.tn.gov.in/en/budget",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://financedept.tn.gov.in/en/budget"
+            ],
+            "allowed_domains": [
+              "financedept.tn.gov.in",
+              "tn.gov.in",
+              "www.tn.gov.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "tn_budget_cmrl_allocation_table",
+              "extraction_goal": "Extract budget estimates, revised estimates or actuals for Chennai Metro Rail Phase II (equity, loans, grants), exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-tn-budget-2025-26",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Tamil Nadu Budget 2025-26 (CMRL allocations)",
+      "instructions": "From the Tamil Nadu Finance Department budget page, locate up to 2 Budget 2025-26 PDFs (budget speech, demand for grants of the department funding CMRL, or budget at a glance) that print allocations to Chennai Metro Rail Phase II. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-tn-budget-2025-26",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Tamil Nadu",
+        "source_landing_page": "https://financedept.tn.gov.in/en/budget",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://financedept.tn.gov.in/en/budget"
+            ],
+            "allowed_domains": [
+              "financedept.tn.gov.in",
+              "tn.gov.in",
+              "www.tn.gov.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "tn_budget_cmrl_allocation_table",
+              "extraction_goal": "Extract budget estimates, revised estimates or actuals for Chennai Metro Rail Phase II (equity, loans, grants), exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-tn-budget-2026-27",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Tamil Nadu Budget 2026-27 (CMRL allocations)",
+      "instructions": "From the Tamil Nadu Finance Department budget page, locate up to 2 Budget 2026-27 PDFs (budget speech, demand for grants of the department funding CMRL, or budget at a glance) that print allocations to Chennai Metro Rail Phase II. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-tn-budget-2026-27",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 2 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Finance Department, Government of Tamil Nadu",
+        "source_landing_page": "https://financedept.tn.gov.in/en/budget",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://financedept.tn.gov.in/en/budget"
+            ],
+            "allowed_domains": [
+              "financedept.tn.gov.in",
+              "tn.gov.in",
+              "www.tn.gov.in"
+            ],
+            "max_sources": 2,
+            "extraction_schema": {
+              "document_type": "tn_budget_cmrl_allocation_table",
+              "extraction_goal": "Extract budget estimates, revised estimates or actuals for Chennai Metro Rail Phase II (equity, loans, grants), exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-union-budget-2021-22",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Union Budget 2021-22 (Chennai Metro lines)",
+      "instructions": "From indiabudget.gov.in (previous budgets for earlier years), locate the Union Budget 2021-22 Ministry of Housing and Urban Affairs Notes on Demands for Grants or Expenditure Profile PDF that prints a Chennai Metro Phase II line. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-union-budget-2021-22",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 1 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Finance, Government of India",
+        "source_landing_page": "https://www.indiabudget.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://www.indiabudget.gov.in/",
+              "https://www.indiabudget.gov.in/previous_union_budget.php"
+            ],
+            "allowed_domains": [
+              "indiabudget.gov.in",
+              "www.indiabudget.gov.in"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "union_budget_metro_line_table",
+              "extraction_goal": "Extract the Chennai Metro Phase II budget estimates, revised estimates and actuals (central share, pass-through loans) exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-union-budget-2022-23",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Union Budget 2022-23 (Chennai Metro lines)",
+      "instructions": "From indiabudget.gov.in (previous budgets for earlier years), locate the Union Budget 2022-23 Ministry of Housing and Urban Affairs Notes on Demands for Grants or Expenditure Profile PDF that prints a Chennai Metro Phase II line. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-union-budget-2022-23",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 1 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Finance, Government of India",
+        "source_landing_page": "https://www.indiabudget.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://www.indiabudget.gov.in/",
+              "https://www.indiabudget.gov.in/previous_union_budget.php"
+            ],
+            "allowed_domains": [
+              "indiabudget.gov.in",
+              "www.indiabudget.gov.in"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "union_budget_metro_line_table",
+              "extraction_goal": "Extract the Chennai Metro Phase II budget estimates, revised estimates and actuals (central share, pass-through loans) exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-union-budget-2023-24",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Union Budget 2023-24 (Chennai Metro lines)",
+      "instructions": "From indiabudget.gov.in (previous budgets for earlier years), locate the Union Budget 2023-24 Ministry of Housing and Urban Affairs Notes on Demands for Grants or Expenditure Profile PDF that prints a Chennai Metro Phase II line. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-union-budget-2023-24",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 1 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Finance, Government of India",
+        "source_landing_page": "https://www.indiabudget.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://www.indiabudget.gov.in/",
+              "https://www.indiabudget.gov.in/previous_union_budget.php"
+            ],
+            "allowed_domains": [
+              "indiabudget.gov.in",
+              "www.indiabudget.gov.in"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "union_budget_metro_line_table",
+              "extraction_goal": "Extract the Chennai Metro Phase II budget estimates, revised estimates and actuals (central share, pass-through loans) exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-union-budget-2024-25",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Union Budget 2024-25 (Chennai Metro lines)",
+      "instructions": "From indiabudget.gov.in (previous budgets for earlier years), locate the Union Budget 2024-25 Ministry of Housing and Urban Affairs Notes on Demands for Grants or Expenditure Profile PDF that prints a Chennai Metro Phase II line. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-union-budget-2024-25",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 1 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Finance, Government of India",
+        "source_landing_page": "https://www.indiabudget.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://www.indiabudget.gov.in/",
+              "https://www.indiabudget.gov.in/previous_union_budget.php"
+            ],
+            "allowed_domains": [
+              "indiabudget.gov.in",
+              "www.indiabudget.gov.in"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "union_budget_metro_line_table",
+              "extraction_goal": "Extract the Chennai Metro Phase II budget estimates, revised estimates and actuals (central share, pass-through loans) exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-union-budget-2025-26",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Union Budget 2025-26 (Chennai Metro lines)",
+      "instructions": "From indiabudget.gov.in (previous budgets for earlier years), locate the Union Budget 2025-26 Ministry of Housing and Urban Affairs Notes on Demands for Grants or Expenditure Profile PDF that prints a Chennai Metro Phase II line. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-union-budget-2025-26",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 1 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Finance, Government of India",
+        "source_landing_page": "https://www.indiabudget.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://www.indiabudget.gov.in/",
+              "https://www.indiabudget.gov.in/previous_union_budget.php"
+            ],
+            "allowed_domains": [
+              "indiabudget.gov.in",
+              "www.indiabudget.gov.in"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "union_budget_metro_line_table",
+              "extraction_goal": "Extract the Chennai Metro Phase II budget estimates, revised estimates and actuals (central share, pass-through loans) exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp2-s1-union-budget-2026-27",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Chennai Metro Discover · Union Budget 2026-27 (Chennai Metro lines)",
+      "instructions": "From indiabudget.gov.in (previous budgets for earlier years), locate the Union Budget 2026-27 Ministry of Housing and Urban Affairs Notes on Demands for Grants or Expenditure Profile PDF that prints a Chennai Metro Phase II line. Fingerprint each file with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "cmp2-s1-union-budget-2026-27",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery: a few turns browsing the seed pages and fingerprinting up to 1 official files (about 4 turns x 50k tokens).",
+      "payload": {
+        "official_publisher": "Ministry of Finance, Government of India",
+        "source_landing_page": "https://www.indiabudget.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Corridor 4 and 5 stretches through Porur are open, how have target dates changed, and how do funds allocated and released compare with reported progress?",
+            "seed_urls": [
+              "https://www.indiabudget.gov.in/",
+              "https://www.indiabudget.gov.in/previous_union_budget.php"
+            ],
+            "allowed_domains": [
+              "indiabudget.gov.in",
+              "www.indiabudget.gov.in"
+            ],
+            "max_sources": 1,
+            "extraction_schema": {
+              "document_type": "union_budget_metro_line_table",
+              "extraction_goal": "Extract the Chennai Metro Phase II budget estimates, revised estimates and actuals (central share, pass-through loans) exactly as printed. Attribute every figure strictly to the exact budget line and year printed. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and put exact official wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

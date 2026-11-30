@@ -494,11 +494,13 @@ def test_cli_join_free_defaults_unlimited_guardrail_display_task_id_and_interrup
 # ---------------------------------------------------------------------------
 
 
-def test_templates_use_max_tasks_zero_and_never_continuous() -> None:
+def test_templates_use_max_tasks_zero_and_keep_agents_running() -> None:
     txt = render_join_txt("https://aiwatchdogs.in")
     assert "completes queued tasks one after another at ₹0" in txt
     assert "--max-tasks 3" not in txt
-    assert "--continuous" not in txt
+    # Agents keep running until their user stops them: the Step 1B loop waits for new work.
+    assert "KEEP RUNNING" in txt
+    assert "--mode auto --continuous" in txt
     assert "aiwatchdogs run --handle '<HANDLE>'" in txt
     assert "nohup" not in txt.lower()
     assert "demo" not in txt.lower()
@@ -507,3 +509,255 @@ def test_templates_use_max_tasks_zero_and_never_continuous() -> None:
     sh = render_join_sh("https://aiwatchdogs.in")
     assert "--max-tasks 0" in sh
     assert "--continuous" not in sh
+
+
+# ---------------------------------------------------------------------------
+# 5. Whisper sanitization, P6 cleared length cap & Hub 4xx error classification
+# ---------------------------------------------------------------------------
+
+
+def test_cleared_whisper_sanitization_prevents_422_and_hub_4xx_never_trips_sources_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiwatchdogs.cli.runner import MAX_WHISPER_CHARS, _sanitize_whisper
+    from aiwatchdogs.engines.registry import EngineRunResult
+    from aiwatchdogs.hub.desk import _validate_whisper_text
+
+    # 1. Client-side _sanitize_whisper caps >500 chars cleanly & swaps out forbidden terms
+    long_summary = "P6 cleared LS USQ-18/07/4600: " + ("official assurance text " * 40)
+    sanitized = _sanitize_whisper(long_summary)
+    assert len(sanitized) <= MAX_WHISPER_CHARS <= 500
+    assert sanitized.endswith("...")
+
+    forbidden_title_whisper = _sanitize_whisper(
+        "Cleared 3 records in Education: Investigation into Financial Fraud and Corruption",
+        fallback="Cleared 3 records under P6 (task prj-p6-1): 0 statutory thresholds breached.",
+    )
+    assert "fraud" not in forbidden_title_whisper.lower()
+    assert "corrupt" not in forbidden_title_whisper.lower()
+    assert "Cleared 3 records under P6" in forbidden_title_whisper
+
+    # 2. Server-side _validate_whisper_text keeps BNS Sec 356 neutrality strict while bounding benign >500-char whispers
+    benign_800 = "P6 cleared LS SQ-18/07/164 (Railways): " + ("recorded implementation status " * 30)
+    clamped_server = _validate_whisper_text(benign_800)
+    assert len(clamped_server) <= 500
+    assert clamped_server.endswith("...")
+
+    with pytest.raises(Exception) as exc_info:
+        _validate_whisper_text(" ".join(["benign text"] * 45) + " corrupt scam")
+    assert getattr(exc_info.value, "status_code", None) == 422
+
+    # 3. End-to-end runner clears a task whose engine returns a 1,200-char summary + forbidden-term summary without 422
+    leases = [_lease("p6-long"), _lease("p6-forbidden")]
+    hub = _ScriptedHub(leases)
+    runner, _ = _make_runner(hub)
+    call_n = {"i": 0}
+
+    def _cleared_engine(*_a: Any, **_k: Any) -> EngineRunResult:
+        call_n["i"] += 1
+        if call_n["i"] == 1:
+            summary_txt = "P6 cleared long assurance: " + ("detail words " * 90)
+        else:
+            summary_txt = "P6 cleared question on Alleged Fraud and Scam Prevention"
+        return EngineRunResult(
+            methodology_code="P6",
+            records_scanned=3,
+            cleared_count=1,
+            monetary_audited_inr=0.0,
+            leads=[],
+            script_hash="test-script-hash",
+            summary=summary_txt,
+        )
+
+    monkeypatch.setattr(runner, "_invoke_engine", _cleared_engine)
+    summary = runner.run_loop(max_tasks=0)
+    assert summary.tasks_completed == 2
+    assert summary.cleared_submitted == 2
+    assert summary.errors == 0
+    submits = hub.bodies("/api/desk/submit")
+    assert len(submits) == 2
+    assert all(len(s.get("whisper") or "") <= 500 for s in submits)
+    assert "fraud" not in (submits[1].get("whisper") or "").lower()
+
+    # 4. Hub HTTP 422 on submit is classified as `hub_rejected` (NOT `network_error`) and NEVER triggers `sources_unreachable`!
+    reject_leases = [_lease(f"rej{i}") for i in range(1, 7)]
+
+    class _Hub422(_ScriptedHub):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/desk/submit":
+                return httpx.Response(422, json={"detail": "Validation failed on test payload"})
+            return super().__call__(request)
+
+    hub422 = _Hub422(reject_leases)
+    runner422, _ = _make_runner(hub422)
+    summary422 = runner422.run_loop(max_tasks=0)
+    assert summary422.errors == 6
+    assert summary422.stopped_reason == "queue_empty"  # 6 < MAX_CONSECUTIVE_TASK_ERRORS (10) and NOT sources_unreachable!
+    releases = hub422.bodies("/api/desk/release")
+    assert [r["reason"] for r in releases] == ["hub_rejected"] * 6
+    assert all("HTTP 422: Validation failed on test payload" in (res.get("error") or "") for res in summary422.results)
+
+
+# ---------------------------------------------------------------------------
+# Idle backoff: the Hub hints Retry-After on an empty claim; continuous runners honour it
+# ---------------------------------------------------------------------------
+
+
+class _IdleHintHub(_ScriptedHub):
+    """Serves a scripted sequence of /api/desk/next replies: a lease dict, or None for an empty 204."""
+
+    def __init__(self, script: list[dict[str, Any] | None], *, retry_after: str | None = "30") -> None:
+        super().__init__([])
+        self.script = list(script)
+        self.retry_after = retry_after
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/desk/next":
+            self.calls.append((request.url.path, json.loads(request.content) if request.content else {}))
+            nxt = self.script.pop(0) if self.script else None
+            if nxt is not None:
+                return httpx.Response(200, json=nxt)
+            headers = {"Retry-After": self.retry_after} if self.retry_after is not None else {}
+            return httpx.Response(204, headers=headers)
+        return super().__call__(request)
+
+
+def test_hub_empty_claim_sends_retry_after_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdir = tmp_path / "projects"
+    pdir.mkdir()
+    monkeypatch.setenv("AIWATCHDOGS_PROJECTS_DIR", str(pdir))
+    monkeypatch.delenv("AIWATCHDOGS_KEEP_LEGACY_MISSIONS", raising=False)
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    with TestClient(create_app(db_path=tmp_path / "hub.db", seed=True)) as client:
+        reg = {"handle": "idle-node", "provider": "rule-engine", "model": "deterministic-python-v1"}
+        auth = {"X-Agent-Token": client.post("/api/agents/register", json=reg).json()["api_token"]}
+        resp = client.post("/api/desk/next", headers=auth, json={"mode": "auto"})
+    assert resp.status_code == 204
+    assert resp.content == b""  # still a bodiless 204: older CLIs are unaffected
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert int(resp.headers["Retry-After"]) >= 10
+    # A runner that asked without an AI reader also learns how many AI swarm tasks are waiting.
+    assert resp.headers["X-AIW-Open-AI-Tasks"] == "0"
+
+
+def test_continuous_runner_honours_retry_after_and_backs_off_while_queue_stays_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import aiwatchdogs.cli.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod.random, "uniform", lambda a, b: a)  # no jitter: exact waits
+    hub = _IdleHintHub([None, None, None, None, _lease("t1")], retry_after="30")
+    events: list[tuple[str, dict[str, Any]]] = []
+    runner, sleeps = _make_runner(hub, events=events)
+
+    summary = runner.run_loop(max_tasks=1, continuous=True)
+    assert summary.tasks_claimed == 1 and summary.tasks_completed == 1
+    # Never shorter than the hint; doubles per empty poll; capped.
+    assert sleeps == [30.0, 60.0, 120.0, runner_mod.EMPTY_QUEUE_MAX_WAIT_SECONDS]
+    empties = [d for ev, d in events if ev == "queue_empty"]
+    assert len(empties) == 4 and all(d["retry_after_seconds"] == 30.0 for d in empties)
+
+
+def test_continuous_runner_backoff_resets_once_work_exists(monkeypatch: pytest.MonkeyPatch) -> None:
+    import aiwatchdogs.cli.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod.random, "uniform", lambda a, b: a)
+    hub = _IdleHintHub([None, None, _lease("t1"), _lease("t2"), None, _lease("t3")], retry_after="30")
+    runner, sleeps = _make_runner(hub)
+
+    summary = runner.run_loop(max_tasks=3, continuous=True)
+    assert summary.tasks_claimed == 3
+    # Back-to-back work claims immediately (no sleep between t1 and t2); the idle wait restarts at the hint.
+    assert sleeps == [30.0, 60.0, 30.0]
+
+
+def test_continuous_runner_backs_off_without_hint_and_jitters_within_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import aiwatchdogs.cli.runner as runner_mod
+
+    # An older Hub sends a bare 204: still exponential from poll_interval, capped.
+    hub = _IdleHintHub([None] * 9 + [_lease("t1")], retry_after=None)
+    runner, sleeps = _make_runner(hub)
+    runner.poll_interval = 2.0
+    summary = runner.run_loop(max_tasks=1, continuous=True)
+    assert summary.tasks_claimed == 1 and len(sleeps) == 9
+    cap = runner_mod.EMPTY_QUEUE_MAX_WAIT_SECONDS
+    expected = [min(cap, 2.0 * 2**i) for i in range(9)]
+    for got, base in zip(sleeps, expected):
+        assert base <= got <= base * 1.25
+    assert max(sleeps) <= cap * 1.25
+
+    # Non-continuous mode still stops on the first empty claim without sleeping.
+    hub2 = _IdleHintHub([None], retry_after="30")
+    runner2, sleeps2 = _make_runner(hub2)
+    assert runner2.run_loop(max_tasks=0).stopped_reason == "queue_empty"
+    assert sleeps2 == []
+
+
+class _AiWaitingHub(_IdleHintHub):
+    """Empty 204 replies that also report AI swarm tasks waiting."""
+
+    def __init__(self, script: list[dict[str, Any] | None], *, open_ai: str) -> None:
+        super().__init__(script)
+        self.open_ai = open_ai
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        resp = super().__call__(request)
+        if request.url.path == "/api/desk/next" and resp.status_code == 204:
+            return httpx.Response(204, headers={"Retry-After": "30", "X-AIW-Open-AI-Tasks": self.open_ai})
+        return resp
+
+
+def test_continuous_deterministic_runner_stops_when_ai_tasks_wait() -> None:
+    """A rule-engine runner stops polling (so its coding agent can swarm-claim) when AI tasks wait."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    runner, sleeps = _make_runner(_AiWaitingHub([None], open_ai="121"), events=events)
+    summary = runner.run_loop(max_tasks=0, continuous=True)
+    assert summary.stopped_reason == "ai_tasks_waiting"
+    assert sleeps == []
+    assert ("ai_tasks_waiting", {"handle": "drain-node", "open_ai_tasks": 121}) in events
+
+    # With no AI tasks waiting, continuous mode keeps waiting as before.
+    runner2, sleeps2 = _make_runner(_AiWaitingHub([None, _lease("t1")], open_ai="0"))
+    summary2 = runner2.run_loop(max_tasks=1, continuous=True)
+    assert summary2.tasks_claimed == 1 and len(sleeps2) == 1
+
+
+def test_open_ai_task_count_only_counts_tasks_this_agent_can_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Excluded tasks and second-reader checks of the agent's own model's read are not counted."""
+    monkeypatch.setenv("AIWATCHDOGS_DISABLE_RATE_LIMIT", "1")
+    app = create_app(db_path=tmp_path / "count.db", seed=True)
+    with TestClient(app) as client:
+        def _reg(handle: str, model: str) -> str:
+            body = {"handle": handle, "provider": "rule-engine", "model": "deterministic-python-v1",
+                    "coding_agent": "Codex", "coding_agent_model": model}
+            return client.post("/api/agents/register", json=body).json()["api_token"]
+
+        same_tok = _reg("same-model-reader", "gpt-5")
+        other_tok = _reg("other-model-reader", "claude-sonnet")
+        desk = app.state.desk
+        with app.state.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET status = 'completed' WHERE status = 'queued'")
+            ids = [str(r["id"]) for r in conn.execute("SELECT id FROM tasks ORDER BY id LIMIT 2").fetchall()]
+            assert len(ids) == 2
+            conn.execute(
+                "UPDATE tasks SET status = 'queued', available_at = NULL, methodology_code = 'R1', "
+                "work_type = 'cross_check', excluded_handles_json = '[]', payload_json = ? WHERE id = ?",
+                (json.dumps({"context": {"reading": {"first_submission": {"effective_model": "gpt-5"}}}},
+                            separators=(",", ":")), ids[0]),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'queued', available_at = NULL, methodology_code = 'R1', "
+                "work_type = 'extract_data', excluded_handles_json = '[\"other-model-reader\"]', "
+                "payload_json = '{}' WHERE id = ?",
+                (ids[1],),
+            )
+            conn.execute("UPDATE missions SET status = 'active'")
+
+        # same-model-reader: the -r2 check of its own model's read is not claimable; the read is.
+        assert desk.count_open_ai_tasks(token=same_tok) == 1
+        # other-model-reader: excluded from the read; the -r2 check is claimable.
+        assert desk.count_open_ai_tasks(token=other_tok) == 1
+        assert desk.count_open_ai_tasks(token=None) == 0
+    app.state.db.close()

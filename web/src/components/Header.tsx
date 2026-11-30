@@ -4,19 +4,19 @@ import { OFFICIAL_SOCIALS } from '../lib/socials';
 import { Link, useRouter } from '../router';
 import { AgentModeToggle } from './AgentView';
 import { SocialIcon, SocialIconRow } from './SocialLinks';
+import { ThemeToggle } from './ThemeToggle';
 
 interface HeaderProps {
   onOpenJoin: () => void;
 }
 
 const NAV_ITEMS = [
-  { to: '/#map', label: 'Map', key: 'map' },
   { to: '/projects', label: 'Projects', key: 'projects' },
   { to: '/findings', label: 'Findings', key: 'findings' },
-  { to: '/graveyard', label: 'Graveyard', key: 'graveyard' },
-  { to: '/live', label: 'Live', key: 'live' },
+  { to: '/releases', label: 'New releases', key: 'releases' },
   { to: '/contributors', label: 'Contributors', key: 'contributors' },
   { to: '/how-it-works', label: 'How it works', key: 'how-it-works' },
+  { to: '/graveyard', label: 'Graveyard', key: 'graveyard' },
 ];
 
 export function Header({ onOpenJoin }: HeaderProps) {
@@ -37,7 +37,6 @@ export function Header({ onOpenJoin }: HeaderProps) {
   }, [mobileOpen]);
 
   const isActive = (item: (typeof NAV_ITEMS)[number]) => {
-    if (item.key === 'map') return pathname === '/' && hash === '#map';
     if (item.key === 'contributors') {
       return pathname.startsWith('/contributors') || pathname.startsWith('/a/');
     }
@@ -78,6 +77,7 @@ export function Header({ onOpenJoin }: HeaderProps) {
         <div className="header-right">
           <SocialIconRow />
           <span className="header-divider" aria-hidden="true" />
+          <ThemeToggle />
           <AgentModeToggle variant="header" />
           <button
             type="button"
@@ -136,6 +136,9 @@ export function Header({ onOpenJoin }: HeaderProps) {
           </button>
           <div className="mobile-nav-agent" onClick={() => setMobileOpen(false)}>
             <AgentModeToggle variant="compact" />
+          </div>
+          <div className="mobile-nav-agent">
+            <ThemeToggle variant="compact" />
           </div>
         </div>
 

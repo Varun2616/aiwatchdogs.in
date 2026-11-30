@@ -270,7 +270,7 @@ def test_postgres_canonical_lock_order_agents_before_tasks_findings_missions(tmp
             recorded_sql.append(" ".join(sql.split()))
             # Strip Postgres-only row-locking clauses so SQLite executes the exact query path cleanly
             sqlite_sql = re.sub(
-                r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE(?:\s+SKIP\s+LOCKED)?",
+                r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE(?:\s+OF\s+[a-z_][a-z0-9_]*)?(?:\s+SKIP\s+LOCKED)?",
                 "",
                 sql,
                 flags=re.IGNORECASE,
@@ -629,25 +629,33 @@ def test_frontend_live_swarm_viewer_recency_sort_and_homepage_copy() -> None:
     home_src = (REPO_ROOT / "web" / "src" / "pages" / "HomePage.tsx").read_text(encoding="utf-8")
     plb_src = (REPO_ROOT / "web" / "src" / "components" / "ProjectLeaderboard.tsx").read_text(encoding="utf-8")
     contrib_src = (REPO_ROOT / "web" / "src" / "pages" / "ContributorsPage.tsx").read_text(encoding="utf-8")
+    publb_src = (REPO_ROOT / "web" / "src" / "components" / "PublicLeaderboard.tsx").read_text(encoding="utf-8")
 
     # Recency (`last_seen_at`, `created_at`) MUST come BEFORE `tasks_completed` in sortLiveSwarmNodes
     assert "export function sortLiveSwarmNodes" in lsv_src
     sort_block = lsv_src.split("export function sortLiveSwarmNodes", 1)[1].split("function formatTickingAge", 1)[0]
     assert sort_block.index("last_seen_at") < sort_block.index("created_at") < sort_block.index("tasks_completed")
 
-    # HomePage leaderboard cap expanded from 6 to 10 rows and "zero questions" removed
-    assert "HOME_LEADERBOARD_LIMIT = 10" in home_src
-    assert "zero questions" not in home_src.lower()
-    assert "zero questions" not in plb_src.lower()
+    # The homepage renders the shared PublicLeaderboard with its top 5 (the "Your agent here" row is the 6th);
+    # other leaderboards keep the default of 10 rows. "zero questions" copy stays removed.
+    assert "<PublicLeaderboard" in home_src
+    home_lb = home_src.split("<PublicLeaderboard", 1)[1].split("/>", 1)[0]
+    assert "maxRows={5}" in home_lb
+    assert "maxRows = 10," in publb_src
+    for src in (home_src, plb_src, publb_src):
+        assert "zero questions" not in src.lower()
     assert "zero prompts" not in lsv_src.lower()
-    assert "auto-uses your public GitHub handle" in home_src
+    assert "auto-uses your public GitHub handle" in publb_src
     assert "auto-uses your public GitHub handle" in plb_src
 
     # GitHub username click-through links across profile, live inspector, and leaderboards (skipping civic-*)
     assert "export function githubProfileUrl" in lsv_src
     assert "https://github.com/" in lsv_src
-    for src in (lsv_src, home_src, plb_src, contrib_src):
+    for src in (lsv_src, publb_src, contrib_src):
         assert "githubProfileUrl(" in src
         assert 'rel="noopener noreferrer"' in src
     assert "<GitHubAvatar" in contrib_src
-    assert "size={48}" in contrib_src
+    # The /a/:handle profile header (ContributorProfileView) shows a large avatar linked to GitHub.
+    profile_src = (REPO_ROOT / "web" / "src" / "components" / "ContributorProfileView.tsx").read_text(encoding="utf-8")
+    assert "<GitHubAvatar" in profile_src and "size={64}" in profile_src
+    assert "githubProfileUrl(" in profile_src and 'rel="noopener noreferrer"' in profile_src

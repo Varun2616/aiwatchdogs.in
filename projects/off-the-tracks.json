@@ -1,0 +1,287 @@
+{
+  "slug": "off-the-tracks",
+  "project_code": "P17",
+  "priority": 3,
+  "title": "Off the Tracks: Railway Safety Vacancies, RRSK Safety Funds & Accident Inquiry Findings",
+  "summary": "Indian Railways operates on a ₹1 lakh crore Rashtriya Rail Sanraksha Kosh (RRSK) safety mandate alongside statutory accident inquiries by the independent Commissioner of Railway Safety (CRS), yet derailments, track-renewal backlogs, and non-safety fund diversions keep recurring. This 3-stage AI swarm fingerprints official CRS Annual Reports, Accident Abstracts, and CAG Railway audits, verifies every accident, vacancy, and safety-fund row with dual models, and publishes 3-of-3 peer-verified findings.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "audit",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Indian Railways (17 Zonal Railways & Ministry of Railways)",
+  "authority": "Commissioner of Railway Safety (Ministry of Civil Aviation), Ministry of Railways (Railway Board), and CAG of India",
+  "statutory_anchors": [
+    "Railways-Act-1989-Sec-113-122",
+    "Constitution-Art-148-151",
+    "GFR-2017-R238-239"
+  ],
+  "scope": [
+    "Official Commissioner of Railway Safety (CRS) Annual Reports, Accident Abstracts, and Key Safety Recommendations on crs.gov.in.",
+    "Official CAG Union Railways Performance and Compliance Audit Reports on cag.gov.in covering RRSK safety fund expenditure, derailments, track renewals, signalling/Kavach, and zone safety-category staff vacancies.",
+    "Quantified railway safety metrics: consequential train accidents by zone & statutory cause, casualties, RRSK budgeted vs. actual spend & non-safety expenditure, and pending CRS recommendations.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+  ],
+  "out_of_scope": [
+    "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official published text and figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "Commissioner of Railway Safety (CRS) — Official Annual Reports",
+      "publisher": "Commission of Railway Safety, Government of India",
+      "url": "https://crs.gov.in/publications/annual-report/"
+    },
+    {
+      "name": "Commissioner of Railway Safety (CRS) — Accident Inquiry Abstracts",
+      "publisher": "Commission of Railway Safety, Government of India",
+      "url": "https://crs.gov.in/publications/annual-report-1/"
+    },
+    {
+      "name": "CAG of India — Union Railways Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?gt=50&udt=59"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Cross-report reconciliation linking CAG RRSK track-renewal shortfalls to CRS derailment causes by Railway Zone",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 cross-check joining verified CRS zone accident tables with CAG RRSK expenditure findings."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "ott-s1-crs-annual-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Rail Safety Discover · CRS Official Annual Reports (Consequential Accidents & Causes)",
+      "instructions": "Visit the official Commissioner of Railway Safety Annual Reports seed URL, locate up to 4 most recent English CRS Annual Report PDFs containing zone-wise consequential train accidents, derailment counts, casualties, and statutory cause classifications. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ott-s1-crs-annual-reports",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official CRS Annual Report PDFs.",
+      "payload": {
+        "official_publisher": "Commissioner of Railway Safety (CRS)",
+        "source_landing_page": "https://crs.gov.in/publications/annual-report/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Railway Zones and statutory causes (track defects, equipment failure, signalling, railway staff error) account for the highest consequential train accidents and casualties in official CRS Annual Reports?",
+            "seed_urls": [
+              "https://crs.gov.in/publications/annual-report/"
+            ],
+            "allowed_domains": [
+              "crs.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "crs_accident_statistics_table",
+              "extraction_goal": "Extract Zonal Railway or cause-wise consequential train accidents, derailments, fatalities, and injuries from official CRS Annual Report tables. Attribute every figure strictly to the exact Railway Zone, cause category, or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact CRS wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "accidents_count",
+                "fatalities_count",
+                "injuries_count"
+              ],
+              "numeric_fields": [
+                "accidents_count",
+                "fatalities_count",
+                "injuries_count"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ott-s1-crs-accident-abstracts",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Rail Safety Discover · CRS Accident Abstracts & Statutory Inquiry Summaries",
+      "instructions": "Visit the official CRS Accident Abstracts seed URL, locate up to 4 English official CRS Accident Abstract PDFs documenting consequential train accidents, derailments, casualties, and statutory cause classifications by zone or circle. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ott-s1-crs-accident-abstracts",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official CRS Accident Abstract PDFs.",
+      "payload": {
+        "official_publisher": "Commissioner of Railway Safety (CRS)",
+        "source_landing_page": "https://crs.gov.in/publications/annual-report-1/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Railway Zones, circles, and statutory failure modes account for the highest consequential accidents and casualties across official CRS Accident Inquiry Abstracts?",
+            "seed_urls": [
+              "https://crs.gov.in/publications/annual-report-1/"
+            ],
+            "allowed_domains": [
+              "crs.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "crs_inquiry_abstract_table",
+              "extraction_goal": "Extract consequential accident counts, fatalities, and injuries by Railway Zone, circle, or statutory cause from official CRS Accident Abstract PDFs (leave recommendation tallies to ott-s1-crs-recommendations). Attribute each row strictly to the exact Railway Zone, circle, or cause printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and place exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "accidents_count",
+                "fatalities_count",
+                "injuries_count"
+              ],
+              "numeric_fields": [
+                "accidents_count",
+                "fatalities_count",
+                "injuries_count"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ott-s1-crs-recommendations",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Rail Safety Discover · CRS Key Safety Recommendations & Inquiry Status",
+      "instructions": "Visit the official CRS enquiries and key safety recommendations seed URLs, locate up to 4 English official CRS PDFs listing statutory safety inquiries and accepted vs. pending recommendations. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ott-s1-crs-recommendations",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CRS enquiries and safety recommendation PDFs.",
+      "payload": {
+        "official_publisher": "Commissioner of Railway Safety (CRS)",
+        "source_landing_page": "https://crs.gov.in/safety-scenario/crs-enquiries/",
+        "context": {
+          "discovery": {
+            "audit_question": "Which statutory CRS safety recommendations remain pending or unimplemented across Railway Zones in official CRS enquiry records?",
+            "seed_urls": [
+              "https://crs.gov.in/safety-scenario/crs-enquiries/",
+              "https://crs.gov.in/saftey-recommendations/key-safety-recommendations-of-accident-enquiries/"
+            ],
+            "allowed_domains": [
+              "crs.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "crs_recommendations_table",
+              "extraction_goal": "Extract circle, zone, or year-wise CRS statutory inquiries conducted and safety recommendations made, accepted, or pending. Attribute each row strictly to the exact Railway Zone, circle, or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact CRS text only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "inquiries_or_made",
+                "accepted_count",
+                "pending_count"
+              ],
+              "numeric_fields": [
+                "inquiries_or_made",
+                "accepted_count",
+                "pending_count"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ott-s1-cag-rrsk-derailments",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Rail Safety Discover · CAG Union Railways Audits (RRSK Safety Fund & Derailments)",
+      "instructions": "Visit the CAG Union Railways archive seed URL, locate up to 4 recent English CAG Railway Performance or Compliance Audit PDFs (2021-2026) auditing Derailments, Rashtriya Rail Sanraksha Kosh (RRSK) allocation vs. expenditure, non-safety diversions, or track-renewal shortfalls. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ott-s1-cag-rrsk-derailments",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG Union Railways audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Union Railways)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?gt=50&udt=59",
+        "context": {
+          "discovery": {
+            "audit_question": "How much Rashtriya Rail Sanraksha Kosh (RRSK) and track-renewal funding went unspent or was charged to non-safety items across Zonal Railways in official CAG Railway audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?gt=50&udt=59"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_railway_rrsk_table",
+              "extraction_goal": "Extract Zonal Railway or year-wise RRSK allotments, expenditure, shortfalls, non-safety charges, or derailment cost figures from CAG Railway audit tables. Attribute each figure strictly to the exact Zonal Railway or head printed on that row. Keep amount_printed verbatim, copy printed unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ott-s1-cag-rail-vacancies-works",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Rail Safety Discover · CAG Railway Safety Staffing, Signalling & Track Maintenance Audits",
+      "instructions": "Visit the CAG railway-keyword search seed URL, locate up to 4 English CAG Railway audit PDFs quantifying safety-category staff vacancies (loco pilots, track maintainers, signalling), track-machine utilization gaps, or signalling/bridge safety works. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "ott-s1-cag-rail-vacancies-works",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG railway-keyword audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Union Railways)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=railway",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Zonal Railways have the largest safety-category staff vacancies, overdue bridge inspections, or incomplete track-renewal and signalling targets in official CAG audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=railway"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_railway_staffing_table",
+              "extraction_goal": "Extract Zonal Railway safety-category sanctioned posts, on-roll strength, and vacant posts (or planned vs. completed safety inspections/track renewals) from CAG Railway tables. Attribute each row strictly to the exact Railway Zone or cadre printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "sanctioned_or_planned",
+                "actual_or_on_roll",
+                "shortfall_or_vacant"
+              ],
+              "numeric_fields": [
+                "sanctioned_or_planned",
+                "actual_or_on_roll",
+                "shortfall_or_vacant"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

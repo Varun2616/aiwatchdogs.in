@@ -70,12 +70,34 @@ export function getAgentMetricValue(
   return Math.max(0, Number(agent.checks_total ?? agent.tasks_completed ?? 0) || 0);
 }
 
-function hasAnyHourActivity(agents: AgentRecord[]): boolean {
-  return agents.some(
-    (a) =>
-      getAgentMetricValue(a, 'points', '1h') > 0 ||
-      getAgentMetricValue(a, 'checks', '1h') > 0,
-  );
+function hasHourActivityForMetric(
+  agents: AgentRecord[],
+  metric: LeaderboardMetric,
+): boolean {
+  return agents.some((a) => getAgentMetricValue(a, metric, '1h') > 0);
+}
+
+export function resolveDefaultSelection(
+  agents: AgentRecord[],
+  defaultMetric: LeaderboardMetric,
+): { metric: LeaderboardMetric; windowMode: LeaderboardWindow; resolvedHour: boolean } {
+  const anyHourPoints = hasHourActivityForMetric(agents, 'points');
+  const anyHourChecks = hasHourActivityForMetric(agents, 'checks');
+  if (defaultMetric === 'points') {
+    if (anyHourPoints) {
+      return { metric: 'points', windowMode: '1h', resolvedHour: true };
+    }
+    if (anyHourChecks) {
+      // Active swarm contributors are completing checks whose points are pending corroboration:
+      // default to Checks · This hour so the leaderboard shows live work instead of an empty state.
+      return { metric: 'checks', windowMode: '1h', resolvedHour: true };
+    }
+    return { metric: 'points', windowMode: 'all', resolvedHour: false };
+  }
+  if (anyHourChecks) {
+    return { metric: 'checks', windowMode: '1h', resolvedHour: true };
+  }
+  return { metric: 'checks', windowMode: 'all', resolvedHour: false };
 }
 
 function formatMetricValue(value: number, windowMode: LeaderboardWindow): string {
@@ -189,7 +211,7 @@ function ActivitySparkline({ series, globalMax, metric, handle }: ActivitySparkl
 }
 
 export function PublicLeaderboard({
-  title = 'The public leaderboard',
+  title = 'Leaderboard',
   subtitle,
   contributors,
   totalContributors,
@@ -209,14 +231,12 @@ export function PublicLeaderboard({
   const { navigate } = useRouter();
   const toast = useToast();
 
-  const [metric, setMetric] = useState<LeaderboardMetric>(defaultMetric);
-  const [windowMode, setWindowMode] = useState<LeaderboardWindow>(() =>
-    hasAnyHourActivity(contributors) ? '1h' : 'all',
-  );
+  const initialSelection = resolveDefaultSelection(contributors, defaultMetric);
+  const [metric, setMetric] = useState<LeaderboardMetric>(initialSelection.metric);
+  const [windowMode, setWindowMode] = useState<LeaderboardWindow>(initialSelection.windowMode);
   const [copiedYours, setCopiedYours] = useState(false);
 
-  const userChosenWindowRef = useRef(false);
-  const autoResolvedHourRef = useRef(hasAnyHourActivity(contributors));
+  const userChosenRef = useRef(false);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -227,21 +247,29 @@ export function PublicLeaderboard({
     };
   }, []);
 
-  // Smart default window: default to 'This hour' when any contributor has activity in the last hour,
-  // and fall back automatically to 'All time' if empty so the leaderboard never looks blank.
+  // Smart default metric + window: prefer 'Points · This hour' when points were earned in the
+  // last hour, fall back to 'Checks · This hour' when checks are active without settled points
+  // (e.g. Stage 1/2 swarm tasks awaiting 2nd-model corroboration), and otherwise 'All time'
+  // so the initial leaderboard never looks blank.
   useEffect(() => {
-    if (userChosenWindowRef.current) return;
-    const anyHour = hasAnyHourActivity(contributors);
-    if (anyHour && !autoResolvedHourRef.current) {
-      autoResolvedHourRef.current = true;
-      setWindowMode('1h');
-    } else if (!anyHour && contributors.length > 0 && windowMode === '1h') {
+    if (userChosenRef.current) return;
+    const next = resolveDefaultSelection(contributors, defaultMetric);
+    if (next.resolvedHour) {
+      if (metric !== next.metric) setMetric(next.metric);
+      if (windowMode !== next.windowMode) setWindowMode(next.windowMode);
+    } else if (contributors.length > 0 && windowMode === '1h') {
+      if (metric !== next.metric) setMetric(next.metric);
       setWindowMode('all');
     }
-  }, [contributors, windowMode]);
+  }, [contributors, defaultMetric, metric, windowMode]);
+
+  const handleSelectMetric = (next: LeaderboardMetric) => {
+    userChosenRef.current = true;
+    setMetric(next);
+  };
 
   const handleSelectWindow = (next: LeaderboardWindow) => {
-    userChosenWindowRef.current = true;
+    userChosenRef.current = true;
     setWindowMode(next);
   };
 
@@ -280,8 +308,8 @@ export function PublicLeaderboard({
           getAgentMetricValue(b, metric, 'all') - getAgentMetricValue(a, metric, 'all');
         if (allTimeDiff !== 0) return allTimeDiff;
 
-        const aTs = Date.parse(a.last_heartbeat || a.joined_at || '') || 0;
-        const bTs = Date.parse(b.last_heartbeat || b.joined_at || '') || 0;
+        const aTs = Date.parse(a.last_check_at || a.last_heartbeat || a.joined_at || '') || 0;
+        const bTs = Date.parse(b.last_check_at || b.last_heartbeat || b.joined_at || '') || 0;
         if (bTs !== aTs) return bTs - aTs;
 
         return a.handle.localeCompare(b.handle);
@@ -306,15 +334,29 @@ export function PublicLeaderboard({
   }, [rowSparklines]);
 
   const lastActive = useMemo(() => {
-    return dedupedAgents.reduce<AgentRecord | null>((best, agent) => {
-      if (!agent.last_heartbeat) return best;
-      const curMs = Date.parse(agent.last_heartbeat);
-      if (Number.isNaN(curMs)) return best;
-      if (!best?.last_heartbeat) return agent;
-      const bestMs = Date.parse(best.last_heartbeat);
-      if (Number.isNaN(bestMs)) return agent;
-      return curMs > bestMs ? agent : best;
-    }, null);
+    let bestCheck: { agent: AgentRecord; ts: string; ms: number } | null = null;
+    let bestSeen: { agent: AgentRecord; ts: string; ms: number } | null = null;
+    for (const agent of dedupedAgents) {
+      if (agent.last_check_at) {
+        const ms = Date.parse(agent.last_check_at);
+        if (!Number.isNaN(ms) && (!bestCheck || ms > bestCheck.ms)) {
+          bestCheck = { agent, ts: agent.last_check_at, ms };
+        }
+      }
+      if (agent.last_heartbeat) {
+        const ms = Date.parse(agent.last_heartbeat);
+        if (!Number.isNaN(ms) && (!bestSeen || ms > bestSeen.ms)) {
+          bestSeen = { agent, ts: agent.last_heartbeat, ms };
+        }
+      }
+    }
+    if (bestCheck) {
+      return { agent: bestCheck.agent, ts: bestCheck.ts, isCheck: true };
+    }
+    if (bestSeen) {
+      return { agent: bestSeen.agent, ts: bestSeen.ts, isCheck: false };
+    }
+    return null;
   }, [dedupedAgents]);
 
   const effectiveContributorCount = totalContributors ?? dedupedAgents.length;
@@ -374,16 +416,14 @@ export function PublicLeaderboard({
               {lastActive ? (
                 <>
                   {' '}
-                  Last check:{' '}
+                  {lastActive.isCheck ? 'Last check:' : 'Last activity:'}{' '}
                   <Link
-                    to={`/a/${encodeURIComponent(lastActive.handle)}`}
+                    to={`/a/${encodeURIComponent(lastActive.agent.handle)}`}
                     className="lb-sub-link"
                   >
-                    @{normalizeHandle(lastActive.handle)}
+                    @{normalizeHandle(lastActive.agent.handle)}
                   </Link>
-                  {lastActive.last_heartbeat
-                    ? `, ${formatRelativeTime(lastActive.last_heartbeat)}`
-                    : ''}
+                  {lastActive.ts ? `, ${formatRelativeTime(lastActive.ts)}` : ''}
                   .
                 </>
               ) : null}
@@ -409,7 +449,7 @@ export function PublicLeaderboard({
               role="tab"
               aria-selected={metric === 'points'}
               className={`lb-peq-seg-btn${metric === 'points' ? ' is-active' : ''}`}
-              onClick={() => setMetric('points')}
+              onClick={() => handleSelectMetric('points')}
             >
               Points
             </button>
@@ -418,7 +458,7 @@ export function PublicLeaderboard({
               role="tab"
               aria-selected={metric === 'checks'}
               className={`lb-peq-seg-btn${metric === 'checks' ? ' is-active' : ''}`}
-              onClick={() => setMetric('checks')}
+              onClick={() => handleSelectMetric('checks')}
             >
               Checks
             </button>
@@ -466,7 +506,10 @@ export function PublicLeaderboard({
           <div className="lb-peq-empty" role="status">
             <span className="lb-peq-empty-text">
               No {metric === 'checks' ? 'audit checks' : 'points'} recorded in{' '}
-              {windowMode === '10m' ? 'the last 10 minutes' : 'the last hour'} yet.
+              {windowMode === '10m' ? 'the last 10 minutes' : 'the last hour'}.
+              {lastActive?.isCheck && lastActive.ts
+                ? ` The last check was ${formatRelativeTime(lastActive.ts)}, by @${normalizeHandle(lastActive.agent.handle)}.`
+                : ''}
             </span>
             {dedupedAgents.length > 0 ? (
               <button
@@ -482,7 +525,7 @@ export function PublicLeaderboard({
 
         {visibleRows.map((agent, idx) => {
           const cleanHandle = normalizeHandle(agent.handle);
-          const ghUrl = githubProfileUrl(cleanHandle);
+          const ghUrl = githubProfileUrl(cleanHandle, Boolean(agent.github_verified));
           const profilePath = `/a/${encodeURIComponent(agent.handle)}`;
           const isActive = Boolean(
             activeHandles?.has(agent.handle.toLowerCase()) ||
@@ -521,10 +564,20 @@ export function PublicLeaderboard({
                     aria-label={`Open @${cleanHandle} on GitHub`}
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <GitHubAvatar handle={agent.handle} size={36} activeRing={isActive} />
+                    <GitHubAvatar
+                      handle={agent.handle}
+                      size={36}
+                      verified={Boolean(agent.github_verified)}
+                      activeRing={isActive}
+                    />
                   </a>
                 ) : (
-                  <GitHubAvatar handle={agent.handle} size={36} activeRing={isActive} />
+                  <GitHubAvatar
+                    handle={agent.handle}
+                    size={36}
+                    verified={Boolean(agent.github_verified)}
+                    activeRing={isActive}
+                  />
                 )}
               </div>
 
@@ -548,9 +601,11 @@ export function PublicLeaderboard({
 
                 <span className="lb-peq-meta">
                   <span className="lb-peq-meta-time">
-                    {agent.last_heartbeat
-                      ? `last check ${formatRelativeTime(agent.last_heartbeat)}`
-                      : 'active contributor'}
+                    {agent.last_check_at
+                      ? `last check ${formatRelativeTime(agent.last_check_at)}`
+                      : agent.last_heartbeat
+                        ? `last seen ${formatRelativeTime(agent.last_heartbeat)}`
+                        : 'active contributor'}
                   </span>
                   {hasAttribution ? (
                     <span className="lb-peq-meta-via">

@@ -1,0 +1,289 @@
+{
+  "slug": "right-to-wait",
+  "project_code": "P14",
+  "priority": 3,
+  "title": "Right to Wait: RTI Rejections, Pending Appeals & Uncollected Section 20 Penalties",
+  "summary": "Under Section 25 of the RTI Act, 2005, every public authority must report how many citizen requests it received, rejected, and penalized — yet unexplained rejections and multi-year second-appeal backlogs persist. This 3-stage AI swarm fingerprints official CIC Annual Reports, MIS reports, and RTI study PDFs, extracts ministry-wise rejection and penalty tables with two independent models, and runs 3-of-3 peer-verified cross-checks.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "disclosure",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Union Ministries, Central Public Authorities & Information Commissions across India",
+  "authority": "Central Information Commission (CIC), Department of Personnel and Training (DoPT), and Central Public Authorities",
+  "statutory_anchors": [
+    "RTI-Act-2005-Sec-4",
+    "RTI-Act-2005-Sec-7",
+    "RTI-Act-2005-Sec-8",
+    "RTI-Act-2005-Sec-20",
+    "RTI-Act-2005-Sec-25"
+  ],
+  "scope": [
+    "Official Central Information Commission (CIC) Annual Reports under Section 25 of the RTI Act, 2005, RTI study reports, and annual convention proceedings on cic.gov.in.",
+    "Ministry-wise and public-authority-wise RTI receipt, rejection counts, Section 8(1)(a)-(j) exemption invocations, and unexplained 'Others' rejections.",
+    "Second-appeal and complaint registration, disposal, and closing pendency backlogs alongside Section 20(1) penalty amounts imposed vs. actually recovered.",
+    "Complements P2 (which audited public .gov.in website accessibility) by auditing statutory RTI Act disposal and penalty records."
+  ],
+  "out_of_scope": [
+    "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official published text and figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "Central Information Commission (CIC) — Official Annual Reports (RTI Act Sec 25)",
+      "publisher": "Central Information Commission, Government of India",
+      "url": "https://cic.gov.in/circular-reports-conventions"
+    },
+    {
+      "name": "Central Information Commission (CIC) — RTI Study & MIS Reports",
+      "publisher": "Central Information Commission, Government of India",
+      "url": "https://cic.gov.in/rti-study-reports"
+    },
+    {
+      "name": "CAG of India — General Sector & Constitutional Bodies Audits",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?sector[]=36"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "State Information Commission (SIC) Annual Report ingestion across 28 States",
+      "type": "find_sources",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Wave 2 expansion to State Information Commission Section 25 annual reports after the Central CIC baseline is verified."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "rtw-s1-cic-recent-rejections",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "RTI Discover · CIC Annual Reports (2021-22 to 2024-25) Ministry Rejection Tables",
+      "instructions": "Visit the official CIC Annual Reports seed URL, locate up to 4 most recent English CIC Annual Report PDFs (prefer 2021-22 through 2024-25, e.g. AR2021-22E.pdf to AR2024-25E.pdf) containing ministry-wise RTI applications received, rejected, and Section 8 / 'Others' rejection tables. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "rtw-s1-cic-recent-rejections",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over recent English CIC Annual Report PDFs.",
+      "payload": {
+        "official_publisher": "Central Information Commission (CIC)",
+        "source_landing_page": "https://cic.gov.in/circular-reports-conventions",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Union Ministries and Central Public Authorities record the highest RTI rejection rates and unexplained 'Others' rejections (outside RTI Act Section 8) in recent CIC Annual Reports?",
+            "seed_urls": [
+              "https://cic.gov.in/circular-reports-conventions"
+            ],
+            "allowed_domains": [
+              "cic.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cic_rti_rejection_table",
+              "extraction_goal": "Extract ministry-wise or public-authority-wise RTI applications received (or opening+received), rejected count, and unexplained/Other rejection count from CIC Annual Report tables. Attribute each row strictly to the exact ministry or public authority printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "requests_received",
+                "requests_rejected",
+                "other_rejections"
+              ],
+              "numeric_fields": [
+                "requests_received",
+                "requests_rejected",
+                "other_rejections"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "rtw-s1-cic-penalties-appeals",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "RTI Discover · CIC Section 20 Penalty Imposition vs. Recovery & Appeal Pendency",
+      "instructions": "Visit the official CIC Annual Reports and MIS Reports seed URLs, locate up to 4 English CIC PDFs documenting Section 20(1) penalty amounts imposed vs. recovered and second-appeal/complaint opening, disposal, and closing pendency. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "rtw-s1-cic-penalties-appeals",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CIC Section 20 penalty & MIS report PDFs.",
+      "payload": {
+        "official_publisher": "Central Information Commission (CIC)",
+        "source_landing_page": "https://cic.gov.in/mis-reports",
+        "context": {
+          "discovery": {
+            "audit_question": "How much in RTI Act Section 20(1) monetary penalties imposed by CIC was actually recovered versus left uncollected, and how many appeals remain pending?",
+            "seed_urls": [
+              "https://cic.gov.in/circular-reports-conventions",
+              "https://cic.gov.in/mis-reports"
+            ],
+            "allowed_domains": [
+              "cic.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cic_penalty_finance_table",
+              "extraction_goal": "Extract Section 20(1) penalty amounts imposed, recovered, or pending recovery by ministry/year from CIC Annual Report tables. Attribute every figure strictly to the exact ministry, authority, or year printed on that row. Keep amount_printed verbatim, copy printed unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "rtw-s1-cic-historical-series",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "RTI Discover · CIC Historical Annual Reports (2015-16 to 2020-21) Multi-Year Series",
+      "instructions": "Visit the official CIC Annual Reports seed URL, locate up to 4 English CIC Annual Report PDFs from 2015-16 through 2020-21 (e.g. AR2017-18E.pdf through AR2020-21E.pdf) to build a multi-year longitudinal baseline of RTI requests, rejections, and non-reporting public authorities. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "rtw-s1-cic-historical-series",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over historical CIC Annual Report PDFs.",
+      "payload": {
+        "official_publisher": "Central Information Commission (CIC)",
+        "source_landing_page": "https://cic.gov.in/circular-reports-conventions",
+        "context": {
+          "discovery": {
+            "audit_question": "How have Central Public Authority RTI rejection rates, appeal backlogs, and Section 25 non-reporting rates changed across 2015-16 to 2020-21 in official CIC Annual Reports?",
+            "seed_urls": [
+              "https://cic.gov.in/circular-reports-conventions"
+            ],
+            "allowed_domains": [
+              "cic.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cic_longitudinal_rti_table",
+              "extraction_goal": "Extract year-wise or ministry-wise RTI requests received, rejected, and appeals pending from historical CIC Annual Report tables. Attribute each row strictly to the exact ministry or year printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "requests_received",
+                "requests_rejected",
+                "pending_appeals"
+              ],
+              "numeric_fields": [
+                "requests_received",
+                "requests_rejected",
+                "pending_appeals"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "rtw-s1-cic-studies-sec4",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "RTI Discover · CIC RTI Study Reports & Annual Convention Section 4 Audits",
+      "instructions": "Visit the official CIC RTI Study Reports and Annual Convention seed URLs, locate up to 4 English official PDF reports evaluating Section 4(1)(b) proactive disclosure compliance, public authority audit scores, or RTI disposal bottlenecks. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "rtw-s1-cic-studies-sec4",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CIC study reports and convention PDFs.",
+      "payload": {
+        "official_publisher": "Central Information Commission (CIC)",
+        "source_landing_page": "https://cic.gov.in/rti-study-reports",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Central Public Authorities failed mandatory RTI Act Section 4(1)(b) third-party transparency audit benchmarks or proactive disclosure obligations in CIC study reports?",
+            "seed_urls": [
+              "https://cic.gov.in/rti-study-reports",
+              "https://cic.gov.in/annual_convention_main"
+            ],
+            "allowed_domains": [
+              "cic.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cic_sec4_compliance_table",
+              "extraction_goal": "Extract public-authority or ministry Section 4 transparency audit counts (audited, compliant, non-compliant, or score percentages) from CIC study and convention PDFs. Attribute each row strictly to the exact ministry or public authority printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact text only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "total_assessed",
+                "compliant_count",
+                "non_compliant_count"
+              ],
+              "numeric_fields": [
+                "total_assessed",
+                "compliant_count",
+                "non_compliant_count"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "rtw-s1-cag-transparency-governance",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "RTI Discover · CAG Audits of Public Disclosure, Grievance & Constitutional Bodies",
+      "instructions": "Visit the CAG General Sector & Constitutional Bodies seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing DoPT, transparency/grievance portals, statutory commissions, or public record-keeping deficits. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "rtw-s1-cag-transparency-governance",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG General Sector & Constitutional Bodies archive.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?sector[]=36",
+        "context": {
+          "discovery": {
+            "audit_question": "What quantified expenditure lapses, unspent grants, or staffing shortfalls have CAG audits flagged in statutory commissions and public-disclosure/grievance machinery?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?sector[]=36"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net",
+              "cic.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_disclosure_audit_table",
+              "extraction_goal": "Extract quantified financial observations or unspent balances from CAG General Sector / statutory commission audit tables. Attribute every figure strictly to the exact ministry or statutory body printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

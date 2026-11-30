@@ -1,0 +1,300 @@
+{
+  "slug": "empty-lecture-halls",
+  "project_code": "P21",
+  "priority": 3,
+  "title": "Empty Lecture Halls: Faculty Vacancies & Delayed Scholarships Across Central Universities, IITs & NITs",
+  "summary": "India's Central Universities, IITs, NITs, and public higher-education institutions report high faculty vacancy rates — especially in statutory SC/ST/OBC/EWS cadres — alongside delayed student scholarships and unspent university capital grants. Distinct from P5 (which audited primary schools), this 3-stage AI swarm fingerprints official UGC Annual Reports, AISHE surveys, and CAG university/scholarship audits, verifies every staffing and grant row with dual models, and publishes 3-of-3 peer-verified findings.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogs",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "scheme",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "Union of India (Central Universities, IITs, NITs, IIMs & State Public Universities)",
+  "authority": "Ministry of Education (Department of Higher Education), University Grants Commission (UGC), AISHE, and CAG of India",
+  "statutory_anchors": [
+    "UGC-Act-1956",
+    "CEI-Reservation-in-Teachers-Cadre-Act-2019",
+    "GFR-2017-R238-239"
+  ],
+  "scope": [
+    "Official UGC Annual Reports, statistical publications, All India Survey on Higher Education (AISHE) reports, and CAG university/IIT/NIT/scholarship audits (English PDFs).",
+    "Quantified higher-education staffing gaps: sanctioned vs. in-position vs. vacant faculty posts (Professor, Associate Professor, Assistant Professor) and statutory reservation backlogs.",
+    "Quantified financial gaps: UGC/MoE grants released vs. utilized, pending university Utilization Certificates, delayed HEFA/campus capital works, and post-matric/fellowship scholarship disbursal shortfalls.",
+    "Strict three-stage swarm verification (S1 source fingerprinting, dual-model R1 extraction, 3-of-3 pairwise independent X1 peer quorum)."
+  ],
+  "out_of_scope": [
+    "Any private individual, patient, citizen, officer, or litigant (strict DPDP Act 2023 zero-PII rule; report institutional entities only).",
+    "Accusatory labels, motive attribution, or legal conclusions (strict BNS Sec 356 neutral factual reporting of official published text and figures only).",
+    "Unofficial news articles, blog summaries, leaked drafts, or anything behind a login, paywall, or CAPTCHA (IT Act 2000 Sec 43 public records only)."
+  ],
+  "sources": [
+    {
+      "name": "University Grants Commission (UGC) — Official Annual Reports",
+      "publisher": "University Grants Commission (Ministry of Education)",
+      "url": "https://www.ugc.gov.in/publication/Annual_Reports"
+    },
+    {
+      "name": "University Grants Commission (UGC) — Statistical & Other Publications",
+      "publisher": "University Grants Commission (Ministry of Education)",
+      "url": "https://www.ugc.gov.in/publication/Other_Publications"
+    },
+    {
+      "name": "All India Survey on Higher Education (AISHE) — Official Reports",
+      "publisher": "Department of Higher Education, Ministry of Education",
+      "url": "https://aishe.gov.in/"
+    },
+    {
+      "name": "CAG of India — University, IIT/NIT & Scholarship Audit Reports",
+      "publisher": "Comptroller and Auditor General of India",
+      "url": "https://cag.gov.in/en/audit-report?keywords=university"
+    }
+  ],
+  "planned_tasks": [
+    {
+      "title": "Institution-by-institution Central University & IIT statutory reservation backlog reconciliation under CEI Act 2019",
+      "type": "cross_check",
+      "estimated_tokens": 250000,
+      "estimate_basis": "Stage 3 X1 cross-check comparing verified UGC/CAG faculty vacancy rows against CEI Act 2019 reservation norms."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "elh-s1-ugc-annual-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Higher Ed Discover · UGC Official Annual Reports (Grants, Fellowships & Vacancies)",
+      "instructions": "Visit the official UGC Annual Reports seed URL, locate up to 4 most recent English UGC Annual Report PDFs containing university-wise grant releases vs. utilization, fellowship/scholarship outlays, or Central University sanctioned vs. filled faculty tables. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "elh-s1-ugc-annual-reports",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official UGC Annual Report PDFs.",
+      "payload": {
+        "official_publisher": "University Grants Commission (UGC)",
+        "source_landing_page": "https://www.ugc.gov.in/publication/Annual_Reports",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Central Universities, Deemed/State Universities, and fellowship schemes show the largest UGC grant utilization gaps or unspent balances in official UGC Annual Reports?",
+            "seed_urls": [
+              "https://www.ugc.gov.in/publication/Annual_Reports"
+            ],
+            "allowed_domains": [
+              "www.ugc.gov.in",
+              "ugc.gov.in",
+              "www.dohe-education.gov.in",
+              "education.gov.in",
+              "www.education.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "ugc_grant_finance_table",
+              "extraction_goal": "Extract university-wise or scheme-wise UGC grant allocations, releases, expenditure, or unspent balances from official UGC Annual Report tables. Attribute every figure strictly to the exact university or scheme printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place exact UGC wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "elh-s1-ugc-publications",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Higher Ed Discover · UGC Statistical Publications & Higher Education Handbooks",
+      "instructions": "Visit the official UGC Other Publications and eBook seed URLs, locate up to 4 English official UGC statistical PDFs quantifying university faculty strength, pupil-teacher ratios, accreditation gaps, or scholarship counts across states and university types. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "elh-s1-ugc-publications",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official UGC statistical publication PDFs.",
+      "payload": {
+        "official_publisher": "University Grants Commission (UGC)",
+        "source_landing_page": "https://www.ugc.gov.in/publication/Other_Publications",
+        "context": {
+          "discovery": {
+            "audit_question": "What faculty staffing shortfalls, enrolment-to-teacher imbalances, and institutional accreditation gaps are quantified across states in official UGC publications?",
+            "seed_urls": [
+              "https://www.ugc.gov.in/publication/Other_Publications",
+              "https://www.ugc.gov.in/publication/ebook"
+            ],
+            "allowed_domains": [
+              "www.ugc.gov.in",
+              "ugc.gov.in",
+              "www.dohe-education.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "ugc_faculty_stats_table",
+              "extraction_goal": "Extract state or university-tier faculty counts (Professor, Associate Professor, Assistant Professor, or sanctioned vs. working vs. vacant) from official UGC statistical PDFs. Attribute every row strictly to the exact State, University, or institution type printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact wording only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "sanctioned_or_total",
+                "in_position_or_regular",
+                "vacant_or_temporary"
+              ],
+              "numeric_fields": [
+                "sanctioned_or_total",
+                "in_position_or_regular",
+                "vacant_or_temporary"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "elh-s1-aishe-reports",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Higher Ed Discover · AISHE Official Higher Education Survey Reports (Faculty & Cadres)",
+      "instructions": "Visit the official AISHE portal seed URL, locate up to 4 recent English AISHE Final Report or State Snapshot PDFs containing state-wise higher-education faculty totals, SC/ST/OBC/EWS faculty representation, and pupil-teacher ratios. Fingerprint each PDF with `aiwatchdogs fetch-source '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "elh-s1-aishe-reports",
+      "financial_quantity_type": "public_record_audit",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over official AISHE survey PDFs.",
+      "payload": {
+        "official_publisher": "Department of Higher Education (AISHE, Ministry of Education)",
+        "source_landing_page": "https://aishe.gov.in/",
+        "context": {
+          "discovery": {
+            "audit_question": "Across Indian states and higher-education institution tiers, where are faculty-to-student ratios and social-category teacher representation lowest in official AISHE survey reports?",
+            "seed_urls": [
+              "https://aishe.gov.in/"
+            ],
+            "allowed_domains": [
+              "aishe.gov.in",
+              "cdnbbsr.s3waas.gov.in",
+              "cdn.s3waas.gov.in",
+              "education.gov.in",
+              "www.education.gov.in"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "aishe_faculty_cadre_table",
+              "extraction_goal": "Extract state-wise or institution-type faculty counts by post/category, student enrolment, or pupil-teacher ratios from official AISHE PDF tables. Attribute every figure strictly to the exact State/UT or institution type printed on that row. Extract all detail rows of any table started (with printed_grand_total if printed). Keep optional status_text neutral and put exact AISHE phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "total_teachers",
+                "regular_or_reserved_teachers",
+                "enrolment_or_ptr"
+              ],
+              "numeric_fields": [
+                "total_teachers",
+                "regular_or_reserved_teachers",
+                "enrolment_or_ptr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "elh-s1-cag-universities-iits",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Higher Ed Discover · CAG University, IIT & NIT Audits (Vacancies & Campus Delays)",
+      "instructions": "Visit the CAG university-keyword archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing Central Universities, State Public Universities, IITs, NITs, or IIMs for faculty vacancies, delayed campus construction, or unspent grants. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "elh-s1-cag-universities-iits",
+      "financial_quantity_type": "cag_report_monetary_figures",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG university-keyword audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Higher Education Audits)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=university",
+        "context": {
+          "discovery": {
+            "audit_question": "Which Central Universities, State Universities, IITs, and NITs had quantified unspent grants, delayed campus capital works, or overdue Utilization Certificates in official CAG audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=university"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_university_audit_table",
+              "extraction_goal": "Extract university, IIT, or NIT unspent grants, delayed campus project costs, idle laboratory equipment values, or overdue UCs from CAG audit tables. Attribute every figure strictly to the exact named university or institute printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "elh-s1-cag-scholarships",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "title": "Higher Ed Discover · CAG Post-Matric & Higher Education Scholarship Audits",
+      "instructions": "Visit the CAG scholarship-keyword archive seed URL, locate up to 4 recent English CAG audit PDFs (2020-2026) auditing Post-Matric Scholarships, National Scholarship Portal disbursals, or state higher-education student scholarship backlogs. Fingerprint each PDF with `aiwatchdogs fetch-source --allow-domain d1jmc0u14z2tmp.cloudfront.net '<PDF_URL>'` and submit via `aiwatchdogs swarm-submit`.",
+      "dataset_key": "elh-s1-cag-scholarships",
+      "financial_quantity_type": "scheme_outlay_and_expenditure",
+      "estimated_tokens": 200000,
+      "estimate_basis": "Stage 1 discovery over CAG scholarship-keyword audit reports.",
+      "payload": {
+        "official_publisher": "Comptroller and Auditor General of India (Scholarship Audits)",
+        "source_landing_page": "https://cag.gov.in/en/audit-report?keywords=scholarship",
+        "context": {
+          "discovery": {
+            "audit_question": "How much student scholarship funding went undisbursed, delayed past academic years, or left unspent across Central and State scholarship schemes in official CAG audits?",
+            "seed_urls": [
+              "https://cag.gov.in/en/audit-report?keywords=scholarship"
+            ],
+            "allowed_domains": [
+              "cag.gov.in",
+              "d1jmc0u14z2tmp.cloudfront.net"
+            ],
+            "max_sources": 4,
+            "extraction_schema": {
+              "document_type": "cag_scholarship_audit_table",
+              "extraction_goal": "Extract state or scheme-wise scholarship allocations, releases, actual disbursals, undisbursed/unspent amounts, or pending arrears from CAG scholarship audit tables. Attribute every figure strictly to the exact State, Department, or scholarship scheme printed on that row. Keep amount_printed verbatim, copy unit verbatim (crore/lakh/rupees/Rs/₹), compute amount_inr, keep optional status_text neutral, and place CAG exact phrasing only in verbatim_quote.",
+              "required_fields": [
+                "label",
+                "entity_name",
+                "amount_printed",
+                "unit",
+                "amount_inr"
+              ],
+              "numeric_fields": [
+                "amount_printed",
+                "amount_inr"
+              ],
+              "min_rows": 2,
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

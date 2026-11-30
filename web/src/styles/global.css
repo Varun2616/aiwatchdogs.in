@@ -46,9 +46,15 @@ html {
   overflow-wrap: anywhere;
 }
 
+html {
+  /* Never fake a bold: Geist Serif has one weight, and a synthesised bold smears and glows on
+     dark. Italic synthesis stays on, since neither Geist face here ships an italic. */
+  font-synthesis-weight: none;
+}
+
 body {
   margin: 0;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-weight: 400;
   background-color: var(--paper);
   color: var(--ink);
@@ -57,7 +63,22 @@ body {
   overflow-x: clip;
 }
 
-h1, h2, h3, h4, h5, h6 {
+h1, h2, h3, h4, h5, h6,
+/* Display text set in Geist Serif (at its one weight) while running text is Geist Sans. */
+.pulse-title,
+.pulse-headline,
+.pulse-trend:not(.pulse-trend-all),
+.modal-title,
+.drawer-title,
+.contributor-handle-title,
+.hero-stat dt,
+.brief-fact dt,
+.project-index-title,
+.project-detail-title,
+.pv-p6-anchor-title,
+.pv-p7-cohort-num,
+.drawer-p7-value-num,
+.contrib-mobile-score strong {
   font-family: var(--font-serif);
   font-weight: 400;
 }
@@ -91,7 +112,7 @@ table th.num {
 
 .font-serif { font-family: var(--font-serif); }
 .font-mono {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 
@@ -137,9 +158,9 @@ code.font-mono {
   min-width: 0;
 }
 
-/* Kickers (Geist Serif uppercase with editorial tracking) */
+/* Kickers (Geist Sans uppercase with editorial tracking) */
 .kicker {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 11.5px;
   font-weight: 400;
   line-height: 1.25;
@@ -149,7 +170,7 @@ code.font-mono {
 }
 
 .section-kicker {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 11.5px;
   font-weight: 400;
   line-height: 1.25;
@@ -169,7 +190,7 @@ code.font-mono {
   position: relative;
   display: inline-block;
   flex-shrink: 0;
-  box-shadow: 0 0 0 0 rgba(31, 163, 25, 0.5);
+  box-shadow: 0 0 0 0 var(--x-1fa319-a5);
   animation: breatheDot 2.4s ease-in-out infinite;
 }
 
@@ -182,7 +203,7 @@ code.font-mono {
 .live-dot.amber,
 .pulse-dot.amber {
   background: var(--accent);
-  box-shadow: 0 0 0 0 rgba(255, 153, 51, 0.5);
+  box-shadow: 0 0 0 0 var(--x-ff9933-a5);
 }
 
 .live-dot.offline,
@@ -194,10 +215,10 @@ code.font-mono {
 
 @keyframes breatheDot {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(31, 163, 25, 0.5);
+    box-shadow: 0 0 0 0 var(--x-1fa319-a5);
   }
   60% {
-    box-shadow: 0 0 0 6px rgba(31, 163, 25, 0);
+    box-shadow: 0 0 0 6px var(--x-1fa319-a0);
   }
 }
 
@@ -212,11 +233,7 @@ code.font-mono {
 
 @keyframes justInPulse {
   0% { background-color: var(--accent-flash); }
-  100% { background-color: var(--flag-white); }
-}
-
-.just-in.arriving {
-  animation: justInPulse 2s ease-out;
+  100% { background-color: var(--paper); }
 }
 
 /* =========================================================================
@@ -233,7 +250,7 @@ code.font-mono {
   justify-content: center;
 }
 
-/* Tiranga band — saffron / white / green, stacked like the flag */
+/* Tiranga hairline — a 3px saffron / white / green rule across the top */
 .site-header::before,
 .site-footer::before {
   content: '';
@@ -241,14 +258,13 @@ code.font-mono {
   left: 0;
   right: 0;
   top: 0;
-  height: 9px;
+  height: 3px;
   background: var(--tricolor-band);
-  box-shadow: inset 0 -1px 0 rgba(27, 26, 23, 0.08);
   pointer-events: none;
 }
 
 .site-header {
-  padding-top: 25px;
+  padding-top: 19px;
 }
 
 .site-header-row {
@@ -300,7 +316,7 @@ code.font-mono {
 }
 
 .brand-tag {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-weight: 400;
   font-size: 13px;
   line-height: 1.4;
@@ -318,7 +334,7 @@ code.font-mono {
 }
 
 .site-nav-link {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 14.5px;
   font-weight: 400;
   letter-spacing: 0.005em;
@@ -472,134 +488,22 @@ code.font-mono {
   color: var(--ink);
 }
 
-/* =========================================================================
-   2. JUST-IN BAR (Full-Bleed End-to-End Tiranga TV News Ticker Strip)
-   Saffron stripe on top, white field with continuous edge-to-edge broadcast
-   chyron marquee (inline live kicker per item), green stripe below.
-   ========================================================================= */
-.just-in {
-  margin: 0;
-  width: 100%;
-  max-width: none;
-  background: var(--flag-white);
-  color: var(--ink);
-  border-top: 3px solid var(--flag-saffron);
-  border-bottom: 3px solid var(--flag-green);
-  padding: 0;
-  padding-left: 0;
-  padding-right: 0;
-  height: 44px;
-  min-height: 44px;
-  display: flex;
-  align-items: stretch;
-  flex-wrap: nowrap;
-  overflow: hidden;
-  font-family: var(--font-serif);
-  font-size: 14px;
-  font-weight: 400;
-  line-height: 20px;
-}
-
-.just-in-kicker {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--flag-green-deep);
-  white-space: nowrap;
-  flex-shrink: 0;
-  user-select: none;
-}
-
-.just-in--review .just-in-kicker,
-.just-in--latest .just-in-kicker,
-.just-in--queue .just-in-kicker {
-  color: var(--in-work-ink);
-}
-
-.just-in-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--live);
-  flex-shrink: 0;
-  display: inline-block;
-  box-shadow: 0 0 0 0 rgba(31, 163, 25, 0.55);
-  animation: justInDotPulse 2.2s ease-in-out infinite;
-}
-
-.just-in--review .just-in-dot,
-.just-in--latest .just-in-dot,
-.just-in--queue .just-in-dot {
-  background: var(--accent);
-  box-shadow: 0 0 0 0 rgba(255, 153, 51, 0.55);
-  animation-name: justInDotPulseAmber;
-}
-
 @keyframes justInDotPulse {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(31, 163, 25, 0.55);
+    box-shadow: 0 0 0 0 var(--x-1fa319-a55);
   }
   60% {
-    box-shadow: 0 0 0 5px rgba(31, 163, 25, 0);
+    box-shadow: 0 0 0 5px var(--x-1fa319-a0);
   }
 }
 
 @keyframes justInDotPulseAmber {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(255, 153, 51, 0.55);
+    box-shadow: 0 0 0 0 var(--x-ff9933-a55);
   }
   60% {
-    box-shadow: 0 0 0 5px rgba(255, 153, 51, 0);
+    box-shadow: 0 0 0 5px var(--x-ff9933-a0);
   }
-}
-
-.just-in-kicker-label {
-  font-family: var(--font-serif);
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  line-height: 1;
-}
-
-.just-in-viewport {
-  position: relative;
-  flex: 1 1 100%;
-  width: 100%;
-  min-width: 0;
-  height: 100%;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  -webkit-mask-image: linear-gradient(
-    to right,
-    transparent 0,
-    #000 18px,
-    #000 calc(100% - 18px),
-    transparent 100%
-  );
-  mask-image: linear-gradient(
-    to right,
-    transparent 0,
-    #000 18px,
-    #000 calc(100% - 18px),
-    transparent 100%
-  );
-}
-
-.just-in-track {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  width: max-content;
-  height: 100%;
-  will-change: transform;
-  animation: justInTicker var(--ticker-duration, 45s) linear infinite;
-}
-
-.just-in:hover .just-in-track,
-.just-in:focus-within .just-in-track {
-  animation-play-state: paused;
 }
 
 @keyframes justInTicker {
@@ -609,135 +513,6 @@ code.font-mono {
   to {
     transform: translate3d(-50%, 0, 0);
   }
-}
-
-.just-in-group {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  flex-shrink: 0;
-  height: 100%;
-}
-
-.just-in-entry {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  flex-shrink: 0;
-  height: 100%;
-  padding-left: 20px;
-}
-
-.just-in-item {
-  appearance: none;
-  background: transparent;
-  border: none;
-  margin: 0;
-  padding: 0 6px;
-  height: 100%;
-  min-height: 38px;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: nowrap;
-  white-space: nowrap;
-  color: var(--ink);
-  cursor: pointer;
-  text-align: left;
-  transition: color 0.15s ease;
-}
-
-.just-in-item--static {
-  cursor: default;
-}
-
-.just-in-item:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: -3px;
-  border-radius: var(--r-4);
-}
-
-.just-in-title {
-  color: var(--ink);
-  font-weight: 400;
-  white-space: nowrap;
-  max-width: none;
-  overflow: visible;
-  text-overflow: clip;
-  text-decoration: none;
-}
-
-.just-in-item:hover .just-in-title,
-.just-in-item:focus-visible .just-in-title {
-  text-decoration: underline;
-  text-decoration-color: var(--flag-saffron);
-  text-underline-offset: 3px;
-  text-decoration-thickness: 1.5px;
-}
-
-.just-in-amount {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: var(--r-4);
-  background: var(--green-bg);
-  border: 1px solid #C4DFC0;
-  color: var(--flag-green-deep);
-  font-family: var(--font-serif);
-  font-variant-numeric: tabular-nums;
-  font-size: 12px;
-  line-height: 1.35;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.just-in--review .just-in-amount,
-.just-in--latest .just-in-amount {
-  background: var(--sunk);
-  border-color: var(--rule-strong);
-  color: var(--ink-2);
-}
-
-.just-in-meta {
-  font-family: var(--font-serif);
-  font-variant-numeric: tabular-nums;
-  font-size: 12.5px;
-  color: var(--ink-4);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.just-in-cta {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  color: var(--accent-deep);
-  font-size: 13px;
-  font-weight: 400;
-  text-decoration: none;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: color 0.15s ease;
-}
-
-.just-in-item:hover .just-in-cta,
-.just-in-item:focus-visible .just-in-cta {
-  color: var(--ink);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
-.just-in-sep {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin: 0 0 0 20px;
-  font-size: 8px;
-  line-height: 1;
-  color: var(--flag-saffron);
-  opacity: 0.88;
-  flex-shrink: 0;
-  user-select: none;
 }
 
 /* =========================================================================
@@ -750,7 +525,7 @@ code.font-mono {
   gap: 8px;
   padding: 11px 18px;
   border-radius: var(--r-6);
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 14.5px;
   font-weight: 400;
   letter-spacing: 0.01em;
@@ -808,12 +583,12 @@ code.font-mono {
 
 .btn-emerald {
   background: var(--green);
-  color: #FFFFFF;
+  color: var(--paper);
   border-color: var(--green);
 }
 
 .btn-emerald:hover {
-  background: #0E6A06;
+  background: var(--x-0e6a06);
 }
 
 .btn-rti {
@@ -823,7 +598,7 @@ code.font-mono {
 }
 
 .btn-rti:hover {
-  background: #DFE2F8;
+  background: var(--x-dfe2f8);
   border-color: var(--in-work-ink);
 }
 
@@ -844,7 +619,7 @@ code.font-mono {
   align-items: center;
   gap: 5px;
   padding: 2px 10px;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 12.5px;
   font-weight: 400;
   line-height: 1.45;
@@ -855,9 +630,9 @@ code.font-mono {
 /* Peer-Verified / Done / Active / Found / Confirmed: solid India green */
 .badge-verified,
 .chip-verified {
-  color: #0E6B06;
-  background: #E8F5E6;
-  border: 1px solid #A9D8A3;
+  color: var(--x-0e6b06);
+  background: var(--x-e8f5e6);
+  border: 1px solid var(--x-a9d8a3);
   font-style: normal;
   font-weight: 400;
 }
@@ -865,9 +640,9 @@ code.font-mono {
 /* In review / Needs review: solid warm-cream pill, 1px dashed border, italic */
 .badge-review,
 .chip-review {
-  color: #3F3B34;
-  background: #F7F5F0;
-  border: 1px dashed #756F64;
+  color: var(--ink-2);
+  background: var(--x-f7f5f0);
+  border: 1px dashed var(--x-756f64);
   font-style: italic;
   font-weight: 400;
 }
@@ -875,9 +650,9 @@ code.font-mono {
 /* Cleared / Sponsor / Archived: solid calm warm stone pill */
 .badge-cleared,
 .chip-cleared {
-  color: #3F3B34;
-  background: #F3F2EE;
-  border: 1px solid #C5BFB3;
+  color: var(--ink-2);
+  background: var(--x-f3f2ee);
+  border: 1px solid var(--x-c5bfb3);
   font-style: normal;
   font-weight: 400;
 }
@@ -885,9 +660,9 @@ code.font-mono {
 /* Disputed / Corrected / Retracted / Withheld: solid muted red pill */
 .badge-disputed,
 .chip-disputed {
-  color: #962917;
-  background: #FBEAE7;
-  border: 1px solid #E2B8B0;
+  color: var(--x-962917);
+  background: var(--x-fbeae7);
+  border: 1px solid var(--x-e2b8b0);
   font-style: normal;
   font-weight: 400;
 }
@@ -895,9 +670,9 @@ code.font-mono {
 /* RTI filed / Official reply: solid civic blue pill */
 .badge-rti,
 .chip-rti {
-  color: #1A4580;
-  background: #EDF3FC;
-  border: 1px solid #B3CBE8;
+  color: var(--x-1a4580);
+  background: var(--x-edf3fc);
+  border: 1px solid var(--x-b3cbe8);
   font-style: normal;
   font-weight: 400;
 }
@@ -905,7 +680,7 @@ code.font-mono {
 .tag-mono {
   display: inline-flex;
   align-items: center;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   font-weight: 400;
@@ -913,43 +688,43 @@ code.font-mono {
   line-height: 1.35;
   padding: 2px 8px;
   border-radius: var(--r-4);
-  background: #F3F2EE;
-  color: #2A2620;
-  border: 1px solid #D3CFC5;
+  background: var(--x-f3f2ee);
+  color: var(--x-2a2620);
+  border: 1px solid var(--rule-strong);
   max-width: 100%;
   white-space: normal;
   overflow-wrap: break-word;
 }
 
 .tag-method {
-  background: #1B1A17;
-  color: #FFFFFF;
-  border-color: #1B1A17;
+  background: var(--ink);
+  color: var(--paper);
+  border-color: var(--ink);
   font-weight: 400;
 }
 
 .tag-provider {
   display: inline-flex;
   align-items: center;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   padding: 2px 9px;
   border-radius: var(--r-999);
-  background: #EDF3FC;
-  color: #1A4580;
-  border: 1px solid #B3CBE8;
+  background: var(--x-edf3fc);
+  color: var(--x-1a4580);
+  border: 1px solid var(--x-b3cbe8);
   white-space: nowrap;
 }
 
 .tag-provider.cpu {
-  background: #F3F2EE;
-  color: #2A2620;
-  border-color: #CFCBC2;
+  background: var(--x-f3f2ee);
+  color: var(--x-2a2620);
+  border-color: var(--x-cfcbc2);
 }
 
 .sev-critical { color: var(--red); font-weight: 600; }
-.sev-high { color: #9C4A1A; font-weight: 600; }
+.sev-high { color: var(--x-9c4a1a); font-weight: 600; }
 .sev-medium { color: var(--accent-deep); font-weight: 500; }
 .sev-low { color: var(--ink-3); font-weight: 500; }
 
@@ -977,8 +752,8 @@ code.font-mono {
   gap: 10px;
   min-height: 36px;
   padding: 3px 4px 3px 14px;
-  background: #FFFFFF;
-  border: 1px solid #E5E5EA;
+  background: var(--paper);
+  border: 1px solid var(--x-e5e5ea);
   border-radius: var(--r-999);
   box-shadow: var(--shadow-float);
   font-size: 13px;
@@ -1001,7 +776,7 @@ code.font-mono {
 .agents-pill-sep {
   width: 1px;
   height: 18px;
-  background: #E5E5EA;
+  background: var(--x-e5e5ea);
   flex-shrink: 0;
 }
 
@@ -1015,7 +790,7 @@ code.font-mono {
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  border: 1.5px solid #FFFFFF;
+  border: 1.5px solid var(--paper);
   margin-left: -6px;
 }
 
@@ -1157,7 +932,7 @@ code.font-mono {
 }
 
 .tug-info {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 400;
   color: var(--ink-4);
@@ -1434,31 +1209,31 @@ code.font-mono {
 }
 
 .join-cta {
-  --green: #138808;
+  --green: var(--x-138808);
   display: inline-flex;
   align-items: center;
   gap: 14px;
   padding: 7px 8px 7px 16px;
-  background: #FFFFFF;
-  border: 1px solid #D3CFC5;
+  background: var(--paper);
+  border: 1px solid var(--rule-strong);
   border-radius: var(--r-6);
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 14px;
   font-weight: 500;
   line-height: 1.25;
-  color: #1B1A17;
+  color: var(--ink);
   max-width: 100%;
   transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
 
 .join-cta:hover:not(:disabled) {
-  border-color: #1B1A17;
-  background: #F4F4F4;
-  color: #1B1A17;
+  border-color: var(--ink);
+  background: var(--sunk);
+  color: var(--ink);
 }
 
 .join-cta:focus-visible {
-  outline: 2px solid #1B1A17;
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
 
@@ -1468,7 +1243,7 @@ code.font-mono {
 }
 
 .join-cta.is-copied {
-  border-color: #138808;
+  border-color: var(--green);
 }
 
 .join-cta-label {
@@ -1484,15 +1259,15 @@ code.font-mono {
   flex-shrink: 0;
   width: 26px;
   height: 26px;
-  border: 1px solid #E6E3DC;
+  border: 1px solid var(--rule);
   border-radius: var(--r-4);
-  background: #FFFFFF;
-  color: #1B1A17;
+  background: var(--paper);
+  color: var(--ink);
 }
 
 .join-cta.is-copied .join-cta-icon {
-  border-color: #B4DDAF;
-  background: #E8F5E6;
+  border-color: var(--x-b4ddaf);
+  background: var(--x-e8f5e6);
 }
 
 .join-cta--compact {
@@ -1656,7 +1431,7 @@ code.font-mono {
   position: absolute;
   inset: -6px;
   border-radius: 50%;
-  border: 1.5px solid rgba(31, 163, 25, 0.55);
+  border: 1.5px solid var(--x-1fa319-a55);
   animation: gatePulse 2.6s ease-out infinite;
 }
 
@@ -1708,13 +1483,13 @@ code.font-mono {
 }
 
 .gate-verdict.confirm {
-  border-color: #B4DDAF;
+  border-color: var(--x-b4ddaf);
   color: var(--green);
   background: var(--green-bg);
 }
 
 .gate-verdict.dispute {
-  border-color: #E2B8B0;
+  border-color: var(--x-e2b8b0);
   color: var(--red);
   background: var(--red-bg);
 }
@@ -1790,7 +1565,7 @@ code.font-mono {
 
 .org-seat.open-slot {
   border-style: dashed;
-  background: rgba(255, 255, 255, 0.88);
+  background: var(--x-ffffff-a88);
 }
 
 .org-seat.open-slot:hover {
@@ -1893,7 +1668,7 @@ code.font-mono {
   align-items: center;
   gap: 6px;
   padding: 3px 10px;
-  border: 1px solid #B4DDAF;
+  border: 1px solid var(--x-b4ddaf);
   background: var(--green-bg);
   color: var(--green);
   border-radius: var(--r-999);
@@ -1956,14 +1731,14 @@ code.font-mono {
 }
 
 /* =========================================================================
-   8. BAND 6 — "THE FRONTS" INDIA-GREEN RACE BAND
+   8. BAND 6 — "THE FRONTS" RACE BAND (white field, tricolour dots)
    ========================================================================= */
 .race {
   background: var(--race-bg);
   color: var(--obs-ink);
   padding: 44px var(--gutter);
-  border-top: 1px solid rgba(27, 26, 23, 0.16);
-  border-bottom: 1px solid rgba(27, 26, 23, 0.16);
+  border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
 }
 
 .race-head {
@@ -2003,7 +1778,7 @@ code.font-mono {
 }
 
 .race-link:hover {
-  color: var(--accent-light);
+  color: var(--navy-ink);
 }
 
 .tracks {
@@ -2020,7 +1795,7 @@ code.font-mono {
   align-items: center;
   gap: 20px;
   padding: 10px 0;
-  border-top: 1px solid rgba(27, 26, 23, 0.16);
+  border-top: 1px solid var(--rule);
   font-family: var(--font-mono);
   font-size: 12px;
 }
@@ -2039,11 +1814,11 @@ code.font-mono {
 }
 
 .lane-name:hover {
-  color: var(--accent-light);
+  color: var(--navy-ink);
 }
 
 .lane-code {
-  color: var(--accent);
+  color: var(--navy-ink);
   font-weight: 600;
   flex-shrink: 0;
 }
@@ -2109,46 +1884,43 @@ code.font-mono {
 }
 
 .rung-dot.verified {
-  background: var(--obs-cream);
+  background: var(--flag-green);
   border: none;
-  box-shadow: 0 0 7px rgba(255, 255, 255, 0.65);
 }
 
 .rung-dot.hard {
   width: 13px;
   height: 13px;
-  background: rgba(255, 153, 51, 0.16);
-  border: 1.75px solid var(--accent);
-  box-shadow: 0 0 10px rgba(255, 153, 51, 0.55);
+  background: var(--race-bg);
+  border: 1.75px solid var(--flag-saffron);
 }
 
 .rung-dot.peer_review {
   width: 9px;
   height: 9px;
   background: var(--race-bg);
-  border: 1.4px dashed var(--obs-muted);
+  border: 1.4px dashed var(--flag-saffron);
 }
 
 .rung-dot.cleared {
   width: 8px;
   height: 8px;
-  background: var(--obs-dead);
-  border: 1px solid #0F7306;
+  background: var(--race-bg);
+  border: 1.4px solid var(--flag-green);
 }
 
 .rung-dot.disputed {
   width: 9px;
   height: 9px;
   background: var(--race-bg);
-  border: 1.5px solid var(--red-on-dark);
-  box-shadow: 0 0 6px rgba(224, 112, 92, 0.5);
+  border: 1.5px solid var(--red);
 }
 
 .lane-star {
   width: 15px;
   height: 15px;
   border-radius: 50%;
-  border: 1.25px solid var(--obs-mist);
+  border: 1.25px solid var(--flag-navy);
   background: var(--race-bg);
   display: inline-flex;
   align-items: center;
@@ -2163,7 +1935,7 @@ code.font-mono {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--obs-mist);
+  background: var(--flag-navy);
 }
 
 .lane-stat {
@@ -2178,7 +1950,7 @@ code.font-mono {
 .race-note {
   margin-top: 20px;
   padding-top: 14px;
-  border-top: 1px solid rgba(27, 26, 23, 0.16);
+  border-top: 1px solid var(--rule);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2212,7 +1984,7 @@ code.font-mono {
   background: var(--obs-radial);
   color: var(--obs-ink);
   overflow: hidden;
-  border-bottom: 1px solid rgba(27, 26, 23, 0.19);
+  border-bottom: 1px solid var(--rule);
   user-select: none;
 }
 
@@ -2271,9 +2043,9 @@ code.font-mono {
   gap: 6px;
   padding: 3px 10px;
   border-radius: var(--r-999);
-  background: rgba(27, 26, 23, 0.19);
-  border: 1px solid rgba(27, 26, 23, 0.32);
-  color: var(--accent-light);
+  background: var(--paper);
+  border: 1px solid var(--rule-strong);
+  color: var(--saffron-ink);
   font-family: var(--font-mono);
   font-size: 11px;
 }
@@ -2311,9 +2083,9 @@ code.font-mono {
 .map-search-input {
   width: 100%;
   height: 40px;
-  background: rgba(255, 255, 255, 0.9);
+  background: var(--x-ffffff-a9);
   backdrop-filter: blur(8px);
-  border: 1px solid rgba(27, 26, 23, 0.36);
+  border: 1px solid var(--rule-strong);
   border-radius: var(--r-8);
   color: var(--obs-ink);
   padding: 0 36px 0 36px;
@@ -2326,7 +2098,7 @@ code.font-mono {
 
 .map-search-input:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--flag-navy);
 }
 
 .map-search-kbd {
@@ -2334,21 +2106,21 @@ code.font-mono {
   right: 10px;
   padding: 2px 6px;
   border-radius: var(--r-4);
-  border: 1px solid rgba(27, 26, 23, 0.36);
+  border: 1px solid var(--rule-strong);
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--obs-mist);
-  background: rgba(27, 26, 23, 0.16);
+  background: var(--sunk);
 }
 
 .map-search-results {
   margin-top: 6px;
-  background: rgba(255, 255, 255, 0.96);
-  border: 1px solid rgba(27, 26, 23, 0.35);
+  background: var(--x-ffffff-a96);
+  border: 1px solid var(--rule-strong);
   border-radius: var(--r-10);
   max-height: 280px;
   overflow-y: auto;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-pop);
 }
 
 .map-search-item {
@@ -2356,7 +2128,7 @@ code.font-mono {
   text-align: left;
   background: transparent;
   border: none;
-  border-bottom: 1px solid rgba(27, 26, 23, 0.17);
+  border-bottom: 1px solid var(--rule);
   padding: 10px 13px;
   display: flex;
   align-items: center;
@@ -2371,7 +2143,7 @@ code.font-mono {
 }
 
 .map-search-item:hover {
-  background: rgba(255, 153, 51, 0.12);
+  background: var(--x-ff9933-a12);
 }
 
 /* Clickable Cluster Program Pills (stacked cleanly inside .map-head-inner) */
@@ -2391,8 +2163,8 @@ code.font-mono {
   gap: 7px;
   padding: 4px 10px;
   border-radius: var(--r-999);
-  background: rgba(255, 255, 255, 0.72);
-  border: 1px solid rgba(27, 26, 23, 0.27);
+  background: var(--x-ffffff-a72);
+  border: 1px solid var(--rule-strong);
   color: var(--obs-mist);
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -2402,8 +2174,8 @@ code.font-mono {
 
 .map-program:hover,
 .map-program.active {
-  border-color: var(--accent);
-  background: rgba(255, 153, 51, 0.12);
+  border-color: var(--flag-navy);
+  background: var(--x-ff9933-a12);
   color: var(--obs-ink);
 }
 
@@ -2429,8 +2201,8 @@ code.font-mono {
   width: 150px;
   height: 94px;
   border-radius: var(--r-8);
-  background: rgba(255, 255, 255, 0.88);
-  border: 1px solid rgba(27, 26, 23, 0.28);
+  background: var(--x-ffffff-a88);
+  border: 1px solid var(--rule-strong);
   overflow: hidden;
   flex-shrink: 0;
   cursor: crosshair;
@@ -2442,8 +2214,8 @@ code.font-mono {
   gap: 12px 16px;
   flex-wrap: wrap;
   padding: 9px 14px;
-  background: rgba(27, 26, 23, 0.12);
-  border: 1px solid rgba(27, 26, 23, 0.2);
+  background: var(--x-ffffff-a92);
+  border: 1px solid var(--rule-strong);
   border-radius: var(--r-8);
   backdrop-filter: blur(6px);
   font-family: var(--font-mono);
@@ -2466,8 +2238,8 @@ code.font-mono {
   z-index: 11;
   display: flex;
   flex-direction: column;
-  background: rgba(255, 248, 240, 0.92);
-  border: 1px solid rgba(27, 26, 23, 0.3);
+  background: var(--x-ffffff-a94);
+  border: 1px solid var(--rule-strong);
   border-radius: var(--r-10);
   overflow: hidden;
 }
@@ -2477,7 +2249,7 @@ code.font-mono {
   height: 38px;
   background: transparent;
   border: none;
-  border-bottom: 1px solid rgba(27, 26, 23, 0.22);
+  border-bottom: 1px solid var(--rule);
   color: var(--obs-ink);
   display: flex;
   align-items: center;
@@ -2492,8 +2264,8 @@ code.font-mono {
 }
 
 .map-zoom button:hover {
-  background: rgba(27, 26, 23, 0.2);
-  color: var(--accent-light);
+  background: var(--sunk);
+  color: var(--saffron-ink);
 }
 
 /* Wheel Hint Toast inside Map */
@@ -2505,9 +2277,9 @@ code.font-mono {
   z-index: 12;
   padding: 6px 14px;
   border-radius: var(--r-999);
-  background: rgba(255, 248, 240, 0.9);
-  border: 1px solid rgba(255, 153, 51, 0.35);
-  color: var(--accent-light);
+  background: var(--x-ffffff-a94);
+  border: 1px solid var(--x-ff9933-a35);
+  color: var(--saffron-ink);
   font-family: var(--font-mono);
   font-size: 11px;
   pointer-events: none;
@@ -2519,11 +2291,11 @@ code.font-mono {
   z-index: 13;
   pointer-events: none;
   max-width: 270px;
-  background: rgba(255, 255, 255, 0.94);
-  border: 1px solid rgba(27, 26, 23, 0.35);
+  background: var(--x-ffffff-a94);
+  border: 1px solid var(--rule-strong);
   border-radius: var(--r-10);
   padding: 10px 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-pop);
   color: var(--obs-ink);
 }
 
@@ -2532,7 +2304,7 @@ code.font-mono {
   font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--accent);
+  color: var(--saffron-ink);
   margin-bottom: 4px;
   display: flex;
   align-items: center;
@@ -2540,7 +2312,7 @@ code.font-mono {
 }
 
 .map-card-title {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.25;
   color: var(--obs-ink);
@@ -2558,7 +2330,7 @@ code.font-mono {
   color: var(--ink);
   border: 1px solid var(--rule-strong);
   border-radius: var(--r-14);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-pop);
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
@@ -2660,7 +2432,7 @@ code.font-mono {
   align-items: center;
   gap: 16px;
   flex-wrap: wrap;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 13px;
   color: var(--ink-3);
 }
@@ -2713,17 +2485,8 @@ code.font-mono {
   color: var(--paper);
 }
 
-/* In the green band the frontier card turns white; give its links/kicker dark tones */
-.record .return-card.frontier {
-  --green-on-dark: #0F7306;
-  --accent: #8A4200;
-  --accent-light: #6B3300;
-  --accent-deep: #8A4200;
-  --ink-3: #3F3B34;
-  --ink-4: #575249;
-}
 .record .return-card.frontier * {
-  --ink: #1B1A17;
+  --ink: var(--x-1b1a17);
 }
 
 .return-card.grave {
@@ -2954,8 +2717,8 @@ code.font-mono {
   border-radius: var(--r-999);
   background: var(--green-bg);
   color: var(--green);
-  border: 1px solid #BFE3BA;
-  font-family: var(--font-serif);
+  border: 1px solid var(--x-bfe3ba);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   font-weight: 400;
@@ -2970,7 +2733,7 @@ code.font-mono {
 
 .foot-col h4 {
   margin: 0 0 14px;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 11.5px;
   font-weight: 400;
   letter-spacing: 0.14em;
@@ -3010,10 +2773,10 @@ code.font-mono {
   align-items: center;
   gap: 8px;
   padding: 5px 6px 5px 8px;
-  background: #FFFFFF;
-  border: 1px solid #D3CFC5;
+  background: var(--paper);
+  border: 1px solid var(--rule-strong);
   border-radius: var(--r-6);
-  color: #1B1A17;
+  color: var(--ink);
   font-size: 12.5px;
   line-height: 1.25;
   max-width: 100%;
@@ -3021,14 +2784,14 @@ code.font-mono {
 }
 
 .foot-links button.join-cta:hover {
-  background: #F4F4F4;
-  border-color: #1B1A17;
-  color: #1B1A17;
+  background: var(--sunk);
+  border-color: var(--ink);
+  color: var(--ink);
   text-decoration: none;
 }
 
 .foot-links button.join-cta.is-copied {
-  border-color: #138808;
+  border-color: var(--green);
 }
 
 .foot-links button.join-cta svg {
@@ -3438,7 +3201,7 @@ code.font-mono {
 .ledger-table th {
   text-align: left;
   padding: 10px 14px;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 11.5px;
   font-weight: 400;
   text-transform: uppercase;
@@ -3525,7 +3288,7 @@ code.font-mono {
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: rgba(27, 26, 23, 0.56);
+  background: var(--x-1b1a17-a56);
   display: flex;
   justify-content: flex-end;
   align-items: stretch;
@@ -3711,7 +3474,7 @@ code.font-mono {
   border-radius: var(--r-8);
   background: var(--ink);
   color: var(--paper);
-  border: 1px solid #2A2F5A;
+  border: 1px solid var(--x-2a2f5a);
   font-size: 13px;
   font-weight: 500;
   box-shadow: var(--shadow-pop);
@@ -3733,9 +3496,9 @@ code.font-mono {
 }
 
 .offline-banner {
-  background: #F4F4F4;
-  border-bottom: 1px solid #FFB866;
-  color: #8A4200;
+  background: var(--sunk);
+  border-bottom: 1px solid var(--accent-light);
+  color: var(--in-work-ink);
   padding: 9px var(--gutter);
   font-size: 12.5px;
 }
@@ -4058,17 +3821,17 @@ code.font-mono {
   align-items: center;
   padding: 3px 9px;
   border-radius: var(--r-999);
-  background: #F4F3F0;
-  border: 1px solid #CFCBC2;
+  background: var(--x-f4f3f0);
+  border: 1px solid var(--x-cfcbc2);
   font-size: 12px;
-  color: #2A2620;
+  color: var(--x-2a2620);
   white-space: nowrap;
 }
 
 .agent-product-pill--logo {
   padding: 5px 8px;
-  background: #FFFFFF;
-  border: 1px solid #CFCBC2;
+  background: var(--paper);
+  border: 1px solid var(--x-cfcbc2);
 }
 
 .agent-product-pills.compact .agent-product-pill {
@@ -4081,22 +3844,22 @@ code.font-mono {
 }
 
 .join-help-note {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 12.5px;
   color: var(--ink-3);
 }
 
 .dossier-quarantine {
   background: var(--red-bg);
-  border: 1px solid #D9A298;
+  border: 1px solid var(--x-d9a298);
   border-left: 3px solid var(--red);
   border-radius: var(--r-6);
   padding: 14px 16px;
 }
 
 .dossier-corrections {
-  background: #F4F4F4;
-  border: 1px solid #FFCB94;
+  background: var(--sunk);
+  border: 1px solid var(--x-ffcb94);
   border-left: 3px solid var(--accent-deep);
   border-radius: var(--r-6);
   padding: 15px 18px;
@@ -4211,7 +3974,7 @@ code.font-mono {
 
 .map-search-item.active,
 .map-search-item:focus-visible {
-  background: rgba(255, 153, 51, 0.18);
+  background: var(--x-ff9933-a18);
   outline: 1px solid var(--accent);
   outline-offset: -1px;
 }
@@ -4234,8 +3997,8 @@ code.font-mono {
   min-height: 38px;
   padding: 6px 10px;
   border-radius: var(--r-6);
-  background: rgba(255, 255, 255, 0.9);
-  border: 1px solid rgba(27, 26, 23, 0.24);
+  background: var(--x-ffffff-a9);
+  border: 1px solid var(--x-1b1a17-a24);
   color: var(--obs-ink);
   font-size: 13px;
 }
@@ -4262,144 +4025,42 @@ code.font-mono {
   .live-dot,
   .pulse-dot,
   .gate-disc.pulsing::after,
-  .arrive,
-  .just-in.arriving,
-  .just-in-dot,
-  .just-in-track {
+  .arrive {
     animation: none !important;
-  }
-  .just-in-viewport {
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: thin;
-    -webkit-mask-image: none;
-    mask-image: none;
-  }
-  .just-in-track {
-    transform: none !important;
-    will-change: auto;
-  }
-  .just-in-group--clone,
-  .just-in-entry--repeat {
-    display: none;
   }
 }
 
-
 /* =========================================================================
-   TIRANGA ZONES — page bands carry the flag colours in flag proportion
-   (saffron ~33% · white ~31.5% · green ~33% · navy ~1.8%, measured on the
-   home page). Each zone re-scopes the surface/ink tokens, so cards, rules,
-   buttons and text inside it follow automatically.
+   WHITE FIELD — every band of the page is white paper. The flag colours
+   are never a surface: they appear only as small marks (dots, rings,
+   hairlines, codes), the way white dots sat on the old saffron field.
+   Bands are separated by hairline rules instead of colour.
    ========================================================================= */
-
-/* Order down the page: white (hero → leaderboard), saffron (live fleet →
-   numbers), green (record), navy footer. */
-
-/* Saffron zone — dark ink on saffron; cards stay white */
 .home-live,
 .race,
 .map,
 .numbers,
-.page-zone-saffron {
-  --paper: var(--flag-saffron);
-  --warm: var(--flag-saffron);
-  --sunk: #F28A1E;
-  --sunk-2: #FFAA55;
-  --plain: #FFAA55;
-  --rule: rgba(27, 26, 23, 0.18);
-  --rule-soft: rgba(27, 26, 23, 0.10);
-  --rule-strong: rgba(27, 26, 23, 0.32);
-  --rule-verify: rgba(27, 26, 23, 0.22);
-  --ink: #1B1A17;
-  --ink-2: #2A2620;
-  --ink-3: #3A2E1E;
-  --ink-4: #45351F;
-  --ink-5: #6E4A1C;
-  --ink-6: #8C5A1E;
-  --accent: #1B1A17;
-  --accent-light: #6B3300;
-  --accent-deep: #6B3300;
-  --red-on-dark: #8A1C0C;
-  --green-on-dark: #0B5A04;
-  --avatar-wash: #FFD9B3;
-  background: var(--flag-saffron);
-  color: var(--ink);
-}
-
-/* Green zone — white ink on India green; cards a shade deeper */
 .record,
+.page-zone-saffron,
 .page-zone-green {
-  --paper: var(--flag-green-deep);
-  --warm: var(--flag-green-deep);
-  --raised: var(--flag-green-card);
-  --sunk: var(--flag-green-card);
-  --sunk-2: #0A5704;
-  --plain: var(--flag-green-card);
-  --rule: rgba(255, 255, 255, 0.26);
-  --rule-soft: rgba(255, 255, 255, 0.14);
-  --rule-strong: rgba(255, 255, 255, 0.45);
-  --rule-verify: rgba(255, 255, 255, 0.30);
-  --ink: #FFFFFF;
-  --ink-2: #F3FAF1;
-  --ink-3: #DCEFD8;
-  --ink-4: #CFE8CA;
-  --ink-5: #9FD196;
-  --ink-6: #7FBF75;
-  --green: #C8F5BE;
-  --green-bg: rgba(255, 255, 255, 0.14);
-  --live: #9BF08F;
-  --red: #FFC2B6;
-  --red-bg: rgba(255, 194, 182, 0.14);
-  --accent-deep: #FFD7A8;
-  --avatar-wash: rgba(255, 255, 255, 0.16);
-  --avatar-ink: #FFFFFF;
-  --chakra: #FFFFFF;
-  --on-chakra: var(--flag-green-deep);
-  --chakra-hover: #E8F5E6;
-  background: var(--flag-green-deep);
+  background: var(--paper);
   color: var(--ink);
 }
 
-/* The tricolour band already separates header/footer; drop the extra hairline */
-.site-footer {
-  border-top: 0;
+.home-live,
+.race,
+.map,
+.numbers,
+.record {
+  border-top: 1px solid var(--rule);
+  border-bottom: 0;
 }
 
-/* Footer: the only navy surface on the site */
 .site-footer {
-  --paper: var(--flag-navy);
-  --warm: var(--flag-navy);
-  --raised: #0A0A8C;
-  --sunk: #0A0A8C;
-  --sunk-2: #10109A;
-  --rule: rgba(255, 255, 255, 0.24);
-  --rule-soft: rgba(255, 255, 255, 0.14);
-  --rule-strong: rgba(255, 255, 255, 0.42);
-  --rule-verify: rgba(255, 255, 255, 0.24);
-  --ink: #FFFFFF;
-  --ink-2: #F2F2FA;
-  --ink-3: #DADBF0;
-  --ink-4: #CDCFEA;
-  --ink-5: #9FA2D6;
-  --green: #C8F5BE;
-  --green-bg: rgba(255, 255, 255, 0.12);
-  --live: #9BF08F;
-  --chakra: #FFFFFF;
-  --on-chakra: var(--flag-navy);
-  --chakra-hover: #E6E7F7;
-  background: var(--flag-navy);
+  background: var(--paper);
   color: var(--ink-3);
+  border-top: 1px solid var(--rule);
 }
-
-/* Keep the tricolour emblem legible on the green footer */
-.foot-brand-row img {
-  background: #FFFFFF;
-  border-radius: 8px;
-  padding: 3px;
-  box-sizing: content-box;
-}
-
 
 /* =========================================================================
    HERO DECLUTTER — calmer type scale, one stat row, tighter side rail
@@ -4438,9 +4099,9 @@ code.font-mono {
   gap: 12px 16px;
   padding: 15px 18px;
   background: var(--raised);
-  border: 1px solid #E5E1D9;
+  border: 1px solid var(--x-e5e1d9);
   border-radius: var(--r-12);
-  box-shadow: 0 1px 3px rgba(27, 26, 23, 0.03);
+  box-shadow: 0 1px 3px var(--x-1b1a17-a03-sh);
 }
 
 .hero-stat {
@@ -4536,7 +4197,7 @@ code.font-mono {
 }
 
 .leaderboard .lb-rank {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 14px;
   color: var(--ink-4);
   text-align: center;
@@ -4553,7 +4214,7 @@ code.font-mono {
 }
 
 .leaderboard .lb-meta {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 13px;
   color: var(--ink-4);
   white-space: normal;
@@ -4618,10 +4279,10 @@ code.font-mono {
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  background: #FFFFFF;
-  border: 1px solid #E6E3DC;
-  color: #1B1A17;
-  box-shadow: 0 0 0 2px #FFFFFF;
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  color: var(--ink);
+  box-shadow: 0 0 0 2px var(--paper);
 }
 
 .agent-logo + .agent-logo {
@@ -4810,17 +4471,9 @@ code.font-mono {
 .how-cta {
   padding: 32px;
   border-radius: var(--r-8);
-  background: var(--flag-saffron);
-  --ink: #1B1A17;
-  --ink-2: #2A2620;
-  --ink-3: #3A2E1E;
-  --paper: var(--flag-saffron);
-  --rule-strong: rgba(27, 26, 23, 0.32);
-  --sunk-2: #FFAA55;
-}
-
-.how-cta h2::after {
-  background: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--rule-strong);
+  border-top: 3px solid var(--flag-saffron);
 }
 
 .how-cta-row {
@@ -5018,29 +4671,11 @@ code.font-mono {
   color: var(--ink) !important;
 }
 
-/* Restore high-contrast light-on-green tokens for .frontier now that UNSLOP removed its solid white card fill */
-.record .return-card.frontier {
-  --ink: #FFFFFF;
-  --ink-2: #F3FAF1;
-  --ink-3: #DCEFD8;
-  --ink-4: #CFE8CA;
-  --ink-6: #DCEFD8;
-  --paper: #FFFFFF;
-  --accent: #FFD7A8;
-  --accent-light: #FFE6C7;
-  --accent-deep: #FFD7A8;
-  --green-on-dark: #C8F5BE;
-}
-
-.record .return-card.frontier * {
-  --ink: #FFFFFF;
-}
-
 .return-card-action {
   background: none;
   border: none;
   padding: 0;
-  color: var(--accent);
+  color: var(--saffron-ink);
   text-decoration: underline;
   text-underline-offset: 3px;
   font-size: 13px;
@@ -5177,7 +4812,7 @@ code.font-mono {
   }
 }
 
-/* Logo badges for coding agents, model families, providers & deterministic Python */
+/* Harness / model badges: the harness's logo, then the model's name */
 .agent-badge {
   display: inline-flex;
   align-items: center;
@@ -5196,9 +4831,9 @@ code.font-mono {
   gap: 6px;
   padding: 3px 10px;
   border-radius: var(--r-999);
-  background: #FFFFFF;
-  color: #2A2620;
-  border: 1px solid #CFCBC2;
+  background: var(--paper);
+  color: var(--x-2a2620);
+  border: 1px solid var(--x-cfcbc2);
   vertical-align: middle;
   max-width: 100%;
   min-width: 0;
@@ -5207,9 +4842,9 @@ code.font-mono {
   white-space: nowrap;
 }
 .brand-logo-pill.cpu {
-  background: #F4F3F0;
-  border-color: #CFCBC2;
-  color: #2A2620;
+  background: var(--x-f4f3f0);
+  border-color: var(--x-cfcbc2);
+  color: var(--x-2a2620);
 }
 .brand-logo-inline {
   display: inline-flex;
@@ -5222,7 +4857,7 @@ code.font-mono {
   white-space: nowrap;
 }
 .brand-logo-variant {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 12px;
   line-height: 1.3;
   color: inherit;
@@ -5231,7 +4866,16 @@ code.font-mono {
   white-space: nowrap;
 }
 .brand-logo-pill .brand-logo-variant {
-  color: #2A2620;
+  color: var(--x-2a2620);
+}
+/* A harness we know but have no logo for is written out; anything not clearly reported reads "Unknown". */
+.brand-logo-harness {
+  font-weight: 600;
+}
+.brand-logo-variant.brand-logo-unknown,
+.brand-logo-pill .brand-logo-variant.brand-logo-unknown {
+  color: var(--ink-muted);
+  font-style: italic;
 }
 
 /* Project dashboard: same rows as the leaderboard, without the avatar column */
@@ -5389,8 +5033,8 @@ code.font-mono {
 
 .hero-swarm .lsv-stage {
   min-height: 500px;
-  border-color: rgba(27, 26, 23, 0.16);
-  box-shadow: 0 3px 16px rgba(27, 26, 23, 0.08);
+  border-color: var(--x-1b1a17-a16);
+  box-shadow: 0 3px 16px var(--x-1b1a17-a08-sh);
 }
 
 .hero-swarm .lsv-canvas-frame {
@@ -5403,30 +5047,30 @@ code.font-mono {
 }
 
 .hero-swarm .lsv-strip-pill {
-  border-color: rgba(27, 26, 23, 0.15);
-  box-shadow: 0 2px 10px rgba(27, 26, 23, 0.08);
+  border-color: var(--x-1b1a17-a15);
+  box-shadow: 0 2px 10px var(--x-1b1a17-a08-sh);
 }
 
 .hero-swarm .lsv-join-chip {
-  border-color: rgba(27, 26, 23, 0.15);
+  border-color: var(--x-1b1a17-a15);
 }
 
 .hero-swarm .lsv-join-chip--invite {
-  background: rgba(255, 255, 255, 0.92);
-  border-color: rgba(27, 26, 23, 0.34);
+  background: var(--x-ffffff-a92);
+  border-color: var(--x-1b1a17-a34);
 }
 
 /* Keep light-surface button tokens crisp inside the floating white strip popover */
 .hero-swarm .lsv-strip-popover {
-  --paper: #FFFFFF;
-  --raised: #FFFFFF;
-  --ink: #1B1A17;
-  --ink-2: #3F3B34;
-  --ink-3: #575249;
-  --ink-4: #635E54;
-  --chakra: #1B1A17;
-  --on-chakra: #FFFFFF;
-  --chakra-hover: #2A2620;
+  --paper: var(--x-ffffff);
+  --raised: var(--x-ffffff);
+  --ink: var(--x-1b1a17);
+  --ink-2: var(--x-3f3b34);
+  --ink-3: var(--x-575249);
+  --ink-4: var(--x-635e54);
+  --chakra: var(--x-1b1a17);
+  --on-chakra: var(--x-ffffff);
+  --chakra-hover: var(--x-2a2620);
 }
 
 .home-live-foot {
@@ -5440,15 +5084,15 @@ code.font-mono {
 }
 
 .home-live .lsv-freshness {
-  background: rgba(255, 255, 255, 0.86);
-  border: 1px solid rgba(27, 26, 23, 0.14);
+  background: var(--x-ffffff-a86);
+  border: 1px solid var(--x-1b1a17-a14);
   padding: 4px 11px;
   border-radius: 999px;
-  color: #1B1A17;
+  color: var(--ink);
 }
 
 .home-live .lsv-summary-stat {
-  color: #1B1A17;
+  color: var(--ink);
   font-weight: 500;
 }
 
@@ -5489,9 +5133,9 @@ code.font-mono {
   gap: 18px;
   padding: 16px 18px;
   background: var(--raised);
-  border: 1px solid #E5E1D9;
+  border: 1px solid var(--x-e5e1d9);
   border-radius: var(--r-12);
-  box-shadow: 0 1px 3px rgba(27, 26, 23, 0.03);
+  box-shadow: 0 1px 3px var(--x-1b1a17-a03-sh);
 }
 
 .telemetry-gauges .lsv-progress {
@@ -5501,7 +5145,7 @@ code.font-mono {
 .telemetry-gauges .tug {
   margin-top: 0;
   padding-top: 16px;
-  border-top: 1px solid #ECE9E2;
+  border-top: 1px solid var(--x-ece9e2);
 }
 
 .hero-watch-live-btn {
@@ -5514,8 +5158,9 @@ code.font-mono {
   border-color: var(--ink);
 }
 
-.leaderboard--below-hero {
-  border-top: 1px solid var(--rule);
+.leaderboard--below-hero,
+.leaderboard.lb-peq.leaderboard--below-hero {
+  border-top: 0;
 }
 
 @media (max-width: 960px) {
@@ -5678,75 +5323,6 @@ code.font-mono {
   .mobile-social-link {
     min-height: 44px;
     padding: 10px 12px;
-  }
-
-  /* 2. Crisp single-line TV news ticker strip (44px height, >=40px tap target) */
-  .just-in {
-    border-top-width: 2px;
-    border-bottom-width: 2px;
-    height: 44px;
-    min-height: 44px;
-    padding-left: 0;
-    padding-right: 0;
-    font-size: 13.5px;
-    line-height: 18px;
-  }
-
-  .just-in-kicker {
-    gap: 6px;
-  }
-
-  .just-in-kicker-label {
-    font-size: 10.5px;
-    letter-spacing: 0.1em;
-  }
-
-  .just-in-viewport {
-    -webkit-mask-image: linear-gradient(
-      to right,
-      transparent 0,
-      #000 12px,
-      #000 calc(100% - 12px),
-      transparent 100%
-    );
-    mask-image: linear-gradient(
-      to right,
-      transparent 0,
-      #000 12px,
-      #000 calc(100% - 12px),
-      transparent 100%
-    );
-  }
-
-  .just-in-item {
-    min-height: 40px;
-    gap: 8px;
-    padding: 0 4px;
-  }
-
-  .just-in-title {
-    font-size: 13.5px;
-  }
-
-  .just-in-amount {
-    font-size: 11.5px;
-    padding: 1px 6px;
-  }
-
-  .just-in-meta {
-    font-size: 11.5px;
-  }
-
-  .just-in-cta {
-    font-size: 12.5px;
-  }
-
-  .just-in-entry {
-    padding-left: 14px;
-  }
-
-  .just-in-sep {
-    margin: 0 0 0 14px;
   }
 
   .offline-banner .btn {
@@ -6734,46 +6310,13 @@ code.font-mono {
   }
 }
 
-@media (max-width: 560px) {
-  .just-in-kicker {
-    gap: 5px;
-  }
-
-  .just-in-dot {
-    width: 6px;
-    height: 6px;
-  }
-
-  .just-in-kicker-label {
-    font-size: 10px;
-    letter-spacing: 0.08em;
-  }
-
-  .just-in-viewport {
-    -webkit-mask-image: linear-gradient(
-      to right,
-      transparent 0,
-      #000 10px,
-      #000 calc(100% - 10px),
-      transparent 100%
-    );
-    mask-image: linear-gradient(
-      to right,
-      transparent 0,
-      #000 10px,
-      #000 calc(100% - 10px),
-      transparent 100%
-    );
-  }
-}
-
 /* =========================================================================
-   PUBLIC LEADERBOARD (pequalnp.com-inspired warm ivory + 36h sparklines)
+   PUBLIC LEADERBOARD (white paper + 36h sparklines)
    Placed at end of global.css so earlier .leaderboard overrides never leak.
    ========================================================================= */
 
 .leaderboard.lb-peq {
-  background: #FAF8F4;
+  background: var(--paper);
   padding: 52px var(--gutter) 56px;
   border-top: 1px solid var(--rule);
   border-bottom: 1px solid var(--rule);
@@ -6810,7 +6353,7 @@ code.font-mono {
 
 .lb-peq-sub {
   margin: 10px 0 0;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 15.5px;
   line-height: 1.52;
   color: var(--ink-3);
@@ -6830,13 +6373,13 @@ code.font-mono {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 14.5px;
   font-weight: 500;
   line-height: 1.35;
   color: var(--ink);
   text-decoration: underline;
-  text-decoration-color: #B8B2A6;
+  text-decoration-color: var(--x-b8b2a6);
   text-underline-offset: 4px;
   text-decoration-thickness: 1px;
   transition: color 0.14s ease, text-decoration-color 0.14s ease;
@@ -6870,8 +6413,8 @@ code.font-mono {
 .lb-peq-seg {
   display: inline-flex;
   align-items: center;
-  background: #F1EFEA;
-  border: 1px solid #E5E2DC;
+  background: var(--x-f1efea);
+  border: 1px solid var(--x-e5e2dc);
   border-radius: 8px;
   padding: 3px;
   gap: 2px;
@@ -6883,7 +6426,7 @@ code.font-mono {
   background: transparent;
   padding: 6px 13px;
   border-radius: 6px;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 13.5px;
   font-weight: 500;
   line-height: 1.2;
@@ -6902,9 +6445,9 @@ code.font-mono {
 }
 
 .lb-peq-seg-btn.is-active {
-  background: #1B1A17;
-  color: #FFFFFF;
-  box-shadow: 0 1px 2px rgba(27, 26, 23, 0.14);
+  background: var(--ink);
+  color: var(--paper);
+  box-shadow: 0 1px 2px var(--x-1b1a17-a14-sh);
 }
 
 .lb-peq-legend {
@@ -6912,7 +6455,7 @@ code.font-mono {
   font-size: 10.5px;
   line-height: 1.25;
   letter-spacing: 0.01em;
-  color: #78736A;
+  color: var(--x-78736a);
   white-space: nowrap;
   justify-self: end;
   text-align: right;
@@ -6939,8 +6482,8 @@ code.font-mono {
   align-items: center;
   min-height: 64px;
   padding: 12px 20px;
-  background: #FFFFFF;
-  border: 1px solid #E5E2DC;
+  background: var(--paper);
+  border: 1px solid var(--x-e5e2dc);
   border-radius: 8px;
   cursor: pointer;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
@@ -6952,8 +6495,8 @@ code.font-mono {
 }
 
 .lb-peq-card:hover {
-  border-color: #C7C1B6;
-  box-shadow: 0 2px 8px rgba(27, 26, 23, 0.045);
+  border-color: var(--x-c7c1b6);
+  box-shadow: 0 2px 8px var(--x-1b1a17-a045-sh);
 }
 
 .lb-peq-card:focus-visible {
@@ -6963,7 +6506,7 @@ code.font-mono {
 
 .lb-peq-rank {
   grid-area: rank;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 13.5px;
   font-weight: 400;
   color: var(--ink-4);
@@ -7005,7 +6548,7 @@ code.font-mono {
 }
 
 .lb-peq-handle {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 15.5px;
   font-weight: 600;
   line-height: 1.28;
@@ -7051,7 +6594,7 @@ code.font-mono {
   align-items: center;
   flex-wrap: wrap;
   gap: 2px 5px;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 12.5px;
   line-height: 1.38;
   color: var(--ink-4);
@@ -7105,7 +6648,7 @@ code.font-mono {
 }
 
 .lb-peq-spark-slot.is-hovered {
-  background: rgba(37, 99, 235, 0.09);
+  background: var(--x-2563eb-a09);
 }
 
 .lb-peq-spark-bar {
@@ -7115,21 +6658,21 @@ code.font-mono {
 }
 
 .lb-peq-spark-bar.is-active {
-  background: #2563EB;
+  background: var(--x-2563eb);
   border-radius: 1.5px 1.5px 0 0;
 }
 
 .lb-peq-spark-slot.is-hovered .lb-peq-spark-bar.is-active {
-  background: #1D4ED8;
+  background: var(--x-1d4ed8);
 }
 
 .lb-peq-spark-bar.is-zero {
-  background: #DCE4F8;
+  background: var(--x-dce4f8);
   border-radius: 1px;
 }
 
 .lb-peq-spark-slot.is-hovered .lb-peq-spark-bar.is-zero {
-  background: #93B4F5;
+  background: var(--x-93b4f5);
 }
 
 .lb-peq-spark-tip {
@@ -7142,13 +6685,13 @@ code.font-mono {
   gap: 5px;
   padding: 4px 8px;
   border-radius: 5px;
-  background: #1B1A17;
-  color: #FFFFFF;
+  background: var(--ink);
+  color: var(--paper);
   font-family: var(--font-code);
   font-size: 11px;
   line-height: 1.25;
   white-space: nowrap;
-  box-shadow: 0 3px 10px rgba(27, 26, 23, 0.18);
+  box-shadow: 0 3px 10px var(--x-1b1a17-a18-sh);
 }
 
 .lb-peq-spark-tip--center {
@@ -7162,7 +6705,7 @@ code.font-mono {
 
 .lb-peq-spark-tip strong {
   font-weight: 600;
-  color: #FFFFFF;
+  color: var(--paper);
 }
 
 .lb-peq-spark-tip-sep {
@@ -7192,7 +6735,7 @@ code.font-mono {
 }
 
 .lb-peq-metric-lbl {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 11.5px;
   line-height: 1.2;
   color: var(--ink-4);
@@ -7207,26 +6750,26 @@ code.font-mono {
   flex-wrap: wrap;
   gap: 10px 16px;
   padding: 14px 18px;
-  background: #FFFFFF;
-  border: 1px solid #E5E2DC;
+  background: var(--paper);
+  border: 1px solid var(--x-e5e2dc);
   border-radius: 8px;
 }
 
 .lb-peq-empty-text {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.45;
   color: var(--ink-3);
 }
 
 .lb-peq-empty-btn {
-  border: 1px solid #D3CFC5;
-  background: #F1EFEA;
+  border: 1px solid var(--rule-strong);
+  background: var(--x-f1efea);
   color: var(--ink);
   border-radius: 6px;
   padding: 7px 14px;
   min-height: 36px;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-size: 13.5px;
   font-weight: 500;
   white-space: nowrap;
@@ -7235,9 +6778,9 @@ code.font-mono {
 
 .lb-peq-empty-btn:hover,
 .lb-peq-empty-btn:focus-visible {
-  background: #1B1A17;
-  border-color: #1B1A17;
-  color: #FFFFFF;
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
   outline: none;
 }
 
@@ -7245,14 +6788,14 @@ code.font-mono {
 .lb-peq-card.lb-peq-yours {
   grid-template-columns: 24px 36px minmax(0, 1fr) auto;
   grid-template-areas: "rank avatar main cta";
-  background: rgba(255, 255, 255, 0.56);
-  border: 1px dashed #CFC9BE;
+  background: var(--x-ffffff-a56);
+  border: 1px dashed var(--x-cfc9be);
   cursor: default;
 }
 
 .lb-peq-card.lb-peq-yours:hover {
-  border-color: #8F897D;
-  background: #FFFFFF;
+  border-color: var(--x-8f897d);
+  background: var(--paper);
   box-shadow: none;
 }
 
@@ -7261,7 +6804,7 @@ code.font-mono {
   width: 36px;
   height: 36px;
   border-radius: 50%;
-  border: 1px dashed #B8B2A6;
+  border: 1px dashed var(--x-b8b2a6);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -7463,7 +7006,7 @@ code.font-mono {
 
   .lb-peq-spark-cell {
     padding-top: 8px;
-    border-top: 1px solid #F0EDE6;
+    border-top: 1px solid var(--x-f0ede6);
   }
 
   .lb-peq-spark {
@@ -7530,4 +7073,483 @@ code.font-mono {
   .lb-peq-spark-bars {
     gap: 1.5px;
   }
+}
+
+/* ============================================================================
+   LIGHT / DARK SWITCH (header button + mobile-menu row)
+   ============================================================================ */
+
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex-shrink: 0;
+  border-radius: var(--r-6);
+  border: 1px solid var(--rule);
+  background: var(--paper);
+  color: var(--ink-2);
+  font-family: inherit;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.08s ease;
+}
+
+.theme-toggle:hover,
+.theme-toggle:focus-visible {
+  color: var(--ink);
+  background: var(--sunk);
+  border-color: var(--ink);
+  outline: none;
+}
+
+.theme-toggle:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.theme-toggle:active {
+  transform: translateY(1px);
+}
+
+.theme-toggle--header {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}
+
+.theme-toggle--compact {
+  padding: 6px 11px;
+  font-size: 13px;
+  font-weight: 500;
+  border-color: var(--rule-strong);
+}
+
+@media (max-width: 760px) {
+  .theme-toggle--header {
+    width: 44px;
+    height: 44px;
+  }
+
+  .theme-toggle--compact {
+    width: 100%;
+    min-height: 44px;
+    justify-content: flex-start;
+    padding: 10px 12px;
+    font-size: 14px;
+  }
+}
+
+/* The site mark and single-ink agent logos are drawn in charcoal: flip them to
+   ivory on dark paper. Full-colour logos (Claude, Gemini, Mistral ...) are left
+   as they are. */
+:root[data-theme="dark"] img:is(
+  [src$="/logo.svg"],
+  [src$="/logo-dark.svg"],
+  [src$="/agents/anthropic.svg"],
+  [src$="/agents/cline.svg"],
+  [src$="/agents/copilot.svg"],
+  [src$="/agents/cursor.svg"],
+  [src$="/agents/grok.svg"],
+  [src$="/agents/hermes-agent.svg"],
+  [src$="/agents/kimi.svg"],
+  [src$="/agents/openai.svg"],
+  [src$="/agents/opencode.svg"],
+  [src$="/agents/openrouter.svg"],
+  [src$="/agents/windsurf.svg"]
+) {
+  filter: invert(1) hue-rotate(180deg);
+}
+
+/* Footer theme picker: device / light / dark in one pill (the chosen one ringed) */
+.theme-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 2px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-999);
+  background: var(--paper);
+}
+
+.theme-switcher-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-999);
+  background: transparent;
+  color: var(--ink-4);
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.theme-switcher-option:hover {
+  color: var(--ink);
+}
+
+.theme-switcher-option.is-active {
+  color: var(--ink);
+  background: var(--sunk);
+  border-color: var(--rule-strong);
+}
+
+.theme-switcher-option:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+@media (max-width: 760px) {
+  .theme-switcher-option {
+    width: 40px;
+    height: 38px;
+  }
+}
+
+/* Footer status line, fed by the hub's /health endpoint */
+.system-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  font-family: var(--font-code);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-decoration: none;
+  color: var(--ink-3);
+}
+
+.system-status:hover,
+.system-status:focus-visible {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.system-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--ink-5);
+}
+
+.system-status--ok {
+  color: var(--flag-green-deep);
+}
+
+.system-status--ok .system-status-dot {
+  background: var(--live);
+}
+
+.system-status--degraded .system-status-dot {
+  background: var(--flag-saffron);
+}
+
+.system-status--unreachable {
+  color: var(--red);
+}
+
+.system-status--unreachable .system-status-dot {
+  background: var(--mid);
+}
+
+/* =================================================================
+   HOMEPAGE TIMELINE CARDS — changelog, projects, latest records
+   ================================================================= */
+.timeline-band {
+  background: var(--paper);
+  padding: 0 var(--gutter) var(--section);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+  /* Cards take their column's width and are square (aspect-ratio); the row stretches them all
+     to the tallest one, so they stay equal when a narrow screen makes one grow. */
+  align-items: stretch;
+}
+
+@media (max-width: 960px) {
+  .timeline-band {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.timeline-card {
+  min-width: 0;
+  /* Square on wide screens; grows taller rather than clip if its content needs more room. */
+  width: 100%;
+  box-sizing: border-box;
+  aspect-ratio: 1 / 1;
+  background: var(--sunk);
+  border-radius: 16px;
+  padding: 26px 26px 22px;
+  border: 1px solid transparent;
+}
+
+/* Colour stripe along the top, painted as a background so the rounded corners clip it smoothly. */
+.timeline-card {
+  background-image: linear-gradient(var(--card-stripe, transparent), var(--card-stripe, transparent));
+  background-size: 100% 4px;
+  background-repeat: no-repeat;
+  background-position: top;
+}
+
+/* One-line titles keep five items inside a square card; the full title shows on hover. */
+.timeline-card .timeline-title {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+}
+
+.timeline-card .timeline-item {
+  padding-bottom: 16px;
+}
+
+@media (max-width: 960px) {
+  .timeline-card {
+    aspect-ratio: auto;
+  }
+}
+
+/* Tricolour: saffron, white, green (tints follow light and dark themes). */
+.timeline-card--saffron {
+  background-color: color-mix(in srgb, var(--flag-saffron) 11%, var(--paper));
+  border-color: color-mix(in srgb, var(--flag-saffron) 30%, var(--paper));
+  --card-stripe: var(--flag-saffron);
+}
+
+.timeline-card--white {
+  background-color: var(--raised);
+  border-color: var(--rule);
+  --card-stripe: var(--ink-6);
+}
+
+.timeline-card--green {
+  background-color: color-mix(in srgb, var(--flag-green) 10%, var(--paper));
+  border-color: color-mix(in srgb, var(--flag-green) 28%, var(--paper));
+  --card-stripe: var(--flag-green);
+}
+
+/* Each card's timeline (line and dots) takes the card's own colour. */
+.timeline-card--saffron .timeline-item::before {
+  background: var(--flag-saffron);
+}
+
+.timeline-card--saffron .timeline-dot {
+  background: var(--flag-saffron);
+  border: 0;
+}
+
+.timeline-card--white .timeline-item::before {
+  background: var(--ink-6);
+}
+
+.timeline-card--white .timeline-dot {
+  background: var(--paper);
+  border: 2px solid var(--ink-6);
+}
+
+.timeline-card--green .timeline-item::before {
+  background: var(--flag-green);
+}
+
+.timeline-card--green .timeline-dot {
+  background: var(--flag-green);
+  border: 0;
+}
+
+.timeline-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.timeline-card-head h2 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-weight: 400;
+  font-size: 24px;
+  line-height: 1.2;
+  color: var(--ink);
+}
+
+.timeline-card-open {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  background: var(--ink);
+  color: var(--paper);
+  border-radius: 2px;
+}
+
+.timeline-card-open:hover,
+.timeline-card-open:focus-visible {
+  background: var(--ink-2);
+}
+
+.timeline-card-empty {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink-4);
+}
+
+.timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.timeline-item {
+  position: relative;
+  padding: 0 0 18px 26px;
+}
+
+/* The line runs from each dot to the next one. */
+.timeline-item::before {
+  content: '';
+  position: absolute;
+  left: 5px;
+  top: 8px;
+  bottom: -8px;
+  width: 1px;
+  background: var(--ink-5);
+}
+
+.timeline-item:last-child {
+  padding-bottom: 0;
+}
+
+.timeline-item:last-child::before {
+  display: none;
+}
+
+.timeline-dot {
+  position: absolute;
+  left: 0;
+  top: 3px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--ink);
+  box-sizing: border-box;
+}
+
+.timeline-dot--done {
+  background: var(--green);
+}
+
+.timeline-dot--active {
+  background: var(--sunk);
+  border: 2px solid var(--accent);
+}
+
+.timeline-dot--open {
+  background: var(--sunk);
+  border: 1.5px dashed var(--ink-5);
+}
+
+.timeline-dot--alert {
+  background: var(--sunk);
+  border: 2px solid var(--red);
+}
+
+.timeline-meta {
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--ink-4);
+}
+
+.timeline-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  margin-top: 2px;
+  font-size: 15px;
+  line-height: 1.4;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.timeline-title--button {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 15px;
+  text-align: left;
+  cursor: pointer;
+}
+
+a.timeline-title:hover,
+a.timeline-title:focus-visible,
+.timeline-title--button:hover,
+.timeline-title--button:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.changelog-entry {
+  scroll-margin-top: 96px;
+}
+
+.foot-visitors {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* =================================================================
+   HOMEPAGE JOIN VIDEO — full content width, matching the timeline cards below
+   ================================================================= */
+.join-video-band {
+  background: var(--paper);
+  padding: 0 var(--gutter) 28px;
+}
+
+.join-video-player {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #000;
+  border-radius: 16px;
+  border: 1px solid var(--rule);
+}
+
+/* Projects page area filter: one plain row of labels, no box. Scrolls sideways on narrow screens. */
+.filter-bar.project-pillar-filter {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.filter-bar.project-pillar-filter::-webkit-scrollbar {
+  display: none;
+}
+
+.filter-bar.project-pillar-filter .btn {
+  flex: none;
+  white-space: nowrap;
+  padding-left: 9px;
+  padding-right: 9px;
 }

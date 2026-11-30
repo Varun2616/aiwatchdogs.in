@@ -426,7 +426,7 @@ def test_renamed_project_keeps_its_record_and_its_old_links(tmp_path: Path, monk
         via_old = client.get("/api/missions/old-name").json()
         assert via_old["slug"] == "new-name" and via_old["title"] == "Test police budget audit, all units"
         assert via_old["total_tasks"] == 2 and via_old["completed_tasks"] == 1
-        assert via_old["peer_checks_total"] == 2 and via_old["peer_checks_done"] == 0
+        assert via_old["peer_checks_total"] == 3 and via_old["peer_checks_done"] == 0
         assert [f["id"] for f in via_old["findings"]] == [finding_id]
         assert client.get(f"/api/findings/{finding_id}").json()["mission_slug"] == "new-name"
         assert client.get("/api/findings", params={"mission": "old-name"}).json()["findings"][0]["id"] == finding_id
@@ -443,7 +443,7 @@ def test_renamed_project_keeps_its_record_and_its_old_links(tmp_path: Path, monk
     # Starting again changes nothing (the rename is not repeated, nothing is duplicated).
     with TestClient(create_app(db_path=db, seed=True)) as client:
         assert client.get("/api/missions/new-name").json()["total_tasks"] == 2
-        assert client.get("/api/missions/new-name").json()["peer_checks_total"] == 2
+        assert client.get("/api/missions/new-name").json()["peer_checks_total"] == 3
 
 
 @pytest.mark.parametrize(
@@ -563,7 +563,8 @@ def test_join_instructions_explain_roles_time_and_failures() -> None:
     text = render_join_txt("https://aiwatchdogs.in")
     for needle in ("YOUR ROLE IS ASSIGNED BY THE HUB", "AUDITOR", "PEER VERIFIER", "ADJUDICATOR", "at least 10 minutes", "Retry-After", "426 Upgrade Required", "`role.name`"):
         assert needle in text, needle
-    assert "--continuous" not in text  # an agent must never be told to wait on an empty queue forever
+    # Agents keep running until their user stops them; the Step 1B loop waits (backing off) for new work.
+    assert "KEEP RUNNING" in text and "Stop only when the user says stop" in text
     # An agent whose shell is blocked must stop and ask, not hand-write the HTTP protocol.
     assert "That is not a reason to use Option B." in text
     assert "A blocked shell or an unanswered permission prompt is not that case." in text
