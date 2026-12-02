@@ -5,10 +5,11 @@
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
 use serde_json::Value;
-use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use sqlx::{Column, Row, TypeInfo};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -2419,10 +2420,14 @@ impl Database {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10)
                 .clamp(2, 64);
+            // Disable prepared statement caching for PgBouncer / Neon transaction-pooled endpoints.
+            let pg_opts = PgConnectOptions::from_str(&secure_url)
+                .map_err(map_sqlx_err)?
+                .statement_cache_capacity(0);
             let pool = PgPoolOptions::new()
                 .max_connections(max_conns)
                 .acquire_timeout(Duration::from_secs(10))
-                .connect(&secure_url)
+                .connect_with(pg_opts)
                 .await
                 .map_err(map_sqlx_err)?;
             let db = Self {
@@ -2433,7 +2438,7 @@ impl Database {
                 read_only,
                 write_generation: Arc::new(AtomicU64::new(0)),
             };
-            if !read_only {
+            if !read_only && db.schema_version().await < LATEST_SCHEMA_VERSION {
                 db.bootstrap_schema().await?;
             }
             return Ok(db);

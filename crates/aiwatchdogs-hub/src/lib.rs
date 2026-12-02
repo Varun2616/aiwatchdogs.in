@@ -819,25 +819,65 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
     ));
 
     if config.sync_projects_on_start && !config.read_only && projects_dir.is_dir() {
-        match desk.sync_projects_from_dir(&projects_dir).await {
-            Ok(summary) => {
-                let synced = summary
-                    .get("synced")
-                    .or_else(|| summary.get("projects_synced"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                tracing::info!(
-                    projects_dir = %projects_dir.display(),
-                    synced,
-                    "Synced project catalog into Hub database"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    projects_dir = %projects_dir.display(),
-                    error = %e,
-                    "Project catalog sync failed during startup"
-                );
+        let on_vercel = !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
+        let has_existing_missions = if on_vercel {
+            db.read()
+                .await
+                .query_opt(
+                    "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1",
+                    &[],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get_i64("c") > 0)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        if on_vercel && has_existing_missions {
+            // Hydrate lightweight headers immediately so Vercel's container binds port 80 in <300ms,
+            // while checking/syncing any manifest delta in the background.
+            let hydrated = desk.hydrate_project_headers(&projects_dir);
+            tracing::info!(
+                projects_dir = %projects_dir.display(),
+                hydrated,
+                "Hydrated project headers for fast Vercel cold start; spawning background catalog sync"
+            );
+            let bg_desk = Arc::clone(&desk);
+            let bg_dir = projects_dir.clone();
+            tokio::spawn(async move {
+                match bg_desk.sync_projects_from_dir(&bg_dir).await {
+                    Ok(summary) => {
+                        tracing::info!(summary = %summary, "Background project catalog sync finished");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Background project catalog sync failed");
+                    }
+                }
+            });
+        } else {
+            match desk.sync_projects_from_dir(&projects_dir).await {
+                Ok(summary) => {
+                    let synced = summary
+                        .get("synced")
+                        .or_else(|| summary.get("projects_synced"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    tracing::info!(
+                        projects_dir = %projects_dir.display(),
+                        synced,
+                        "Synced project catalog into Hub database"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        projects_dir = %projects_dir.display(),
+                        error = %e,
+                        "Project catalog sync failed during startup"
+                    );
+                }
             }
         }
     }
