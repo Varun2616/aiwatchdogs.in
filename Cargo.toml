@@ -42,10 +42,10 @@ hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
 ipnet = "2.10"
-lopdf = "0.34"
+lopdf = "0.42"
 parking_lot = "0.12"
 percent-encoding = "2.3"
-quick-xml = "0.37"
+quick-xml = "0.41"
 rand = "0.8"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -67,7 +67,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
 url = "2.5"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3

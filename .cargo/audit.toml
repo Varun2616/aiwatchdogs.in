@@ -1,0 +1,10 @@
+[advisories]
+ignore = [
+    # Uncompiled optional feature dependency (`sqlx-mysql` -> `rsa 0.9`) in `sqlx 0.8`.
+    # We only compile `sqlx` with `postgres` (verified via `cargo tree -i rsa` returning empty).
+    "RUSTSEC-2023-0071",
+    # Local-only SQLite WAL page-size advisory in `libsqlite3-sys 0.30` (pinned transitively
+    # by `crowdsourcecompute 1.2.1` -> `rusqlite 0.32`). Production runs on Neon PostgreSQL,
+    # and local SQLite files live strictly in owner-only 0700/0600 directories.
+    "RUSTSEC-2026-0459",
+]

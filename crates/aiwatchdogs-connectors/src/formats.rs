@@ -230,11 +230,11 @@ pub fn is_xlsx_zip_bytes(raw_bytes: &[u8]) -> bool {
     let mut has_content_types = false;
     let mut has_xl_prefix = false;
     for i in 0..archive.len() {
-        if let Some(name) = archive.name_for_index(i) {
-            if name == "xl/workbook.xml" {
+        if let Some(Ok(name)) = archive.name_for_index(i) {
+            if name.as_ref() == "xl/workbook.xml" {
                 return true;
             }
-            if name == "[Content_Types].xml" {
+            if name.as_ref() == "[Content_Types].xml" {
                 has_content_types = true;
             }
             if name.starts_with("xl/") {
@@ -731,10 +731,29 @@ pub fn check_xml_safe(xml_bytes: &[u8], member_name: &str) -> Result<String, Con
                 )));
             }
             Ok(Event::Text(e)) => {
-                if let Err(err) = e.unescape() {
+                if let Err(err) = e.decode() {
                     return Err(ConnectorError::UnsafeXml(format!(
-                        "Refused unsafe/unknown XML entity in '{member_name}': {err}"
+                        "Refused unsafe XML text encoding in '{member_name}': {err}"
                     )));
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let resolved_char = e.resolve_char_ref().map_err(|err| {
+                    ConnectorError::UnsafeXml(format!(
+                        "Refused unsafe/malformed XML character ref in '{member_name}': {err}"
+                    ))
+                })?;
+                if resolved_char.is_none() {
+                    let entity_name = e.decode().map_err(|err| {
+                        ConnectorError::UnsafeXml(format!(
+                            "Refused invalid XML entity name in '{member_name}': {err}"
+                        ))
+                    })?;
+                    if quick_xml::escape::resolve_xml_entity(&entity_name).is_none() {
+                        return Err(ConnectorError::UnsafeXml(format!(
+                            "Refused unsafe/unknown XML entity '&{entity_name};' in '{member_name}'."
+                        )));
+                    }
                 }
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
@@ -744,7 +763,7 @@ pub fn check_xml_safe(xml_bytes: &[u8], member_name: &str) -> Result<String, Con
                             "Malformed XML attribute in '{member_name}': {err}"
                         ))
                     })?;
-                    if let Err(err) = attr.unescape_value() {
+                    if let Err(err) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                         return Err(ConnectorError::UnsafeXml(format!(
                             "Refused unsafe/unknown XML attribute entity in '{member_name}': {err}"
                         )));
@@ -868,8 +887,17 @@ pub(crate) fn parse_xlsx_shared_strings(
                 }
             }
             Ok(Event::Text(e)) if in_si && in_t => {
-                if let Ok(txt) = e.unescape() {
+                if let Ok(txt) = e.decode() {
                     cur_si.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(e)) if in_si && in_t => {
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    cur_si.push(ch);
+                } else if let Ok(name) = e.decode() {
+                    if let Some(s) = quick_xml::escape::resolve_xml_entity(&name) {
+                        cur_si.push_str(s);
+                    }
                 }
             }
             Ok(Event::CData(e)) if in_si && in_t => {
@@ -977,7 +1005,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     next_col_idx = 0;
                     for attr in e.attributes().flatten() {
                         if local_xml_name(attr.key.as_ref()) == b"r" {
-                            if let Ok(v) = attr.unescape_value() {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                 excel_row_num = v.trim().parse::<usize>().ok();
                             }
                         }
@@ -998,12 +1026,12 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     for attr in e.attributes().flatten() {
                         match local_xml_name(attr.key.as_ref()) {
                             b"r" => {
-                                if let Ok(v) = attr.unescape_value() {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                     ref_attr = v.into_owned();
                                 }
                             }
                             b"t" => {
-                                if let Ok(v) = attr.unescape_value() {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                     cell_type = v.into_owned();
                                 }
                             }
@@ -1039,7 +1067,7 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     let mut ref_attr = String::new();
                     for attr in e.attributes().flatten() {
                         if local_xml_name(attr.key.as_ref()) == b"r" {
-                            if let Ok(v) = attr.unescape_value() {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                 ref_attr = v.into_owned();
                             }
                         }
@@ -1061,11 +1089,28 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                 }
             }
             Ok(Event::Text(e)) if in_cell => {
-                if let Ok(txt) = e.unescape() {
+                if let Ok(txt) = e.decode() {
                     if in_v {
                         cell_v.push_str(&txt);
                     } else if in_is && in_t {
                         cell_is.push_str(&txt);
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(e)) if in_cell => {
+                let mut push_s = |s: &str| {
+                    if in_v {
+                        cell_v.push_str(s);
+                    } else if in_is && in_t {
+                        cell_is.push_str(s);
+                    }
+                };
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    let mut buf = [0u8; 4];
+                    push_s(ch.encode_utf8(&mut buf));
+                } else if let Ok(name) = e.decode() {
+                    if let Some(s) = quick_xml::escape::resolve_xml_entity(&name) {
+                        push_s(s);
                     }
                 }
             }
@@ -1162,12 +1207,12 @@ fn parse_xlsx_rels(rels_bytes: &[u8]) -> Result<HashMap<String, String>, Connect
                     for attr in e.attributes().flatten() {
                         match local_xml_name(attr.key.as_ref()) {
                             b"Id" => {
-                                if let Ok(v) = attr.unescape_value() {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                     rid = v.into_owned();
                                 }
                             }
                             b"Target" => {
-                                if let Ok(v) = attr.unescape_value() {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                     target = v.into_owned();
                                 }
                             }
@@ -1212,11 +1257,11 @@ fn parse_xlsx_workbook_sheets(
                         let key = attr.key.as_ref();
                         let lname = local_xml_name(key);
                         if lname == b"name" {
-                            if let Ok(v) = attr.unescape_value() {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                 sname = v.into_owned();
                             }
                         } else if lname == b"id" && (key.contains(&b':') || rid.is_empty()) {
-                            if let Ok(v) = attr.unescape_value() {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                 rid = v.into_owned();
                             }
                         }
@@ -1264,8 +1309,8 @@ pub fn parse_xlsx_bytes(
 
     let mut names: HashSet<String> = HashSet::with_capacity(archive.len());
     for i in 0..archive.len() {
-        if let Some(n) = archive.name_for_index(i) {
-            names.insert(n.to_string());
+        if let Some(Ok(n)) = archive.name_for_index(i) {
+            names.insert(n.into_owned());
         }
     }
 

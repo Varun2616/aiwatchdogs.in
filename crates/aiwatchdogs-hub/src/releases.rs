@@ -335,7 +335,24 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 }
             }
             Ok(Event::Text(e)) if in_item => {
-                let txt = e.unescape().map(|c| c.into_owned()).unwrap_or_default();
+                let txt = e.decode().map(|c| c.into_owned()).unwrap_or_default();
+                match current_tag.as_str() {
+                    "title" => title.push_str(&txt),
+                    "link" => link.push_str(&txt),
+                    "pubdate" | "published" | "updated" => pub_date.push_str(&txt),
+                    _ => {}
+                }
+            }
+            Ok(Event::GeneralRef(e)) if in_item => {
+                let txt = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    ch.to_string()
+                } else if let Ok(name) = e.decode() {
+                    quick_xml::escape::resolve_xml_entity(&name)
+                        .unwrap_or_default()
+                        .to_string()
+                } else {
+                    String::new()
+                };
                 match current_tag.as_str() {
                     "title" => title.push_str(&txt),
                     "link" => link.push_str(&txt),

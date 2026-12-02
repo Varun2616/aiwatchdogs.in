@@ -84,8 +84,8 @@ jobs:
           AIWATCHDOGS_ENV: development
         run: |
           set -euo pipefail
-          cargo build --bin aiwatchdogs-hub
-          ./target/debug/aiwatchdogs-hub \
+          cargo build --release --locked --bin aiwatchdogs-hub
+          ./target/release/aiwatchdogs-hub \
             --host 127.0.0.1 \
             --port 18001 \
             --database-url "$TEST_POSTGRES_URL" \
@@ -93,7 +93,7 @@ jobs:
             > hub-pg.log 2>&1 &
           HUB_PID=$!
           trap 'kill "$HUB_PID" 2>/dev/null || true; wait "$HUB_PID" 2>/dev/null || true; cat hub-pg.log || true' EXIT
-          for i in $(seq 1 60); do
+          for i in $(seq 1 90); do
             if HEALTH="$(curl -fsS http://127.0.0.1:18001/health 2>/dev/null)"; then
               if printf '%s' "$HEALTH" | grep -q '"db_ok":true' && printf '%s' "$HEALTH" | grep -q '"backend":"postgres"'; then
                 curl -fsS http://127.0.0.1:18001/v1/projects | grep -q '"projects"'
@@ -140,6 +140,9 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # RUSTSEC-2023-0071: uncompiled optional sqlx-mysql -> rsa 0.9 feature in sqlx 0.8 (we only enable postgres)
+          # RUSTSEC-2026-0459: local SQLite WAL page-size advisory in crowdsourcecompute 1.2.1 -> rusqlite 0.32 (prod uses Neon PG; local SQLite is 0700/0600)
+          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0459
 
       - name: Setup Node 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -177,7 +180,7 @@ jobs:
           docker run -d --name awd-ci-hub -p 18000:8000 \
             --read-only \
             --tmpfs /tmp:noexec,nosuid,size=64m \
-            --memory 512m \
+            --memory 768m \
             -v /app/data \
             -e AIWATCHDOGS_ENV=production \
             -e AIWATCHDOGS_TOKEN_PEPPER=ci-smoke-token-pepper-0123456789abcdef \

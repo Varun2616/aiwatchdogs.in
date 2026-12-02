@@ -786,6 +786,7 @@ impl DeskService {
                 .cloned()
                 .unwrap_or_default();
             let mut manifest_task_ids: HashSet<String> = HashSet::with_capacity(manifest_tasks.len());
+            let mut pending_inserts: Vec<[DbValue; 15]> = Vec::new();
 
             for t in &manifest_tasks {
                 let Some(raw_tid) = t.get("id").and_then(Value::as_str) else {
@@ -917,37 +918,53 @@ impl DeskService {
                         }
                     }
                 } else {
-                    tx.execute(
-                        "INSERT INTO tasks (\
-                            id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
-                            payload_json, status, dataset_key, financial_quantity_type, work_type, \
-                            estimated_tokens, estimate_basis, created_at, updated_at\
-                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?) \
-                         ON CONFLICT (id) DO UPDATE SET \
-                            mission_id = excluded.mission_id, \
-                            mission_slug = excluded.mission_slug, \
-                            updated_at = excluded.updated_at",
-                        &[
-                            DbValue::from(full_tid.as_str()),
-                            DbValue::from(actual_mid.as_str()),
-                            DbValue::from(slug.as_str()),
-                            DbValue::from(t_method),
-                            DbValue::from(t_type),
-                            DbValue::from(t_title),
-                            DbValue::from(t_instr),
-                            DbValue::from(payload_str.as_str()),
-                            DbValue::from(dataset_key),
-                            DbValue::from(fq_type),
-                            DbValue::from(work_type),
-                            DbValue::from(est_tokens),
-                            DbValue::from(est_basis),
-                            DbValue::from(now.as_str()),
-                            DbValue::from(now.as_str()),
-                        ],
-                    )
-                    .await?;
+                    pending_inserts.push([
+                        DbValue::Text(full_tid),
+                        DbValue::Text(actual_mid.clone()),
+                        DbValue::Text(slug.clone()),
+                        DbValue::Text(t_method.to_string()),
+                        DbValue::Text(t_type.to_string()),
+                        DbValue::Text(t_title.to_string()),
+                        DbValue::Text(t_instr.to_string()),
+                        DbValue::Text(payload_str),
+                        DbValue::Text(dataset_key.to_string()),
+                        DbValue::Text(fq_type.to_string()),
+                        DbValue::Text(work_type.to_string()),
+                        DbValue::from(est_tokens),
+                        DbValue::Text(est_basis.to_string()),
+                        DbValue::Text(now.clone()),
+                        DbValue::Text(now.clone()),
+                    ]);
                 }
                 total_tasks_upserted += 1;
+            }
+
+            // Flush new task inserts in multi-row batches (250 rows × 15 params = 3,750 params)
+            // so cold-booting an empty PostgreSQL 16 / Neon database finishes in ~1-2s instead of N RTTs.
+            const TASK_INSERT_BATCH_SIZE: usize = 250;
+            for chunk in pending_inserts.chunks(TASK_INSERT_BATCH_SIZE) {
+                let mut sql = String::from(
+                    "INSERT INTO tasks (\
+                        id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
+                        payload_json, status, dataset_key, financial_quantity_type, work_type, \
+                        estimated_tokens, estimate_basis, created_at, updated_at\
+                     ) VALUES ",
+                );
+                let mut params: Vec<DbValue> = Vec::with_capacity(chunk.len() * 15);
+                for (idx, row_vals) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push_str("(?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)");
+                    params.extend(row_vals.iter().cloned());
+                }
+                sql.push_str(
+                    " ON CONFLICT (id) DO UPDATE SET \
+                        mission_id = excluded.mission_id, \
+                        mission_slug = excluded.mission_slug, \
+                        updated_at = excluded.updated_at",
+                );
+                tx.execute(&sql, &params).await?;
             }
 
             // Retire removed manifest tasks (ONLY non-hub-spawned queued primary tasks) using bulk map

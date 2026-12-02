@@ -812,18 +812,21 @@ fn inspect_raw_payload_for_pii(
             let mut names: Vec<String> = Vec::with_capacity(archive.len());
             let mut is_xlsx = initial_fmt == "xlsx";
             for i in 0..archive.len() {
-                if let Some(n) = archive.name_for_index(i) {
-                    if n == "xl/workbook.xml" {
+                if let Some(Ok(n)) = archive.name_for_index(i) {
+                    if n.as_ref() == "xl/workbook.xml" {
                         is_xlsx = true;
                     }
-                    names.push(n.to_string());
+                    names.push(n.into_owned());
                 }
             }
 
             if is_xlsx {
                 let mut shared_strings: Vec<String> = Vec::new();
                 for i in 0..archive.len() {
-                    let is_dir = archive.name_for_index(i).is_some_and(|n| n.ends_with('/'));
+                    let is_dir = archive
+                        .name_for_index(i)
+                        .and_then(Result::ok)
+                        .is_some_and(|n| n.ends_with('/'));
                     if is_dir {
                         continue;
                     }
@@ -892,7 +895,11 @@ fn inspect_raw_payload_for_pii(
 
             // Regular ZIP archive: scan ALL regular members!
             for i in 0..archive.len() {
-                let Some(raw_name) = archive.name_for_index(i).map(str::to_string) else {
+                let Some(raw_name) = archive
+                    .name_for_index(i)
+                    .and_then(Result::ok)
+                    .map(|n| n.into_owned())
+                else {
                     continue;
                 };
                 if raw_name.ends_with('/') || is_ignorable_archive_entry(&raw_name) {
@@ -1216,9 +1223,9 @@ fn parse_zip_bytes(
     }
     let mut members: Vec<String> = Vec::new();
     for i in 0..archive.len() {
-        if let Some(name) = archive.name_for_index(i) {
-            if !name.ends_with('/') && !is_ignorable_archive_entry(name) {
-                members.push(name.to_string());
+        if let Some(Ok(name)) = archive.name_for_index(i) {
+            if !name.ends_with('/') && !is_ignorable_archive_entry(name.as_ref()) {
+                members.push(name.into_owned());
             }
         }
     }

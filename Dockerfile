@@ -36,6 +36,7 @@ RUN mkdir -p \
     && : > crates/aiwatchdogs-projects/src/lib.rs \
     && : > crates/aiwatchdogs-engines/src/lib.rs \
     && : > crates/aiwatchdogs-hub/src/lib.rs \
+    && : > crates/aiwatchdogs-cli/src/lib.rs \
     && printf 'fn main() {}\n' > crates/aiwatchdogs-hub/src/main.rs \
     && printf 'fn main() {}\n' > crates/aiwatchdogs-cli/src/main.rs \
     && cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs \

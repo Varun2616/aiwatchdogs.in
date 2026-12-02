@@ -248,7 +248,10 @@ pub fn read_zip_member_bounded<R: Read + Seek>(
     let entry = archive
         .by_index(index)
         .map_err(|e| ConnectorError::Parse(format!("Failed to open ZIP entry #{index}: {e}")))?;
-    let name = entry.name().to_string();
+    let name = entry
+        .name()
+        .map_err(|e| ConnectorError::Parse(format!("Invalid ZIP entry name #{index}: {e}")))?
+        .into_owned();
     validate_archive_member_path(&name)?;
 
     let effective_remaining = match budget.as_deref() {
@@ -306,7 +309,12 @@ pub fn read_zip_member_by_name_bounded<R: Read + Seek>(
     budget: Option<&mut DecompressionBudget>,
 ) -> Result<Vec<u8>, ConnectorError> {
     let idx = (0..archive.len())
-        .find(|&i| archive.name_for_index(i) == Some(member_name))
+        .find(|&i| {
+            archive
+                .name_for_index(i)
+                .and_then(Result::ok)
+                .is_some_and(|n| n.as_ref() == member_name)
+        })
         .ok_or_else(|| {
             ConnectorError::NotFound(format!("ZIP member '{member_name}' not found in archive."))
         })?;
