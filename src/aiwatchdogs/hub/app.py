@@ -73,6 +73,7 @@ from aiwatchdogs.hub.database import (
 )
 from aiwatchdogs.hub.desk import MAX_TASK_PAGE, DeskService
 from aiwatchdogs.hub.feed import feed_entries, graveyard_feed_entries, render_atom
+from aiwatchdogs.hub.protocol import register_protocol_routes
 from aiwatchdogs.hub.seed import seed_database
 from aiwatchdogs.hub.sse import SSEBroker, SSESubscriberLimitError
 from aiwatchdogs.hub.read_cache import ReadCache
@@ -310,7 +311,7 @@ class SecurityHeadersMiddleware:
                 _add(b"permissions-policy", b"camera=(), microphone=(), geolocation=(), payment=(), usb=()")
                 _add(b"cross-origin-opener-policy", b"same-origin")
                 _add(b"cross-origin-resource-policy", corp_value)
-                if req_path.startswith("/api/"):
+                if req_path.startswith(("/api/", "/v1/")):
                     _add(b"link", build_link_header(None).encode("ascii"))
                 if is_https:
                     _add(b"strict-transport-security", b"max-age=63072000; includeSubDomains; preload")
@@ -1037,12 +1038,54 @@ def create_app(
             return obj.decode("utf-8", errors="replace")
         return obj
 
+    from aiwatchdogs.hub.protocol import DATA_BOUNDARY_HEADER, PROTOCOL_ID
+
+    def _is_protocol_path(path: str) -> bool:
+        return path == "/.well-known/crowdsourcecompute.json" or path == "/v1" or path.startswith("/v1/")
+
+    @application.exception_handler(HTTPException)
+    async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+        headers = dict(exc.headers or {})
+        if _is_protocol_path(request.url.path):
+            headers.setdefault("X-CrowdsourceCompute-Protocol", PROTOCOL_ID)
+            headers.setdefault("X-CrowdsourceCompute-Data-Boundary", DATA_BOUNDARY_HEADER)
+            if isinstance(exc.detail, dict):
+                body: dict[str, Any] = {
+                    **exc.detail,
+                    "detail": exc.detail,
+                }
+                body.setdefault("error", f"http_{exc.status_code}")
+                body.setdefault("message", str(exc.detail.get("message") or exc.detail.get("error") or "Request failed"))
+            else:
+                msg = str(exc.detail or "Request failed")
+                body = {
+                    "error": f"http_{exc.status_code}",
+                    "message": msg,
+                    "detail": exc.detail,
+                }
+            return JSONResponse(status_code=exc.status_code, content=body, headers=headers)
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=headers)
+
     @application.exception_handler(RequestValidationError)
-    async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
         # Ensure non-finite floats (NaN/Infinity) inside Pydantic error details serialize cleanly as HTTP 422.
+        errors = _sanitize_validation_obj(exc.errors())
+        if _is_protocol_path(request.url.path):
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                content={
+                    "error": "validation_failed",
+                    "message": "Request validation failed",
+                    "detail": errors,
+                },
+                headers={
+                    "X-CrowdsourceCompute-Protocol": PROTOCOL_ID,
+                    "X-CrowdsourceCompute-Data-Boundary": DATA_BOUNDARY_HEADER,
+                },
+            )
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            content={"detail": _sanitize_validation_obj(exc.errors())},
+            content={"detail": errors},
         )
 
     if read_only:
@@ -1060,13 +1103,23 @@ def create_app(
         allow_headers=[
             "Content-Type",
             "Accept",
+            "Authorization",
             "X-Agent-Token",
+            "X-CrowdsourceCompute-Version",
             "Idempotency-Key",
             "Last-Event-ID",
             "MCP-Protocol-Version",
             "Mcp-Session-Id",
         ],
-        expose_headers=["X-Markdown-Tokens", "MCP-Protocol-Version", "Link"],
+        expose_headers=[
+            "X-Markdown-Tokens",
+            "MCP-Protocol-Version",
+            "Link",
+            "Retry-After",
+            "X-CrowdsourceCompute-Protocol",
+            "X-CrowdsourceCompute-Data-Boundary",
+            "X-CrowdsourceCompute-Open-Units",
+        ],
     )
     application.add_middleware(SecurityHeadersMiddleware)
 
@@ -2364,6 +2417,19 @@ def create_app(
         return markdown_response(render_back_md(desk, _public_base_url(request)), md_path="/back.md")
 
     # ------------------------------------------------------------------
+    # CrowdsourceCompute Rust Protocol (crowdsourcecompute/1.0) Surface
+    # ------------------------------------------------------------------
+    register_protocol_routes(
+        application,
+        desk=desk,
+        read_cache=read_cache,
+        public_base_url_fn=_public_base_url,
+        extract_client_ip_fn=_extract_client_ip,
+        rate_key_ip_fn=_rate_key_ip,
+        stream_handler=api_stream,
+    )
+
+    # ------------------------------------------------------------------
     # Built Frontend SPA Serving (web/dist) + Accept: text/markdown Negotiation
     # ------------------------------------------------------------------
 
@@ -2392,7 +2458,7 @@ def create_app(
     @application.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     def spa_fallback(full_path: str, request: Request) -> Response:
         norm_path = full_path.strip("/")
-        if norm_path.startswith("api/") or norm_path == "api":
+        if norm_path.startswith("api/") or norm_path == "api" or norm_path.startswith("v1/") or norm_path == "v1":
             return JSONResponse(status_code=404, content={"detail": "API endpoint not found"})
         if not enable_docs and norm_path in {"docs", "docs/oauth2-redirect", "redoc", "openapi.json"}:
             return JSONResponse(status_code=404, content={"detail": "Not found"})

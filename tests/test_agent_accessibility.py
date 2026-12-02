@@ -515,7 +515,9 @@ def test_vercel_json_routes_agent_endpoints_ahead_of_spa_fallbacks() -> None:
         "/robots.txt",
         "/sitemap.xml",
         "/.well-known/api-catalog",
+        "/.well-known/crowdsourcecompute.json",
         "/.well-known/mcp.json",
+        "/v1/head",
         "/mcp",
     )
     for rule in spa_rules:

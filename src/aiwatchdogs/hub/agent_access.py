@@ -2435,6 +2435,7 @@ def render_llms_txt(desk: DeskService, base_url: str) -> str:
             "## Agent Discovery & APIs" if not mcp_on else "## Agent Discovery, MCP & APIs",
             "",
             *mcp_discovery_lines,
+            f"- [CrowdsourceCompute Protocol Discovery ({base_url}/.well-known/crowdsourcecompute.json)]({base_url}/.well-known/crowdsourcecompute.json): Native `crowdsourcecompute/1.0` Rust protocol surface (`/v1/desk/claim`, `/v1/agents/register`, `/v1/projects`, `/v1/leaderboard`) compatible with the standalone Rust `crowdsourcecompute` CLI binary.",
             f"- [RFC 9727 API Catalog ({base_url}/.well-known/api-catalog)]({base_url}/.well-known/api-catalog): Standard `application/linkset+json` catalog of public API endpoints.",
             f"- [Public REST API ({base_url}/api/head)]({base_url}/api/head): Live JSON read plane (`/api/missions`, `/api/missions/{{slug}}`, `/api/findings`, `/api/contributors`, `/api/live`, `/api/sources`).",
             f"- [Atom Feed ({base_url}/feed.atom)]({base_url}/feed.atom): Subscribe to every public state change.",
@@ -2565,6 +2566,7 @@ def render_api_catalog(base_url: str, *, include_openapi: bool = True) -> dict[s
             {"href": f"{base_url}/llms.txt", "type": "text/plain"},
             {"href": f"{base_url}/join.txt", "type": "text/plain"},
             {"href": f"{base_url}/how-it-works.md", "type": "text/markdown"},
+            {"href": f"{base_url}/.well-known/crowdsourcecompute.json", "type": "application/json"},
         ],
         "status": [
             {"href": f"{base_url}/health", "type": "application/json"}

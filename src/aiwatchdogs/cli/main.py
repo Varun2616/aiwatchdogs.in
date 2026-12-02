@@ -2315,6 +2315,58 @@ def project_validate(
         raise typer.Exit(code=1)
 
 
+@project_app.command("export-csc")
+def project_export_csc(
+    project: str = typer.Argument(
+        ..., help="Project slug (e.g. 'police-finances') or path to a projects/<slug>.json file."
+    ),
+    out: Path = typer.Option(
+        Path("crowdsourcecompute.json"),
+        "--out",
+        "-o",
+        help="Destination path for the exported crowdsourcecompute/1.0 manifest.",
+    ),
+    max_units: int | None = typer.Option(
+        None,
+        "--max-units",
+        min=1,
+        help="Optional cap on exported units (useful for lightweight local Rust Hub runs).",
+    ),
+    hub_url: str = typer.Option(
+        DEFAULT_HUB_URL,
+        "--hub-url",
+        help="Public Hub origin used to resolve relative input URLs.",
+    ),
+) -> None:
+    """Export an AI Watchdogs project JSON to a valid CrowdsourceCompute (crowdsourcecompute/1.0) manifest."""
+    from aiwatchdogs.hub.protocol import export_project_to_crowdsourcecompute_manifest
+    from aiwatchdogs.projects import default_projects_dir
+
+    candidate = Path(project)
+    if not candidate.is_file():
+        candidate = default_projects_dir() / f"{project.strip().removesuffix('.json')}.json"
+    if not candidate.is_file():
+        err_console.print(f"[red]Project file not found: {_safe_rich(project)}[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        raw_data = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        err_console.print(f"[red]Could not parse project JSON: {_safe_rich(exc)}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    manifest = export_project_to_crowdsourcecompute_manifest(
+        raw_data, hub_base_url=hub_url, max_units=max_units
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    console.print(
+        f"[bold green]✓ Exported {_safe_rich(manifest['slug'])}[/bold green] "
+        f"({len(manifest['units'])} unit(s), profile={_safe_rich(manifest['verification']['profile'])}) "
+        f"-> {_safe_rich(out)}"
+    )
+
+
 @app.command("reproduce")
 def reproduce(
     project: str | None = typer.Option(
@@ -3570,6 +3622,255 @@ def swarm_submit(
         f"  aiwatchdogs swarm-claim --hub {eff_hub_url}",
         soft_wrap=True,
     )
+
+
+@app.command("protocol-exec")
+def protocol_exec(
+    unit_path: Path | None = typer.Option(
+        None,
+        "--unit-path",
+        envvar="CSC_UNIT_PATH",
+        help="Path to the claimed unit envelope JSON written by the Rust crowdsourcecompute worker.",
+    ),
+    output_path: Path | None = typer.Option(
+        None,
+        "--output-path",
+        envvar="CSC_OUTPUT_PATH",
+        help="Destination JSON path read by the Rust crowdsourcecompute worker for submission or release.",
+    ),
+    inputs_dir: Path | None = typer.Option(
+        None,
+        "--inputs-dir",
+        envvar="CSC_INPUTS_DIR",
+        help="Optional directory containing SHA-256-verified inputs pre-fetched by the Rust worker.",
+    ),
+    hub: str | None = typer.Option(
+        None,
+        "--hub",
+        envvar="CSC_HUB_URL",
+        help="Hub URL (used when peer verification fetches the target finding record).",
+    ),
+    allow_insecure_http: bool = typer.Option(
+        False,
+        "--allow-insecure-http",
+        help="Allow non-loopback http:// Hub URLs for local testing.",
+    ),
+) -> None:
+    """Pluggable deterministic civic-audit executor for the Rust ``crowdsourcecompute run`` worker.
+
+    Invoked via ``crowdsourcecompute run --hub https://aiwatchdogs.in --runner-cmd "aiwatchdogs protocol-exec"``.
+    Reads the claimed unit from ``$CSC_UNIT_PATH``, runs AI Watchdogs India's 18 deterministic audit engines
+    (M1-M8, P1, UB1, OR1, P5-P10, W1) or independent peer verification, and writes the verified
+    protocol outcome JSON to ``$CSC_OUTPUT_PATH`` for the Rust daemon to submit atomically.
+    """
+    if unit_path is None or output_path is None:
+        err_console.print(
+            "[red]Missing --unit-path/$CSC_UNIT_PATH or --output-path/$CSC_OUTPUT_PATH.[/red]"
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        envelope = json.loads(unit_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        err_console.print(f"[red]Failed reading unit JSON: {_safe_rich(exc)}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    lease_obj = envelope.get("lease") if isinstance(envelope.get("lease"), dict) else {}
+    unit_obj = envelope.get("unit") if isinstance(envelope.get("unit"), dict) else {}
+    task_obj = envelope.get("task") if isinstance(envelope.get("task"), dict) else None
+
+    if task_obj is None:
+        u_payload = unit_obj.get("payload") if isinstance(unit_obj.get("payload"), dict) else {}
+        task_obj = {
+            "id": unit_obj.get("id") or lease_obj.get("unit_id") or "unit",
+            "task_type": u_payload.get("task_type")
+            or ("peer_verify" if unit_obj.get("kind") in {"verify", "adjudicate"} else "anomaly_scan"),
+            "mission_slug": unit_obj.get("project") or "",
+            "methodology_code": u_payload.get("methodology_code") or unit_obj.get("stage") or "",
+            "title": unit_obj.get("title") or "",
+            "instructions": unit_obj.get("instructions") or "",
+            "target_finding_id": u_payload.get("target_finding_id"),
+            "payload": u_payload,
+        }
+
+    method_code = str(task_obj.get("methodology_code") or "").strip().upper()
+    if method_code in {"S1", "R1", "X1"} and str(task_obj.get("task_type") or "") != "peer_verify":
+        # Use `ruleset_mismatch` (not `other`): excludes this deterministic runner from reclaiming
+        # the same interactive unit in a tight loop while preserving the unit's retry budget for
+        # interactive coding agents claiming via `crowdsourcecompute claim --bundle-dir`.
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(
+                {
+                    "release_reason": "ruleset_mismatch",
+                    "notes": (
+                        f"Interactive AI swarm task ({method_code}) requires a coding agent "
+                        "via `crowdsourcecompute claim --bundle-dir` or `aiwatchdogs swarm-claim`."
+                    ),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return
+
+    eff_hub = (hub or DEFAULT_HUB_URL).strip()
+    cfg = AgentConfig(
+        handle="protocol-exec",
+        hub_url=eff_hub,
+        api_token="",
+        provider="rule-engine",
+        model="deterministic-cpu-v1",
+        mode="auto",
+    )
+
+    captured: dict[str, Any] = {}
+
+    class _ProtocolCaptureRunner(AgentRunner):
+        def _load_task_dataset(
+            self,
+            payload: dict[str, Any],
+            *,
+            expected_sha256: str | None = None,
+            secondary_expected_sha256: str | None = None,
+            as_of_date: str | None = None,
+            allow_finding_fallback: bool = True,
+        ) -> Any:
+            # Reuse SHA-256-verified inputs pre-downloaded by the Rust worker in $CSC_INPUTS_DIR
+            # to avoid downloading large government PDFs/CSVs twice.
+            if inputs_dir is not None and inputs_dir.is_dir() and expected_sha256:
+                from aiwatchdogs.connectors.loader import load_dataset
+                from aiwatchdogs.core.safety import compute_sha256
+
+                primary_file = inputs_dir / "primary-source"
+                if primary_file.is_file():
+                    raw_bytes = primary_file.read_bytes()
+                    if compute_sha256(raw_bytes) == expected_sha256.strip().lower():
+                        local_ctx = dict(payload.get("context") or {}) if isinstance(payload.get("context"), dict) else {}
+                        local_ctx["expected_sha256"] = expected_sha256.strip().lower()
+                        sec_file = inputs_dir / "secondary-source"
+                        if sec_file.is_file() and secondary_expected_sha256:
+                            if compute_sha256(sec_file.read_bytes()) == secondary_expected_sha256.strip().lower():
+                                local_ctx["secondary_path"] = str(sec_file)
+                                local_ctx["secondary_expected_sha256"] = secondary_expected_sha256.strip().lower()
+                        fmt = payload.get("format") or payload.get("file_format")
+                        return load_dataset(
+                            str(primary_file),
+                            fmt=str(fmt) if fmt else None,
+                            context=local_ctx or None,
+                            allow_local_files=True,
+                            expected_sha256=expected_sha256.strip().lower(),
+                            secondary_expected_sha256=(
+                                secondary_expected_sha256.strip().lower() if secondary_expected_sha256 else None
+                            ),
+                        )
+            return super()._load_task_dataset(
+                payload,
+                expected_sha256=expected_sha256,
+                secondary_expected_sha256=secondary_expected_sha256,
+                as_of_date=as_of_date,
+                allow_finding_fallback=allow_finding_fallback,
+            )
+
+        def heartbeat(
+            self,
+            lease_id: str,
+            *,
+            whisper: str | None = None,
+            progress_pct: int | None = None,
+        ) -> dict[str, Any] | None:
+            return {"status": "active"}
+
+        def submit(
+            self,
+            lease_id: str,
+            *,
+            outcome: str,
+            whisper: str | None = None,
+            finding: dict[str, Any] | None = None,
+            findings: list[dict[str, Any]] | None = None,
+            verification: dict[str, Any] | None = None,
+            observations: list[dict[str, Any]] | None = None,
+            extraction: dict[str, Any] | None = None,
+            discovered_sources: list[dict[str, Any]] | None = None,
+            seed_outcomes: list[dict[str, Any]] | None = None,
+            metrics: dict[str, Any] | None = None,
+            usage: dict[str, Any] | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            proto_outcome = "result" if outcome == "finding" else outcome
+            artifact: dict[str, Any] = {}
+            if whisper:
+                artifact["whisper"] = whisper
+            if finding is not None:
+                artifact["finding"] = finding
+            if findings is not None:
+                artifact["findings"] = findings
+            if verification is not None:
+                artifact["verification"] = verification
+            if observations is not None:
+                artifact["observations"] = observations
+            if extraction is not None:
+                artifact["extraction"] = extraction
+            if discovered_sources is not None:
+                artifact["discovered_sources"] = discovered_sources
+            if seed_outcomes is not None:
+                artifact["seed_outcomes"] = seed_outcomes
+            if metrics is not None:
+                artifact["metrics"] = metrics
+            captured.clear()
+            captured.update({"outcome": proto_outcome, "artifact": artifact})
+            eff_usage = usage or self._engine_usage()
+            if eff_usage:
+                captured["usage"] = eff_usage
+            return {"status": "captured", "outcome": outcome}
+
+        def release(
+            self,
+            lease_id: str,
+            *,
+            reason: str = "released",
+            notes: str | None = None,
+        ) -> dict[str, Any] | None:
+            reason_map = {
+                "digest_mismatch": "source_integrity_failed",
+                "source_http_forbidden": "source_unavailable",
+                "source_403": "source_unavailable",
+                "network_error": "out_of_time",
+                "out_of_time": "out_of_time",
+                "interrupted": "out_of_time",
+                "unevaluable_source": "invalid_unit",
+                "unreadable_source": "invalid_unit",
+                "policy_blocked": "policy_blocked",
+                "reading_verification_failed": "policy_blocked",
+                "ruleset_mismatch": "ruleset_mismatch",
+                "unsupported_methodology": "ruleset_mismatch",
+                "same_model_cannot_corroborate": "ruleset_mismatch",
+                "content_not_found": "content_not_found",
+            }
+            captured.clear()
+            captured.update(
+                {
+                    "release_reason": reason_map.get(reason, "other"),
+                    "notes": notes or f"Released by deterministic executor ({reason})",
+                }
+            )
+            return {"status": "released"}
+
+    lease_id = str(lease_obj.get("lease_id") or os.environ.get("CSC_LEASE_ID") or "lse-exec")
+    # validate_hub_url inside AgentRunner already allows exact loopback hosts via urlsplit;
+    # never use string prefix checks like startswith("http://localhost").
+    with _ProtocolCaptureRunner(
+        cfg,
+        allow_insecure_http=allow_insecure_http,
+        record_lease_note=False,
+    ) as runner:
+        runner.execute_task({"lease_id": lease_id, "task": task_obj})
+
+    if not captured:
+        captured = {"release_reason": "other", "notes": "Executor produced no output."}
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(captured, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

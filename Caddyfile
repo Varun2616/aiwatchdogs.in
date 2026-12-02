@@ -39,8 +39,9 @@ aiwatchdogs.in {
 		Cross-Origin-Resource-Policy "cross-origin"
 	}
 
-	# Unbuffered Server-Sent Events stream (do not gzip-buffer live SSE chunks)
-	handle /api/stream {
+	# Unbuffered Server-Sent Events streams (do not gzip-buffer live SSE chunks)
+	@sse_streams path /api/stream /v1/events/stream
+	handle @sse_streams {
 		reverse_proxy hub:8000 {
 			flush_interval -1
 			header_up -X-Vercel-Forwarded-For
