@@ -455,6 +455,25 @@ impl DeskService {
     /// Load and sync project manifests from `projects_dir` transactionally, preserving completed
     /// UB1 stage-aware lines, never archiving files that merely failed validation, handling
     /// cross-mission task transfer & `is_hub_spawned_task`, and safely updating active leases.
+    /// Lightweight header-only hydration of `slug_aliases` and `project_codes` without loading tasks.
+    pub fn hydrate_project_headers(&self, projects_dir: &Path) -> usize {
+        if !projects_dir.is_dir() {
+            return 0;
+        }
+        let headers = list_active_project_headers(projects_dir);
+        let mut aliases = self.slug_aliases.write();
+        let mut codes = self.project_codes.write();
+        for h in &headers {
+            if let Some(ref code) = h.project_code {
+                codes.insert(h.slug.clone(), code.clone());
+            }
+            for old in &h.formerly {
+                aliases.insert(old.clone(), h.slug.clone());
+            }
+        }
+        headers.len()
+    }
+
     pub async fn sync_projects_from_dir(&self, projects_dir: &Path) -> Result<Value, HubError> {
         const PROJECTS_SYNC_STATE_KEY: &str = "rust_project_files_v1";
 
