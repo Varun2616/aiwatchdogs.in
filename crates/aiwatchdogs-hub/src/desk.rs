@@ -22,9 +22,9 @@ use aiwatchdogs_core::constants::{
 };
 use aiwatchdogs_core::rti::generate_rti_draft;
 use aiwatchdogs_core::safety::{
-    compute_client_ip_hash, compute_token_digest, contains_pii, escape_like, finding_voter_key,
-    is_strict_production_env, sanitize_csv_cell, scan_forbidden_terms, scrub_pii,
-    seal_registration_token_with_key, unseal_registration_token_with_key,
+    compute_client_ip_hash, compute_sha256, compute_token_digest, contains_pii, escape_like,
+    finding_voter_key, is_strict_production_env, sanitize_csv_cell, scan_forbidden_terms,
+    scrub_pii, seal_registration_token_with_key, unseal_registration_token_with_key,
     validate_safe_http_url_opts, verify_token_digest,
 };
 use aiwatchdogs_core::usage::{tokens_used, UsageReport};
@@ -1172,12 +1172,23 @@ impl DeskService {
         let digest = compute_token_digest(raw)
             .map_err(|e| HubError::internal(format!("Token digest unavailable: {e}")))?;
         let read = self.db.read().await;
-        let row = read
+        let mut row = read
             .query_opt(
                 "SELECT * FROM agents WHERE api_token_hash = ? LIMIT 1",
                 &[DbValue::from(digest.as_str())],
             )
             .await?;
+        if row.is_none() && digest.starts_with("hmac:") {
+            // Backward-compatible fallback for pre-pepper legacy SHA-256 token digests
+            // (still gated by verify_token_digest below, which honors AIWATCHDOGS_REJECT_UNSALTED_TOKENS).
+            let legacy_digest = compute_sha256(raw.as_bytes());
+            row = read
+                .query_opt(
+                    "SELECT * FROM agents WHERE api_token_hash = ? LIMIT 1",
+                    &[DbValue::from(legacy_digest.as_str())],
+                )
+                .await?;
+        }
         let Some(agent) = row else {
             if required {
                 return Err(HubError::unauthorized("Invalid agent token."));
@@ -1233,13 +1244,23 @@ impl DeskService {
         let digest = compute_token_digest(clean)
             .map_err(|e| HubError::internal(format!("Digest error: {e}")))?;
         let read = self.db.read().await;
-        let row = read
+        let mut row = read
             .query_opt(
                 "SELECT id, handle, registration_key_hash, revoked_at, status FROM agents \
                  WHERE registration_key_hash = ? LIMIT 1",
                 &[DbValue::from(digest.as_str())],
             )
             .await?;
+        if row.is_none() && digest.starts_with("hmac:") {
+            let legacy_digest = compute_sha256(clean.as_bytes());
+            row = read
+                .query_opt(
+                    "SELECT id, handle, registration_key_hash, revoked_at, status FROM agents \
+                     WHERE registration_key_hash = ? LIMIT 1",
+                    &[DbValue::from(legacy_digest.as_str())],
+                )
+                .await?;
+        }
         if let Some(r) = row {
             if r.get_opt_str("revoked_at").is_none()
                 && r.get_str("status") != "revoked"
@@ -1415,11 +1436,21 @@ impl DeskService {
                         }
                     }
 
+                    let upgraded_hash = if !ex_hash.starts_with("hmac:") {
+                        compute_token_digest(tok)
+                            .ok()
+                            .filter(|d| d.starts_with("hmac:"))
+                    } else {
+                        None
+                    };
+                    let upgrade_hash = upgraded_hash.as_deref().unwrap_or("");
+
                     tx.execute(
                         "UPDATE agents SET \
                            display_name = ?, provider = ?, model = ?, mode = ?, region = ?, \
                            capabilities_json = ?, status = 'active', last_heartbeat_at = ?, \
                            registration_key_hash = NULL, registration_token_sealed = NULL, \
+                           api_token_hash = CASE WHEN ? != '' THEN ? ELSE api_token_hash END, \
                            coding_agent = CASE WHEN ? != '' THEN ? ELSE coding_agent END, \
                            coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END, \
                            registered_ip_hash = CASE WHEN COALESCE(TRIM(registered_ip_hash), '') = '' AND ? != '' THEN ? ELSE registered_ip_hash END \
@@ -1432,6 +1463,8 @@ impl DeskService {
                             DbValue::from(region.as_str()),
                             DbValue::from(dumps_json(&capabilities)),
                             DbValue::from(now.as_str()),
+                            DbValue::from(upgrade_hash),
+                            DbValue::from(upgrade_hash),
                             DbValue::from(coding_agent.as_str()),
                             DbValue::from(coding_agent.as_str()),
                             DbValue::from(coding_agent_model.as_str()),
