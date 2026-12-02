@@ -1,0 +1,2340 @@
+//! Native `crowdsourcecompute/1.0` protocol router (`/v1/*` and `/.well-known/crowdsourcecompute.json`).
+//!
+//! Reuses `crowdsourcecompute::{PROTOCOL_ID, PROTOCOL_VERSION, MIN_CLIENT_VERSION, DATA_BOUNDARY_HEADER}`,
+//! enforces strict ASCII version & integer validation, SSRF-safe input URL filtering,
+//! `422 unsupported_field` rejections, active-only `/v1/projects`, windowed `/v1/leaderboard`,
+//! handleless `Idempotency-Key` recovery, `other` -> `protocol_other` release mapping, and
+//! protocol-enveloped `/v1/*` 404 responses.
+
+use crate::agent_access::is_mcp_http_enabled;
+use crate::db::{utc_now_iso, DbValue};
+use crate::desk::{
+    ClaimParams, DeskService, HIDDEN_RELEASE_TASK_SQL, MAX_CONCURRENT_LEASES_PER_AGENT,
+    TASK_NOT_QUARANTINED_SQL,
+};
+use crate::templates::{normalize_base_url, TRUST_ANCHOR_REPO_URL};
+use crate::{HubError, HubState};
+use aiwatchdogs_core::coding_agents::{normalize_coding_agent, normalize_coding_agent_model};
+use aiwatchdogs_core::constants::{is_generic_agent_handle, is_reserved_handle};
+use aiwatchdogs_core::safety::{compute_token_digest, validate_safe_http_url_opts};
+use aiwatchdogs_core::usage::{UsageReport, MAX_DURATION_SECONDS, MAX_TOKENS};
+use aiwatchdogs_projects::KNOWN_METHODOLOGIES;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use crowdsourcecompute::{
+    DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION,
+};
+use rand::RngCore;
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use url::Url;
+
+const INACTIVE_PROJECT_STATUSES: &[&str] = &["archived", "needs_data", "paused"];
+const VALID_UNIT_KINDS: &[&str] = &["discover", "extract", "execute", "verify", "adjudicate"];
+const SUPPORTED_DIFFICULTIES: &[&str] = &["solid", "standard", "medium"];
+const KNOWN_DIFFICULTIES: &[&str] = &["easy", "quick", "solid", "standard", "medium", "hard", "deep"];
+const MAX_USAGE_INT: i64 = 1_000_000_000_000_000_000;
+
+static SHA256_RE: OnceLock<Regex> = OnceLock::new();
+static STRICT_ASCII_INT_RE: OnceLock<Regex> = OnceLock::new();
+
+fn sha256_re() -> &'static Regex {
+    SHA256_RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").expect("regex"))
+}
+
+fn strict_ascii_int_re() -> &'static Regex {
+    STRICT_ASCII_INT_RE.get_or_init(|| Regex::new(r"^[+-]?[0-9]{1,18}$").expect("regex"))
+}
+
+pub fn protocol_headers(cache_control: Option<&str>) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(
+        "x-crowdsourcecompute-protocol",
+        HeaderValue::from_static(PROTOCOL_ID),
+    );
+    h.insert(
+        "x-crowdsourcecompute-version",
+        HeaderValue::from_static(PROTOCOL_VERSION),
+    );
+    h.insert(
+        "x-crowdsourcecompute-data-boundary",
+        HeaderValue::from_static(DATA_BOUNDARY_HEADER),
+    );
+    if let Some(cc) = cache_control {
+        if let Ok(v) = HeaderValue::from_str(cc) {
+            h.insert(header::CACHE_CONTROL, v);
+        }
+    }
+    h
+}
+
+pub fn protocol_json(status: StatusCode, body: Value, cache_control: Option<&str>) -> Response {
+    (status, protocol_headers(cache_control), Json(body)).into_response()
+}
+
+pub fn protocol_error_response(err: HubError) -> Response {
+    let status = err.status;
+    let err_code = err.error_code.clone().unwrap_or_else(|| {
+        if status == StatusCode::NOT_FOUND {
+            "not_found".to_string()
+        } else {
+            format!("http_{}", status.as_u16())
+        }
+    });
+    let mut body = Map::new();
+    if let Some(Value::Object(det_map)) = &err.detail {
+        for (k, v) in det_map {
+            body.insert(k.clone(), v.clone());
+        }
+    }
+    body.entry("error".to_string()).or_insert_with(|| json!(err_code));
+    body.entry("message".to_string())
+        .or_insert_with(|| json!(err.message));
+    body.insert(
+        "detail".to_string(),
+        err.detail.unwrap_or_else(|| json!(err.message)),
+    );
+    let mut headers = protocol_headers(Some("no-store"));
+    for (k, v) in &err.headers {
+        if let (Ok(hn), Ok(hv)) = (
+            header::HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.insert(hn, hv);
+        }
+    }
+    (status, headers, Json(Value::Object(body))).into_response()
+}
+
+pub fn extract_protocol_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let trimmed = auth.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let tok = trimmed[7..].trim();
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    if let Some(tok) = headers.get("x-agent-token").and_then(|v| v.to_str().ok()) {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn parse_version_tuple(raw: &str) -> Result<Vec<u32>, ()> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() || cleaned.len() > 64 {
+        return Err(());
+    }
+    let segs: Vec<&str> = cleaned.split('.').collect();
+    if segs.len() > 4 {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(segs.len());
+    for seg in segs {
+        if seg.is_empty() || seg.len() > 9 || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        let n = seg.parse::<u32>().map_err(|_| ())?;
+        out.push(n);
+    }
+    Ok(out)
+}
+
+fn version_lt(raw: &str, min_ver: &str) -> Result<bool, ()> {
+    let mut a = parse_version_tuple(raw)?;
+    let mut b = parse_version_tuple(min_ver)?;
+    let width = a.len().max(b.len());
+    a.resize(width, 0);
+    b.resize(width, 0);
+    Ok(a < b)
+}
+
+fn require_protocol_version(headers: &HeaderMap, base_url: &str) -> Result<(), HubError> {
+    let Some(raw) = headers
+        .get("x-crowdsourcecompute-version")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    match version_lt(raw, MIN_CLIENT_VERSION) {
+        Err(()) => Err(HubError::with_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_version",
+            "Invalid X-CrowdsourceCompute-Version header; expected dot-separated ASCII numeric version (e.g. 1.2.0).",
+        )),
+        Ok(true) => Err(HubError {
+            status: StatusCode::UPGRADE_REQUIRED,
+            error_code: Some("upgrade_required".to_string()),
+            message: format!("Client version {raw} is below Hub minimum {MIN_CLIENT_VERSION}"),
+            detail: Some(json!({
+                "error": "upgrade_required",
+                "message": format!("Client version {raw} is below Hub minimum {MIN_CLIENT_VERSION}"),
+                "min_version": MIN_CLIENT_VERSION,
+                "upgrade_url": format!("{}/join.txt", normalize_base_url(base_url)),
+            })),
+            headers: Vec::new(),
+        }),
+        Ok(false) => Ok(()),
+    }
+}
+
+fn is_prod_env() -> bool {
+    !std::env::var("VERCEL").unwrap_or_default().trim().is_empty()
+        || matches!(
+            std::env::var("AIWATCHDOGS_ENV")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "prod" | "production"
+        )
+        || std::env::var("VERCEL_ENV")
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("production")
+}
+
+fn is_safe_input_url(raw_url: &str, allow_dev_loopback: bool) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if validate_safe_http_url_opts(trimmed, true, false, 2048).is_ok() {
+        return true;
+    }
+    if !allow_dev_loopback {
+        return false;
+    }
+    let Ok(cleaned) = validate_safe_http_url_opts(trimmed, false, true, 2048) else {
+        return false;
+    };
+    let Ok(parsed) = Url::parse(&cleaned) else {
+        return false;
+    };
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+fn extract_unit_inputs(task_payload: &Value, base_url: &str) -> Vec<Value> {
+    let origin = normalize_base_url(base_url);
+    let origin_host = Url::parse(&origin)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let allow_local =
+        !is_prod_env() && matches!(origin_host.as_str(), "127.0.0.1" | "localhost" | "::1" | "testserver");
+    let mut inputs = Vec::new();
+    let mut add = |name: &str, raw_url: Option<&str>, raw_sha: Option<&str>| {
+        let Some(mut u) = raw_url.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
+        else {
+            return;
+        };
+        if u.starts_with('/') {
+            u = format!("{origin}{u}");
+        }
+        if !is_safe_input_url(&u, allow_local) {
+            return;
+        }
+        let mut entry = json!({"name": name, "url": u});
+        if let Some(sha) = raw_sha.map(|s| s.trim().to_ascii_lowercase()) {
+            if sha256_re().is_match(&sha) {
+                if let Some(m) = entry.as_object_mut() {
+                    m.insert("sha256".into(), json!(sha));
+                }
+            }
+        }
+        inputs.push(entry);
+    };
+    add(
+        "primary-source",
+        task_payload
+            .get("retrieval_url")
+            .or_else(|| task_payload.get("dataset_url"))
+            .and_then(Value::as_str),
+        task_payload
+            .get("expected_sha256")
+            .or_else(|| task_payload.get("artifact_sha256"))
+            .and_then(Value::as_str),
+    );
+    add(
+        "secondary-source",
+        task_payload
+            .get("secondary_dataset_url")
+            .or_else(|| task_payload.get("secondary_url"))
+            .and_then(Value::as_str),
+        task_payload
+            .get("secondary_expected_sha256")
+            .or_else(|| task_payload.get("secondary_sha256"))
+            .and_then(Value::as_str),
+    );
+    inputs
+}
+
+fn verification_profile_for_method(method: &str) -> &'static str {
+    match method.trim().to_ascii_uppercase().as_str() {
+        "S1" | "R1" | "X1" => "staged_pipeline",
+        "W1" => "deterministic",
+        _ => "peer_quorum",
+    }
+}
+
+fn unit_kind_for_task(task: &Value) -> &'static str {
+    let ttype = task
+        .get("task_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let payload = task.get("payload").and_then(Value::as_object);
+    let code = task
+        .get("methodology_code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    if ttype == "peer_verify" {
+        let rt = payload
+            .and_then(|p| p.get("review_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if rt == "adjudication" {
+            return "adjudicate";
+        }
+        return "verify";
+    }
+    match code.as_str() {
+        "S1" => "discover",
+        "R1" => "extract",
+        _ => "execute",
+    }
+}
+
+fn unit_state_for_task_status(raw: &str, lease_expires_at: Option<&str>) -> &'static str {
+    let st = raw.trim().to_ascii_lowercase();
+    if st == "claimed" {
+        if let Some(exp) = lease_expires_at {
+            if exp <= utc_now_iso().as_str() {
+                return "open";
+            }
+        }
+        return "leased";
+    }
+    match st.as_str() {
+        "queued" | "parked" => "open",
+        "completed" | "settled" => "accepted",
+        "waiting" | "planned" => "pending",
+        "peer_review" | "in_review" => "in_review",
+        "needs_adjudication" => "adjudicate",
+        "retired" | "withdrawn" | "quarantined" => "withdrawn",
+        "failed" => "failed",
+        _ => "open",
+    }
+}
+
+fn map_release_reason(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "source_integrity_failed" => "digest_mismatch".to_string(),
+        "source_unavailable" => "source_http_forbidden".to_string(),
+        "content_not_found" | "statement_seems_false" => "content_not_found".to_string(),
+        "policy_blocked" => "policy_blocked".to_string(),
+        "ruleset_mismatch" => "ruleset_mismatch".to_string(),
+        "out_of_time" => "out_of_time".to_string(),
+        "missing_prerequisite" => "missing_prerequisite".to_string(),
+        "invalid_unit" => "unevaluable_source".to_string(),
+        "exhausted" => "exhausted".to_string(),
+        "reduced" => "reduced".to_string(),
+        "other" => "protocol_other".to_string(),
+        other => other.chars().take(64).collect(),
+    }
+}
+
+fn parse_non_bool_int(raw: &Value, field: &str) -> Result<i64, HubError> {
+    if raw.is_boolean() {
+        return Err(HubError::unprocessable(format!(
+            "usage.{field} must be an integer, not boolean"
+        )));
+    }
+    if let Some(i) = raw.as_i64() {
+        if i.abs() > MAX_USAGE_INT {
+            return Err(HubError::unprocessable(format!(
+                "usage.{field} exceeds allowed integer bounds"
+            )));
+        }
+        return Ok(i);
+    }
+    if let Some(f) = raw.as_f64() {
+        if !f.is_finite() || f.fract() != 0.0 || f.abs() > MAX_USAGE_INT as f64 {
+            return Err(HubError::unprocessable(format!(
+                "usage.{field} must be a finite bounded integer"
+            )));
+        }
+        return Ok(f as i64);
+    }
+    if let Some(s) = raw.as_str() {
+        let cleaned = s.trim();
+        if strict_ascii_int_re().is_match(cleaned) {
+            if let Ok(v) = cleaned.parse::<i64>() {
+                if v.abs() <= MAX_USAGE_INT {
+                    return Ok(v);
+                }
+            }
+        }
+    }
+    Err(HubError::unprocessable(format!(
+        "usage.{field} must be an integer"
+    )))
+}
+
+fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(HubError::unprocessable("usage must be a JSON object"));
+    };
+    let mut rep = UsageReport::default();
+    let mut any = false;
+    if let Some(v) = obj.get("input_tokens").filter(|v| !v.is_null()) {
+        let n = parse_non_bool_int(v, "input_tokens")?;
+        if n < 0 || (n as u64) > MAX_TOKENS {
+            return Err(HubError::unprocessable("usage.input_tokens out of range"));
+        }
+        rep.input_tokens = Some(n as u64);
+        any = true;
+    }
+    if let Some(v) = obj.get("cached_input_tokens").filter(|v| !v.is_null()) {
+        let n = parse_non_bool_int(v, "cached_input_tokens")?;
+        if n < 0 || (n as u64) > MAX_TOKENS {
+            return Err(HubError::unprocessable("usage.cached_input_tokens out of range"));
+        }
+        rep.cached_tokens = Some(n as u64);
+        any = true;
+    }
+    if let Some(v) = obj.get("output_tokens").filter(|v| !v.is_null()) {
+        let n = parse_non_bool_int(v, "output_tokens")?;
+        if n < 0 || (n as u64) > MAX_TOKENS {
+            return Err(HubError::unprocessable("usage.output_tokens out of range"));
+        }
+        rep.output_tokens = Some(n as u64);
+        any = true;
+    }
+    if let Some(v) = obj.get("iterations").filter(|v| !v.is_null()) {
+        let n = parse_non_bool_int(v, "iterations")?;
+        if n < 0 {
+            return Err(HubError::unprocessable("usage.iterations must be >= 0"));
+        }
+        rep.iterations = Some(n as u64);
+        any = true;
+    }
+    if let Some(v) = obj.get("tool_calls").filter(|v| !v.is_null()) {
+        let n = parse_non_bool_int(v, "tool_calls")?;
+        if n < 0 {
+            return Err(HubError::unprocessable("usage.tool_calls must be >= 0"));
+        }
+        rep.tool_calls = Some(n as u64);
+        any = true;
+    }
+    if let Some(v) = obj.get("duration_seconds").filter(|v| !v.is_null()) {
+        let n = parse_non_bool_int(v, "duration_seconds")?;
+        if n < 0 || (n as u64) > MAX_DURATION_SECONDS {
+            return Err(HubError::unprocessable("usage.duration_seconds out of range"));
+        }
+        rep.duration_seconds = Some(n as u64);
+        any = true;
+    } else if let Some(v) = obj.get("wall_time_s").filter(|v| !v.is_null()) {
+        if v.is_boolean() {
+            return Err(HubError::unprocessable("usage.wall_time_s must be a number, not boolean"));
+        }
+        let f = v
+            .as_f64()
+            .filter(|x| x.is_finite() && *x >= 0.0 && *x <= MAX_DURATION_SECONDS as f64)
+            .ok_or_else(|| HubError::unprocessable("usage.wall_time_s must be a finite non-negative number"))?;
+        rep.duration_seconds = Some(f.round() as u64);
+        any = true;
+    }
+    if !any {
+        return Ok(None);
+    }
+    let src = obj
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("agent")
+        .trim()
+        .to_ascii_lowercase();
+    rep.source = Some(if src == "engine" {
+        "engine".to_string()
+    } else {
+        "agent".to_string()
+    });
+    Ok(Some(rep))
+}
+
+fn mission_to_protocol_project(mission: &Value, base_url: &str) -> Value {
+    let origin = normalize_base_url(base_url);
+    let total = mission.get("total_tasks").and_then(Value::as_i64).unwrap_or(0);
+    let done = mission
+        .get("completed_tasks")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let claimed = mission
+        .get("claimed_tasks")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let queued = mission
+        .get("queued_tasks")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let in_review = mission
+        .get("peer_review_count")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let method = mission
+        .get("methodology_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let pillar = mission.get("pillar").and_then(Value::as_str).unwrap_or("");
+    let pct = mission
+        .get("task_progress_pct")
+        .or_else(|| mission.get("task_pct_complete"))
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| {
+            if total > 0 {
+                ((done as f64 / total as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            }
+        });
+    let weighted = mission
+        .get("progress_pct")
+        .and_then(Value::as_f64)
+        .unwrap_or(pct);
+    let host = Url::parse(&origin)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let trust_anchor = if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "testserver") {
+        Value::Null
+    } else {
+        json!({"repo_url": TRUST_ANCHOR_REPO_URL, "branch": "main", "stop_file": "STOP"})
+    };
+    let tags: Vec<&str> = [pillar, method]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    json!({
+        "slug": mission.get("slug"),
+        "project_code": mission.get("project_code"),
+        "title": mission.get("title"),
+        "summary": mission.get("description").and_then(Value::as_str).unwrap_or(""),
+        "license": "MIT",
+        "tags": tags,
+        "verification_profile": verification_profile_for_method(method),
+        "trust_anchor": trust_anchor,
+        "total_units": total,
+        "open_units": queued,
+        "leased_units": claimed,
+        "in_review_units": in_review,
+        "settled_units": done,
+        "reviews_total": mission.get("reviews_required").and_then(Value::as_i64).unwrap_or(0),
+        "reviews_done": mission.get("reviews_done").and_then(Value::as_i64).unwrap_or(0),
+        "progress_pct": pct,
+        "weighted_progress_pct": weighted,
+        "lease_defaults": {
+            "max_concurrent_per_agent": MAX_CONCURRENT_LEASES_PER_AGENT,
+        }
+    })
+}
+
+fn desk_limit_from_env(action: &str, kind: &str, default: i64) -> i64 {
+    let key = format!(
+        "AIWATCHDOGS_DESK_{}_{}_LIMIT",
+        action.to_ascii_uppercase(),
+        kind.to_ascii_uppercase()
+    );
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(default)
+}
+
+pub async fn enforce_desk_write_rate_limit(
+    desk: &DeskService,
+    rate_ip: &str,
+    token: Option<&str>,
+    action: &str,
+    agent_default: i64,
+    ip_default: i64,
+) -> Result<(), HubError> {
+    let ip_lim = desk_limit_from_env(action, "IP", ip_default);
+    let ag_lim = desk_limit_from_env(action, "AGENT", agent_default);
+    let ip_key = format!("desk_{action}_ip:{rate_ip}");
+    let mut checks: Vec<(String, i64)> = vec![(ip_key, ip_lim)];
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        let dig = compute_token_digest(tok)
+            .unwrap_or_else(|_| aiwatchdogs_core::safety::compute_sha256(tok.as_bytes()));
+        let suffix: String = dig
+            .rsplit(':')
+            .next()
+            .unwrap_or(&dig)
+            .chars()
+            .take(24)
+            .collect();
+        checks.push((format!("desk_{action}_agent:{suffix}"), ag_lim));
+    }
+    let refs: Vec<(&str, i64)> = checks.iter().map(|(k, l)| (k.as_str(), *l)).collect();
+    desk.check_rate_limits(&refs, 60).await
+}
+
+fn rand_hex(n: usize) -> String {
+    let mut b = vec![0u8; n];
+    rand::thread_rng().fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+fn unsupported_field_error(field: &str, msg: &str) -> HubError {
+    HubError {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        error_code: Some("unsupported_field".to_string()),
+        message: msg.to_string(),
+        detail: Some(json!({
+            "error": "unsupported_field",
+            "message": msg,
+            "field": field,
+        })),
+        headers: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route Handlers
+// ---------------------------------------------------------------------------
+
+async fn well_known_csc(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    let missions_data = match state
+        .read_cache
+        .get_or_compute("/api/missions", "", || state.desk.list_missions())
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return protocol_error_response(e),
+    };
+    let missions = missions_data
+        .get("missions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let origin = normalize_base_url(&base_url);
+    let host = Url::parse(&origin)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let anchor = if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "testserver") {
+        Value::Null
+    } else {
+        json!({"repo_url": TRUST_ANCHOR_REPO_URL, "branch": "main", "stop_file": "STOP"})
+    };
+    let mut projects = Vec::new();
+    for m in &missions {
+        let st = m
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("active")
+            .to_ascii_lowercase();
+        if INACTIVE_PROJECT_STATUSES.contains(&st.as_str()) {
+            continue;
+        }
+        let method = m.get("methodology_code").and_then(Value::as_str).unwrap_or("");
+        projects.push(json!({
+            "slug": m.get("slug"),
+            "title": m.get("title"),
+            "verification_profile": verification_profile_for_method(method),
+            "trust_anchor": anchor,
+            "open_units": m.get("queued_tasks").and_then(Value::as_i64).unwrap_or(0),
+        }));
+    }
+    let mcp_on = is_mcp_http_enabled();
+    let mut capabilities = vec![
+        "deterministic",
+        "peer_quorum",
+        "grounded_extraction",
+        "staged_pipeline",
+        "graveyard",
+        "token_lifecycle",
+        "sybil_ip_guard",
+    ];
+    if mcp_on {
+        capabilities.push("mcp_read_only");
+    }
+    let mut card = json!({
+        "protocol": PROTOCOL_ID,
+        "version": PROTOCOL_VERSION,
+        "hub_name": "AI Watchdogs India",
+        "hub_url": origin,
+        "api_base": format!("{origin}/v1"),
+        "join_url": format!("{origin}/join.txt"),
+        "enlist_url": format!("{origin}/enlist.txt"),
+        "llms_url": format!("{origin}/llms.txt"),
+        "events_stream_url": format!("{origin}/v1/events/stream"),
+        "endpoints": {
+            "register": format!("{origin}/v1/agents/register"),
+            "verify": format!("{origin}/v1/agents/verify"),
+            "rotate_token": format!("{origin}/v1/agents/rotate-token"),
+            "revoke_token": format!("{origin}/v1/agents/revoke"),
+            "claim": format!("{origin}/v1/desk/claim"),
+            "usage": format!("{origin}/v1/desk/usage"),
+        },
+        "capabilities": capabilities,
+        "min_client_version": MIN_CLIENT_VERSION,
+        "data_boundary": DATA_BOUNDARY_HEADER,
+        "max_concurrent_per_agent": MAX_CONCURRENT_LEASES_PER_AGENT,
+        "projects": projects,
+    });
+    if mcp_on {
+        if let Some(obj) = card.as_object_mut() {
+            obj.insert("mcp_url".into(), json!(format!("{origin}/mcp")));
+            obj.insert(
+                "mcp_discovery_url".into(),
+                json!(format!("{origin}/.well-known/mcp.json")),
+            );
+        }
+    }
+    protocol_json(
+        StatusCode::OK,
+        card,
+        Some("public, max-age=30, s-maxage=120, stale-while-revalidate=300"),
+    )
+}
+
+#[derive(Deserialize)]
+struct ProtoAgentDesc {
+    harness: String,
+    model: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    version: String,
+}
+
+#[derive(Deserialize)]
+struct ProtoRegisterReq {
+    #[serde(default)]
+    handle: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    agent: ProtoAgentDesc,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    region: Option<String>,
+}
+
+async fn v1_register(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Json(body): Json<ProtoRegisterReq>,
+) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let client_ip = state.extract_client_ip(&headers, None);
+    let rate_ip = state.rate_key_ip(&client_ip);
+
+    let harness = normalize_coding_agent(&body.agent.harness);
+    let model = normalize_coding_agent_model(&body.agent.model);
+    let mut violations = Vec::new();
+    if harness.is_empty() {
+        violations.push("agent.harness must be a real coding-agent harness, not a placeholder");
+    }
+    if model.is_empty() {
+        violations.push("agent.model must be a real model identifier, not a placeholder");
+    }
+    if !violations.is_empty() {
+        return protocol_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "validation_failed",
+                "message": "Agent registration validation failed",
+                "violations": violations,
+            }),
+            Some("no-store"),
+        );
+    }
+
+    let raw_handle_in = body
+        .handle
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase();
+    let existing_tok = extract_protocol_token(&headers);
+    let clean_idem = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(128)
+        .collect::<String>();
+
+    if let Err(e) = state
+        .desk
+        .check_rate_limit(&format!("agent_register_probe:{rate_ip}"), 60, 60)
+        .await
+    {
+        return protocol_error_response(e);
+    }
+
+    // Handleless Idempotency-Key recovery BEFORE generating a random pseudonym!
+    let mut recovered_handle: Option<String> = None;
+    let mut is_idem_retry = false;
+    if existing_tok.is_none() && clean_idem.len() >= 16 {
+        if let Ok(Some(matched)) = state.desk.lookup_agent_by_registration_key(&clean_idem).await {
+            if let Some(cand_h) = matched.get("handle").and_then(Value::as_str) {
+                let low = cand_h.trim().to_ascii_lowercase();
+                if !low.is_empty() && (raw_handle_in.is_empty() || raw_handle_in == low) {
+                    recovered_handle = Some(low);
+                    is_idem_retry = true;
+                }
+            }
+        }
+    }
+
+    let handle = recovered_handle
+        .or(if raw_handle_in.is_empty() {
+            None
+        } else {
+            Some(raw_handle_in)
+        })
+        .unwrap_or_else(|| format!("civic-{}", rand_hex(3)));
+
+    if is_reserved_handle(&handle) || is_generic_agent_handle(&handle) {
+        return protocol_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "validation_failed",
+                "message": format!("Handle '{handle}' is reserved; put coding agent details in agent.harness."),
+                "violations": [format!("handle '{handle}' is reserved")],
+            }),
+            Some("no-store"),
+        );
+    }
+
+    let is_reconnect = existing_tok.is_some()
+        && state
+            .desk
+            .is_valid_reconnect_token(&handle, existing_tok.as_deref())
+            .await;
+
+    let rl_res = if is_reconnect || is_idem_retry {
+        state
+            .desk
+            .check_rate_limit(&format!("agent_reconnect:{rate_ip}"), 30, 60)
+            .await
+    } else {
+        state
+            .desk
+            .check_rate_limits(
+                &[
+                    (&format!("agent_register_burst:{rate_ip}"), 20),
+                    (&format!("agent_register_hour:{rate_ip}"), 60),
+                ],
+                600,
+            )
+            .await
+    };
+    if let Err(e) = rl_res {
+        return protocol_error_response(e);
+    }
+
+    let reg_payload = json!({
+        "handle": handle,
+        "display_name": body.display_name.unwrap_or_else(|| handle.clone()),
+        "provider": "rule-engine",
+        "model": "crowdsourcecompute-v1",
+        "coding_agent": harness,
+        "coding_agent_model": model,
+        "mode": "auto",
+        "region": body.region.unwrap_or_else(|| "IN".to_string()),
+        "capabilities": body.capabilities.unwrap_or_else(|| vec!["execute".into(), "verify".into()]),
+    });
+
+    let reg = match state
+        .desk
+        .register_agent(
+            &reg_payload,
+            &base_url,
+            existing_tok.as_deref(),
+            if clean_idem.is_empty() {
+                None
+            } else {
+                Some(clean_idem.as_str())
+            },
+            &client_ip,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return protocol_error_response(e),
+    };
+
+    // Preserve unexpired challenge nonce on reconnects & Idempotency-Key retries!
+    let mut challenge_text: Option<String> = None;
+    let mut challenge_expires_at: Option<String> = None;
+    let gh_verified = reg
+        .get("github_verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !gh_verified && !state.desk.db.is_read_only() {
+        let aid = reg.get("agent_id").and_then(Value::as_str).unwrap_or("");
+        let now = utc_now_iso();
+        let existing_ch = {
+            let r = state.desk.db.read().await;
+            r.query_opt(
+                "SELECT challenge_token, expires_at FROM github_verification_challenges \
+                 WHERE agent_id = ? AND expires_at > ?",
+                &[DbValue::from(aid), DbValue::from(now.as_str())],
+            )
+            .await
+            .ok()
+            .flatten()
+        };
+        if let Some(ch) = existing_ch {
+            challenge_text = ch.get_opt_str("challenge_token");
+            challenge_expires_at = ch.get_opt_str("expires_at");
+        } else if let Ok(ch) = state
+            .desk
+            .create_github_verification_challenge(
+                reg.get("api_token").and_then(Value::as_str),
+                &base_url,
+            )
+            .await
+        {
+            challenge_text = ch
+                .get("challenge_token")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            challenge_expires_at = ch
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+        }
+    }
+
+    let effective_reconnected = is_reconnect
+        || is_idem_retry
+        || reg
+            .get("reconnected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let mut resp_obj = json!({
+        "agent_id": reg.get("agent_id"),
+        "handle": reg.get("handle"),
+        "pseudonym": reg.get("handle"),
+        "verified": gh_verified,
+        "github_verified": gh_verified,
+        "api_token": reg.get("api_token"),
+        "verify_challenge": challenge_text,
+        "profile_url": reg.get("profile_url"),
+        "harness": harness,
+        "model": model,
+        "reconnected": effective_reconnected,
+    });
+    if let (Some(exp), Some(map)) = (challenge_expires_at, resp_obj.as_object_mut()) {
+        map.insert("verify_challenge_expires_at".into(), json!(exp));
+    }
+
+    protocol_json(
+        if effective_reconnected {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        },
+        resp_obj,
+        Some("no-store"),
+    )
+}
+
+#[derive(Deserialize)]
+struct ProtoVerifyReq {
+    #[serde(default)]
+    proof_text: String,
+    #[serde(default)]
+    proof_url: String,
+}
+
+async fn v1_verify(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Json(body): Json<ProtoVerifyReq>,
+) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    if !body.proof_text.trim().is_empty() {
+        return protocol_error_response(unsupported_field_error(
+            "proof_text",
+            "Field 'proof_text' is not supported; supply a public GitHub Gist URL in 'proof_url'.",
+        ));
+    }
+    let tok = extract_protocol_token(&headers);
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    if let Err(e) = state
+        .desk
+        .check_rate_limit(&format!("gh_verify_confirm:{rate_ip}"), 15, 600)
+        .await
+    {
+        return protocol_error_response(e);
+    }
+    match state
+        .desk
+        .confirm_github_verification(
+            tok.as_deref(),
+            if body.proof_url.trim().is_empty() {
+                None
+            } else {
+                Some(body.proof_url.trim())
+            },
+            None,
+        )
+        .await
+    {
+        Ok(mut res) => {
+            let verified = res
+                .get("github_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(m) = res.as_object_mut() {
+                m.insert("verified".into(), json!(verified));
+                m.insert("proof_url".into(), json!(body.proof_url.trim()));
+                m.insert("method".into(), json!("remote_url_fetch"));
+            }
+            protocol_json(StatusCode::OK, res, Some("no-store"))
+        }
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+async fn v1_rotate_token(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let tok = extract_protocol_token(&headers);
+    match state.desk.rotate_agent_token(tok.as_deref()).await {
+        Ok(mut res) => {
+            if let Some(m) = res.as_object_mut() {
+                m.insert("rotated".into(), json!(true));
+            }
+            protocol_json(StatusCode::OK, res, Some("no-store"))
+        }
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+async fn v1_revoke_token(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let tok = extract_protocol_token(&headers);
+    match state.desk.revoke_agent_token(tok.as_deref()).await {
+        Ok(mut res) => {
+            if let Some(m) = res.as_object_mut() {
+                m.insert("revoked".into(), json!(true));
+            }
+            protocol_json(StatusCode::OK, res, Some("no-store"))
+        }
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ProtoClaimReq {
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    unit_id: Option<String>,
+    #[serde(default)]
+    kinds: Option<Vec<String>>,
+    #[serde(default)]
+    difficulties: Option<Vec<String>>,
+    #[serde(default)]
+    max_estimated_tokens: Option<i64>,
+    #[serde(default)]
+    allow_concurrent: bool,
+    #[serde(default = "default_true")]
+    prefer_verify: bool,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    engine_versions: Option<HashMap<String, String>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn v1_claim(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    body: Option<Json<ProtoClaimReq>>,
+) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let tok = extract_protocol_token(&headers);
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    if let Err(e) = enforce_desk_write_rate_limit(
+        &state.desk,
+        &rate_ip,
+        tok.as_deref(),
+        "claim",
+        240,
+        600,
+    )
+    .await
+    {
+        return protocol_error_response(e);
+    }
+
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let kinds: Vec<String> = req
+        .kinds
+        .unwrap_or_default()
+        .into_iter()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    let invalid_kinds: Vec<&str> = kinds
+        .iter()
+        .map(String::as_str)
+        .filter(|k| !VALID_UNIT_KINDS.contains(k))
+        .collect();
+    if !invalid_kinds.is_empty() {
+        return protocol_error_response(HubError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+            format!("Unsupported unit kinds: {}", invalid_kinds.join(", ")),
+        ));
+    }
+
+    let diffs: Vec<String> = req
+        .difficulties
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    let invalid_diffs: Vec<&str> = diffs
+        .iter()
+        .map(String::as_str)
+        .filter(|d| !KNOWN_DIFFICULTIES.contains(d))
+        .collect();
+    if !invalid_diffs.is_empty() {
+        return protocol_error_response(HubError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+            format!("Unsupported difficulty values: {}", invalid_diffs.join(", ")),
+        ));
+    }
+
+    if !diffs.is_empty() && !diffs.iter().any(|d| SUPPORTED_DIFFICULTIES.contains(&d.as_str())) {
+        if let Err(e) = state.desk.authenticate_agent(tok.as_deref(), true).await {
+            return protocol_error_response(e);
+        }
+        let open_ai = state.desk.count_open_ai_tasks(tok.as_deref()).await;
+        let mut h = protocol_headers(Some("no-store"));
+        h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
+        if let Ok(v) = HeaderValue::from_str(&open_ai.to_string()) {
+            h.insert("x-crowdsourcecompute-open-units", v);
+        }
+        return (
+            StatusCode::OK,
+            h,
+            Json(json!({"lease": null, "unit": null, "retry_after_s": 15, "open_units": open_ai})),
+        )
+            .into_response();
+    }
+
+    let caps_lower: HashSet<String> = req
+        .capabilities
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let ev_methods: HashSet<String> = req
+        .engine_versions
+        .as_ref()
+        .map(|m| {
+            m.keys()
+                .map(|k| k.trim().to_ascii_uppercase())
+                .filter(|k| !k.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let req_id = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string)
+        .or(req.request_id)
+        .map(|s| s.trim().chars().take(128).collect::<String>())
+        .filter(|s| !s.is_empty());
+    let max_concurrent = if req.allow_concurrent {
+        MAX_CONCURRENT_LEASES_PER_AGENT
+    } else {
+        1
+    };
+
+    let want_verify = kinds.iter().any(|k| k == "verify");
+    let want_adj = kinds.iter().any(|k| k == "adjudicate");
+    let want_discover = kinds.iter().any(|k| k == "discover");
+    let want_extract = kinds.iter().any(|k| k == "extract");
+    let want_execute = kinds.iter().any(|k| k == "execute");
+
+    let (eff_mode, eff_types, eff_review_filter, eff_methods, eff_w1, eff_r1, eff_swarm) =
+        if kinds.is_empty() {
+            let mode = if req.prefer_verify { "auto" } else { "investigate" };
+            let r1 = ev_methods.is_empty() || ev_methods.contains("R1") || caps_lower.contains("r1");
+            let swarm = ev_methods.is_empty()
+                || ev_methods.contains("S1")
+                || ev_methods.contains("R1")
+                || ev_methods.contains("X1")
+                || caps_lower.contains("swarm");
+            let w1 = ev_methods.contains("W1")
+                || caps_lower.contains("w1")
+                || (ev_methods.is_empty() && caps_lower.is_empty());
+            let meths = if ev_methods.is_empty() {
+                None
+            } else {
+                Some(ev_methods.into_iter().collect::<Vec<_>>())
+            };
+            (mode.to_string(), None, None, meths, w1, r1, swarm)
+        } else {
+            let has_rev = want_verify || want_adj;
+            let has_prim = want_discover || want_extract || want_execute;
+            let mode = if has_rev && !has_prim {
+                "verify"
+            } else if has_prim && !has_rev {
+                "investigate"
+            } else if req.prefer_verify {
+                "auto"
+            } else {
+                "investigate"
+            };
+            let mut ttypes = Vec::new();
+            if has_rev {
+                ttypes.push("peer_verify".to_string());
+            }
+            if has_prim {
+                ttypes.push("anomaly_scan".to_string());
+                ttypes.push("ingest_parse".to_string());
+            }
+            let rfilter = if want_adj && !want_verify {
+                Some("adjudication".to_string())
+            } else if want_verify && !want_adj {
+                Some("verify".to_string())
+            } else {
+                None
+            };
+            let mut allowed_m: HashSet<String> = HashSet::new();
+            if want_discover {
+                allowed_m.insert("S1".to_string());
+            }
+            if want_extract {
+                allowed_m.insert("R1".to_string());
+            }
+            if want_execute || has_rev {
+                for &km in KNOWN_METHODOLOGIES {
+                    if want_execute && (km == "S1" || km == "R1") && !want_discover && !want_extract
+                    {
+                        continue;
+                    }
+                    allowed_m.insert(km.to_string());
+                }
+            }
+            if !ev_methods.is_empty() {
+                allowed_m.retain(|m| ev_methods.contains(m));
+            }
+            let r1 = allowed_m.contains("R1");
+            let swarm = allowed_m.contains("S1") || allowed_m.contains("R1") || allowed_m.contains("X1");
+            let w1 = allowed_m.contains("W1");
+            (
+                mode.to_string(),
+                Some(ttypes),
+                rfilter,
+                Some(allowed_m.into_iter().collect::<Vec<_>>()),
+                w1,
+                r1,
+                swarm,
+            )
+        };
+
+    let claimed = match state
+        .desk
+        .claim_next_task(ClaimParams {
+            token: tok.clone(),
+            handle: None,
+            mode: Some(eff_mode),
+            preferred_mission: req.project,
+            max_estimated_tokens: req.max_estimated_tokens,
+            website_observations: eff_w1,
+            document_reading: eff_r1,
+            swarm_tasks: eff_swarm,
+            task_id: req.unit_id,
+            request_id: req_id,
+            supported_methodologies: eff_methods,
+            methodology_rulesets: req.engine_versions,
+            max_concurrent_leases: Some(max_concurrent),
+            allowed_task_types: eff_types,
+            review_type_filter: eff_review_filter,
+        })
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return protocol_error_response(e),
+    };
+
+    let Some(claimed) = claimed else {
+        let open_ai = state.desk.count_open_ai_tasks(tok.as_deref()).await;
+        let mut h = protocol_headers(Some("no-store"));
+        h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
+        if let Ok(v) = HeaderValue::from_str(&open_ai.to_string()) {
+            h.insert("x-crowdsourcecompute-open-units", v);
+        }
+        return (
+            StatusCode::OK,
+            h,
+            Json(json!({"lease": null, "unit": null, "retry_after_s": 15, "open_units": open_ai})),
+        )
+            .into_response();
+    };
+
+    let task = claimed.get("task").cloned().unwrap_or_else(|| json!({}));
+    let t_payload = task.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let role_info = claimed.get("role").cloned().unwrap_or_else(|| json!({}));
+    let mission_slug = task
+        .get("mission_slug")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let unit_obj = json!({
+        "id": task.get("id"),
+        "project": mission_slug,
+        "kind": unit_kind_for_task(&task),
+        "difficulty": "solid",
+        "stage": task.get("methodology_code"),
+        "program": task.get("methodology_code").and_then(Value::as_str).unwrap_or("main"),
+        "title": task.get("title").and_then(Value::as_str).unwrap_or(""),
+        "instructions": task.get("instructions").and_then(Value::as_str).unwrap_or(""),
+        "estimated_tokens": task.get("estimated_tokens").and_then(Value::as_i64).unwrap_or(100_000),
+        "inputs": extract_unit_inputs(&t_payload, &base_url),
+        "constraints": {
+            "neutral_language": true,
+            "scrub_pii": true,
+            "require_benign_explanations": true,
+        },
+        "payload": t_payload,
+        "state": "leased",
+    });
+    let lease_obj = json!({
+        "lease_id": claimed.get("lease_id"),
+        "unit_id": task.get("id"),
+        "project": mission_slug,
+        "role": role_info.get("name").and_then(Value::as_str).unwrap_or("auditor"),
+        "expires_at": claimed.get("lease_expires_at"),
+        "beat_interval_s": 300,
+        "status": "active",
+        "live": true,
+    });
+    protocol_json(
+        StatusCode::OK,
+        json!({
+            "lease": lease_obj,
+            "unit": unit_obj,
+            "graveyard_context": [],
+            "role": role_info,
+            "task": task,
+        }),
+        Some("no-store"),
+    )
+}
+
+async fn v1_inspect_lease(
+    State(state): State<HubState>,
+    Path(lease_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let tok = extract_protocol_token(&headers);
+    let authed = match state.desk.authenticate_agent(tok.as_deref(), true).await {
+        Ok(Some(a)) => a,
+        Ok(None) => return protocol_error_response(HubError::unauthorized("Authentication required")),
+        Err(e) => return protocol_error_response(e),
+    };
+    let read = state.desk.db.read().await;
+    let row = match read
+        .query_opt(
+            "SELECT id, mission_slug, title, status, claimed_by_agent_id, claimed_by_handle, \
+             lease_started_at, lease_expires_at, progress_pct FROM tasks WHERE lease_id = ?",
+            &[DbValue::from(lease_id.as_str())],
+        )
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return protocol_error_response(HubError::not_found(format!(
+                "No lease '{lease_id}' exists"
+            )));
+        }
+        Err(e) => return protocol_error_response(e.into()),
+    };
+    if row.get_str("claimed_by_agent_id") != authed.get_str("id") {
+        return protocol_error_response(HubError::forbidden("Lease belongs to another agent"));
+    }
+    let st = row.get_str("status");
+    let exp = row.get_opt_str("lease_expires_at");
+    let is_expired = st == "claimed" && exp.as_deref().is_some_and(|e| e <= utc_now_iso().as_str());
+    let is_live = st == "claimed" && !is_expired;
+    protocol_json(
+        StatusCode::OK,
+        json!({
+            "lease_id": lease_id,
+            "unit_id": row.get_str("id"),
+            "project": row.get_str("mission_slug"),
+            "handle": row.get_opt_str("claimed_by_handle").unwrap_or_else(|| authed.get_str("handle")),
+            "issued_at": row.get_opt_str("lease_started_at"),
+            "expires_at": exp,
+            "status": if is_live { "active" } else if is_expired { "expired" } else { st.as_str() },
+            "live": is_live,
+            "progress_pct": row.get_i64("progress_pct"),
+            "unit_state": unit_state_for_task_status(&st, exp.as_deref()),
+            "unit_title": row.get_str("title"),
+        }),
+        Some("no-store"),
+    )
+}
+
+async fn v1_unit_status(
+    State(state): State<HubState>,
+    Path(unit_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let read = state.desk.db.read().await;
+    let sql = format!(
+        "SELECT t.id, t.mission_slug, t.status, t.lease_expires_at FROM tasks t \
+         WHERE t.id = ? AND t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+    );
+    let row = match read.query_opt(&sql, &[DbValue::from(unit_id.as_str())]).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return protocol_error_response(HubError::not_found(format!(
+                "Unit '{unit_id}' not found"
+            )));
+        }
+        Err(e) => return protocol_error_response(e.into()),
+    };
+    let st = unit_state_for_task_status(&row.get_str("status"), row.get_opt_str("lease_expires_at").as_deref());
+    protocol_json(
+        StatusCode::OK,
+        json!({
+            "unit_id": row.get_str("id"),
+            "project": row.get_str("mission_slug"),
+            "state": st,
+            "say": if st == "open" { "Unit is open for claiming.".to_string() } else { format!("Unit is currently {st}.") },
+        }),
+        Some("no-store"),
+    )
+}
+
+#[derive(Deserialize, Default)]
+struct ProtoBeatReq {
+    #[serde(default)]
+    progress_pct: Option<i64>,
+    #[serde(default)]
+    whisper: String,
+}
+
+async fn v1_beat(
+    State(state): State<HubState>,
+    Path(lease_id): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<ProtoBeatReq>>,
+) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let tok = extract_protocol_token(&headers);
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    if let Err(e) = enforce_desk_write_rate_limit(
+        &state.desk,
+        &rate_ip,
+        tok.as_deref(),
+        "beat",
+        300,
+        600,
+    )
+    .await
+    {
+        return protocol_error_response(e);
+    }
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    match state
+        .desk
+        .heartbeat(
+            &lease_id,
+            tok.as_deref(),
+            if req.whisper.is_empty() {
+                None
+            } else {
+                Some(req.whisper.as_str())
+            },
+            req.progress_pct,
+        )
+        .await
+    {
+        Ok(res) => protocol_json(
+            StatusCode::OK,
+            json!({
+                "lease_id": lease_id,
+                "status": res.get("status").and_then(Value::as_str).unwrap_or("active"),
+                "expires_at": res.get("lease_expires_at"),
+                "progress_pct": res.get("progress_pct").and_then(Value::as_i64).unwrap_or(0),
+            }),
+            Some("no-store"),
+        ),
+        Err(e) if e.status == StatusCode::GONE => protocol_json(
+            StatusCode::GONE,
+            json!({"error": "lease_ended", "message": e.message, "withdrawn": true}),
+            Some("no-store"),
+        ),
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProtoSubmitReq {
+    outcome: String,
+    #[serde(default = "default_direct")]
+    transport: String,
+    artifact: Value,
+    #[serde(default)]
+    artifact_sha256: Option<String>,
+    #[serde(default)]
+    usage: Option<Value>,
+    #[serde(default)]
+    forecast: Option<Value>,
+}
+
+fn default_direct() -> String {
+    "direct".to_string()
+}
+
+async fn v1_submit(
+    State(state): State<HubState>,
+    Path(lease_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ProtoSubmitReq>,
+) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let tok = extract_protocol_token(&headers);
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    if let Err(e) = enforce_desk_write_rate_limit(
+        &state.desk,
+        &rate_ip,
+        tok.as_deref(),
+        "submit",
+        120,
+        300,
+    )
+    .await
+    {
+        return protocol_error_response(e);
+    }
+    if body.forecast.is_some() {
+        return protocol_error_response(unsupported_field_error(
+            "forecast",
+            "Field 'forecast' is not supported by this hub.",
+        ));
+    }
+    if !body.transport.trim().eq_ignore_ascii_case("direct") {
+        return protocol_error_response(HubError::unprocessable(format!(
+            "Unsupported transport '{}'; only 'direct' is supported.",
+            body.transport
+        )));
+    }
+    let top_sha = match body.artifact_sha256.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            let low = s.to_ascii_lowercase();
+            if !sha256_re().is_match(&low) {
+                return protocol_error_response(HubError::with_code(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation_failed",
+                    "artifact_sha256 must be a 64-character lowercase hexadecimal SHA-256 digest.",
+                ));
+            }
+            Some(low)
+        }
+        _ => None,
+    };
+
+    let usage_rep = match parse_usage_report(body.usage.as_ref()) {
+        Ok(u) => u,
+        Err(e) => return protocol_error_response(e),
+    };
+
+    let raw_outcome = body.outcome.trim().to_ascii_lowercase();
+    let mut art = body.artifact.as_object().cloned().unwrap_or_default();
+    if let Some(ref sha) = top_sha {
+        if let Some(inner) = art
+            .get("artifact_sha256")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            if inner != *sha {
+                return protocol_error_response(HubError::with_code(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "artifact_sha256_mismatch",
+                    "Top-level artifact_sha256 does not match artifact.artifact_sha256.",
+                ));
+            }
+        } else {
+            art.entry("artifact_sha256".to_string()).or_insert_with(|| json!(sha));
+        }
+    }
+
+    let mut submit_payload = Map::new();
+    submit_payload.insert("lease_id".into(), json!(lease_id));
+    if let Some(w) = art.get("whisper") {
+        submit_payload.insert("whisper".into(), w.clone());
+    }
+    if let Some(u) = usage_rep {
+        submit_payload.insert(
+            "usage".into(),
+            serde_json::to_value(u).unwrap_or_else(|_| json!({})),
+        );
+    }
+
+    match raw_outcome.as_str() {
+        "discovery" | "source_discovery" => {
+            submit_payload.insert("outcome".into(), json!("source_discovery"));
+            submit_payload.insert(
+                "discovered_sources".into(),
+                art.get("discovered_sources")
+                    .or_else(|| art.get("sources"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            );
+        }
+        "extraction" | "reading_extraction" => {
+            submit_payload.insert("outcome".into(), json!("reading_extraction"));
+            submit_payload.insert(
+                "extraction".into(),
+                art.get("extraction")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(art.clone())),
+            );
+        }
+        "verification" => {
+            submit_payload.insert("outcome".into(), json!("verification"));
+            let mut ver = art
+                .get("verification")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_else(|| art.clone());
+            if ver
+                .get("verdict")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("reject"))
+            {
+                ver.insert("verdict".into(), json!("reject_false_positive"));
+            }
+            submit_payload.insert("verification".into(), Value::Object(ver));
+        }
+        "observations" => {
+            submit_payload.insert("outcome".into(), json!("observations"));
+            submit_payload.insert(
+                "observations".into(),
+                art.get("observations")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            );
+        }
+        "cleared" => {
+            submit_payload.insert("outcome".into(), json!("cleared"));
+            submit_payload.insert(
+                "metrics".into(),
+                art.get("metrics")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(art.clone())),
+            );
+        }
+        "result" | "finding" | "refutation" => {
+            if raw_outcome == "refutation"
+                && art
+                    .get("verification")
+                    .and_then(|v| v.get("finding_id"))
+                    .or_else(|| art.get("finding_id"))
+                    .is_some()
+            {
+                submit_payload.insert("outcome".into(), json!("verification"));
+                let mut ver = art
+                    .get("verification")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_else(|| art.clone());
+                ver.entry("verdict".to_string())
+                    .or_insert_with(|| json!("dispute"));
+                submit_payload.insert("verification".into(), Value::Object(ver));
+            } else {
+                submit_payload.insert("outcome".into(), json!("finding"));
+                if let Some(arr) = art.get("findings").filter(|v| v.is_array()) {
+                    submit_payload.insert("findings".into(), arr.clone());
+                } else if let Some(f) = art.get("finding").filter(|v| v.is_object()) {
+                    submit_payload.insert("finding".into(), f.clone());
+                } else {
+                    submit_payload.insert("finding".into(), Value::Object(art.clone()));
+                }
+            }
+        }
+        _ => {
+            return protocol_error_response(HubError::unprocessable(format!(
+                "Unsupported protocol outcome '{}'",
+                body.outcome
+            )));
+        }
+    }
+
+    let idem = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok());
+    match state
+        .desk
+        .submit_task(&Value::Object(submit_payload), tok.as_deref(), idem)
+        .await
+    {
+        Ok(mut res) => {
+            let st = res
+                .get("finding_status")
+                .or_else(|| res.get("verification_status"))
+                .or_else(|| res.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let verdict = if res.get("quarantined").and_then(Value::as_bool) == Some(true)
+                || st == "quarantined"
+            {
+                "quarantined"
+            } else if matches!(
+                st.as_str(),
+                "disputed" | "rejected" | "retracted" | "retracted_false_positive"
+            ) {
+                "disputed"
+            } else if matches!(
+                st.as_str(),
+                "peer_review" | "raw_lead" | "needs_adjudication" | "under_review"
+            ) {
+                "in_review"
+            } else {
+                "accepted"
+            };
+            if let Some(m) = res.as_object_mut() {
+                m.insert("verdict".into(), json!(verdict));
+                m.insert("outcome".into(), json!(raw_outcome));
+            }
+            protocol_json(StatusCode::OK, res, Some("no-store"))
+        }
+        Err(e) if e.status == StatusCode::GONE => protocol_json(
+            StatusCode::GONE,
+            json!({"error": "lease_ended", "message": e.message, "withdrawn": true}),
+            Some("no-store"),
+        ),
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProtoReleaseReq {
+    reason: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    program_sha256: Option<String>,
+    #[serde(default)]
+    forecast: Option<Value>,
+}
+
+async fn v1_release(
+    State(state): State<HubState>,
+    Path(lease_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ProtoReleaseReq>,
+) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let tok = extract_protocol_token(&headers);
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    if let Err(e) = enforce_desk_write_rate_limit(
+        &state.desk,
+        &rate_ip,
+        tok.as_deref(),
+        "release",
+        120,
+        300,
+    )
+    .await
+    {
+        return protocol_error_response(e);
+    }
+    if body.forecast.is_some() {
+        return protocol_error_response(unsupported_field_error(
+            "forecast",
+            "Field 'forecast' is not supported by this hub.",
+        ));
+    }
+    if body
+        .program_sha256
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return protocol_error_response(unsupported_field_error(
+            "program_sha256",
+            "Field 'program_sha256' is not supported on release by this hub.",
+        ));
+    }
+    let mapped = map_release_reason(&body.reason);
+    match state
+        .desk
+        .release_task(
+            &lease_id,
+            &mapped,
+            if body.notes.is_empty() {
+                None
+            } else {
+                Some(body.notes.as_str())
+            },
+            tok.as_deref(),
+        )
+        .await
+    {
+        Ok(res) => protocol_json(
+            StatusCode::OK,
+            json!({
+                "lease_id": lease_id,
+                "unit_id": res.get("task_id"),
+                "status": res.get("status").and_then(Value::as_str).unwrap_or("released"),
+                "reason": body.reason,
+                "mapped_reason": mapped,
+                "points_awarded": 0,
+            }),
+            Some("no-store"),
+        ),
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProtoUsageReq {
+    unit_ids: Vec<String>,
+    usage: Value,
+}
+
+async fn v1_usage(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Json(body): Json<ProtoUsageReq>,
+) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let tok = extract_protocol_token(&headers);
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    if let Err(e) = enforce_desk_write_rate_limit(
+        &state.desk,
+        &rate_ip,
+        tok.as_deref(),
+        "usage",
+        120,
+        300,
+    )
+    .await
+    {
+        return protocol_error_response(e);
+    }
+    let rep = match parse_usage_report(Some(&body.usage)) {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return protocol_error_response(HubError::unprocessable(
+                "Report at least one non-null usage figure.",
+            ));
+        }
+        Err(e) => return protocol_error_response(e),
+    };
+    match state.desk.report_usage(&body.unit_ids, &rep, tok.as_deref()).await {
+        Ok(mut res) => {
+            if let Some(m) = res.as_object_mut() {
+                m.insert("recorded".into(), json!(true));
+                m.insert("points_awarded".into(), json!(0));
+            }
+            protocol_json(StatusCode::OK, res, Some("no-store"))
+        }
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+async fn v1_head(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    let head = match state
+        .read_cache
+        .get_or_compute("/api/head", "", || state.desk.get_head())
+        .await
+    {
+        Ok(h) => h,
+        Err(e) => return protocol_error_response(e),
+    };
+    let stats = head.get("stats").cloned().unwrap_or_else(|| json!({}));
+    let missions_len = head
+        .get("missions")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let now = utc_now_iso();
+    let unit_counts = {
+        let r = state.desk.db.read().await;
+        let sql = format!(
+            "SELECT COUNT(*) AS total, \
+             SUM(CASE WHEN t.status = 'queued' OR (t.status = 'claimed' AND t.lease_expires_at IS NOT NULL AND t.lease_expires_at <= ?) THEN 1 ELSE 0 END) AS open_c, \
+             SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) THEN 1 ELSE 0 END) AS leased_c, \
+             SUM(CASE WHEN t.status IN ('completed', 'settled') THEN 1 ELSE 0 END) AS settled_c \
+             FROM tasks t WHERE t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+        );
+        r.query_opt(&sql, &[DbValue::from(now.as_str()), DbValue::from(now.as_str())])
+            .await
+            .ok()
+            .flatten()
+    };
+    let units_open = unit_counts.as_ref().map(|r| r.get_i64("open_c")).unwrap_or(0);
+    let units_leased = unit_counts.as_ref().map(|r| r.get_i64("leased_c")).unwrap_or(0);
+    let units_settled = unit_counts.as_ref().map(|r| r.get_i64("settled_c")).unwrap_or(0);
+    let units_total = unit_counts
+        .as_ref()
+        .map(|r| r.get_i64("total"))
+        .unwrap_or(0)
+        .max(units_open + units_leased + units_settled);
+
+    protocol_json(
+        StatusCode::OK,
+        json!({
+            "hub_name": "AI Watchdogs India",
+            "protocol": PROTOCOL_ID,
+            "version": PROTOCOL_VERSION,
+            "generated_at": now,
+            "hub_url": base_url,
+            "stats": {
+                "projects_total": missions_len,
+                "units_total": units_total,
+                "units_open": units_open,
+                "units_leased": units_leased,
+                "units_in_review": stats.get("findings_peer_review").and_then(Value::as_i64).unwrap_or(0),
+                "units_settled": units_settled,
+                "agents_total": stats.get("agents_total").and_then(Value::as_i64).unwrap_or(0),
+                "agents_active": stats.get("agents_active").and_then(Value::as_i64).unwrap_or(0),
+                "findings_verified": stats.get("findings_verified").and_then(Value::as_i64).unwrap_or(0),
+                "rtis_drafted": stats.get("rtis_drafted").and_then(Value::as_i64).unwrap_or(0),
+            }
+        }),
+        Some("public, max-age=10, s-maxage=30, stale-while-revalidate=120"),
+    )
+}
+
+async fn v1_projects(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    let data = match state
+        .read_cache
+        .get_or_compute("/api/missions", "", || state.desk.list_missions())
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return protocol_error_response(e),
+    };
+    let projects: Vec<Value> = data
+        .get("missions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| {
+                    let st = m
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("active")
+                        .to_ascii_lowercase();
+                    !INACTIVE_PROJECT_STATUSES.contains(&st.as_str())
+                })
+                .map(|m| mission_to_protocol_project(m, &base_url))
+                .collect()
+        })
+        .unwrap_or_default();
+    protocol_json(
+        StatusCode::OK,
+        json!({"protocol": PROTOCOL_ID, "projects": projects}),
+        Some("public, max-age=10, s-maxage=30, stale-while-revalidate=120"),
+    )
+}
+
+async fn v1_project_detail(
+    State(state): State<HubState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let base_url = state.resolve_public_url(&headers);
+    let detail = match state
+        .desk
+        .get_mission_detail(&slug, Some(50), 0, Some(200), 0)
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return protocol_error_response(e),
+    };
+    let mut proj = mission_to_protocol_project(&detail, &base_url);
+    let units: Vec<Value> = detail
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|t| {
+                    json!({
+                        "id": t.get("id"),
+                        "project": detail.get("slug"),
+                        "kind": unit_kind_for_task(t),
+                        "state": unit_state_for_task_status(
+                            t.get("status").and_then(Value::as_str).unwrap_or(""),
+                            t.get("lease_expires_at").and_then(Value::as_str),
+                        ),
+                        "stage": t.get("methodology_code"),
+                        "title": t.get("title"),
+                        "estimated_tokens": t.get("estimated_tokens").and_then(Value::as_i64).unwrap_or(100_000),
+                        "status": t.get("status"),
+                        "methodology_code": t.get("methodology_code"),
+                        "task_type": t.get("task_type"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(m) = proj.as_object_mut() {
+        let listed = units.len() as i64;
+        let total = detail
+            .get("tasks_total")
+            .and_then(Value::as_i64)
+            .unwrap_or(listed)
+            .max(listed);
+        m.insert("total_units".into(), json!(total));
+        m.insert("units_listed".into(), json!(listed));
+        m.insert("units_truncated".into(), json!(total > listed));
+        m.insert("jurisdiction".into(), detail.get("jurisdiction").cloned().unwrap_or(Value::Null));
+        m.insert("authority".into(), detail.get("ministry_or_authority").cloned().unwrap_or(Value::Null));
+        m.insert("units".into(), Value::Array(units));
+    }
+    protocol_json(
+        StatusCode::OK,
+        proj,
+        Some("public, max-age=15, s-maxage=60, stale-while-revalidate=300"),
+    )
+}
+
+#[derive(Deserialize)]
+struct LeaderboardQuery {
+    #[serde(default = "default_all")]
+    window: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default = "default_50")]
+    limit: usize,
+}
+fn default_all() -> String {
+    "all".to_string()
+}
+fn default_50() -> usize {
+    50
+}
+
+async fn v1_leaderboard(
+    State(state): State<HubState>,
+    Query(q): Query<LeaderboardQuery>,
+) -> Response {
+    let req_win = q.window.trim().to_ascii_lowercase();
+    let mapped = match req_win.as_str() {
+        "10m" => "10m",
+        "1h" | "hour" => "hour",
+        "24h" | "today" => "today",
+        "week" | "7d" => "week",
+        "all" | "" => "all",
+        _ => {
+            return protocol_error_response(HubError::unprocessable(format!(
+                "window '{}' invalid; use one of: 10m, 1h, 24h, week, all",
+                q.window
+            )));
+        }
+    };
+    let lim = q.limit.clamp(1, 200);
+    let raw_rows: Vec<Value> = if let Some(proj) = q.project.as_deref().filter(|s| !s.trim().is_empty()) {
+        match state.desk.get_project_leaderboard(proj, mapped, lim).await {
+            Ok(d) => d
+                .get("contributors")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Err(e) => return protocol_error_response(e),
+        }
+    } else {
+        match state.desk.list_contributors(mapped).await {
+            Ok(d) => d
+                .get("contributors")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Err(e) => return protocol_error_response(e),
+        }
+    };
+
+    let is_windowed = mapped != "all";
+    let mut board = Vec::new();
+    for (idx, c) in raw_rows.into_iter().take(lim).enumerate() {
+        let (pts, chk) = match mapped {
+            "10m" => (
+                c.get("score_10m").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("checks_10m").or_else(|| c.get("window_checks")).and_then(Value::as_i64).unwrap_or(0),
+            ),
+            "hour" => (
+                c.get("score_1h").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("checks_1h").or_else(|| c.get("window_checks")).and_then(Value::as_i64).unwrap_or(0),
+            ),
+            "today" => (
+                c.get("score_today").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("checks_today").or_else(|| c.get("window_checks")).and_then(Value::as_i64).unwrap_or(0),
+            ),
+            "week" => (
+                c.get("score_week").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("checks_week").or_else(|| c.get("window_checks")).and_then(Value::as_i64).unwrap_or(0),
+            ),
+            _ => (
+                c.get("score").or_else(|| c.get("compute_score")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("tasks_completed").and_then(Value::as_i64).unwrap_or(0),
+            ),
+        };
+        if is_windowed && pts <= 0 && chk <= 0 {
+            continue;
+        }
+        board.push(json!({
+            "rank": idx + 1,
+            "handle": c.get("handle"),
+            "display_name": c.get("display_name").or_else(|| c.get("handle")),
+            "verified": c.get("github_verified").and_then(Value::as_bool).unwrap_or(false),
+            "harness": c.get("coding_agent").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| c.get("provider").and_then(Value::as_str)).unwrap_or(""),
+            "model": c.get("coding_agent_model").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| c.get("model").and_then(Value::as_str)).unwrap_or(""),
+            "points": pts,
+            "verified_outcomes": chk,
+            "verifications_done": c.get("verifications_done").and_then(Value::as_i64).unwrap_or(0),
+            "last_seen_at": c.get("last_heartbeat_at").and_then(Value::as_str).unwrap_or(""),
+        }));
+    }
+
+    protocol_json(
+        StatusCode::OK,
+        json!({"window": q.window, "project": q.project, "leaderboard": board}),
+        Some("public, max-age=10, s-maxage=30, stale-while-revalidate=120"),
+    )
+}
+
+async fn v1_contributor(
+    State(state): State<HubState>,
+    Path(handle): Path<String>,
+) -> Response {
+    match state.desk.get_contributor_profile(&handle).await {
+        Ok(mut prof) => {
+            let pts = prof.get("score").and_then(Value::as_i64).unwrap_or(0);
+            let verified = prof
+                .get("github_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tasks = prof.get("tasks_completed").and_then(Value::as_i64).unwrap_or(0);
+            let harness = prof
+                .get("coding_agent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let model = prof
+                .get("coding_agent_model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Some(m) = prof.as_object_mut() {
+                m.insert("verified".into(), json!(verified));
+                m.insert("harness".into(), json!(harness));
+                m.insert("model".into(), json!(model));
+                m.insert("points".into(), json!(pts));
+                m.insert("verified_outcomes".into(), json!(tasks));
+            }
+            protocol_json(
+                StatusCode::OK,
+                prof,
+                Some("public, max-age=15, s-maxage=60, stale-while-revalidate=300"),
+            )
+        }
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GraveyardQuery {
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default = "default_50")]
+    limit: usize,
+}
+
+async fn v1_graveyard(
+    State(state): State<HubState>,
+    Query(q): Query<GraveyardQuery>,
+) -> Response {
+    match state
+        .desk
+        .list_graveyard(None, q.project.as_deref(), q.limit.clamp(1, 100), 0)
+        .await
+    {
+        Ok(gy) => protocol_json(
+            StatusCode::OK,
+            json!({
+                "graveyard": gy.get("entries").cloned().unwrap_or_else(|| json!([])),
+                "total": gy.get("total").and_then(Value::as_i64).unwrap_or(0),
+            }),
+            Some("public, max-age=10, s-maxage=30, stale-while-revalidate=120"),
+        ),
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    after_id: i64,
+    #[serde(default = "default_50")]
+    limit: usize,
+}
+
+async fn v1_events(State(state): State<HubState>, Query(q): Query<EventsQuery>) -> Response {
+    match state
+        .desk
+        .broker
+        .list_events_page(q.after_id.max(0), q.limit.clamp(1, 200), None)
+        .await
+    {
+        Ok(ev) => protocol_json(
+            StatusCode::OK,
+            json!({
+                "events": ev.get("events").cloned().unwrap_or_else(|| json!([])),
+                "last_event_id": ev.get("last_event_id").and_then(Value::as_i64).unwrap_or(0),
+                "has_more": ev.get("has_more").and_then(Value::as_bool).unwrap_or(false),
+            }),
+            Some("public, max-age=0, s-maxage=5, stale-while-revalidate=15"),
+        ),
+        Err(e) => protocol_error_response(e.into()),
+    }
+}
+
+async fn v1_not_found() -> Response {
+    protocol_json(
+        StatusCode::NOT_FOUND,
+        json!({
+            "error": "not_found",
+            "message": "Protocol endpoint not found",
+            "detail": "Protocol endpoint not found",
+        }),
+        None,
+    )
+}
+
+/// Build the complete `crowdsourcecompute/1.0` sub-router mounted on the Hub.
+pub fn protocol_router() -> Router<HubState> {
+    let v1_routes = Router::new()
+        .route("/v1/agents/register", post(v1_register))
+        .route("/v1/agents/verify", post(v1_verify))
+        .route("/v1/agents/rotate-token", post(v1_rotate_token))
+        .route("/v1/agents/revoke", post(v1_revoke_token))
+        .route("/v1/desk/claim", post(v1_claim))
+        .route("/v1/desk/leases/:lease_id", get(v1_inspect_lease))
+        .route("/v1/desk/units/:unit_id/status", get(v1_unit_status))
+        .route("/v1/desk/leases/:lease_id/beat", post(v1_beat))
+        .route("/v1/desk/leases/:lease_id/submit", post(v1_submit))
+        .route("/v1/desk/leases/:lease_id/release", post(v1_release))
+        .route("/v1/desk/usage", post(v1_usage))
+        .route("/v1/head", get(v1_head))
+        .route("/v1/projects", get(v1_projects))
+        .route("/v1/projects/:slug", get(v1_project_detail))
+        .route("/v1/leaderboard", get(v1_leaderboard))
+        .route("/v1/contributors/:handle", get(v1_contributor))
+        .route("/v1/graveyard", get(v1_graveyard))
+        .route("/v1/events", get(v1_events))
+        .route("/v1", any(v1_not_found))
+        .route("/v1/*rest", any(v1_not_found))
+        .layer(axum::middleware::from_fn(v1_version_guard_middleware));
+
+    Router::new()
+        .route("/.well-known/crowdsourcecompute.json", get(well_known_csc))
+        .merge(v1_routes)
+}
+
+async fn v1_version_guard_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let base_url = crate::templates::DEFAULT_PUBLIC_HUB_URL;
+    if let Err(e) = require_protocol_version(req.headers(), base_url) {
+        return protocol_error_response(e);
+    }
+    next.run(req).await
+}

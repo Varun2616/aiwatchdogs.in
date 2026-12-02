@@ -1,0 +1,436 @@
+//! Plain-language headlines, briefs, and structured explanations for public findings.
+//!
+//! Deterministic — built solely from stored finding fields, never calling an LLM or the network.
+//! Enforces strict character limits (`HEADLINE_MAX = 110`, `BRIEF_MAX = 260`) and full
+//! BNS Sec 356 neutrality compliance across every methodology renderer (`UB1`, `P1`, `P5`,
+//! `P6`, `P7`, `P8`, `P9`, `P10`, `OR1`, and generic fallback for `M1–M8`, `W1`, `S1`, `R1`, `X1`).
+
+pub mod common;
+pub mod or1;
+pub mod p1;
+pub mod p10;
+pub mod p5;
+pub mod p6;
+pub mod p7;
+pub mod p8;
+pub mod p9;
+pub mod ub1;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::plain::common::{
+    char_len, clean_str, clean_val, clip, fmt_days, fmt_inr, fmt_pct, generic, metrics, num,
+    BRIEF_MAX, HEADLINE_MAX,
+};
+use crate::safety::scan_forbidden_terms;
+
+/// Reader-facing headline (`<= 110` chars) and one-line brief (`<= 260` chars).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlainBrief {
+    pub headline: String,
+    pub brief: String,
+}
+
+/// Full plain-language explanation returned by [`render_plain_finding`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlainExplanation {
+    pub headline: String,
+    pub brief: String,
+    pub detail: String,
+    pub headline_metric: Option<String>,
+    pub caution: Option<String>,
+}
+
+fn dispatch_writer(code: &str, finding: &Value) -> (String, String) {
+    match code {
+        "P1" => p1::render(finding),
+        "P5" => p5::render(finding),
+        "P6" => p6::render(finding),
+        "P7" => p7::render(finding),
+        "P8" => p8::render(finding),
+        "P9" => p9::render(finding),
+        "P10" => p10::render(finding),
+        "UB1" => ub1::render(finding),
+        "OR1" => or1::render(finding),
+        _ => (String::new(), String::new()),
+    }
+}
+
+fn finalize_brief(raw_brief: &str) -> String {
+    let mut brief = clean_str(raw_brief);
+    if brief.is_empty() {
+        return brief;
+    }
+    if char_len(&brief) > BRIEF_MAX {
+        brief = clip(&brief, BRIEF_MAX);
+    } else if !brief.ends_with(['.', '…', '!', '?']) {
+        if char_len(&brief) >= BRIEF_MAX {
+            brief = clip(&brief, BRIEF_MAX - 1);
+            if !brief.is_empty() && !brief.ends_with(['.', '…', '!', '?']) {
+                brief.push('.');
+            }
+        } else {
+            brief.push('.');
+        }
+    }
+    brief
+}
+
+fn extract_headline_metric(finding: &Value) -> Option<String> {
+    let inr = fmt_inr(finding.get("monetary_exposure_inr"));
+    if !inr.is_empty() {
+        return Some(inr);
+    }
+    let m = metrics(finding)?;
+    for key in ["overrun_days", "delay_days", "days_elapsed", "fulfillment_days"] {
+        if num(m.get(key)).is_some_and(|v| v > 0.0) {
+            let d = fmt_days(m.get(key));
+            if !d.is_empty() {
+                return Some(d);
+            }
+        }
+    }
+    for key in [
+        "pct_difference",
+        "unspent_pct",
+        "revised_cut_pct",
+        "single_teacher_share_pct",
+        "winner_share_by_count_pct",
+    ] {
+        let p = fmt_pct(m.get(key));
+        if !p.is_empty() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn methodology_caution(code: &str) -> Option<String> {
+    let note = match code {
+        "OR1" => {
+            "This is a deterministic match on published CAG report wording, not a conclusion about any specific payment."
+        }
+        "P7" => {
+            "Single-bid or repeat-winner counts reflect portal records and may have lawful explanations such as OEM/proprietary procurement or emergency sanctions."
+        }
+        "P9" => {
+            "Examination schedule changes reflect official notices and may stem from judicial review, weather, calendar clashes, or administrative precautions."
+        }
+        "P10" => {
+            "Custody and release observations summarize published court orders and oversight records without alleging individual misconduct."
+        }
+        _ => {
+            "Public record divergence observed from official documents; lawful administrative explanations may apply."
+        }
+    };
+    Some(note.to_string())
+}
+
+/// Render `PlainBrief { headline, brief }` matching Python's `plain_brief(finding)`.
+pub fn plain_brief(finding: &Value) -> PlainBrief {
+    if !finding.is_object() {
+        return PlainBrief {
+            headline: "Public record observation".to_string(),
+            brief: String::new(),
+        };
+    }
+    let code = clean_val(finding.get("methodology_code")).to_ascii_uppercase();
+    let (mut headline, mut brief) = dispatch_writer(&code, finding);
+    if !clean_str(&headline).is_empty()
+        && !scan_forbidden_terms(&format!("{headline} {brief}")).is_empty()
+    {
+        headline.clear();
+        brief.clear();
+    }
+    if clean_str(&headline).is_empty() {
+        let (gh, gb) = generic(finding);
+        headline = if scan_forbidden_terms(&gh).is_empty() {
+            gh
+        } else {
+            "Public record observation".to_string()
+        };
+        brief = if scan_forbidden_terms(&gb).is_empty() {
+            gb
+        } else {
+            String::new()
+        };
+    }
+    PlainBrief {
+        headline: clip(&headline, HEADLINE_MAX),
+        brief: finalize_brief(&brief),
+    }
+}
+
+/// Render a full [`PlainExplanation`] for a serialized finding JSON value.
+///
+/// Guarantees `brief.chars().count() <= 260`, `headline.chars().count() <= 110`,
+/// and zero BNS Sec 356 forbidden terms.
+pub fn render_plain_finding(finding: &Value) -> PlainExplanation {
+    let pb = plain_brief(finding);
+    let code = if finding.is_object() {
+        clean_val(finding.get("methodology_code")).to_ascii_uppercase()
+    } else {
+        String::new()
+    };
+
+    let raw_summary = clean_val(finding.get("summary"));
+    let detail = if !pb.brief.is_empty() {
+        pb.brief.clone()
+    } else if !raw_summary.is_empty() && scan_forbidden_terms(&raw_summary).is_empty() {
+        raw_summary
+    } else {
+        pb.headline.clone()
+    };
+
+    PlainExplanation {
+        headline: pb.headline,
+        brief: pb.brief,
+        detail,
+        headline_metric: extract_headline_metric(finding),
+        caution: methodology_caution(&code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn p8_preserves_lakh_crore_pin_codes_and_backticks() {
+        let cag_finding = json!({
+            "methodology_code": "P8",
+            "rule_triggered": "P8-ARREARS-OR-UNFUNDED-PROMISE",
+            "monetary_exposure_inr": 1.5e12,
+            "anomaly_metrics": {
+                "scheme_name": "Union CAG Audit — State Finances Audit",
+                "revised_metric": "CAG finding: ₹1.5 lakh crore",
+                "metric_unit": "CAG audited outlay / delivery variance",
+                "state_or_ut": "Maharashtra",
+                "walkback_summary": "CAG Audit Finding (p.12): Unpaid liabilities stood at ₹1.5 lakh crore."
+            }
+        });
+        let (head, brief) = p8::render(&cag_finding);
+        assert!(head.contains("₹1.5 lakh crore"), "head={head}");
+        assert!(
+            !head.replace("₹1.5 lakh crore", "").contains("₹1.5 lakh "),
+            "head={head}"
+        );
+        assert!(!brief.is_empty());
+
+        assert!(p8::tidy("PIN 110001").contains("110001"));
+        assert!(!p8::tidy("PIN 110001").contains("1,10,001"));
+        assert!(p8::tidy("Notification No. 123456").contains("123456"));
+        assert!(!p8::tidy("Field `scheme_code` updated").contains('₹'));
+    }
+
+    #[test]
+    fn ub1_and_p1_avoid_rounding_contradictions_and_word_cut_underflow() {
+        assert_eq!(ub1::word_cut("National Rural Employment Guarantee Scheme", 0), "");
+        assert_eq!(ub1::word_cut("National Rural Employment Guarantee Scheme", -10), "");
+
+        let ub_finding = json!({
+            "methodology_code": "UB1",
+            "entity_name": "Rural Roads (Ministry of Rural Development)",
+            "jurisdiction": "Union of India",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "UB1-ACTUAL-BELOW-BE>10%",
+            "anomaly_metrics": {
+                "compare": "actual_vs_budget_estimate",
+                "budget_estimate": 100.4,
+                "actual": 100.0,
+                "unspent": 0.4,
+                "unspent_pct": 0.4,
+                "actual_printed": true
+            }
+        });
+        let (_, ub_brief) = ub1::render(&ub_finding);
+        assert!(ub_brief.contains("₹100.4 crore"), "got {ub_brief}");
+        assert!(ub_brief.contains("₹40 lakh"), "got {ub_brief}");
+
+        let p1_finding = json!({
+            "methodology_code": "P1",
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2024-25",
+            "monetary_exposure_inr": 4_000_000.0,
+            "rule_triggered": "P1-RE-VS-BE>10%",
+            "anomaly_metrics": {
+                "line_key": "goa-police-4055",
+                "compare": "re_vs_be",
+                "re": 100.4,
+                "be": 100.0,
+                "unit": "crore",
+                "pct_difference": 0.4
+            },
+            "summary": ""
+        });
+        let (_, p1_brief) = p1::render(&p1_finding);
+        assert!(p1_brief.contains("₹100 crore"), "got {p1_brief}");
+        assert!(p1_brief.contains("₹100.4 crore"), "got {p1_brief}");
+        assert!(p1_brief.contains("₹40 lakh"), "got {p1_brief}");
+    }
+
+    #[test]
+    fn p9_preserves_multi_group_parens_and_enforces_caution_on_special() {
+        assert_eq!(p9::unwrap_outer_parens("(Prelims) and (Mains)"), "(Prelims) and (Mains)");
+        assert_eq!(p9::unwrap_outer_parens("(Single Wrapper)"), "Single Wrapper");
+
+        let caution_special = json!({
+            "methodology_code": "P9",
+            "rule_triggered": "P9-DELAYED",
+            "entity_name": "CBSE",
+            "anomaly_metrics": {
+                "authority": "Central Board of Secondary Education (CBSE)",
+                "exam_name": "CBSE Board Examination Affiliation Action — Alleged Cheating Region",
+                "cycle_or_stage": "Disaffiliated over alleged mass cheating and scam",
+                "disruption_type": "delayed"
+            }
+        });
+        let (head, brief) = p9::render(&caution_special);
+        let combined = format!("{head} {brief}").to_lowercase();
+        assert!(!combined.contains("cheating"), "got {combined}");
+        assert!(!combined.contains("scam"), "got {combined}");
+    }
+
+    #[test]
+    fn p10_preserves_state_and_central_jail_and_guards_caution() {
+        assert_eq!(p10::clean_prison_name("State and Central Jail"), "State and Central Jail");
+        assert_eq!(
+            p10::clean_prison_name("Central Prison, Rongyek and to the Jail Authority fo"),
+            "Central Prison, Rongyek"
+        );
+
+        let doc_caution = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-STATUTORY-UNLAWFUL-DETENTION",
+            "entity_name": "NHRC",
+            "anomaly_metrics": {
+                "portal_category": "nhrc_shrc",
+                "acquittal_court": "NHRC",
+                "acquittal_order_type": "institutional_compliance_review",
+                "case_title": "NHRC Report: Alleged Illegal Detention and Unlawful Custody"
+            }
+        });
+        let (head, _) = p10::render(&doc_caution);
+        let low = head.to_lowercase();
+        assert!(!low.contains("illegal"), "got {head}");
+        assert!(!low.contains("alleged"), "got {head}");
+        assert!(!low.contains("unlawful"), "got {head}");
+    }
+
+    #[test]
+    fn p7_guards_unbounded_shares_and_masks_opc() {
+        let finding = json!({
+            "methodology_code": "P7",
+            "rule_triggered": "P7-REPEAT-WINNER",
+            "entity_name": "Public Works Department",
+            "jurisdiction": "State:Assam",
+            "monetary_exposure_inr": 5_000_000.0,
+            "anomaly_metrics": {
+                "signal_category": "repeat_winner_concentration",
+                "triggered_rules": ["P7-REPEAT-WINNER", "P7-HIGH-AWARD-COUNT-SHARE", "P7-HIGH-AWARD-VALUE-SHARE"],
+                "winner_name": "RAMESH KUMAR OPC PRIVATE LIMITED",
+                "winner_total_wins": 5,
+                "winner_share_by_count_pct": 500.0,
+                "winner_share_by_value_pct": 500.0
+            }
+        });
+        let (head, brief) = p7::render(&finding);
+        let combined = format!("{head} {brief}");
+        assert!(!combined.contains("500%"), "got {combined}");
+        assert!(!combined.to_lowercase().contains("ramesh"), "got {combined}");
+    }
+
+    #[test]
+    fn dispatcher_handles_non_objects_generic_fallback_and_strict_brief_max() {
+        assert_eq!(
+            plain_brief(&Value::Null),
+            PlainBrief {
+                headline: "Public record observation".into(),
+                brief: String::new()
+            }
+        );
+        assert_eq!(
+            plain_brief(&json!("not an object")),
+            PlainBrief {
+                headline: "Public record observation".into(),
+                brief: String::new()
+            }
+        );
+
+        let long_summary = "a".repeat(BRIEF_MAX);
+        let expl = render_plain_finding(&json!({
+            "methodology_code": "M1",
+            "title": "Procurement Pattern Lead: Single-bid contract observation",
+            "summary": long_summary,
+            "monetary_exposure_inr": 25_000_000.0
+        }));
+        assert!(char_len(&expl.headline) <= HEADLINE_MAX);
+        assert!(char_len(&expl.brief) <= BRIEF_MAX);
+        assert_eq!(expl.headline_metric.as_deref(), Some("₹2.5 crore"));
+        assert!(expl.caution.is_some());
+
+        // Exact-length finalize_brief never exceeds BRIEF_MAX when adding '.'
+        let exact = finalize_brief(&"x".repeat(BRIEF_MAX));
+        assert!(char_len(&exact) <= BRIEF_MAX);
+    }
+
+    #[test]
+    fn p5_p6_and_or1_render_cleanly() {
+        let p5_finding = json!({
+            "methodology_code": "P5",
+            "jurisdiction": "State:Assam",
+            "fiscal_year": "FY2023-24",
+            "rule_triggered": "P5-CONCENTRATION-OVERCROWDING",
+            "anomaly_metrics": {
+                "state_name": "Assam",
+                "triggered_rules": ["single_teacher_share_ge_10pct", "students_per_single_teacher_gt_30"],
+                "single_teacher_schools": 3500,
+                "total_schools": 25000,
+                "single_teacher_share_pct": 14.0,
+                "single_teacher_enrolments": 122500,
+                "students_per_single_teacher": 35.0
+            }
+        });
+        let pb5 = plain_brief(&p5_finding);
+        assert!(pb5.headline.contains("Assam"));
+        assert!(pb5.brief.contains("UDISE+"));
+
+        let p6_finding = json!({
+            "methodology_code": "P6",
+            "entity_name": "Ministry of Railways",
+            "rule_triggered": "P6-OVERDUE-PENDING",
+            "anomaly_metrics": {
+                "house": "Lok Sabha",
+                "subject": "ELECTRIFICATION OF RAIL ROUTES",
+                "recorded_status": "pending",
+                "days_elapsed": 450,
+                "promise_date": "2024-02-01",
+                "as_of_date": "2025-04-26",
+                "extensions_count": 2
+            }
+        });
+        let pb6 = plain_brief(&p6_finding);
+        assert!(pb6.headline.contains("Lok Sabha"));
+        assert!(pb6.brief.contains("twice"));
+
+        let or1_finding = json!({
+            "methodology_code": "OR1",
+            "entity_name": "Union Government (Railways)",
+            "rule_triggered": "OR1-DUPLICATE-BILLING",
+            "monetary_exposure_inr": 1_500_000.0,
+            "anomaly_metrics": {
+                "report_no": "Report No. 12 of 2024",
+                "page": 42,
+                "para_number": "3.2.1",
+                "matched_signals": ["double payment", "same invoice"],
+                "agencies_mentioned": ["Ministry of Railways"]
+            }
+        });
+        let pb_or1 = plain_brief(&or1_finding);
+        assert!(pb_or1.headline.contains("double payment"));
+        assert!(pb_or1.brief.contains("not a finding about any one payment"));
+    }
+}

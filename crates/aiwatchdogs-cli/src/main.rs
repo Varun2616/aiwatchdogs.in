@@ -1,0 +1,2962 @@
+#![forbid(unsafe_code)]
+//! Native Rust `aiwatchdogs` CLI binary (`clap`).
+//!
+//! Full command parity with the hardened Python CLI + all security guardrails,
+//! built directly on `aiwatchdogs-core`, `aiwatchdogs-connectors`, `aiwatchdogs-projects`,
+//! `aiwatchdogs-engines`, `aiwatchdogs-hub`, and `crowdsourcecompute`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use serde_json::{json, Map, Value};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tracing_subscriber::EnvFilter;
+use url::Url;
+
+use aiwatchdogs_cli::config::{
+    clean_handle, find_saved_config_and_path, list_saved_handles, mask_token,
+    resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts, AgentConfig,
+    DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL, DEFAULT_PAID_MAX_TASKS, ENV_HANDLE, ENV_HUB_URL,
+};
+use aiwatchdogs_cli::identity::{detect_github_handle, fallback_handle, sanitize_handle};
+use aiwatchdogs_cli::protocol_exec::{
+    atomic_write_json_no_follow, read_bounded_json_object, run_protocol_exec, ProtocolExecArgs,
+    MAX_PROTOCOL_UNIT_BYTES,
+};
+use aiwatchdogs_cli::providers::{
+    is_paid_provider, resolve_provider_config, RULE_ENGINE_PROVIDER,
+};
+use aiwatchdogs_cli::reading::{
+    build_coding_agent_reading_bundle, build_coding_agent_swarm_bundle,
+    extract_pdf_pages_for_reading, extract_records_to_reading_pages, render_pdf_pages_to_pngs,
+    resolve_writable_bundle_target, write_bundle_safely, MAX_SCAN_RENDER_PAGES,
+};
+use aiwatchdogs_cli::reconcile::{run_reconcile_command, ReconcileOptions};
+use aiwatchdogs_cli::runner::{
+    extract_expected_sha256, extract_target_ref, is_http_url, AgentRunner, AgentRunnerOptions,
+    HubClient, RunSummary,
+};
+use aiwatchdogs_cli::{apportion_usage_batches, validate_changelog_files};
+
+use aiwatchdogs_connectors::formats::{extract_pdf_pages_with_fallback, parse_pdf_bytes};
+use aiwatchdogs_connectors::http::{fetch_url_with_validator, FetchOptions};
+use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
+use aiwatchdogs_connectors::ConnectorError;
+use aiwatchdogs_core::coding_agents::{
+    detect_coding_agent, detect_coding_agent_model, normalize_coding_agent,
+    normalize_coding_agent_model,
+};
+use aiwatchdogs_core::rti::{format_inr, generate_rti_draft};
+use aiwatchdogs_core::safety::{compute_sha256, scrub_pii};
+use aiwatchdogs_engines::reading_verifier::verify_document_extraction;
+use aiwatchdogs_engines::registry::{is_supported_methodology, list_engines, run_engine};
+use aiwatchdogs_engines::reproduce_suite::run_reproduce_suite;
+use aiwatchdogs_engines::swarm_verifier::is_official_public_record_url;
+use aiwatchdogs_hub::{create_hub, HubConfig, HUB_VERSION};
+use aiwatchdogs_projects::{
+    default_projects_dir, export_csc_manifest, export_csc_manifest_with_limit, load_projects,
+    validate_project,
+};
+
+const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "aiwatchdogs",
+    version = CLI_VERSION,
+    about = "AI Watchdogs India -- Swarm Public-Record Audit CLI (INR 0 free deterministic mode by default)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Register an agent handle with the Coordinator Hub and start auditing (INR 0 default).
+    Join(JoinArgs),
+    /// Show the saved local agent identity, config path, and masked API token.
+    Whoami(WhoamiArgs),
+    /// Check Coordinator Hub health, live head metrics, and local saved handles.
+    Status(StatusArgs),
+    /// Link a GitHub account via public Gist challenge-response verification.
+    VerifyGithub(VerifyGithubArgs),
+    /// Run the autonomous claim -> audit/verify -> submit Desk loop.
+    Run(RunArgs),
+    /// Audit a local file or public URL interactively with a deterministic engine.
+    #[command(visible_alias = "audit-file")]
+    Audit(AuditArgs),
+    /// Execute all 19 engines, verify pinned R1 reading bundles, and compute release hashes.
+    Reproduce(ReproduceArgs),
+    /// Validate or export project manifests under projects/.
+    Project(ProjectCmd),
+    /// Pluggable deterministic civic-audit executor for `crowdsourcecompute run --runner-cmd`.
+    ProtocolExec(ProtocolExecCliArgs),
+    /// Release an active task lease cleanly back to the Coordinator Hub.
+    Release(ReleaseArgs),
+    /// Claim an R1 document-reading task and save a self-contained reading bundle JSON.
+    ReadClaim(ReadClaimArgs),
+    /// Submit an AI-extracted R1 reading JSON to the Coordinator Hub.
+    ReadSubmit(ReadSubmitArgs),
+    /// Deterministically verify an AI reading extraction JSON against a PDF or bundle.
+    VerifyReading(VerifyReadingArgs),
+    /// Safely fetch an official public URL (SSRF-checked) and print its SHA-256 fingerprint JSON.
+    FetchSource(FetchSourceArgs),
+    /// Claim an S1/R1/X1 swarm task and save a self-contained coding-agent bundle JSON.
+    SwarmClaim(SwarmClaimArgs),
+    /// Submit a completed S1/R1/X1 swarm result JSON to the Coordinator Hub.
+    SwarmSubmit(SwarmSubmitArgs),
+    /// Report coding-agent token and tool usage across completed task IDs (chunked <= 20/request).
+    ReportUsage(ReportUsageArgs),
+    /// Reconcile historical unsupported-engine peer-verification votes (dry-run by default).
+    ReconcileVotes(ReconcileVotesArgs),
+    /// Validate changelog.json schema, ordering, PR uniqueness, excludedPrs, and parity.
+    ChangelogCheck(ChangelogCheckArgs),
+    /// List active public audit projects from the Coordinator Hub.
+    #[command(visible_alias = "missions")]
+    Projects(ProjectsArgs),
+    /// Start the native AI Watchdogs Coordinator Hub HTTP server (Axum + Tokio).
+    Hub(HubServerArgs),
+}
+
+#[derive(Debug, Args)]
+struct JoinArgs {
+    #[arg(long, env = ENV_HUB_URL, default_value = DEFAULT_HUB_URL)]
+    hub: String,
+    #[arg(long, env = ENV_HANDLE)]
+    handle: Option<String>,
+    #[arg(long, default_value = RULE_ENGINE_PROVIDER)]
+    provider: String,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    coding_agent: Option<String>,
+    #[arg(long)]
+    coding_agent_model: Option<String>,
+    #[arg(long, default_value = "auto")]
+    mode: String,
+    #[arg(long, default_value = "IN")]
+    region: String,
+    #[arg(short = 'p', long)]
+    project: Option<String>,
+    #[arg(long)]
+    task_id: Option<String>,
+    #[arg(long)]
+    max_tasks: Option<u64>,
+    #[arg(long, default_value_t = 0.50)]
+    max_usd: f64,
+    #[arg(long)]
+    daily_max_usd: Option<f64>,
+    #[arg(long, default_value_t = false)]
+    allow_paid_provider: bool,
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+    #[arg(short = 'y', long, default_value_t = false)]
+    yes: bool,
+    #[arg(long, default_value_t = false)]
+    non_interactive: bool,
+    #[arg(long, default_value_t = false)]
+    no_run: bool,
+    #[arg(long, default_value_t = false)]
+    no_save: bool,
+    #[arg(long, default_value_t = false)]
+    continuous: bool,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+    #[arg(long, default_value_t = false)]
+    allow_local_files: bool,
+    #[arg(long, default_value_t = false)]
+    enable_document_reading: bool,
+}
+
+#[derive(Debug, Args)]
+struct WhoamiArgs {
+    #[arg(long)]
+    handle: Option<String>,
+    #[arg(long)]
+    hub: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct StatusArgs {
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+}
+
+#[derive(Debug, Args)]
+struct VerifyGithubArgs {
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    #[arg(long)]
+    gist_url: Option<String>,
+    #[arg(long, default_value_t = false)]
+    challenge_only: bool,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long, env = ENV_HANDLE)]
+    handle: Option<String>,
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    coding_agent: Option<String>,
+    #[arg(long)]
+    coding_agent_model: Option<String>,
+    #[arg(long)]
+    mode: Option<String>,
+    #[arg(short = 'p', long)]
+    project: Option<String>,
+    #[arg(long)]
+    task_id: Option<String>,
+    #[arg(long)]
+    max_tasks: Option<u64>,
+    #[arg(long, default_value_t = false)]
+    continuous: bool,
+    #[arg(long)]
+    max_usd: Option<f64>,
+    #[arg(long)]
+    daily_max_usd: Option<f64>,
+    #[arg(long, default_value_t = false)]
+    allow_paid_provider: bool,
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+    #[arg(long, default_value_t = false)]
+    allow_local_files: bool,
+    #[arg(long, default_value_t = false)]
+    enable_document_reading: bool,
+}
+
+#[derive(Debug, Args)]
+struct AuditArgs {
+    /// Local file path or public URL to audit.
+    target: Option<String>,
+    /// Alternative flag for the local file path or public URL to audit.
+    #[arg(long = "input")]
+    input: Option<String>,
+    /// Deterministic methodology code (M1-M8, P1, UB1, OR1, P5-P10).
+    #[arg(short = 'm', long = "methodology", default_value = "M1")]
+    methodology: String,
+    #[arg(long)]
+    secondary_url: Option<String>,
+    #[arg(long)]
+    as_of_date: Option<String>,
+    #[arg(long)]
+    expected_sha256: Option<String>,
+    #[arg(long)]
+    secondary_sha256: Option<String>,
+    /// Optional JSON object with engine context parameters.
+    #[arg(long)]
+    context_json: Option<String>,
+    /// Print structured JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+    /// Generate a deterministic RTI Act 2005 draft for the top lead.
+    #[arg(long, default_value_t = false)]
+    rti: bool,
+    /// Optional public authority override for --rti.
+    #[arg(long)]
+    authority: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ReproduceArgs {
+    /// Path to the projects/ directory containing manifest JSON files.
+    #[arg(long)]
+    projects_dir: Option<PathBuf>,
+    /// Optional path to write the canonical verification JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ProjectCmd {
+    #[command(subcommand)]
+    action: ProjectSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectSubcommand {
+    /// Validate project manifests in a directory or explicit JSON files.
+    Validate {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional explicit manifest JSON file paths to validate.
+        files: Vec<PathBuf>,
+    },
+    /// Export a project manifest as CrowdsourceCompute (`crowdsourcecompute/1.0`) JSON.
+    ExportCsc {
+        /// Project slug to export.
+        slug: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long, default_value = DEFAULT_HUB_URL)]
+        hub_url: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        max_units: Option<usize>,
+        #[arg(long, default_value_t = 2)]
+        max_concurrent: usize,
+        #[arg(long, default_value_t = false)]
+        allow_insecure_http: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ProtocolExecCliArgs {
+    #[arg(long, env = "CSC_UNIT_PATH")]
+    unit_path: Option<PathBuf>,
+    #[arg(long, env = "CSC_OUTPUT_PATH")]
+    output_path: Option<PathBuf>,
+    #[arg(long, env = "CSC_INPUTS_DIR")]
+    inputs_dir: Option<PathBuf>,
+    #[arg(long, env = "CSC_HUB_URL")]
+    hub: Option<String>,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReleaseArgs {
+    /// Active lease ID to release.
+    lease_id: String,
+    #[arg(long, default_value = "released")]
+    reason: String,
+    #[arg(long)]
+    notes: Option<String>,
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReadClaimArgs {
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    #[arg(short = 'p', long)]
+    project: Option<String>,
+    #[arg(long)]
+    task_id: Option<String>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    render_scans: bool,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+    #[arg(long, default_value_t = false)]
+    allow_local_files: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReadSubmitArgs {
+    /// Active lease ID from `read-claim`.
+    lease_id: String,
+    /// Path to JSON file containing extracted rows/grand_total.
+    extraction_file: PathBuf,
+    #[arg(long)]
+    whisper: Option<String>,
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+}
+
+#[derive(Debug, Args)]
+struct VerifyReadingArgs {
+    /// Path to JSON extraction produced by an AI model.
+    submission_file: PathBuf,
+    /// Optional local PDF file to SHA-256 verify and check quotes against.
+    #[arg(long)]
+    pdf: Option<PathBuf>,
+    /// Optional reading bundle JSON produced by `aiwatchdogs read-claim`.
+    #[arg(long)]
+    bundle: Option<PathBuf>,
+    /// Expected SHA-256 of the source document.
+    #[arg(long = "sha256")]
+    expected_sha256: Option<String>,
+    /// Optional golden reference JSON file.
+    #[arg(long)]
+    golden: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct FetchSourceArgs {
+    /// Official public https:// URL to download and fingerprint.
+    url: String,
+    /// Extra maintainer-approved domain from the project's allowed_domains.
+    #[arg(long = "allow-domain")]
+    allow_domain: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct SwarmClaimArgs {
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    #[arg(short = 'p', long)]
+    project: Option<String>,
+    #[arg(long)]
+    task_id: Option<String>,
+    /// Optional stage filter (S1, R1, X1).
+    #[arg(long)]
+    stage: Option<String>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    render_scans: bool,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+    #[arg(long, default_value_t = false)]
+    allow_local_files: bool,
+}
+
+#[derive(Debug, Args)]
+struct SwarmSubmitArgs {
+    /// Active lease ID from `swarm-claim`.
+    lease_id: String,
+    /// Path to JSON payload file.
+    payload_file: PathBuf,
+    /// Outcome type: source_discovery | reading_extraction | finding | cleared | verification.
+    #[arg(long)]
+    outcome: Option<String>,
+    #[arg(long)]
+    whisper: Option<String>,
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReportUsageArgs {
+    /// Comma-separated task IDs (or pass multiple --task-id flags).
+    #[arg(long, value_delimiter = ',')]
+    task_ids: Vec<String>,
+    /// Additional repeatable task ID flag.
+    #[arg(long = "task-id")]
+    task_id: Vec<String>,
+    #[arg(long, default_value_t = 0)]
+    input_tokens: u64,
+    #[arg(long, default_value_t = 0)]
+    output_tokens: u64,
+    #[arg(long, default_value_t = 0)]
+    cache_read_tokens: u64,
+    #[arg(long, default_value_t = 0)]
+    cache_write_tokens: u64,
+    #[arg(long, default_value_t = 0)]
+    duration_seconds: u64,
+    #[arg(long, default_value_t = 0)]
+    tool_calls: u64,
+    #[arg(long, default_value_t = 0)]
+    iterations: u64,
+    #[arg(long, default_value = "audit")]
+    work_type: String,
+    #[arg(long, default_value = "coding_agent")]
+    source: String,
+    #[arg(long, env = ENV_HUB_URL)]
+    hub: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReconcileVotesArgs {
+    #[arg(long)]
+    db: Option<PathBuf>,
+    #[arg(long)]
+    postgres_url: Option<String>,
+    #[arg(long)]
+    handle: Option<String>,
+    #[arg(long)]
+    finding_id: Option<String>,
+    /// Preview reconciliation read-only (default).
+    #[arg(long, conflicts_with = "apply")]
+    dry_run: bool,
+    /// Apply destructive reconciliation (requires --i-understand and AIWATCHDOGS_ALLOW_DESTRUCTIVE=1).
+    #[arg(long, conflicts_with = "dry_run")]
+    apply: bool,
+    /// Required confirmation flag for --apply.
+    #[arg(long, default_value_t = false)]
+    i_understand: bool,
+    /// Explicitly allow --apply against a known production/default SQLite DB path.
+    #[arg(long, default_value_t = false)]
+    allow_production_path: bool,
+}
+
+#[derive(Debug, Args)]
+struct ChangelogCheckArgs {
+    /// Path to web/src/lib/changelog.json.
+    #[arg(long, default_value = "web/src/lib/changelog.json")]
+    web_path: PathBuf,
+    /// Optional path to backend changelog JSON (auto-checked if src/aiwatchdogs/hub/changelog.json exists).
+    #[arg(long)]
+    backend_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ProjectsArgs {
+    #[arg(long, env = ENV_HUB_URL, default_value = DEFAULT_HUB_URL)]
+    hub: String,
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http: bool,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct HubServerArgs {
+    #[arg(long, env = "AIWATCHDOGS_HOST", default_value = "127.0.0.1")]
+    host: IpAddr,
+    #[arg(long, env = "AIWATCHDOGS_PORT", default_value_t = 8000)]
+    port: u16,
+    #[arg(long, env = "AIWATCHDOGS_DB_PATH")]
+    db_path: Option<PathBuf>,
+    #[arg(long, env = "DATABASE_URL")]
+    database_url: Option<String>,
+    #[arg(long, env = "AIWATCHDOGS_PROJECTS_DIR")]
+    projects_dir: Option<PathBuf>,
+    #[arg(long, env = "AIWATCHDOGS_WEB_DIST")]
+    web_dist: Option<PathBuf>,
+    #[arg(long, env = "AIWATCHDOGS_PUBLIC_URL")]
+    public_url: Option<String>,
+    #[arg(long, env = "AIWATCHDOGS_READ_ONLY", default_value_t = false)]
+    read_only: bool,
+    #[arg(long, default_value_t = false)]
+    no_sync: bool,
+}
+
+fn spawn_signal_cancel() -> (Arc<Notify>, Arc<AtomicBool>) {
+    let notify = Arc::new(Notify::new());
+    let flag = Arc::new(AtomicBool::new(false));
+    let n_clone = Arc::clone(&notify);
+    let f_clone = Arc::clone(&flag);
+
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = terminate => {}
+        }
+        f_clone.store(true, Ordering::SeqCst);
+        n_clone.notify_waiters();
+    });
+
+    (notify, flag)
+}
+
+fn make_event_printer() -> aiwatchdogs_cli::runner::EventCallback {
+    Arc::new(|event: &str, data: &Value| match event {
+        "registered" => {
+            let h = data.get("handle").and_then(Value::as_str).unwrap_or("");
+            let prof = data.get("profile_url").and_then(Value::as_str).unwrap_or("");
+            eprintln!("[registered] handle=@{h} profile={prof}");
+        }
+        "task_claimed" => {
+            let tid = data
+                .get("task")
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let method = data
+                .get("task")
+                .and_then(|t| t.get("methodology_code"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let ttype = data
+                .get("task")
+                .and_then(|t| t.get("task_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            eprintln!("[claimed] task={tid} type={ttype} methodology={method}");
+        }
+        "task_submitted" => {
+            let outcome = data.get("outcome").and_then(Value::as_str).unwrap_or("?");
+            let lid = data.get("lease_id").and_then(Value::as_str).unwrap_or("?");
+            eprintln!("[submitted] lease={lid} outcome={outcome}");
+        }
+        "task_error" => {
+            let tid = data.get("task_id").and_then(Value::as_str).unwrap_or("?");
+            let reason = data.get("reason").and_then(Value::as_str).unwrap_or("?");
+            let released = data
+                .get("released")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            eprintln!("[task_error] task={tid} reason={reason} released={released}");
+        }
+        "lease_gone" => {
+            let lid = data.get("lease_id").and_then(Value::as_str).unwrap_or("?");
+            eprintln!("[lease_gone] lease={lid} (HTTP 410)");
+        }
+        "lease_recovered" => {
+            let lid = data.get("lease_id").and_then(Value::as_str).unwrap_or("?");
+            eprintln!("[lease_recovered] released interrupted lease={lid}");
+        }
+        "hub_retry" => {
+            let what = data.get("what").and_then(Value::as_str).unwrap_or("hub");
+            let reason = data.get("reason").and_then(Value::as_str).unwrap_or("retry");
+            let delay = data.get("delay").and_then(Value::as_f64).unwrap_or(0.0);
+            eprintln!("[retry] {what}: {reason} (waiting {delay:.1}s)");
+        }
+        "queue_empty" => {
+            let open_ai = data
+                .get("open_ai_tasks")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if open_ai > 0 {
+                eprintln!("[queue_empty] no deterministic tasks available ({open_ai} AI swarm task(s) waiting)");
+            } else {
+                eprintln!("[queue_empty] no open tasks right now");
+            }
+        }
+        _ => {}
+    })
+}
+
+fn print_run_summary(summary: &RunSummary) {
+    println!("Run Summary (@{}):", summary.handle);
+    println!("  Hub:          {}", summary.hub_url);
+    println!("  Profile:      {}", summary.profile_url);
+    println!(
+        "  Tasks:        claimed={}, completed={}, findings={}, cleared={}, verifications={}, errors={}, aborted_410={}",
+        summary.tasks_claimed,
+        summary.tasks_completed,
+        summary.findings_submitted,
+        summary.cleared_submitted,
+        summary.verifications_submitted,
+        summary.errors,
+        summary.aborted_410
+    );
+    if !summary.stopped_reason.is_empty() {
+        println!("  Stopped:      {}", summary.stopped_reason);
+    }
+    if summary.session_spent_usd > 0.0 {
+        println!("  Session USD:  ${:.4}", summary.session_spent_usd);
+    }
+    if !summary.unreleased_leases.is_empty() {
+        eprintln!(
+            "WARNING: Unreleased lease(s) still held on Hub: {}",
+            summary.unreleased_leases.join(", ")
+        );
+    }
+}
+
+fn load_authenticated_config(
+    handle_opt: Option<&str>,
+    hub_opt: Option<&str>,
+    allow_insecure_http: bool,
+) -> Result<(AgentConfig, Option<PathBuf>), String> {
+    let hub_hint = hub_opt.map(str::trim).filter(|s| !s.is_empty());
+    let handle_hint = handle_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var(ENV_HANDLE)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let found = find_saved_config_and_path(
+        handle_hint.as_deref(),
+        hub_hint,
+        hub_hint.is_some(),
+    )
+    .map_err(|e| format!("Failed loading saved config: {e}"))?;
+
+    if let Some((mut cfg, path_opt)) = found {
+        if let Some(h) = hub_hint {
+            let validated = validate_hub_url_opts(h, allow_insecure_http)?;
+            cfg.hub_url = validated;
+        } else {
+            validate_hub_url_opts(&cfg.hub_url, allow_insecure_http)?;
+        }
+        if cfg.api_token.trim().is_empty() {
+            let env_tok = resolve_env_api_token(&cfg.hub_url, &cfg.handle, Some(&cfg));
+            if !env_tok.is_empty() {
+                cfg.api_token = env_tok;
+            }
+        }
+        if cfg.api_token.trim().is_empty() {
+            let path_label = path_opt
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<env>".to_string());
+            return Err(format!(
+                "No API token found for handle '{}' (config: {path_label}). Run `aiwatchdogs join` or set AIWATCHDOGS_API_TOKEN.",
+                cfg.handle
+            ));
+        }
+        return Ok((cfg, path_opt));
+    }
+
+    // Honor AIWATCHDOGS_API_TOKEN even when NO local config file exists!
+    let eff_hub_raw = hub_hint.unwrap_or(DEFAULT_HUB_URL);
+    let eff_hub = validate_hub_url_opts(eff_hub_raw, allow_insecure_http)?;
+    let eff_handle = handle_hint
+        .as_deref()
+        .map(|h| clean_handle(Some(h)))
+        .filter(|h| !h.is_empty());
+
+    let env_tok = resolve_env_api_token(&eff_hub, eff_handle.as_deref().unwrap_or(""), None);
+    if !env_tok.is_empty() {
+        let handle = eff_handle.unwrap_or_else(|| {
+            detect_github_handle()
+                .map(|(h, _)| h)
+                .unwrap_or_else(|| fallback_handle(None))
+        });
+        let mut cfg = AgentConfig::new(handle, eff_hub);
+        cfg.api_token = env_tok;
+        cfg.coding_agent = detect_coding_agent();
+        cfg.coding_agent_model = detect_coding_agent_model();
+        return Ok((cfg, None));
+    }
+
+    Err("No saved agent configuration found and AIWATCHDOGS_API_TOKEN is not set. Run `aiwatchdogs join` first.".to_string())
+}
+
+fn resolve_coding_agent_pair(
+    ca_opt: Option<&str>,
+    cm_opt: Option<&str>,
+    fallback_ca: &str,
+    fallback_cm: &str,
+) -> (String, String) {
+    let ca = ca_opt
+        .map(normalize_coding_agent)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let n = normalize_coding_agent(fallback_ca);
+            (!n.is_empty()).then_some(n)
+        })
+        .unwrap_or_else(detect_coding_agent);
+    let cm = cm_opt
+        .map(normalize_coding_agent_model)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let n = normalize_coding_agent_model(fallback_cm);
+            (!n.is_empty()).then_some(n)
+        })
+        .unwrap_or_else(detect_coding_agent_model);
+    (ca, cm)
+}
+
+async fn cmd_join(args: JoinArgs) -> ExitCode {
+    let eff_hub = match validate_hub_url_opts(&args.hub, args.allow_insecure_http) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("ERROR: Invalid --hub URL: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let (eff_ca, eff_cm) = resolve_coding_agent_pair(
+        args.coding_agent.as_deref(),
+        args.coding_agent_model.as_deref(),
+        "",
+        "",
+    );
+
+    let eff_handle = if let Some(ref raw) = args.handle {
+        match sanitize_handle(raw) {
+            Some(clean) => clean,
+            None => {
+                eprintln!(
+                    "ERROR: Handle '{raw}' is invalid, reserved, or a generic coding-agent name. Choose a distinct personal handle."
+                );
+                return ExitCode::from(2);
+            }
+        }
+    } else if let Some((gh_handle, _src)) = detect_github_handle() {
+        gh_handle
+    } else {
+        fallback_handle(if eff_ca.is_empty() {
+            None
+        } else {
+            Some(&eff_ca)
+        })
+    };
+
+    let provider_cfg = resolve_provider_config(
+        Some(&args.provider),
+        args.model.as_deref(),
+        None,
+        args.allow_paid_provider,
+    );
+
+    let eff_max_tasks = args.max_tasks.unwrap_or_else(|| {
+        if is_paid_provider(&provider_cfg) && args.allow_paid_provider {
+            DEFAULT_PAID_MAX_TASKS
+        } else {
+            DEFAULT_FREE_MAX_TASKS
+        }
+    });
+
+    let mut cfg = AgentConfig::new(eff_handle.clone(), eff_hub.clone());
+    cfg.provider = provider_cfg.provider.clone();
+    cfg.model = provider_cfg.model.clone();
+    cfg.coding_agent = eff_ca;
+    cfg.coding_agent_model = eff_cm;
+    cfg.mode = args.mode.clone();
+    cfg.region = args.region.clone();
+    cfg.max_tasks = eff_max_tasks;
+    cfg.max_usd = args.max_usd;
+    cfg.daily_max_usd = args.daily_max_usd;
+    cfg.allow_paid_provider = args.allow_paid_provider;
+
+    // Reuse existing saved/env token for the same handle + hub if available.
+    if let Ok(Some((saved_cfg, _saved_path))) =
+        find_saved_config_and_path(Some(&eff_handle), Some(&eff_hub), true)
+    {
+        let tok = resolve_reusable_token(Some(&saved_cfg), &eff_hub, &eff_handle);
+        if !tok.is_empty() {
+            cfg.api_token = tok;
+        }
+    } else {
+        let tok = resolve_env_api_token(&eff_hub, &eff_handle, None);
+        if !tok.is_empty() {
+            cfg.api_token = tok;
+        }
+    }
+
+    let config_path = if args.no_save {
+        None
+    } else {
+        aiwatchdogs_cli::config::get_config_path(None, Some(&eff_handle)).ok()
+    };
+
+    if args.dry_run {
+        println!(
+            "Dry run: would join hub={} as handle=@{} provider={}/{} mode={} max_tasks={} save={}",
+            cfg.normalized_hub_url(),
+            cfg.handle,
+            cfg.provider,
+            cfg.model,
+            cfg.mode,
+            cfg.max_tasks,
+            !args.no_save
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut runner = match AgentRunner::new(
+        cfg,
+        AgentRunnerOptions {
+            provider_cfg: Some(provider_cfg),
+            on_event: Some(make_event_printer()),
+            config_path,
+            allow_local_files: args.allow_local_files,
+            allow_insecure_http: args.allow_insecure_http,
+            enable_document_reading: args.enable_document_reading,
+            record_lease_note: !args.no_save,
+            ..AgentRunnerOptions::default()
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: Failed initializing runner: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let reg = match runner
+        .register(None, &args.region, !args.no_save)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR: Registration failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    println!(
+        "Joined Hub {} as @{} (profile: {})",
+        runner.config.normalized_hub_url(),
+        runner.config.handle,
+        reg.get("profile_url")
+            .and_then(Value::as_str)
+            .unwrap_or(&runner.config.profile_url())
+    );
+    if let Some(ref p) = runner.config_path {
+        println!("Saved credentials: {}", p.display());
+    }
+
+    if args.no_run {
+        return ExitCode::SUCCESS;
+    }
+
+    let (cancel_notify, cancel_flag) = spawn_signal_cancel();
+    match runner
+        .run_loop(
+            Some(eff_max_tasks),
+            args.continuous,
+            args.project.as_deref(),
+            args.task_id.as_deref(),
+            false,
+            !args.no_save,
+            Some(cancel_notify),
+            Some(cancel_flag),
+        )
+        .await
+    {
+        Ok(summary) => {
+            print_run_summary(&summary);
+            if !summary.unreleased_leases.is_empty() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("ERROR: Runner loop failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_whoami(args: WhoamiArgs) -> ExitCode {
+    match find_saved_config_and_path(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.hub.is_some(),
+    ) {
+        Ok(Some((cfg, path_opt))) => {
+            println!("Handle:        @{}", cfg.handle);
+            println!("Hub:           {}", cfg.normalized_hub_url());
+            println!("Profile:       {}", cfg.profile_url());
+            println!("Provider:      {}/{}", cfg.provider, cfg.model);
+            if !cfg.coding_agent.is_empty() || !cfg.coding_agent_model.is_empty() {
+                println!(
+                    "Coding Agent:  {} / {}",
+                    cfg.coding_agent, cfg.coding_agent_model
+                );
+            }
+            println!("Mode:          {}", cfg.mode);
+            println!("API Token:     {}", mask_token(&cfg.api_token));
+            let path_display = path_opt
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<environment>".to_string());
+            println!("Config Path:   {path_display}");
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            eprintln!("No saved agent configuration found. Run `aiwatchdogs join` to register.");
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("ERROR: Could not read saved configuration: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn cmd_status(args: StatusArgs) -> ExitCode {
+    let saved_handles = list_saved_handles();
+    let saved_cfg_res = find_saved_config_and_path(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.hub.is_some(),
+    );
+
+    let (eff_hub, active_cfg) = match saved_cfg_res {
+        Ok(Some((cfg, path_opt))) => {
+            let hub = args
+                .hub
+                .clone()
+                .unwrap_or_else(|| cfg.normalized_hub_url());
+            (hub, Some((cfg, path_opt)))
+        }
+        _ => (
+            args.hub
+                .clone()
+                .unwrap_or_else(|| DEFAULT_HUB_URL.to_string()),
+            None,
+        ),
+    };
+
+    let hub_client = match HubClient::new(&eff_hub, "", 15.0, args.allow_insecure_http) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR: Invalid Hub URL: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    println!("Hub URL:       {}", hub_client.base_url());
+    if !saved_handles.is_empty() {
+        println!("Saved Handles: {}", saved_handles.join(", "));
+    }
+    if let Some((ref cfg, ref path_opt)) = active_cfg {
+        let path_str = path_opt
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<environment>".to_string());
+        println!(
+            "Active Config: @{} ({}) [{path_str}]",
+            cfg.handle,
+            mask_token(&cfg.api_token)
+        );
+    } else if saved_handles.len() > 1 {
+        println!("Hint: multiple saved handles found; pass `--handle <name>` to select one.");
+    }
+
+    let mut health_version = "?".to_string();
+    match hub_client.get_json("/health", false).await {
+        Ok(health) => {
+            let status = health
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("ok");
+            let backend = health
+                .get("backend")
+                .or_else(|| health.get("db_backend"))
+                .or_else(|| health.get("storage_backend"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if let Some(v) = health.get("version").and_then(Value::as_str) {
+                health_version = v.to_string();
+            }
+            println!("Hub Health:    {status} (storage: {backend})");
+        }
+        Err(e) => {
+            eprintln!("ERROR: Hub /health unreachable: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if let Ok(head) = hub_client.get_json("/api/head", false).await {
+        let stats = head.get("stats");
+        let ver = head
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or(&health_version);
+        let queued = stats
+            .and_then(|s| s.get("tasks_queued"))
+            .or_else(|| head.get("tasks_queued"))
+            .or_else(|| head.get("queued_tasks"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let findings = stats
+            .and_then(|s| s.get("findings_verified"))
+            .or_else(|| head.get("findings_verified"))
+            .or_else(|| head.get("verified_findings"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        println!("Hub Head:      version={ver} queued_tasks={queued} verified_findings={findings}");
+    }
+
+    ExitCode::SUCCESS
+}
+
+async fn cmd_verify_github(args: VerifyGithubArgs) -> ExitCode {
+    let (cfg, _) = match load_authenticated_config(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.allow_insecure_http,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let hub_client = match HubClient::new(
+        &cfg.normalized_hub_url(),
+        &cfg.api_token,
+        20.0,
+        args.allow_insecure_http,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if let Some(ref gist_url) = args.gist_url {
+        match hub_client
+            .post_json(
+                "/api/agents/verify-github/confirm",
+                true,
+                &[],
+                &json!({ "gist_url": gist_url.trim() }),
+            )
+            .await
+        {
+            Ok(resp) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("ERROR: GitHub verification confirmation failed: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    match hub_client
+        .post_json("/api/agents/verify-github/challenge", true, &[], &json!({}))
+        .await
+    {
+        Ok(chal) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&chal).unwrap_or_else(|_| "{}".to_string())
+            );
+            if !args.challenge_only {
+                eprintln!(
+                    "Create a public GitHub Gist containing the challenge string above, then run:\n  aiwatchdogs verify-github --gist-url <GIST_URL>"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ERROR: Could not request GitHub verification challenge: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn cmd_run(args: RunArgs) -> ExitCode {
+    let (mut cfg, config_path) = match load_authenticated_config(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.allow_insecure_http,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if let Some(ref p) = args.provider {
+        cfg.provider = p.clone();
+    }
+    if let Some(ref m) = args.model {
+        cfg.model = m.clone();
+    }
+    if let Some(ref mode) = args.mode {
+        cfg.mode = mode.clone();
+    }
+    let (eff_ca, eff_cm) = resolve_coding_agent_pair(
+        args.coding_agent.as_deref(),
+        args.coding_agent_model.as_deref(),
+        &cfg.coding_agent,
+        &cfg.coding_agent_model,
+    );
+    cfg.coding_agent = eff_ca;
+    cfg.coding_agent_model = eff_cm;
+    if let Some(mu) = args.max_usd {
+        cfg.max_usd = mu;
+    }
+    if args.daily_max_usd.is_some() {
+        cfg.daily_max_usd = args.daily_max_usd;
+    }
+    if args.allow_paid_provider {
+        cfg.allow_paid_provider = true;
+    }
+
+    let provider_cfg = resolve_provider_config(
+        Some(&cfg.provider),
+        Some(&cfg.model),
+        None,
+        cfg.allow_paid_provider,
+    );
+    cfg.provider = provider_cfg.provider.clone();
+    cfg.model = provider_cfg.model.clone();
+
+    let eff_max_tasks = args.max_tasks.or(Some(cfg.max_tasks));
+
+    if args.dry_run {
+        println!(
+            "Dry run: would run hub={} as handle=@{} provider={}/{} max_tasks={:?} continuous={}",
+            cfg.normalized_hub_url(),
+            cfg.handle,
+            cfg.provider,
+            cfg.model,
+            eff_max_tasks,
+            args.continuous
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut runner = match AgentRunner::new(
+        cfg,
+        AgentRunnerOptions {
+            provider_cfg: Some(provider_cfg),
+            on_event: Some(make_event_printer()),
+            config_path: config_path.clone(),
+            allow_local_files: args.allow_local_files,
+            allow_insecure_http: args.allow_insecure_http,
+            enable_document_reading: args.enable_document_reading,
+            record_lease_note: config_path.is_some(),
+            ..AgentRunnerOptions::default()
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: Failed initializing runner: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let (cancel_notify, cancel_flag) = spawn_signal_cancel();
+    match runner
+        .run_loop(
+            eff_max_tasks,
+            args.continuous,
+            args.project.as_deref(),
+            args.task_id.as_deref(),
+            false,
+            config_path.is_some(),
+            Some(cancel_notify),
+            Some(cancel_flag),
+        )
+        .await
+    {
+        Ok(summary) => {
+            print_run_summary(&summary);
+            if !summary.unreleased_leases.is_empty() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("ERROR: Run failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn cmd_audit(args: AuditArgs) -> ExitCode {
+    let target = match args.input.or(args.target) {
+        Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+        _ => {
+            eprintln!("ERROR: Provide a local file path or public URL (positional or via --input).");
+            return ExitCode::from(2);
+        }
+    };
+
+    let method = args.methodology.trim().to_ascii_uppercase();
+    if !is_supported_methodology(&method) {
+        let supported: Vec<String> = list_engines()
+            .into_iter()
+            .filter(|e| is_supported_methodology(&e.code))
+            .map(|e| e.code)
+            .collect();
+        eprintln!(
+            "ERROR: Unsupported methodology '{method}'. Supported: {}",
+            supported.join(", ")
+        );
+        return ExitCode::from(2);
+    }
+
+    let mut ctx: Map<String, Value> = if let Some(ref raw_ctx) = args.context_json {
+        match serde_json::from_str::<Value>(raw_ctx) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                eprintln!("ERROR: --context-json must decode to a JSON object.");
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                eprintln!("ERROR: Invalid --context-json: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        Map::new()
+    };
+
+    if let Some(ref d) = args.as_of_date {
+        ctx.insert("as_of_date".to_string(), json!(d.trim()));
+    }
+    if let Some(ref sha) = args.expected_sha256 {
+        ctx.insert(
+            "expected_sha256".to_string(),
+            json!(sha.trim().to_ascii_lowercase()),
+        );
+    }
+    if let Some(ref sec_sha) = args.secondary_sha256 {
+        let norm = sec_sha.trim().to_ascii_lowercase();
+        ctx.insert("secondary_expected_sha256".to_string(), json!(norm));
+        ctx.insert("secondary_sha256".to_string(), json!(norm));
+    }
+
+    let load_opts = LoadDatasetOptions {
+        expected_sha256: args
+            .expected_sha256
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty()),
+        secondary_url: args.secondary_url.clone(),
+        secondary_expected_sha256: args
+            .secondary_sha256
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty()),
+        allow_local_files: true,
+        allow_private_urls: !is_http_url(&target),
+        require_https: false,
+        use_cache: false,
+        context: ctx.clone(),
+        ..LoadDatasetOptions::default()
+    };
+
+    let dataset = match load_dataset(&target, &load_opts).await {
+        Ok(ds) => ds,
+        Err(e) => {
+            eprintln!("ERROR: Failed loading dataset '{target}': {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    ctx.insert("observed_sha256".to_string(), json!(dataset.sha256));
+    if let Some(v) = dataset.digest_verified {
+        ctx.insert("digest_verified".to_string(), json!(v));
+    }
+    if let Some(v) = dataset.secondary_digest_verified {
+        ctx.insert("secondary_digest_verified".to_string(), json!(v));
+    }
+
+    let res = match run_engine(&method, &dataset.records, &ctx) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: Engine {method} execution failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let status = if !res.leads.is_empty() {
+        "LEAD"
+    } else if res.unevaluable_count > 0 && res.cleared_count == 0 {
+        "UNEVALUABLE"
+    } else if res.unevaluable_count > 0 && res.cleared_count > 0 {
+        "PARTIAL"
+    } else {
+        "CLEARED"
+    };
+
+    let rti_draft = if args.rti && !res.leads.is_empty() {
+        let top_val = serde_json::to_value(&res.leads[0]).unwrap_or_else(|_| json!({}));
+        match generate_rti_draft(&top_val, args.authority.as_deref()) {
+            Ok(draft) => Some(draft),
+            Err(e) => {
+                eprintln!("WARNING: Could not generate RTI draft: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if args.json {
+        let mut out = json!({
+            "status": status,
+            "methodology_code": res.methodology_code,
+            "engine_version": res.engine_version,
+            "ruleset_version": res.ruleset_version,
+            "script_hash": res.script_hash,
+            "sha256": dataset.sha256,
+            "records_scanned": res.records_scanned,
+            "cleared_count": res.cleared_count,
+            "unevaluable_count": res.unevaluable_count,
+            "monetary_audited_inr": res.monetary_audited_inr,
+            "leads_count": res.leads.len(),
+            "leads": res.leads,
+            "summary": res.summary,
+        });
+        if let Some(ref draft) = rti_draft {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "rti_draft".to_string(),
+                    serde_json::to_value(draft).unwrap_or(Value::Null),
+                );
+            }
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".to_string())
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    println!("Status:        {status}");
+    println!(
+        "Engine:        {} ({}, v{})",
+        res.methodology_code, res.ruleset_version, res.engine_version
+    );
+    println!("Source SHA256: {}", dataset.sha256);
+    println!(
+        "Counts:        records={}, leads={}, cleared={}, unevaluable={}, audited={}",
+        res.records_scanned,
+        res.leads.len(),
+        res.cleared_count,
+        res.unevaluable_count,
+        format_inr(res.monetary_audited_inr)
+    );
+    if !res.summary.trim().is_empty() {
+        println!("Summary:       {}", res.summary);
+    }
+    for (idx, lead) in res.leads.iter().enumerate() {
+        println!(
+            "  [{}/{}] [{}] {} -- {} ({})",
+            idx + 1,
+            res.leads.len(),
+            lead.severity.as_str().to_ascii_uppercase(),
+            lead.entity_name,
+            lead.title,
+            format_inr(lead.monetary_exposure_inr)
+        );
+    }
+    if let Some(draft) = rti_draft {
+        println!("\n--- RTI Act 2005 Draft ---");
+        println!("Authority: {}", draft.public_authority);
+        println!("Subject:   {}", draft.subject);
+        println!("{}", draft.body_text);
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
+    let projects_dir = args.projects_dir.unwrap_or_else(default_projects_dir);
+    if !projects_dir.is_dir() {
+        eprintln!(
+            "ERROR: Projects directory does not exist: {}",
+            projects_dir.display()
+        );
+        return ExitCode::from(1);
+    }
+
+    let catalog = load_projects(&projects_dir);
+    if !catalog.invalid.is_empty() {
+        for inv in &catalog.invalid {
+            eprintln!("ERROR: Invalid project manifest {}:", inv.filename);
+            for err in &inv.errors {
+                eprintln!("  - {err}");
+            }
+        }
+        return ExitCode::from(1);
+    }
+    let active_count = catalog
+        .valid
+        .iter()
+        .filter(|pf| {
+            pf.data
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("active")
+                == "active"
+        })
+        .count();
+    if active_count == 0 {
+        eprintln!(
+            "ERROR: No valid active project manifests found in {}.",
+            projects_dir.display()
+        );
+        return ExitCode::from(1);
+    }
+
+    let report = match run_reproduce_suite(&projects_dir) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: Reproduce suite failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if let Some(ref json_out) = args.json_out {
+        let val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+        if let Err(e) = atomic_write_json_no_follow(json_out, &val, 0o644) {
+            eprintln!("ERROR: Could not write --json-out: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    println!("Release hash: {}", report.release_hash);
+    println!("Engine outputs hash: {}", report.engine_outputs_hash);
+    println!(
+        "Executed {} engine(s), verified {} pinned reading bundle(s), {} active project(s), {} total task(s) ({} SHA-256 pinned, {} executed live).",
+        report.engines_executed,
+        report.bundles_verified,
+        report.active_projects,
+        report.total_tasks,
+        report.pinned_tasks,
+        report.executed_live_tasks
+    );
+
+    ExitCode::SUCCESS
+}
+
+fn cmd_project(cmd: ProjectCmd) -> ExitCode {
+    match cmd.action {
+        ProjectSubcommand::Validate { dir, files } => {
+            if !files.is_empty() {
+                let mut had_error = false;
+                for file in &files {
+                    let raw = match fs::read_to_string(file) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("ERROR: Could not read {}: {e}", file.display());
+                            had_error = true;
+                            continue;
+                        }
+                    };
+                    let doc: Value = match serde_json::from_str(&raw) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("ERROR: Invalid JSON in {}: {e}", file.display());
+                            had_error = true;
+                            continue;
+                        }
+                    };
+                    let stem = file.file_stem().and_then(|s| s.to_str());
+                    let errs = validate_project(&doc, stem);
+                    if errs.is_empty() {
+                        println!("OK: {}", file.display());
+                    } else {
+                        eprintln!("INVALID: {}", file.display());
+                        for err in errs {
+                            eprintln!("  - {err}");
+                        }
+                        had_error = true;
+                    }
+                }
+                return if had_error {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                };
+            }
+
+            let target_dir = dir.unwrap_or_else(default_projects_dir);
+            if !target_dir.is_dir() {
+                eprintln!(
+                    "ERROR: Projects directory does not exist: {}",
+                    target_dir.display()
+                );
+                return ExitCode::from(1);
+            }
+
+            let res = load_projects(&target_dir);
+            if res.valid.is_empty() && res.invalid.is_empty() {
+                eprintln!("ERROR: No project manifests found in {}", target_dir.display());
+                return ExitCode::from(1);
+            }
+            for pf in &res.valid {
+                println!("OK: {} ({})", pf.slug(), pf.path.display());
+            }
+            for inv in &res.invalid {
+                eprintln!("INVALID: {}", inv.filename);
+                for err in &inv.errors {
+                    eprintln!("  - {err}");
+                }
+            }
+            println!(
+                "Validated {} project manifest(s): {} valid, {} invalid.",
+                res.valid.len() + res.invalid.len(),
+                res.valid.len(),
+                res.invalid.len()
+            );
+            if res.invalid.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        ProjectSubcommand::ExportCsc {
+            slug,
+            dir,
+            hub_url,
+            out,
+            max_units,
+            max_concurrent,
+            allow_insecure_http,
+        } => {
+            let eff_hub = match validate_hub_url_opts(&hub_url, allow_insecure_http) {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("ERROR: Invalid --hub-url: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let target_dir = dir.unwrap_or_else(default_projects_dir);
+            let res = load_projects(&target_dir);
+            let want = slug.trim();
+            let Some(project) = res.valid.iter().find(|pf| pf.slug() == want) else {
+                eprintln!(
+                    "ERROR: Project slug '{want}' not found in {} (valid projects: {}).",
+                    target_dir.display(),
+                    res.valid.len()
+                );
+                return ExitCode::from(1);
+            };
+            let exported = match max_units {
+                Some(limit) => {
+                    export_csc_manifest_with_limit(project, &eff_hub, max_concurrent, Some(limit))
+                }
+                None => export_csc_manifest(project, &eff_hub, max_concurrent),
+            };
+            let manifest = match exported {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("ERROR: Could not export CrowdsourceCompute manifest: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let val = serde_json::to_value(&manifest).unwrap_or_else(|_| json!({}));
+            if let Some(ref out_path) = out {
+                if let Err(e) = atomic_write_json_no_follow(out_path, &val, 0o644) {
+                    eprintln!("ERROR: Could not write manifest to {}: {e}", out_path.display());
+                    return ExitCode::from(1);
+                }
+                println!(
+                    "Wrote {} manifest to {}",
+                    crowdsourcecompute::PROTOCOL_ID,
+                    out_path.display()
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
+                );
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+async fn cmd_protocol_exec(args: ProtocolExecCliArgs) -> ExitCode {
+    let (Some(unit_path), Some(output_path)) = (args.unit_path, args.output_path) else {
+        eprintln!("ERROR: Missing --unit-path/$CSC_UNIT_PATH or --output-path/$CSC_OUTPUT_PATH.");
+        return ExitCode::from(2);
+    };
+
+    match run_protocol_exec(ProtocolExecArgs {
+        unit_path,
+        output_path,
+        inputs_dir: args.inputs_dir,
+        hub_url: args.hub,
+        allow_insecure_http: args.allow_insecure_http,
+    })
+    .await
+    {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(aiwatchdogs_cli::protocol_exec::ProtocolExecError::InvalidArgs(msg)) => {
+            eprintln!("ERROR: {msg}");
+            ExitCode::from(2)
+        }
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn cmd_release(args: ReleaseArgs) -> ExitCode {
+    let (cfg, config_path) = match load_authenticated_config(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.allow_insecure_http,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let runner = match AgentRunner::new(
+        cfg,
+        AgentRunnerOptions {
+            config_path,
+            allow_insecure_http: args.allow_insecure_http,
+            ..AgentRunnerOptions::default()
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match runner
+        .release(
+            &args.lease_id,
+            &args.reason,
+            args.notes.as_deref(),
+            None,
+            2,
+            2,
+        )
+        .await
+    {
+        Some(resp) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("ERROR: Hub did not confirm release of lease '{}'.", args.lease_id);
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
+    let (cfg, config_path) = match load_authenticated_config(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.allow_insecure_http,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut runner = match AgentRunner::new(
+        cfg,
+        AgentRunnerOptions {
+            config_path,
+            allow_insecure_http: args.allow_insecure_http,
+            allow_local_files: args.allow_local_files,
+            enable_document_reading: true,
+            ..AgentRunnerOptions::default()
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let lease_opt = match runner
+        .claim_next(
+            args.project.as_deref(),
+            args.task_id.as_deref(),
+            Some(true),
+            Some(false),
+            Some(vec!["R1".to_string()]),
+        )
+        .await
+    {
+        Ok(opt) => opt,
+        Err(e) => {
+            eprintln!("ERROR: Failed claiming R1 reading task: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let Some(lease) = lease_opt else {
+        println!("No R1 document-reading tasks currently queued.");
+        return ExitCode::SUCCESS;
+    };
+
+    let lease_id = lease
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let task = lease.get("task").cloned().unwrap_or_else(|| json!({}));
+    let payload = task
+        .get("payload")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) else {
+        let _ = runner
+            .release(&lease_id, "unevaluable_source", Some("Missing R1 document URL"), None, 1, 1)
+            .await;
+        eprintln!("ERROR: Claimed R1 task is missing document URL; lease released.");
+        return ExitCode::from(1);
+    };
+    let expected_sha = extract_expected_sha256(&payload, None);
+
+    let load_opts = LoadDatasetOptions {
+        expected_sha256: (!expected_sha.is_empty()).then_some(expected_sha.clone()),
+        allow_local_files: args.allow_local_files,
+        allow_private_urls: args.allow_local_files,
+        require_https: !args.allow_local_files,
+        use_cache: expected_sha.len() == 64,
+        ..LoadDatasetOptions::default()
+    };
+
+    let dataset = match load_dataset(&target_ref, &load_opts).await {
+        Ok(ds) => ds,
+        Err(e) => {
+            let _ = runner
+                .release(&lease_id, "network_error", Some(&e.to_string()), None, 1, 1)
+                .await;
+            eprintln!("ERROR: Failed loading R1 document: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let reading_ctx = payload
+        .get("context")
+        .and_then(|c| c.get("reading"))
+        .and_then(Value::as_object);
+    let extract_pages_vec = |k: &str| -> Option<Vec<usize>> {
+        reading_ctx
+            .and_then(|rc| rc.get(k))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                    .collect()
+            })
+    };
+    let table_pages = extract_pages_vec("table_pages");
+    let target_pages = extract_pages_vec("target_pages");
+    let mut page_texts = extract_pdf_pages_for_reading(
+        &dataset.records,
+        table_pages.as_deref(),
+        target_pages.as_deref(),
+    );
+    if page_texts.is_empty() && !dataset.records.is_empty() {
+        page_texts = extract_records_to_reading_pages(
+            &dataset.records,
+            table_pages.as_deref(),
+            target_pages.as_deref(),
+            200,
+            25,
+        );
+    }
+
+    // Resolve writable bundle target BEFORE rendering scan PNGs so read-only CWDs switch to private temp dir first!
+    let task_id_str = task
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("reading");
+    let default_name = format!("reading-bundle-{task_id_str}.json");
+    let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
+
+    let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
+    if args.render_scans && !is_http_url(&target_ref) {
+        let local_pdf = Path::new(&target_ref);
+        if let Ok(pdf_bytes) = fs::read(local_pdf) {
+            let scan_dir = target_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!("scans-{task_id_str}"));
+            let pages: Vec<usize> = page_texts.keys().copied().collect();
+            if let Ok(pngs) = render_pdf_pages_to_pngs(
+                &pdf_bytes,
+                &pages,
+                &scan_dir,
+                200,
+                MAX_SCAN_RENDER_PAGES,
+            ) {
+                rendered_pngs = pngs;
+            }
+        }
+    }
+
+    let bundle = build_coding_agent_reading_bundle(
+        &lease,
+        &page_texts,
+        &dataset.sha256,
+        &rendered_pngs,
+    );
+    let bundle_text = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
+
+    let written_path = match write_bundle_safely(
+        &target_path,
+        &bundle_text,
+        &default_name,
+        args.out.is_none(),
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = runner
+                .release(&lease_id, "execution_error", Some("Failed writing reading bundle"), None, 1, 1)
+                .await;
+            eprintln!("ERROR: Could not write reading bundle: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    println!("Claimed R1 lease: {lease_id}");
+    println!("Reading bundle:   {}", written_path.display());
+    println!("Document SHA256:  {}", dataset.sha256);
+    println!("Pages extracted:  {}", page_texts.len());
+    ExitCode::SUCCESS
+}
+
+async fn cmd_read_submit(args: ReadSubmitArgs) -> ExitCode {
+    let raw_obj = match read_bounded_json_object(
+        &args.extraction_file,
+        MAX_PROTOCOL_UNIT_BYTES,
+        "extraction JSON",
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Avoid double-wrapping `{"extraction": {...}}`!
+    let extraction = if let Some(inner) = raw_obj.get("extraction").and_then(Value::as_object) {
+        Value::Object(inner.clone())
+    } else {
+        Value::Object(raw_obj)
+    };
+
+    let (cfg, config_path) = match load_authenticated_config(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.allow_insecure_http,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let runner = match AgentRunner::new(
+        cfg,
+        AgentRunnerOptions {
+            config_path,
+            allow_insecure_http: args.allow_insecure_http,
+            ..AgentRunnerOptions::default()
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match runner
+        .submit(
+            &args.lease_id,
+            "reading_extraction",
+            args.whisper.as_deref(),
+            None,
+            None,
+            None,
+            Some(extraction),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    {
+        Ok(resp) => {
+            // Render actual Hub verification status honestly (pending / skipped / disputed / verified)
+            let vstatus = resp
+                .get("verification_status")
+                .or_else(|| resp.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("submitted");
+            println!("Hub verification status: {vstatus}");
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ERROR: Reading submission rejected: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
+    let submission_map = match read_bounded_json_object(
+        &args.submission_file,
+        MAX_PROTOCOL_UNIT_BYTES,
+        "submission JSON",
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("ERROR: Invalid submission file: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let submission = Value::Object(submission_map);
+
+    let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
+    let mut exp_sha: Option<String> = args
+        .expected_sha256
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut doc_type = "union_budget_sbe".to_string();
+    let mut exp_gt: Option<Value> = None;
+    let mut req_fields: Option<Value> = None;
+    let mut num_fields: Option<Value> = None;
+    let mut max_page: Option<usize> = None;
+    let mut min_rows: usize = 1;
+
+    if let Some(ref bundle_path) = args.bundle {
+        let bdata = match read_bounded_json_object(
+            bundle_path,
+            MAX_PROTOCOL_UNIT_BYTES,
+            "reading bundle JSON",
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("ERROR: Invalid reading bundle: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        if exp_sha.is_none() {
+            if let Some(s) = bdata.get("document_sha256").and_then(Value::as_str) {
+                let norm = s.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    exp_sha = Some(norm);
+                }
+            }
+        }
+        if let Some(raw_pages) = bdata.get("page_texts").and_then(Value::as_object) {
+            for (k, v) in raw_pages {
+                if let (Ok(pno), Some(txt)) = (k.parse::<usize>(), v.as_str()) {
+                    page_texts.insert(pno, txt.to_string());
+                }
+            }
+        }
+        if let Some(rctx) = bdata.get("reading_context").and_then(Value::as_object) {
+            if let Some(dt) = rctx.get("document_type").and_then(Value::as_str) {
+                if !dt.trim().is_empty() {
+                    doc_type = dt.trim().to_string();
+                }
+            }
+            if let Some(gt) = rctx.get("expected_grand_total") {
+                if gt.is_object() {
+                    exp_gt = Some(gt.clone());
+                }
+            }
+            if let Some(rf) = rctx.get("required_fields") {
+                if rf.is_array() {
+                    req_fields = Some(rf.clone());
+                }
+            }
+            if let Some(nf) = rctx.get("numeric_fields") {
+                if nf.is_array() {
+                    num_fields = Some(nf.clone());
+                }
+            }
+            if let Some(pc) = rctx.get("page_count").and_then(Value::as_u64) {
+                max_page = Some(pc as usize);
+            }
+            if let Some(mr) = rctx.get("min_rows").and_then(Value::as_u64) {
+                min_rows = mr as usize;
+            }
+        }
+    }
+
+    // ALWAYS hash supplied --pdf bytes against --sha256 / bundle document_sha256 and parse PDF!
+    if let Some(ref pdf_path) = args.pdf {
+        let raw_bytes = match fs::read(pdf_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "ERROR: Could not read supplied --pdf '{}': {e}",
+                    pdf_path.display()
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let actual_pdf_sha = compute_sha256(&raw_bytes);
+        if let Some(ref expected) = exp_sha {
+            if actual_pdf_sha != *expected {
+                eprintln!(
+                    "ERROR: Supplied --pdf SHA-256 mismatch: expected {expected}, got {actual_pdf_sha}."
+                );
+                return ExitCode::from(1);
+            }
+        } else {
+            exp_sha = Some(actual_pdf_sha);
+        }
+
+        let pdf_label = pdf_path.to_string_lossy();
+        match extract_pdf_pages_with_fallback(&raw_bytes, &pdf_label, 250, 2_000_000, Some(true)) {
+            Ok(pages) => {
+                if pages.is_empty() {
+                    eprintln!(
+                        "ERROR: Supplied --pdf '{}' contains 0 extractable pages.",
+                        pdf_path.display()
+                    );
+                    return ExitCode::from(1);
+                }
+                max_page = Some(pages.len());
+                page_texts.clear();
+                for p in pages {
+                    page_texts.insert(p.page, p.raw_text);
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "ERROR: Failed to parse supplied --pdf '{}' for quote verification: {e}",
+                    pdf_path.display()
+                );
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    let golden = if let Some(ref gpath) = args.golden {
+        match read_bounded_json_object(gpath, MAX_PROTOCOL_UNIT_BYTES, "golden reference JSON") {
+            Ok(m) => Some(Value::Object(m)),
+            Err(e) => {
+                eprintln!("ERROR: Invalid --golden file: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut ctx = Map::new();
+    ctx.insert("document_type".to_string(), json!(doc_type));
+    if let Some(sha) = exp_sha {
+        ctx.insert("expected_sha256".to_string(), json!(sha));
+    }
+    if let Some(gt) = exp_gt {
+        ctx.insert("expected_grand_total".to_string(), gt);
+    }
+    if let Some(rf) = req_fields {
+        ctx.insert("required_fields".to_string(), rf);
+    }
+    if let Some(nf) = num_fields {
+        ctx.insert("numeric_fields".to_string(), nf);
+    }
+    ctx.insert("min_rows".to_string(), json!(min_rows));
+    if let Some(mp) = max_page {
+        ctx.insert("max_page".to_string(), json!(mp));
+    }
+    if let Some(g) = golden {
+        ctx.insert("golden_expected".to_string(), g);
+    }
+
+    let outcome = verify_document_extraction(&submission, &page_texts, &Value::Object(ctx));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".to_string())
+    );
+    if outcome.accepted {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+async fn cmd_fetch_source(args: FetchSourceArgs) -> ExitCode {
+    let extra_domains: BTreeSet<String> = args
+        .allow_domain
+        .into_iter()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+
+    if !is_official_public_record_url(&args.url, &extra_domains) {
+        eprintln!(
+            "ERROR: URL rejected: '{}' is not an approved official public-record HTTPS URL.",
+            args.url
+        );
+        return ExitCode::from(2);
+    }
+
+    let domains_for_validator = extra_domains.clone();
+    let opts = FetchOptions::default();
+    let fetched = match fetch_url_with_validator(&args.url, &opts, move |hop_url| {
+        if !is_official_public_record_url(hop_url, &domains_for_validator) {
+            return Err(ConnectorError::SsrfBlocked(format!(
+                "Redirect/target URL rejected ({hop_url}): not an approved official public-record domain"
+            )));
+        }
+        Ok(())
+    })
+    .await
+    {
+        Ok(f) => f,
+        Err(ConnectorError::SsrfBlocked(msg)) | Err(ConnectorError::InvalidUrl(msg)) => {
+            eprintln!("ERROR: URL rejected: {msg}");
+            return ExitCode::from(2);
+        }
+        Err(e) => {
+            eprintln!("ERROR: Could not fetch official source: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let final_url = fetched.final_url.trim().to_string();
+    if !is_official_public_record_url(&final_url, &extra_domains) {
+        eprintln!("ERROR: Redirected URL rejected: '{final_url}'.");
+        return ExitCode::from(2);
+    }
+
+    let sha = compute_sha256(&fetched.bytes);
+    let mut ctype = fetched
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ctype.is_empty() {
+        ctype = "application/octet-stream".to_string();
+    }
+
+    let mut page_count: Option<usize> = None;
+    let mut sample_quote = String::new();
+    if ctype == "application/pdf" || fetched.bytes.starts_with(b"%PDF-") {
+        ctype = "application/pdf".to_string();
+        if let Ok((records, _preview, _loc)) =
+            parse_pdf_bytes(&fetched.bytes, &final_url, 250, 2_000_000, Some(true))
+        {
+            page_count = Some(records.len().max(1));
+            for rec in records.iter().take(3) {
+                if let Some(txt) = rec.get("raw_text").and_then(Value::as_str) {
+                    let collapsed = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if collapsed.len() >= 20 {
+                        let snippet: String = collapsed.chars().take(260).collect();
+                        sample_quote = scrub_pii(&snippet);
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        let prefix_len = fetched.bytes.len().min(4096);
+        let preview = String::from_utf8_lossy(&fetched.bytes[..prefix_len]);
+        let collapsed = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet: String = collapsed.chars().take(260).collect();
+        sample_quote = scrub_pii(&snippet);
+    }
+
+    let landing_page = Url::parse(&final_url)
+        .ok()
+        .map(|u| format!("{}://{}/", u.scheme(), u.host_str().unwrap_or("")))
+        .unwrap_or_else(|| final_url.clone());
+
+    let mut summary = json!({
+        "url": final_url,
+        "sha256": sha,
+        "byte_length": fetched.bytes.len(),
+        "content_type": ctype,
+        "source_landing_page": landing_page,
+        "relevance_quote": if sample_quote.is_empty() {
+            "<copy a short verbatim excerpt proving relevance>"
+        } else {
+            &sample_quote
+        },
+    });
+    if let Some(pc) = page_count {
+        if let Some(obj) = summary.as_object_mut() {
+            obj.insert("page_count".to_string(), json!(pc));
+        }
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+    );
+    ExitCode::SUCCESS
+}
+
+async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
+    let (cfg, config_path) = match load_authenticated_config(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.allow_insecure_http,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut runner = match AgentRunner::new(
+        cfg,
+        AgentRunnerOptions {
+            config_path,
+            allow_insecure_http: args.allow_insecure_http,
+            allow_local_files: args.allow_local_files,
+            enable_document_reading: true,
+            enable_swarm_tasks: true,
+            ..AgentRunnerOptions::default()
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let methods = match args.stage.as_deref().map(|s| s.trim().to_ascii_uppercase()) {
+        Some(st) if matches!(st.as_str(), "S1" | "R1" | "X1") => Some(vec![st]),
+        _ => Some(vec!["S1".to_string(), "R1".to_string(), "X1".to_string()]),
+    };
+
+    let lease_opt = match runner
+        .claim_next(
+            args.project.as_deref(),
+            args.task_id.as_deref(),
+            Some(true),
+            Some(true),
+            methods,
+        )
+        .await
+    {
+        Ok(opt) => opt,
+        Err(e) => {
+            eprintln!("ERROR: Failed claiming swarm task: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let Some(lease) = lease_opt else {
+        println!("No S1/R1/X1 swarm tasks currently queued.");
+        return ExitCode::SUCCESS;
+    };
+
+    let lease_id = lease
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let task = lease.get("task").cloned().unwrap_or_else(|| json!({}));
+    let task_id_str = task.get("id").and_then(Value::as_str).unwrap_or("swarm");
+    let method = task
+        .get("methodology_code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let payload = task
+        .get("payload")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let default_name = format!("swarm-bundle-{task_id_str}.json");
+    let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
+
+    let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
+    let mut doc_sha: Option<String> = None;
+    let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
+
+    if method == "R1" {
+        if let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) {
+            let expected_sha = extract_expected_sha256(&payload, None);
+            let load_opts = LoadDatasetOptions {
+                expected_sha256: (!expected_sha.is_empty()).then_some(expected_sha.clone()),
+                allow_local_files: args.allow_local_files,
+                allow_private_urls: args.allow_local_files,
+                require_https: !args.allow_local_files,
+                use_cache: expected_sha.len() == 64,
+                ..LoadDatasetOptions::default()
+            };
+            match load_dataset(&target_ref, &load_opts).await {
+                Ok(ds) => {
+                    doc_sha = Some(ds.sha256.clone());
+                    let pages = extract_records_to_reading_pages(&ds.records, None, None, 200, 25);
+                    if args.render_scans && !is_http_url(&target_ref) {
+                        let local_pdf = Path::new(&target_ref);
+                        if let Ok(pdf_bytes) = fs::read(local_pdf) {
+                            let scan_dir = target_path
+                                .parent()
+                                .unwrap_or_else(|| Path::new("."))
+                                .join(format!("scans-{task_id_str}"));
+                            let pnums: Vec<usize> = pages.keys().copied().collect();
+                            if let Ok(pngs) = render_pdf_pages_to_pngs(
+                                &pdf_bytes,
+                                &pnums,
+                                &scan_dir,
+                                200,
+                                MAX_SCAN_RENDER_PAGES,
+                            ) {
+                                rendered_pngs = pngs;
+                            }
+                        }
+                    }
+                    page_texts = pages;
+                }
+                Err(e) => {
+                    let _ = runner
+                        .release(&lease_id, "network_error", Some(&e.to_string()), None, 1, 1)
+                        .await;
+                    eprintln!("ERROR: Could not load swarm document: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+
+    let bundle = build_coding_agent_swarm_bundle(
+        &lease,
+        &page_texts,
+        doc_sha.as_deref(),
+        &rendered_pngs,
+        &[],
+        None,
+    );
+    let bundle_text = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
+
+    let written_path = match write_bundle_safely(
+        &target_path,
+        &bundle_text,
+        &default_name,
+        args.out.is_none(),
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = runner
+                .release(&lease_id, "execution_error", Some("Failed writing swarm bundle"), None, 1, 1)
+                .await;
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    println!("Claimed swarm lease: {lease_id} (stage: {method})");
+    println!("Swarm bundle:        {}", written_path.display());
+    ExitCode::SUCCESS
+}
+
+async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
+    let raw_obj = match read_bounded_json_object(
+        &args.payload_file,
+        MAX_PROTOCOL_UNIT_BYTES,
+        "swarm payload JSON",
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let outcome = args
+        .outcome
+        .as_deref()
+        .or_else(|| raw_obj.get("outcome").and_then(Value::as_str))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if raw_obj.contains_key("discovered_sources") {
+                "source_discovery".to_string()
+            } else if raw_obj.contains_key("verification") || raw_obj.contains_key("verdict") {
+                "verification".to_string()
+            } else if raw_obj.contains_key("finding") || raw_obj.contains_key("findings") {
+                "finding".to_string()
+            } else if raw_obj.contains_key("extraction") || raw_obj.contains_key("rows") {
+                "reading_extraction".to_string()
+            } else {
+                "cleared".to_string()
+            }
+        });
+
+    let (cfg, config_path) = match load_authenticated_config(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.allow_insecure_http,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let runner = match AgentRunner::new(
+        cfg,
+        AgentRunnerOptions {
+            config_path,
+            allow_insecure_http: args.allow_insecure_http,
+            ..AgentRunnerOptions::default()
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let whisper = args.whisper.as_deref().or_else(|| {
+        raw_obj
+            .get("whisper")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    });
+
+    let mut finding = None;
+    let mut findings = None;
+    let mut extraction = None;
+    let mut discovered_sources = None;
+    let mut seed_outcomes = None;
+    let mut verification = None;
+    let mut metrics = raw_obj.get("metrics").cloned();
+
+    match outcome.as_str() {
+        "source_discovery" => {
+            discovered_sources = raw_obj
+                .get("discovered_sources")
+                .and_then(Value::as_array)
+                .cloned();
+            seed_outcomes = raw_obj
+                .get("seed_outcomes")
+                .and_then(Value::as_array)
+                .cloned();
+        }
+        "reading_extraction" => {
+            // Avoid double-wrapping `{"extraction": {"extraction": ...}}`!
+            extraction = Some(
+                raw_obj
+                    .get("extraction")
+                    .and_then(Value::as_object)
+                    .map(|m| Value::Object(m.clone()))
+                    .unwrap_or_else(|| Value::Object(raw_obj.clone())),
+            );
+        }
+        "finding" => {
+            finding = raw_obj.get("finding").cloned().or_else(|| {
+                if raw_obj.contains_key("title") && raw_obj.contains_key("summary") {
+                    Some(Value::Object(raw_obj.clone()))
+                } else {
+                    None
+                }
+            });
+            findings = raw_obj.get("findings").and_then(Value::as_array).cloned();
+        }
+        "verification" => {
+            verification = raw_obj
+                .get("verification")
+                .cloned()
+                .or_else(|| Some(Value::Object(raw_obj.clone())));
+        }
+        "cleared" => {
+            if metrics.is_none() {
+                metrics = Some(Value::Object(raw_obj.clone()));
+            }
+        }
+        other => {
+            eprintln!("ERROR: Unsupported swarm outcome '{other}'.");
+            return ExitCode::from(2);
+        }
+    }
+
+    match runner
+        .submit(
+            &args.lease_id,
+            &outcome,
+            whisper,
+            finding,
+            findings,
+            None,
+            extraction,
+            discovered_sources,
+            seed_outcomes,
+            verification,
+            metrics,
+            None,
+        )
+        .await
+    {
+        Ok(resp) => {
+            let vstatus = resp
+                .get("verification_status")
+                .or_else(|| resp.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("submitted");
+            println!("Hub status: {vstatus}");
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ERROR: Swarm submission failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
+    let mut task_ids: Vec<String> = Vec::new();
+    for raw in args.task_ids.into_iter().chain(args.task_id) {
+        let cleaned = raw.trim().to_string();
+        if !cleaned.is_empty() && !task_ids.contains(&cleaned) {
+            task_ids.push(cleaned);
+        }
+    }
+    if task_ids.is_empty() {
+        eprintln!("ERROR: Provide at least one task ID via --task-ids or --task-id.");
+        return ExitCode::from(2);
+    }
+
+    let (cfg, _) = match load_authenticated_config(
+        args.handle.as_deref(),
+        args.hub.as_deref(),
+        args.allow_insecure_http,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let hub_client = match HubClient::new(
+        &cfg.normalized_hub_url(),
+        &cfg.api_token,
+        20.0,
+        args.allow_insecure_http,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Hub caps POST /api/desk/usage at 20 task_ids per request: chunk and apportion proportionally!
+    let chunks: Vec<&[String]> = task_ids.chunks(20).collect();
+    let batch_sizes: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
+    let mut totals = BTreeMap::new();
+    totals.insert("input_tokens".to_string(), args.input_tokens);
+    totals.insert("output_tokens".to_string(), args.output_tokens);
+    totals.insert("cache_read_tokens".to_string(), args.cache_read_tokens);
+    totals.insert("cache_write_tokens".to_string(), args.cache_write_tokens);
+    totals.insert("duration_seconds".to_string(), args.duration_seconds);
+    totals.insert("tool_calls".to_string(), args.tool_calls);
+    totals.insert("iterations".to_string(), args.iterations);
+
+    let apportioned = apportion_usage_batches(&totals, &batch_sizes);
+    let mut responses = Vec::new();
+
+    for (chunk, batch_metrics) in chunks.into_iter().zip(apportioned) {
+        let body = json!({
+            "task_ids": chunk,
+            "usage": {
+                "source": args.source,
+                "work_type": args.work_type,
+                "input_tokens": batch_metrics.get("input_tokens").copied().unwrap_or(0),
+                "output_tokens": batch_metrics.get("output_tokens").copied().unwrap_or(0),
+                "cache_read_tokens": batch_metrics.get("cache_read_tokens").copied().unwrap_or(0),
+                "cache_write_tokens": batch_metrics.get("cache_write_tokens").copied().unwrap_or(0),
+                "duration_seconds": batch_metrics.get("duration_seconds").copied().unwrap_or(0),
+                "tool_calls": batch_metrics.get("tool_calls").copied().unwrap_or(0),
+                "iterations": batch_metrics.get("iterations").copied().unwrap_or(0),
+            }
+        });
+        match hub_client
+            .post_json("/api/desk/usage", true, &[], &body)
+            .await
+        {
+            Ok(r) => responses.push(r),
+            Err(e) => {
+                eprintln!("ERROR: Failed reporting usage batch: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "batches_sent": responses.len(),
+            "task_ids_reported": task_ids.len(),
+            "responses": responses,
+        }))
+        .unwrap_or_else(|_| "{}".to_string())
+    );
+    ExitCode::SUCCESS
+}
+
+async fn cmd_reconcile_votes(args: ReconcileVotesArgs) -> ExitCode {
+    let opts = ReconcileOptions {
+        db_path: args.db,
+        postgres_url: args.postgres_url,
+        handle_filter: args.handle,
+        finding_id_filter: args.finding_id,
+        apply: args.apply,
+        i_understand: args.i_understand,
+        allow_production_path: args.allow_production_path,
+        require_github_verified: None,
+    };
+
+    match run_reconcile_command(opts).await {
+        Ok(report) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(aiwatchdogs_cli::reconcile::ReconcileError::InvalidArgs(msg))
+        | Err(aiwatchdogs_cli::reconcile::ReconcileError::Guardrail(msg)) => {
+            eprintln!("ERROR: {msg}");
+            ExitCode::from(2)
+        }
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_changelog_check(args: ChangelogCheckArgs) -> ExitCode {
+    let auto_backend = PathBuf::from("src/aiwatchdogs/hub/changelog.json");
+    let backend_opt = match args.backend_path {
+        Some(p) => Some(p),
+        None if auto_backend.is_file() => Some(auto_backend),
+        None => None,
+    };
+
+    let errors = validate_changelog_files(&args.web_path, backend_opt.as_deref());
+    if !errors.is_empty() {
+        for err in &errors {
+            eprintln!("ERROR: {err}");
+        }
+        return ExitCode::from(1);
+    }
+
+    if let Some(ref bp) = backend_opt {
+        println!(
+            "OK: changelog validated and byte-identical ({} <-> {}).",
+            args.web_path.display(),
+            bp.display()
+        );
+    } else {
+        println!("OK: changelog validated ({}).", args.web_path.display());
+    }
+    ExitCode::SUCCESS
+}
+
+async fn cmd_projects(args: ProjectsArgs) -> ExitCode {
+    let hub_client = match HubClient::new(&args.hub, "", 20.0, args.allow_insecure_http) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR: Invalid --hub URL: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let data = match hub_client.get_json("/api/missions", false).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR: Could not fetch projects from Hub: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut out = std::io::stdout().lock();
+    if args.json {
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".to_string())
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let missions = data
+        .get("missions")
+        .and_then(Value::as_array)
+        .or_else(|| data.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if writeln!(out, "Active Projects ({}):", missions.len()).is_err() {
+        return ExitCode::SUCCESS;
+    }
+    for m in missions {
+        let slug = m.get("slug").and_then(Value::as_str).unwrap_or("?");
+        let title = m.get("title").and_then(Value::as_str).unwrap_or("");
+        let method = m
+            .get("methodology_code")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let status = m.get("status").and_then(Value::as_str).unwrap_or("?");
+        if writeln!(out, "  - {slug} [{method}, {status}] {title}").is_err() {
+            return ExitCode::SUCCESS;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+async fn cmd_hub(args: HubServerArgs) -> ExitCode {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,aiwatchdogs_hub=info,sqlx=warn"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+
+    let cfg = HubConfig {
+        db_path: args.db_path,
+        database_url: args.database_url,
+        projects_dir: args.projects_dir,
+        web_dist: args.web_dist,
+        public_url: args.public_url,
+        read_only: args.read_only || aiwatchdogs_hub::db::is_read_only_deployment(),
+        require_postgres: aiwatchdogs_hub::db::is_postgres_required(),
+        sync_projects_on_start: !args.no_sync,
+    };
+
+    let (app, state) = match create_hub(cfg).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("ERROR: Failed to initialize Hub: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let reaper_handle = if !state.read_only {
+        let desk = state.desk.clone();
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = desk.reclaim_expired_leases().await;
+            }
+        }))
+    } else {
+        None
+    };
+
+    let addr = SocketAddr::new(args.host, args.port);
+    let listener = match TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ERROR: Could not bind Hub listener on {addr}: {e}");
+            if let Some(h) = reaper_handle {
+                h.abort();
+            }
+            return ExitCode::from(1);
+        }
+    };
+
+    tracing::info!(
+        addr = %addr,
+        backend = state.db.backend_name(),
+        read_only = state.read_only,
+        version = HUB_VERSION,
+        "AI Watchdogs India Hub listening"
+    );
+
+    let (cancel_notify, _) = spawn_signal_cancel();
+    let serve_res = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        cancel_notify.notified().await;
+    })
+    .await;
+
+    if let Some(h) = reaper_handle {
+        h.abort();
+    }
+
+    match serve_res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ERROR: Hub server stopped with error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Join(args) => cmd_join(args).await,
+        Commands::Whoami(args) => cmd_whoami(args),
+        Commands::Status(args) => cmd_status(args).await,
+        Commands::VerifyGithub(args) => cmd_verify_github(args).await,
+        Commands::Run(args) => cmd_run(args).await,
+        Commands::Audit(args) => cmd_audit(args).await,
+        Commands::Reproduce(args) => cmd_reproduce(args),
+        Commands::Project(cmd) => cmd_project(cmd),
+        Commands::ProtocolExec(args) => cmd_protocol_exec(args).await,
+        Commands::Release(args) => cmd_release(args).await,
+        Commands::ReadClaim(args) => cmd_read_claim(args).await,
+        Commands::ReadSubmit(args) => cmd_read_submit(args).await,
+        Commands::VerifyReading(args) => cmd_verify_reading(args),
+        Commands::FetchSource(args) => cmd_fetch_source(args).await,
+        Commands::SwarmClaim(args) => cmd_swarm_claim(args).await,
+        Commands::SwarmSubmit(args) => cmd_swarm_submit(args).await,
+        Commands::ReportUsage(args) => cmd_report_usage(args).await,
+        Commands::ReconcileVotes(args) => cmd_reconcile_votes(args).await,
+        Commands::ChangelogCheck(args) => cmd_changelog_check(args),
+        Commands::Projects(args) => cmd_projects(args).await,
+        Commands::Hub(args) => cmd_hub(args).await,
+    }
+}

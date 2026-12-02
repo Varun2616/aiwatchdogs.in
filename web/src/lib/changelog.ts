@@ -2,9 +2,9 @@ import rawChangelog from './changelog.json';
 
 /**
  * Public changelog, newest first, numbered by GitHub PR with exact ISO-8601 UTC timestamps.
- * Entries live in `changelog.json` and stay byte-for-byte synced with
- * `src/aiwatchdogs/hub/changelog.json` via `scripts/update_changelog.py` and
- * `.github/workflows/changelog.yml`.
+ * Entries live in `web/src/lib/changelog.json` (the single canonical source embedded
+ * directly into both the React dashboard and the native Rust `aiwatchdogs-hub`
+ * `/changelog.md` endpoint) and are validated via `aiwatchdogs changelog-check`.
  */
 export interface ChangelogEntry {
   /** GitHub pull request number (omitted only for pre-PR launch commits). */

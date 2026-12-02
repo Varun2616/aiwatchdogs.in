@@ -1,4 +1,4 @@
-# Caddy reverse proxy configuration for aiwatchdogs.in
+# Caddy reverse proxy configuration for aiwatchdogs.in (native Rust aiwatchdogs-hub on hub:8000)
 # Provides automatic HTTPS via Let's Encrypt / ZeroSSL and unbuffered SSE streaming.
 
 {

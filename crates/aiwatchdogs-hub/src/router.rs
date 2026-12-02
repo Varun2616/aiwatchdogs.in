@@ -1,0 +1,3198 @@
+//! Complete Axum HTTP router, security/CORS/body-size/read-only middlewares,
+//! all `/api/*` + `/v1/events/stream` + Atom + Markdown + MCP endpoints, and
+//! static `web/dist` + HTML-escaped OG metadata SPA serving.
+
+use crate::agent_access::{
+    build_link_header, estimate_markdown_tokens, handle_mcp_post, is_mcp_http_enabled,
+    markdown_response, prefers_markdown, render_back_md, render_brief_md, render_changelog_md,
+    render_contributor_md, render_finding_detail_md, render_findings_md, render_graveyard_md,
+    render_how_it_works_md, render_index_md, render_leaderboard_md, render_live_md,
+    render_markdown_for_path, render_mcp_discovery, render_mcp_markdown, render_project_detail_md,
+    render_projects_md, render_releases_md, resolve_spa_markdown_path,
+};
+use crate::db::{utc_now_iso, DbValue};
+use crate::desk::{
+    ClaimParams, DeskService, EditorialCorrectionParams, FindingListParams, MAX_TASK_PAGE,
+};
+use crate::feed::{feed_entries, graveyard_feed_entries, render_atom, FeedEntry};
+use crate::protocol::{protocol_headers, protocol_router};
+use crate::releases;
+use crate::templates::{
+    render_api_catalog, render_enlist_txt, render_join_sh, render_join_txt, render_llms_txt,
+    render_robots_txt, render_sitemap_xml,
+};
+use crate::{
+    configured_vercel_hosts, extra_allowed_hosts, is_production_env, is_release_watch_configured,
+    vercel_team_host_re, HubError, HubState, HUB_VERSION,
+};
+use aiwatchdogs_core::safety::compute_token_digest;
+use aiwatchdogs_core::usage::{UsageReport, MAX_TOKENS};
+use aiwatchdogs_projects::{
+    AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG, INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
+    SOVEREIGN_LIES_PROJECT_SLUG,
+};
+use axum::body::Body;
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::Sse;
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path as StdPath, PathBuf};
+use std::sync::OnceLock;
+use subtle::ConstantTimeEq;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use url::Url;
+
+pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
+pub const READING_VERIFY_MAX_BODY_BYTES: usize = 1024 * 1024;
+pub const PROTOCOL_SUBMIT_MAX_BODY_BYTES: usize = 589_824;
+
+pub const SECURITY_CSP: &str = "default-src 'self'; \
+script-src 'self' https://www.googletagmanager.com; \
+style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: https://www.google-analytics.com https://www.googletagmanager.com \
+https://github.com https://avatars.githubusercontent.com; \
+font-src 'self'; \
+connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com \
+https://*.analytics.google.com https://www.googletagmanager.com; \
+object-src 'none'; \
+frame-src 'none'; \
+frame-ancestors 'none'; \
+base-uri 'self'; \
+form-action 'self'; \
+upgrade-insecure-requests";
+
+const PUBLIC_READ_CACHE: &str = "public, max-age=10, s-maxage=30, stale-while-revalidate=120";
+const DETAIL_READ_CACHE: &str = "public, max-age=15, s-maxage=60, stale-while-revalidate=300";
+const LIVE_SWARM_CACHE: &str = "public, max-age=0, s-maxage=10, stale-while-revalidate=30";
+const EVENTS_READ_CACHE: &str = "public, max-age=0, s-maxage=5, stale-while-revalidate=15";
+const OBSERVATIONS_CACHE: &str = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400";
+const MATRIX_CACHE: &str = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400";
+const HASHED_ASSET_CACHE: &str = "public, max-age=31536000, s-maxage=31536000, immutable";
+const STATIC_FILE_CACHE: &str = "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400";
+const UNHASHED_TEXT_CACHE: &str = "public, max-age=0, s-maxage=86400, must-revalidate";
+
+const MIN_OFFICIAL_CLI_VERSION: (u32, u32) = (0, 10);
+
+const MCP_DISABLED_DETAIL: &str = "Streamable HTTP MCP is disabled on serverless deployments; \
+use /llms.txt, .md pages, or cached /api/* endpoints.";
+
+const URL_SEG_ENCODE: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'&')
+    .add(b'=');
+
+static PROTOCOL_SUBMIT_PATH_RE: OnceLock<Regex> = OnceLock::new();
+static OFFICIAL_CLI_UA_RE: OnceLock<Regex> = OnceLock::new();
+static WEBSITE_BATCH_FILENAME_RE: OnceLock<Regex> = OnceLock::new();
+static PUBLIC_CROSS_ORIGIN_ASSET_RE: OnceLock<Regex> = OnceLock::new();
+static DATE_YYYY_MM_DD_RE: OnceLock<Regex> = OnceLock::new();
+static MONTH_YYYY_MM_RE: OnceLock<Regex> = OnceLock::new();
+static VOTER_ID_RE: OnceLock<Regex> = OnceLock::new();
+static HEAD_CANONICAL_RE: OnceLock<Regex> = OnceLock::new();
+static HEAD_OG_URL_RE: OnceLock<Regex> = OnceLock::new();
+static HEAD_MD_ALT_RE: OnceLock<Regex> = OnceLock::new();
+static HEAD_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+static HEAD_OG_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+static HEAD_TW_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+static HEAD_DESC_RE: OnceLock<Regex> = OnceLock::new();
+static HEAD_OG_DESC_RE: OnceLock<Regex> = OnceLock::new();
+static HEAD_TW_DESC_RE: OnceLock<Regex> = OnceLock::new();
+static HEAD_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
+
+fn protocol_submit_path_re() -> &'static Regex {
+    PROTOCOL_SUBMIT_PATH_RE
+        .get_or_init(|| Regex::new(r"^/v1/desk/leases/[^/]+/submit$").expect("regex"))
+}
+
+fn official_cli_ua_re() -> &'static Regex {
+    OFFICIAL_CLI_UA_RE
+        .get_or_init(|| Regex::new(r"^AIWatchdogs-India-AgentCLI/(\d{1,4})\.(\d{1,4})").expect("regex"))
+}
+
+fn website_batch_filename_re() -> &'static Regex {
+    WEBSITE_BATCH_FILENAME_RE.get_or_init(|| {
+        Regex::new(r"^batch-(?:000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|1000)\.csv$").expect("regex")
+    })
+}
+
+fn public_cross_origin_asset_re() -> &'static Regex {
+    PUBLIC_CROSS_ORIGIN_ASSET_RE.get_or_init(|| {
+        Regex::new(r"^/(?:og-[^/]+\.(?:png|jpg|jpeg|webp)|logo[^/]*\.(?:png|svg)|favicon\.(?:svg|ico)|apple-touch-icon[^/]*\.png|agents/[^/]+\.(?:svg|png))$")
+            .expect("regex")
+    })
+}
+
+fn date_re() -> &'static Regex {
+    DATE_YYYY_MM_DD_RE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").expect("regex"))
+}
+
+fn month_re() -> &'static Regex {
+    MONTH_YYYY_MM_RE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}$").expect("regex"))
+}
+
+fn voter_id_re() -> &'static Regex {
+    VOTER_ID_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{8,128}$").expect("regex"))
+}
+
+/// Optional peer socket address extractor (works both with TCP `ConnectInfo` and `tower::ServiceExt::oneshot`).
+pub struct OptPeerAddr(pub Option<SocketAddr>);
+
+#[axum::async_trait]
+impl<S> FromRequestParts<S> for OptPeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0);
+        Ok(Self(addr))
+    }
+}
+
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn json_with_cache(status: StatusCode, body: Value, cache_control: &str) -> Response {
+    let mut h = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(cache_control) {
+        h.insert(header::CACHE_CONTROL, v);
+    }
+    (status, h, Json(body)).into_response()
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn require_current_cli(headers: &HeaderMap) -> Result<(), HubError> {
+    let ua = header_str(headers, "user-agent").unwrap_or("");
+    if let Some(caps) = official_cli_ua_re().captures(ua) {
+        let major: u32 = caps
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let minor: u32 = caps
+            .get(2)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        if (major, minor) < MIN_OFFICIAL_CLI_VERSION {
+            return Err(HubError::upgrade_required(
+                "This aiwatchdogs CLI build is out of date for the current projects. Run the join command from /join.txt again and retry.",
+                format!(
+                    "aiwatchdogs-cli/{}.{}",
+                    MIN_OFFICIAL_CLI_VERSION.0, MIN_OFFICIAL_CLI_VERSION.1
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn desk_rate_limit_int(env_name: &str, default: i64) -> i64 {
+    std::env::var(env_name)
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|n| n.max(1))
+        .unwrap_or(default)
+}
+
+fn agent_rate_token_key(token: Option<&str>) -> String {
+    let clean = token.unwrap_or("").trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let digest = compute_token_digest(clean).unwrap_or_else(|_| {
+        let mut h = Sha256::new();
+        h.update(clean.as_bytes());
+        hex::encode(h.finalize())
+    });
+    let tail = digest.rsplit(':').next().unwrap_or(&digest);
+    tail.chars().take(24).collect()
+}
+
+async fn enforce_desk_write_rate_limit(
+    desk: &DeskService,
+    rate_ip: &str,
+    action: &str,
+    token: Option<&str>,
+    agent_default: i64,
+    ip_default: i64,
+) -> Result<(), HubError> {
+    let act_upper = action.to_ascii_uppercase();
+    let ip_limit = desk_rate_limit_int(&format!("AIWATCHDOGS_DESK_{act_upper}_IP_LIMIT"), ip_default);
+    let agent_limit =
+        desk_rate_limit_int(&format!("AIWATCHDOGS_DESK_{act_upper}_AGENT_LIMIT"), agent_default);
+    let mut checks = vec![(format!("desk_{action}_ip:{rate_ip}"), ip_limit)];
+    let tok_key = agent_rate_token_key(token);
+    if !tok_key.is_empty() {
+        checks.push((format!("desk_{action}_agent:{tok_key}"), agent_limit));
+    }
+    let check_refs: Vec<(&str, i64)> = checks.iter().map(|(k, l)| (k.as_str(), *l)).collect();
+    desk.check_rate_limits(&check_refs, 60).await
+}
+
+// ===========================================================================
+// Middlewares: ReadOnly, MaxBodySize, Strict CORS, SecurityHeaders
+// ===========================================================================
+
+async fn read_only_middleware(
+    State(state): State<HubState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if state.read_only {
+        let method = req.method();
+        let path = req.uri().path();
+        let allowed_method = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+        let is_read_only_mcp = *method == Method::POST && path == "/mcp";
+        if !allowed_method && !is_read_only_mcp {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "detail": "This is a read-only preview. Use https://aiwatchdogs.in."
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+fn configured_max_body_bytes() -> usize {
+    std::env::var("AIWATCHDOGS_MAX_BODY_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_BODY_BYTES)
+        .max(1024)
+}
+
+async fn max_body_size_middleware(req: Request, next: Next) -> Response {
+    if !matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH) {
+        return next.run(req).await;
+    }
+
+    let base_max = configured_max_body_bytes();
+    let path = req.uri().path().to_string();
+    let limit_bytes = if path == "/api/reading/verify" {
+        base_max.max(READING_VERIFY_MAX_BODY_BYTES)
+    } else if protocol_submit_path_re().is_match(&path) {
+        base_max.max(PROTOCOL_SUBMIT_MAX_BODY_BYTES)
+    } else {
+        base_max
+    };
+
+    if let Some(cl_hdr) = req.headers().get(header::CONTENT_LENGTH) {
+        let Ok(cl_str) = cl_hdr.to_str() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"detail": "Invalid Content-Length header."})),
+            )
+                .into_response();
+        };
+        let Ok(declared) = cl_str.trim().parse::<usize>() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"detail": "Invalid Content-Length header."})),
+            )
+                .into_response();
+        };
+        if declared > limit_bytes {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({
+                    "detail": format!("Request body exceeds maximum allowed size ({limit_bytes} bytes).")
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, limit_bytes).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({
+                    "detail": format!("Request body exceeds maximum allowed size ({limit_bytes} bytes).")
+                })),
+            )
+                .into_response();
+        }
+    };
+    let req = Request::from_parts(parts, Body::from(bytes));
+    next.run(req).await
+}
+
+fn is_allowed_cors_origin(origin: &str) -> bool {
+    let cleaned = origin.trim().trim_end_matches('/');
+    if cleaned.is_empty() {
+        return false;
+    }
+    let is_prod = is_production_env();
+    let Ok(parsed) = Url::parse(cleaned) else {
+        return false;
+    };
+    let scheme = parsed.scheme();
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw.to_ascii_lowercase();
+    if !matches!(scheme, "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !matches!(parsed.path(), "" | "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+
+    if cleaned.eq_ignore_ascii_case("https://aiwatchdogs.in")
+        || cleaned.eq_ignore_ascii_case("https://www.aiwatchdogs.in")
+    {
+        return true;
+    }
+
+    if scheme == "https" {
+        if configured_vercel_hosts().contains(&host) || extra_allowed_hosts().contains(&host) {
+            return true;
+        }
+        if let Some(re) = vercel_team_host_re() {
+            if re.is_match(&host) {
+                return true;
+            }
+        }
+    }
+
+    if !is_prod
+        && matches!(
+            cleaned,
+            "http://localhost:5173"
+                | "http://127.0.0.1:5173"
+                | "http://localhost:8000"
+                | "http://127.0.0.1:8000"
+        )
+    {
+        return true;
+    }
+
+    // Explicit AIWATCHDOGS_CORS_ORIGINS allowlist (strictly rejecting http:// in production!)
+    let extra = std::env::var("AIWATCHDOGS_CORS_ORIGINS").unwrap_or_default();
+    for item in extra.split(',') {
+        let cand = item.trim().trim_end_matches('/');
+        if cand.is_empty() || !cand.eq_ignore_ascii_case(cleaned) {
+            continue;
+        }
+        if scheme == "http" && (is_prod || !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")) {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+fn build_cors_layer() -> CorsLayer {
+    let allow_headers = [
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        header::AUTHORIZATION,
+        HeaderName::from_static("x-agent-token"),
+        HeaderName::from_static("x-crowdsourcecompute-version"),
+        HeaderName::from_static("idempotency-key"),
+        HeaderName::from_static("last-event-id"),
+        HeaderName::from_static("mcp-protocol-version"),
+        HeaderName::from_static("mcp-session-id"),
+    ];
+    let expose_headers = [
+        HeaderName::from_static("x-markdown-tokens"),
+        HeaderName::from_static("mcp-protocol-version"),
+        header::LINK,
+        header::RETRY_AFTER,
+        HeaderName::from_static("x-crowdsourcecompute-protocol"),
+        HeaderName::from_static("x-crowdsourcecompute-version"),
+        HeaderName::from_static("x-crowdsourcecompute-data-boundary"),
+        HeaderName::from_static("x-crowdsourcecompute-open-units"),
+    ];
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _parts| {
+            origin.to_str().is_ok_and(is_allowed_cors_origin)
+        }))
+        .allow_credentials(false)
+        .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::OPTIONS])
+        .allow_headers(allow_headers)
+        .expose_headers(expose_headers)
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let fwd_proto = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_https = fwd_proto == "https"
+        || !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
+    let corp_val = if public_cross_origin_asset_re().is_match(&path) {
+        HeaderValue::from_static("cross-origin")
+    } else {
+        HeaderValue::from_static("same-origin")
+    };
+
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+
+    let insert_if_missing = |h: &mut HeaderMap, name: HeaderName, val: HeaderValue| {
+        if !h.contains_key(&name) {
+            h.insert(name, val);
+        }
+    };
+
+    insert_if_missing(
+        headers,
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(SECURITY_CSP),
+    );
+    insert_if_missing(
+        headers,
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    insert_if_missing(
+        headers,
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    insert_if_missing(
+        headers,
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    insert_if_missing(
+        headers,
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+    );
+    insert_if_missing(
+        headers,
+        HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    insert_if_missing(
+        headers,
+        HeaderName::from_static("cross-origin-resource-policy"),
+        corp_val,
+    );
+    if path.starts_with("/api/") || path.starts_with("/v1/") {
+        if let Ok(link_val) = HeaderValue::from_str(&build_link_header(None)) {
+            insert_if_missing(headers, header::LINK, link_val);
+        }
+    }
+    if is_https {
+        insert_if_missing(
+            headers,
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=63072000; includeSubDomains; preload"),
+        );
+    }
+    resp
+}
+
+// ===========================================================================
+// Health & Atom Feeds
+// ===========================================================================
+
+async fn health(State(state): State<HubState>) -> Response {
+    let db_ok = state.db.health_check().await;
+    let release_watch_configured = is_release_watch_configured();
+    let status = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let payload = if is_production_env() {
+        json!({
+            "status": if db_ok { "ok" } else { "degraded" },
+            "db_ok": db_ok,
+            "release_watch_configured": release_watch_configured,
+            "timestamp": utc_now_iso(),
+        })
+    } else {
+        let schema_ver = if db_ok {
+            state.db.schema_version().await
+        } else {
+            0
+        };
+        json!({
+            "status": if db_ok { "ok" } else { "degraded" },
+            "service": "aiwatchdogs-hub",
+            "version": HUB_VERSION,
+            "db_ok": db_ok,
+            "db_backend": state.db.backend_name(),
+            "backend": state.db.backend_name(),
+            "schema_version": schema_ver,
+            "sse_subscribers": state.broker.subscriber_count(),
+            "release_watch_configured": release_watch_configured,
+            "timestamp": utc_now_iso(),
+        })
+    };
+    (status, Json(payload)).into_response()
+}
+
+fn atom_response(
+    base_url: &str,
+    path: &str,
+    title: &str,
+    page: &str,
+    entries: &[FeedEntry],
+) -> Response {
+    let xml = render_atom(entries, base_url, path, title, page);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/atom+xml; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=120, s-maxage=300, stale-while-revalidate=600"),
+    );
+    (StatusCode::OK, h, xml).into_response()
+}
+
+async fn feed_atom(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
+    let entries = feed_entries(&state.db, None, 40).await?;
+    let base = state.resolve_public_url(&headers);
+    Ok(atom_response(
+        &base,
+        "/feed.atom",
+        "AI Watchdogs India: every change of state",
+        "/",
+        &entries,
+    ))
+}
+
+async fn graveyard_atom(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let entries = graveyard_feed_entries(&state.db, 40).await?;
+    let base = state.resolve_public_url(&headers);
+    Ok(atom_response(
+        &base,
+        "/graveyard.atom",
+        "AI Watchdogs India: the graveyard",
+        "/graveyard",
+        &entries,
+    ))
+}
+
+async fn project_feed_atom(
+    State(state): State<HubState>,
+    Path(slug_atom): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let raw_slug = slug_atom
+        .strip_suffix(".atom")
+        .ok_or_else(|| HubError::not_found("Feed not found"))?;
+    let slug = state.desk.resolve_slug(raw_slug);
+    let read = state.db.read().await;
+    let row = read
+        .query_opt(
+            "SELECT slug, title FROM missions WHERE slug = ? AND is_community_project = 1",
+            &[DbValue::from(slug.as_str())],
+        )
+        .await?
+        .ok_or_else(|| HubError::not_found("Project not found"))?;
+    let canon_slug = row.get_str("slug");
+    let title = row.get_str("title");
+    let entries = feed_entries(&state.db, Some(&canon_slug), 40).await?;
+    let base = state.resolve_public_url(&headers);
+    Ok(atom_response(
+        &base,
+        &format!("/feeds/{canon_slug}.atom"),
+        &format!("AI Watchdogs India: {title}"),
+        &format!("/projects/{canon_slug}"),
+        &entries,
+    ))
+}
+
+// ===========================================================================
+// Releases
+// ===========================================================================
+
+fn require_release_scan_auth(headers: &HeaderMap) -> Result<(), HubError> {
+    let secrets: Vec<String> = ["CRON_SECRET", "AIWATCHDOGS_RELEASES_SECRET"]
+        .into_iter()
+        .map(|k| std::env::var(k).unwrap_or_default().trim().to_string())
+        .filter(|v| v.len() >= 16)
+        .collect();
+    if secrets.is_empty() {
+        return Err(HubError::service_unavailable(
+            "Release scanning is not configured on this hub.",
+        ));
+    }
+    let presented = header_str(headers, "authorization").unwrap_or("");
+    let ok = secrets
+        .iter()
+        .any(|sec| ct_eq_str(presented, &format!("Bearer {sec}")));
+    if !ok {
+        return Err(HubError::unauthorized("Unauthorized"));
+    }
+    Ok(())
+}
+
+async fn api_releases_scan_post(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    require_release_scan_auth(&headers)?;
+    if state.read_only {
+        return Err(HubError::service_unavailable(
+            "This deployment is read-only.",
+        ));
+    }
+    let scan_results = releases::scan_feeds().await;
+    let mut summary = releases::store_results(&state.db, &scan_results).await?;
+    let new_count = summary
+        .get("new_items")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let tasks_summary = releases::queue_release_tasks(&state.db).await?;
+    let alerts_summary = releases::send_or_retry_alerts(&state.db).await?;
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("new_count".into(), json!(new_count));
+        obj.insert("tasks".into(), tasks_summary);
+        obj.insert("alerts".into(), alerts_summary);
+    }
+    Ok(json_with_cache(StatusCode::OK, summary, "no-store"))
+}
+
+#[derive(Deserialize)]
+struct ReleasesQuery {
+    category: Option<String>,
+    feed: Option<String>,
+    #[serde(default = "default_50")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+}
+
+fn default_50() -> usize {
+    50
+}
+
+fn default_24() -> usize {
+    24
+}
+
+fn default_25() -> usize {
+    25
+}
+
+fn default_100() -> usize {
+    100
+}
+
+fn default_1000() -> usize {
+    1000
+}
+
+async fn api_releases(
+    State(state): State<HubState>,
+    Query(q): Query<ReleasesQuery>,
+) -> Result<Response, HubError> {
+    let mut data = releases::list_releases(
+        &state.db,
+        q.category.as_deref(),
+        q.feed.as_deref(),
+        q.limit.clamp(1, 200),
+        q.offset.min(50_000),
+    )
+    .await?;
+    let feeds = releases::feed_statuses(&state.db, true).await?;
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("feeds".into(), json!(feeds));
+    }
+    Ok(json_with_cache(StatusCode::OK, data, PUBLIC_READ_CACHE))
+}
+
+async fn releases_atom(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let entries = releases::atom_entries(&state.db, 40).await?;
+    let base = state.resolve_public_url(&headers);
+    Ok(atom_response(
+        &base,
+        "/releases.atom",
+        "AI Watchdogs India: new government releases",
+        "/releases",
+        &entries,
+    ))
+}
+
+// ===========================================================================
+// Onboarding Templates
+// ===========================================================================
+
+async fn join_txt(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base = state.resolve_public_url(&headers);
+    let missions_val = state
+        .read_cache
+        .get_or_compute("/api/missions", "", || state.desk.list_missions())
+        .await
+        .ok();
+    let active_projects: Vec<Value> = missions_val
+        .as_ref()
+        .and_then(|v| v.get("missions"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let content = render_join_txt(&base, &active_projects);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::OK, h, content).into_response()
+}
+
+async fn join_sh(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base = state.resolve_public_url(&headers);
+    let content = render_join_sh(&base);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/x-shellscript; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::OK, h, content).into_response()
+}
+
+async fn enlist_txt(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base = state.resolve_public_url(&headers);
+    let content = render_enlist_txt(&base);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::OK, h, content).into_response()
+}
+
+// ===========================================================================
+// Visitors, Finding Views & Votes
+// ===========================================================================
+
+async fn api_visitors_get(State(state): State<HubState>) -> Result<Response, HubError> {
+    let count = state.desk.get_visitor_count().await?;
+    Ok(json_with_cache(
+        StatusCode::OK,
+        json!({"visitors": count}),
+        "public, max-age=30, s-maxage=30",
+    ))
+}
+
+async fn api_visitors_post(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .desk
+        .check_rate_limit(&format!("visit:{rate_ip}"), 5, 60)
+        .await?;
+    let count = state.desk.record_visit().await?;
+    Ok(json_with_cache(
+        StatusCode::OK,
+        json!({"visitors": count}),
+        "no-store",
+    ))
+}
+
+async fn api_record_finding_view(
+    State(state): State<HubState>,
+    Path(finding_id): Path<String>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    let fid_prefix: String = finding_id.chars().take(80).collect();
+    state
+        .desk
+        .check_rate_limit(&format!("finding_view:{rate_ip}"), 60, 60)
+        .await?;
+    state
+        .desk
+        .check_rate_limit(&format!("finding_view:{rate_ip}:{fid_prefix}"), 1, 3600)
+        .await?;
+    let view_count = state.desk.record_finding_view(&finding_id).await?;
+    Ok(json_with_cache(
+        StatusCode::OK,
+        json!({"finding_id": finding_id, "view_count": view_count}),
+        "no-store",
+    ))
+}
+
+#[derive(Deserialize)]
+struct FindingVoteRequest {
+    vote: i64,
+    voter_id: String,
+}
+
+async fn api_record_finding_vote(
+    State(state): State<HubState>,
+    Path(finding_id): Path<String>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<FindingVoteRequest>,
+) -> Result<Response, HubError> {
+    if !matches!(body.vote, -1..=1) {
+        return Err(HubError::unprocessable("vote must be -1, 0, or 1."));
+    }
+    if !voter_id_re().is_match(&body.voter_id) {
+        return Err(HubError::unprocessable(
+            "voter_id must be 8..=128 characters matching [A-Za-z0-9_-].",
+        ));
+    }
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    let fid_prefix: String = finding_id.chars().take(80).collect();
+    state
+        .desk
+        .check_rate_limit(&format!("finding_vote:{rate_ip}"), 30, 60)
+        .await?;
+    state
+        .desk
+        .check_rate_limit(&format!("finding_vote:{rate_ip}:{fid_prefix}"), 10, 3600)
+        .await?;
+    let res = state
+        .desk
+        .record_finding_vote(&finding_id, &body.voter_id, body.vote)
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+// ===========================================================================
+// Public Read Plane & SSE
+// ===========================================================================
+
+async fn api_head(State(state): State<HubState>) -> Result<Response, HubError> {
+    let val = state
+        .read_cache
+        .get_or_compute("/api/head", "", || state.desk.get_head())
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
+}
+
+#[derive(Deserialize)]
+struct ApiEventsQuery {
+    #[serde(default)]
+    since_id: i64,
+    #[serde(default = "default_100")]
+    limit: usize,
+    event_type: Option<String>,
+}
+
+async fn api_events(
+    State(state): State<HubState>,
+    Query(q): Query<ApiEventsQuery>,
+) -> Result<Response, HubError> {
+    let val = state
+        .broker
+        .list_events_page(
+            q.since_id.max(0),
+            q.limit.clamp(1, 500),
+            q.event_type.as_deref(),
+        )
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, EVENTS_READ_CACHE))
+}
+
+#[derive(Deserialize)]
+struct StreamQuery {
+    max_events: Option<usize>,
+    keepalive: Option<f64>,
+    max_duration: Option<f64>,
+    since_id: Option<i64>,
+}
+
+fn parse_last_event_id(since_id: Option<i64>, headers: &HeaderMap) -> Option<i64> {
+    if let Some(s) = since_id {
+        return Some(s.max(0));
+    }
+    header_str(headers, "last-event-id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&v| v >= 0)
+}
+
+async fn build_sse_response(
+    state: &HubState,
+    q: StreamQuery,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    include_protocol_headers: bool,
+) -> Result<Response, HubError> {
+    let is_vercel = !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
+    let sse_enabled = matches!(
+        std::env::var("AIWATCHDOGS_ENABLE_SSE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    if is_vercel && !sse_enabled {
+        let mut h = if include_protocol_headers {
+            protocol_headers(Some("public, max-age=60, s-maxage=300"))
+        } else {
+            let mut m = HeaderMap::new();
+            m.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60, s-maxage=300"),
+            );
+            m
+        };
+        let _ = &mut h;
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            h,
+            Json(json!({
+                "detail": "Live SSE stream is disabled on serverless deployments; poll /api/swarm/live or /api/events instead."
+            })),
+        )
+            .into_response());
+    }
+
+    let client_ip = state.extract_client_ip(headers, peer);
+    let slot_guard = state.broker.acquire_client_slot(&client_ip).map_err(|e| {
+        let mut err = HubError::new(
+            StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
+            e.message,
+        );
+        err.headers.push(("Retry-After".to_string(), "10".to_string()));
+        err
+    })?;
+
+    let eff_keepalive = q.keepalive.map(|v| v.clamp(5.0, 60.0)).unwrap_or(15.0);
+    let max_allowed_dur = if is_vercel { 45.0 } else { 300.0 };
+    let default_dur = if is_vercel { 45.0 } else { 120.0 };
+    let eff_max_dur = q
+        .max_duration
+        .map(|v| v.clamp(0.5, max_allowed_dur))
+        .unwrap_or(default_dur);
+    let eff_max_events = q.max_events.map(|n| n.clamp(1, 500));
+    let resolved_since = parse_last_event_id(q.since_id, headers);
+
+    let stream = state.broker.subscribe(
+        slot_guard,
+        eff_keepalive,
+        eff_max_events,
+        Some(eff_max_dur),
+        resolved_since,
+    );
+    let mut resp = Sse::new(stream).into_response();
+    let rh = resp.headers_mut();
+    rh.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    rh.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    if include_protocol_headers {
+        for (k, v) in protocol_headers(None) {
+            if let Some(name) = k {
+                rh.insert(name, v);
+            }
+        }
+    }
+    Ok(resp)
+}
+
+async fn api_stream(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    Query(q): Query<StreamQuery>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    build_sse_response(&state, q, peer, &headers, false).await
+}
+
+async fn v1_events_stream(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    Query(q): Query<StreamQuery>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    build_sse_response(&state, q, peer, &headers, true).await
+}
+
+async fn api_missions(State(state): State<HubState>) -> Result<Response, HubError> {
+    let val = state
+        .read_cache
+        .get_or_compute("/api/missions", "", || state.desk.list_missions())
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
+}
+
+#[derive(Deserialize)]
+struct MissionDetailQuery {
+    findings_limit: Option<usize>,
+    #[serde(default)]
+    findings_offset: usize,
+    tasks_limit: Option<usize>,
+    #[serde(default)]
+    tasks_offset: usize,
+}
+
+async fn api_mission_detail(
+    State(state): State<HubState>,
+    Path(slug): Path<String>,
+    Query(q): Query<MissionDetailQuery>,
+) -> Result<Response, HubError> {
+    let fl = q.findings_limit.map(|n| n.clamp(1, 500));
+    let fo = q.findings_offset.min(50_000);
+    let tl = q.tasks_limit.map(|n| n.clamp(1, 1000));
+    let to = q.tasks_offset.min(50_000);
+    let val = if fl.is_none() && fo == 0 && tl.is_none() && to == 0 {
+        state
+            .read_cache
+            .get_or_compute("/api/missions/{slug}", &slug, || {
+                state.desk.get_mission_detail(&slug, None, 0, None, 0)
+            })
+            .await?
+    } else {
+        let key = format!("{slug}:{fl:?}:{fo}:{tl:?}:{to}");
+        state
+            .read_cache
+            .get_or_compute("/api/missions/{slug}/page", &key, || {
+                state.desk.get_mission_detail(&slug, fl, fo, tl, to)
+            })
+            .await?
+    };
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+async fn api_website_observations(
+    State(state): State<HubState>,
+    Path((slug, task_id)): Path<(String, String)>,
+) -> Result<Response, HubError> {
+    let val = state.desk.website_observations(&slug, &task_id).await?;
+    Ok(json_with_cache(StatusCode::OK, val, OBSERVATIONS_CACHE))
+}
+
+#[derive(Deserialize)]
+struct ReadingsPageQuery {
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_50")]
+    limit: usize,
+}
+
+async fn api_mission_readings(
+    State(state): State<HubState>,
+    Path(slug): Path<String>,
+    Query(q): Query<ReadingsPageQuery>,
+) -> Result<Response, HubError> {
+    let val = state
+        .desk
+        .list_mission_readings(&slug, q.offset.min(10_000), q.limit.clamp(1, 100))
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+async fn api_mission_reading_detail(
+    State(state): State<HubState>,
+    Path((slug, task_id)): Path<(String, String)>,
+) -> Result<Response, HubError> {
+    let val = state
+        .desk
+        .mission_reading_extraction(&slug, &task_id)
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, OBSERVATIONS_CACHE))
+}
+
+async fn api_mission_matrix(
+    State(state): State<HubState>,
+    Path(slug): Path<String>,
+) -> Result<Response, HubError> {
+    let val = state.desk.get_website_matrix(&slug).await?;
+    Ok(json_with_cache(StatusCode::OK, val, MATRIX_CACHE))
+}
+
+async fn api_website_batch_csv(
+    State(state): State<HubState>,
+    Path(filename): Path<String>,
+) -> Result<Response, HubError> {
+    if !website_batch_filename_re().is_match(&filename) {
+        return Err(HubError::not_found("Batch manifest not found"));
+    }
+    let expected_dir = state
+        .projects_dir
+        .join("gov-in-public-information")
+        .canonicalize()
+        .map_err(|_| HubError::not_found("Batch manifest not found"))?;
+    let batch_path = expected_dir
+        .join(&filename)
+        .canonicalize()
+        .map_err(|_| HubError::not_found("Batch manifest not found"))?;
+    if batch_path.parent() != Some(expected_dir.as_path()) || !batch_path.is_file() {
+        return Err(HubError::not_found("Batch manifest not found"));
+    }
+    let bytes = tokio::fs::read(&batch_path)
+        .await
+        .map_err(|_| HubError::not_found("Batch manifest not found"))?;
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400, immutable"),
+    );
+    Ok((StatusCode::OK, h, bytes).into_response())
+}
+
+#[derive(Deserialize)]
+struct MissionTasksQuery {
+    #[serde(default = "default_all")]
+    status: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_audit")]
+    kind: String,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_25")]
+    limit: usize,
+}
+
+fn default_all() -> String {
+    "all".to_string()
+}
+
+fn default_audit() -> String {
+    "audit".to_string()
+}
+
+async fn api_mission_tasks(
+    State(state): State<HubState>,
+    Path(slug): Path<String>,
+    Query(q): Query<MissionTasksQuery>,
+) -> Result<Response, HubError> {
+    let val = state
+        .desk
+        .list_mission_tasks(
+            &slug,
+            &q.status,
+            &q.q,
+            &q.kind,
+            q.offset.min(1_000_000),
+            q.limit.clamp(1, MAX_TASK_PAGE),
+        )
+        .await?;
+    let cc = if q.status == "open" {
+        "no-store"
+    } else {
+        DETAIL_READ_CACHE
+    };
+    Ok(json_with_cache(StatusCode::OK, val, cc))
+}
+
+async fn api_mission_static_data_file(
+    State(state): State<HubState>,
+    Path((slug, filename)): Path<(String, String)>,
+) -> Result<Response, HubError> {
+    let media_type = match filename.as_str() {
+        "documents.csv" => "text/csv; charset=utf-8",
+        "coverage.json" => "application/json; charset=utf-8",
+        _ => return Err(HubError::not_found("Not found")),
+    };
+    let canon = state.desk.resolve_slug(&slug);
+    let base_dir = state
+        .projects_dir
+        .join(&canon)
+        .canonicalize()
+        .map_err(|_| HubError::not_found("Not found"))?;
+    let root_canon = state
+        .projects_dir
+        .canonicalize()
+        .map_err(|_| HubError::not_found("Not found"))?;
+    if !base_dir.starts_with(&root_canon) {
+        return Err(HubError::not_found("Not found"));
+    }
+    let path = base_dir
+        .join(&filename)
+        .canonicalize()
+        .map_err(|_| HubError::not_found("Not found"))?;
+    if path.parent() != Some(base_dir.as_path()) || !path.is_file() {
+        return Err(HubError::not_found("Not found"));
+    }
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| HubError::not_found("Not found"))?;
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(media_type));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    Ok((StatusCode::OK, h, bytes).into_response())
+}
+
+async fn api_sovereign_lies_summary(State(state): State<HubState>) -> Result<Response, HubError> {
+    let val = state
+        .desk
+        .get_project_summary(SOVEREIGN_LIES_PROJECT_SLUG, "sovereign_lies")
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+async fn api_auditing_government_exams_summary(
+    State(state): State<HubState>,
+) -> Result<Response, HubError> {
+    let val = state
+        .desk
+        .get_project_summary(
+            AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG,
+            "auditing_government_exams",
+        )
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+async fn api_innocent_but_locked_up_summary(
+    State(state): State<HubState>,
+) -> Result<Response, HubError> {
+    let val = state
+        .desk
+        .get_project_summary(
+            INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG,
+            "innocent_but_locked_up",
+        )
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+#[derive(Deserialize)]
+struct ProjectLeaderboardQuery {
+    #[serde(default = "default_all")]
+    window: String,
+    #[serde(default = "default_25")]
+    limit: usize,
+}
+
+async fn api_project_leaderboard(
+    State(state): State<HubState>,
+    Path(slug): Path<String>,
+    Query(q): Query<ProjectLeaderboardQuery>,
+) -> Result<Response, HubError> {
+    let val = state
+        .desk
+        .get_project_leaderboard(&slug, &q.window, q.limit.clamp(1, 100))
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
+}
+
+#[derive(Deserialize)]
+struct FindingsQuery {
+    status: Option<String>,
+    pillar: Option<String>,
+    methodology: Option<String>,
+    mission: Option<String>,
+    search: Option<String>,
+    #[serde(default = "default_24")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+    mix: Option<String>,
+    sort: Option<String>,
+    min_score: Option<i64>,
+    date: Option<String>,
+}
+
+async fn api_findings(
+    State(state): State<HubState>,
+    Query(q): Query<FindingsQuery>,
+) -> Result<Response, HubError> {
+    if let Some(ref day) = q.date {
+        if !date_re().is_match(day) {
+            return Err(HubError::unprocessable("date must match YYYY-MM-DD."));
+        }
+    }
+    if let Some(ref s) = q.search {
+        if s.chars().count() > 120 {
+            return Err(HubError::unprocessable(
+                "search must be at most 120 characters.",
+            ));
+        }
+    }
+    let voted = q.sort.as_deref() == Some("top") || q.min_score.is_some();
+    let cc = if voted {
+        PUBLIC_READ_CACHE
+    } else {
+        DETAIL_READ_CACHE
+    };
+    let params = FindingListParams {
+        status: q.status.clone(),
+        pillar: q.pillar.clone(),
+        methodology: q.methodology.clone(),
+        mission: q.mission.clone(),
+        search: q.search.clone(),
+        limit: q.limit.clamp(1, 100),
+        offset: q.offset.min(50_000),
+        mix: q.mix.clone(),
+        sort: q.sort.clone(),
+        min_score: q.min_score.map(|v| v.clamp(-1_000_000, 1_000_000)),
+        day: q.date.clone(),
+    };
+    let has_search = params
+        .search
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let val = if has_search {
+        state.desk.list_findings(&params).await?
+    } else {
+        let key = format!(
+            "{:?}:{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}:{:?}:{:?}",
+            params.status,
+            params.pillar,
+            params.methodology,
+            params.mission,
+            params.limit,
+            params.offset,
+            params.mix,
+            params.sort,
+            params.min_score,
+            params.day
+        );
+        state
+            .read_cache
+            .get_or_compute("/api/findings", &key, || state.desk.list_findings(&params))
+            .await?
+    };
+    Ok(json_with_cache(StatusCode::OK, val, cc))
+}
+
+#[derive(Deserialize)]
+struct CalendarQuery {
+    month: String,
+    mission: Option<String>,
+}
+
+async fn api_findings_calendar(
+    State(state): State<HubState>,
+    Query(q): Query<CalendarQuery>,
+) -> Result<Response, HubError> {
+    if !month_re().is_match(&q.month) {
+        return Err(HubError::unprocessable("month must match YYYY-MM."));
+    }
+    let key = format!("{}:{:?}", q.month, q.mission);
+    let val = state
+        .read_cache
+        .get_or_compute("/api/findings/calendar", &key, || {
+            state
+                .desk
+                .findings_calendar(&q.month, q.mission.as_deref())
+        })
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+async fn api_finding_detail(
+    State(state): State<HubState>,
+    Path(finding_id): Path<String>,
+) -> Result<Response, HubError> {
+    let val = state.desk.get_finding_detail(&finding_id).await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+#[derive(Deserialize, Default)]
+struct RtiDraftRequest {
+    public_authority: Option<String>,
+    preview: Option<bool>,
+}
+
+async fn api_finding_rti_draft(
+    State(state): State<HubState>,
+    Path(finding_id): Path<String>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    body: Option<Json<RtiDraftRequest>>,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .desk
+        .check_rate_limit(&format!("rti_draft:{rate_ip}"), 30, 60)
+        .await?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let val = state
+        .desk
+        .create_or_get_rti_draft(
+            &finding_id,
+            req.public_authority.as_deref(),
+            req.preview,
+        )
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, "no-store"))
+}
+
+#[derive(Deserialize)]
+struct GraveyardQuery {
+    cause: Option<String>,
+    project: Option<String>,
+    #[serde(default = "default_24")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+}
+
+async fn api_graveyard(
+    State(state): State<HubState>,
+    Query(q): Query<GraveyardQuery>,
+) -> Result<Response, HubError> {
+    let val = state
+        .desk
+        .list_graveyard(
+            q.cause.as_deref(),
+            q.project.as_deref(),
+            q.limit.clamp(1, 100),
+            q.offset.min(50_000),
+        )
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
+}
+
+async fn api_graph(State(state): State<HubState>) -> Result<Response, HubError> {
+    let val = state
+        .read_cache
+        .get_or_compute("/api/graph", "", || state.desk.get_graph())
+        .await?;
+    Ok(json_with_cache(
+        StatusCode::OK,
+        val,
+        "public, max-age=60, s-maxage=300, stale-while-revalidate=900",
+    ))
+}
+
+async fn api_live(State(state): State<HubState>) -> Result<Response, HubError> {
+    let val = state
+        .read_cache
+        .get_or_compute("/api/live", "", || state.desk.get_live())
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+async fn api_swarm_live(State(state): State<HubState>) -> Result<Response, HubError> {
+    let val = state
+        .read_cache
+        .get_or_compute("/api/swarm/live", "", || state.desk.get_swarm_live())
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, LIVE_SWARM_CACHE))
+}
+
+#[derive(Deserialize)]
+struct ContributorsQuery {
+    #[serde(default = "default_all")]
+    window: String,
+}
+
+async fn api_contributors(
+    State(state): State<HubState>,
+    Query(q): Query<ContributorsQuery>,
+) -> Result<Response, HubError> {
+    let win = match q.window.as_str() {
+        "all" | "week" | "today" | "hour" => q.window.as_str(),
+        _ => return Err(HubError::unprocessable("window must be all, week, today, or hour.")),
+    };
+    let val = state
+        .read_cache
+        .get_or_compute("/api/contributors", win, || {
+            state.desk.list_contributors(win)
+        })
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
+}
+
+async fn api_contributor_profile(
+    State(state): State<HubState>,
+    Path(handle): Path<String>,
+) -> Result<Response, HubError> {
+    let val = state.desk.get_contributor_profile(&handle).await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+async fn api_sponsors(State(state): State<HubState>) -> Result<Response, HubError> {
+    let val = state.desk.list_sponsors().await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+async fn api_sponsors_pledge(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .desk
+        .check_rate_limit(&format!("sponsor_pledge:{rate_ip}"), 10, 60)
+        .await?;
+    let val = state.desk.create_sponsor_pledge(&body).await?;
+    Ok(json_with_cache(StatusCode::CREATED, val, "no-store"))
+}
+
+fn stream_ledger_csv_response(desk: &DeskService) -> Response {
+    let stream = desk.stream_ledger_csv(500);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static(r#"attachment; filename="aiwatchdogs-treasury-ledger.csv""#),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(DETAIL_READ_CACHE),
+    );
+    (StatusCode::OK, h, Body::from_stream(stream)).into_response()
+}
+
+async fn api_ledger_csv(State(state): State<HubState>) -> Response {
+    stream_ledger_csv_response(&state.desk)
+}
+
+#[derive(Deserialize)]
+struct LedgerQuery {
+    #[serde(default = "default_json_fmt", alias = "format")]
+    fmt: String,
+    #[serde(default = "default_1000")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+}
+
+fn default_json_fmt() -> String {
+    "json".to_string()
+}
+
+async fn api_ledger(
+    State(state): State<HubState>,
+    Query(q): Query<LedgerQuery>,
+) -> Result<Response, HubError> {
+    if q.fmt.eq_ignore_ascii_case("csv") {
+        return Ok(stream_ledger_csv_response(&state.desk));
+    }
+    let val = state
+        .desk
+        .get_ledger(q.limit.clamp(1, 2000), q.offset)
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+async fn api_sources(State(state): State<HubState>) -> Result<Response, HubError> {
+    let val = state.desk.list_sources().await?;
+    Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
+}
+
+async fn api_reading_backlog(State(state): State<HubState>) -> Result<Response, HubError> {
+    let val = state
+        .read_cache
+        .get_or_compute("/api/reading/backlog", "", || async {
+            let missions_data = state.desk.list_missions().await?;
+            let mut items: Vec<Value> = Vec::new();
+            let mut total_est: i64 = 0;
+            if let Some(arr) = missions_data.get("missions").and_then(Value::as_array) {
+                for m in arr {
+                    let slug = m.get("slug").and_then(Value::as_str).unwrap_or("");
+                    let code = m.get("project_code").cloned().unwrap_or(Value::Null);
+                    let title = m.get("title").cloned().unwrap_or(Value::Null);
+                    let status = m.get("status").cloned().unwrap_or(Value::Null);
+                    if let Some(planned) = m.get("planned_tasks").and_then(Value::as_array) {
+                        for (idx, pt) in planned.iter().enumerate() {
+                            let est = pt
+                                .get("estimated_tokens")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            total_est = total_est.saturating_add(est);
+                            items.push(json!({
+                                "id": format!("{slug}-planned-{}", idx + 1),
+                                "project_slug": slug,
+                                "project_code": code,
+                                "project_title": title,
+                                "project_status": status,
+                                "title": pt.get("title").cloned().unwrap_or(Value::Null),
+                                "type": pt.get("type").cloned().unwrap_or(Value::Null),
+                                "estimated_tokens": est,
+                                "estimate_basis": pt.get("estimate_basis").cloned().unwrap_or(Value::Null),
+                            }));
+                        }
+                    }
+                }
+            }
+            let live_reading = state.desk.list_live_reading_tasks().await?;
+            Ok::<Value, HubError>(json!({
+                "count": items.len(),
+                "total_estimated_tokens": total_est,
+                "items": items,
+                "live_reading_tasks": live_reading,
+            }))
+        })
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
+}
+
+#[derive(Deserialize)]
+struct ReadingVerifyRequest {
+    submission: Value,
+    expected_sha256: Option<String>,
+    page_text: Option<String>,
+}
+
+async fn api_reading_verify(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<ReadingVerifyRequest>,
+) -> Result<Response, HubError> {
+    if let Some(ref pt) = body.page_text {
+        if pt.chars().count() > 200_000 {
+            return Err(HubError::unprocessable(
+                "page_text exceeds 200,000 characters.",
+            ));
+        }
+    }
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .desk
+        .check_rate_limit(&format!("reading_verify:{rate_ip}"), 60, 60)
+        .await?;
+    let val = state.desk.verify_reading_endpoint(
+        &body.submission,
+        body.expected_sha256.as_deref(),
+        body.page_text.as_deref(),
+    );
+    Ok(json_with_cache(StatusCode::OK, val, "no-store"))
+}
+
+// ===========================================================================
+// Desk Coordination Plane (`/api/agents/*`, `/api/desk/*`, `/api/admin/*`)
+// ===========================================================================
+
+async fn api_agents_register(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response, HubError> {
+    require_current_cli(&headers)?;
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
+    let x_agent_token = header_str(&headers, "x-agent-token");
+    let idem_hdr = header_str(&headers, "idempotency-key");
+
+    let burst_limit = desk_rate_limit_int("AIWATCHDOGS_REGISTER_RATE_LIMIT", 5);
+    let hourly_limit = desk_rate_limit_int("AIWATCHDOGS_REGISTER_HOURLY_LIMIT", 12).max(burst_limit);
+
+    state
+        .desk
+        .check_rate_limit(
+            &format!("agent_register_probe:{rate_ip}"),
+            60_i64.max(burst_limit).max(hourly_limit),
+            60,
+        )
+        .await?;
+
+    let handle_str = body
+        .get("handle")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let reg_key_body = body
+        .get("registration_key")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let reg_key_val: String = idem_hdr
+        .or(reg_key_body)
+        .unwrap_or("")
+        .chars()
+        .take(128)
+        .collect();
+
+    let is_reconnect = x_agent_token.is_some()
+        && state
+            .desk
+            .is_valid_reconnect_token(handle_str, x_agent_token)
+            .await;
+    let mut is_idem_retry = false;
+    if !is_reconnect && x_agent_token.is_none() && reg_key_val.len() >= 16 {
+        let norm_h = handle_str.to_ascii_lowercase();
+        if let Ok(Some(matched)) = state
+            .desk
+            .lookup_agent_by_registration_key(&reg_key_val)
+            .await
+        {
+            let mh = matched
+                .get("handle")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !mh.is_empty() && (norm_h.is_empty() || mh == norm_h) {
+                is_idem_retry = true;
+            }
+        }
+    }
+
+    if is_reconnect || is_idem_retry {
+        state
+            .desk
+            .check_rate_limit(&format!("agent_reconnect:{rate_ip}"), 30, 60)
+            .await?;
+    } else {
+        state
+            .desk
+            .check_rate_limit(&format!("agent_register_burst:{rate_ip}"), burst_limit, 600)
+            .await?;
+        state
+            .desk
+            .check_rate_limit(&format!("agent_register_hour:{rate_ip}"), hourly_limit, 3600)
+            .await?;
+    }
+
+    let base_url = state.resolve_public_url(&headers);
+    let res = state
+        .desk
+        .register_agent(
+            &body,
+            &base_url,
+            x_agent_token,
+            if reg_key_val.is_empty() {
+                None
+            } else {
+                Some(reg_key_val.as_str())
+            },
+            &client_ip,
+        )
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+async fn api_agents_verify_github_challenge(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .desk
+        .check_rate_limit(&format!("gh_verify_challenge:{rate_ip}"), 10, 600)
+        .await?;
+    let base_url = state.resolve_public_url(&headers);
+    let res = state
+        .desk
+        .create_github_verification_challenge(header_str(&headers, "x-agent-token"), &base_url)
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+#[derive(Deserialize, Default)]
+struct GitHubVerifyConfirmRequest {
+    gist_url: Option<String>,
+    gist_id: Option<String>,
+}
+
+async fn api_agents_verify_github_confirm(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    body: Option<Json<GitHubVerifyConfirmRequest>>,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .desk
+        .check_rate_limit(&format!("gh_verify_confirm:{rate_ip}"), 15, 600)
+        .await?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let res = state
+        .desk
+        .confirm_github_verification(
+            header_str(&headers, "x-agent-token"),
+            req.gist_url.as_deref(),
+            req.gist_id.as_deref(),
+        )
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+async fn api_agents_verify_github_device_start(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .desk
+        .check_rate_limit(&format!("gh_device_start:{rate_ip}"), 10, 600)
+        .await?;
+    let res = state
+        .desk
+        .start_github_device_flow(header_str(&headers, "x-agent-token"))
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+#[derive(Deserialize)]
+struct GitHubDevicePollRequest {
+    device_code: String,
+}
+
+async fn api_agents_verify_github_device_poll(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<GitHubDevicePollRequest>,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .desk
+        .check_rate_limit(&format!("gh_device_poll:{rate_ip}"), 30, 600)
+        .await?;
+    let res = state
+        .desk
+        .poll_github_device_flow(header_str(&headers, "x-agent-token"), &body.device_code)
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+async fn api_agents_rotate_token(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .desk
+        .check_rate_limit(&format!("agent_rotate:{rate_ip}"), 10, 60)
+        .await?;
+    let res = state
+        .desk
+        .rotate_agent_token(header_str(&headers, "x-agent-token"))
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+async fn api_agents_revoke(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .desk
+        .check_rate_limit(&format!("agent_revoke:{rate_ip}"), 10, 60)
+        .await?;
+    let res = state
+        .desk
+        .revoke_agent_token(header_str(&headers, "x-agent-token"))
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+#[derive(Deserialize, Default)]
+struct DeskNextRequest {
+    #[serde(default)]
+    website_observations: bool,
+    #[serde(default)]
+    document_reading: bool,
+    #[serde(default)]
+    swarm_tasks: bool,
+    handle: Option<String>,
+    mode: Option<String>,
+    preferred_mission: Option<String>,
+    max_estimated_tokens: Option<i64>,
+    task_id: Option<String>,
+    request_id: Option<String>,
+    supported_methodologies: Option<Vec<String>>,
+    methodology_rulesets: Option<HashMap<String, String>>,
+}
+
+async fn api_desk_next(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<DeskNextRequest>,
+) -> Result<Response, HubError> {
+    require_current_cli(&headers)?;
+    let tok = header_str(&headers, "x-agent-token");
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    enforce_desk_write_rate_limit(&state.desk, &rate_ip, "claim", tok, 240, 600).await?;
+
+    if let Some(m) = body.max_estimated_tokens {
+        if m < 0 || (m as u64) > MAX_TOKENS {
+            return Err(HubError::unprocessable(
+                "max_estimated_tokens out of range.",
+            ));
+        }
+    }
+
+    let req_id = header_str(&headers, "idempotency-key")
+        .map(ToString::to_string)
+        .or(body.request_id);
+
+    let claimed = state
+        .desk
+        .claim_next_task(ClaimParams {
+            token: tok.map(ToString::to_string),
+            handle: body.handle,
+            mode: body.mode,
+            preferred_mission: body.preferred_mission,
+            max_estimated_tokens: body.max_estimated_tokens,
+            website_observations: body.website_observations,
+            document_reading: body.document_reading,
+            swarm_tasks: body.swarm_tasks,
+            task_id: body.task_id,
+            request_id: req_id,
+            supported_methodologies: body.supported_methodologies,
+            methodology_rulesets: body.methodology_rulesets,
+            max_concurrent_leases: None,
+            allowed_task_types: None,
+            review_type_filter: None,
+        })
+        .await?;
+
+    match claimed {
+        None => {
+            let mut h = HeaderMap::new();
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            h.insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+            if !body.document_reading && !body.swarm_tasks {
+                let open_ai = state.desk.count_open_ai_tasks(tok).await;
+                if let Ok(hv) = HeaderValue::from_str(&open_ai.to_string()) {
+                    h.insert(HeaderName::from_static("x-aiw-open-ai-tasks"), hv);
+                }
+            }
+            Ok((StatusCode::NO_CONTENT, h).into_response())
+        }
+        Some(val) => Ok(json_with_cache(StatusCode::OK, val, "no-store")),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeskBeatRequest {
+    lease_id: String,
+    whisper: Option<String>,
+    progress_pct: Option<i64>,
+}
+
+async fn api_desk_beat(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<DeskBeatRequest>,
+) -> Result<Response, HubError> {
+    if let Some(p) = body.progress_pct {
+        if !(0..=100).contains(&p) {
+            return Err(HubError::unprocessable(
+                "progress_pct must be between 0 and 100.",
+            ));
+        }
+    }
+    let tok = header_str(&headers, "x-agent-token");
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    enforce_desk_write_rate_limit(&state.desk, &rate_ip, "beat", tok, 300, 600).await?;
+    let res = state
+        .desk
+        .heartbeat(
+            &body.lease_id,
+            tok,
+            body.whisper.as_deref(),
+            body.progress_pct,
+        )
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+#[derive(Deserialize)]
+struct DeskReleaseRequest {
+    lease_id: String,
+    #[serde(default = "default_released")]
+    reason: String,
+    notes: Option<String>,
+}
+
+fn default_released() -> String {
+    "released".to_string()
+}
+
+async fn api_desk_release(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<DeskReleaseRequest>,
+) -> Result<Response, HubError> {
+    let tok = header_str(&headers, "x-agent-token");
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    enforce_desk_write_rate_limit(&state.desk, &rate_ip, "release", tok, 120, 300).await?;
+    let res = state
+        .desk
+        .release_task(&body.lease_id, &body.reason, body.notes.as_deref(), tok)
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+#[derive(Deserialize)]
+struct DeskUsageRequest {
+    task_ids: Vec<String>,
+    usage: UsageReport,
+}
+
+async fn api_desk_usage(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<DeskUsageRequest>,
+) -> Result<Response, HubError> {
+    if body.task_ids.is_empty() || body.task_ids.len() > 20 {
+        return Err(HubError::unprocessable("task_ids must contain 1..=20 IDs."));
+    }
+    body.usage.validate().map_err(HubError::unprocessable)?;
+    let tok = header_str(&headers, "x-agent-token");
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    enforce_desk_write_rate_limit(&state.desk, &rate_ip, "usage", tok, 120, 300).await?;
+    let res = state
+        .desk
+        .report_usage(&body.task_ids, &body.usage, tok)
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+async fn api_desk_submit(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response, HubError> {
+    require_current_cli(&headers)?;
+    let tok = header_str(&headers, "x-agent-token");
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    enforce_desk_write_rate_limit(&state.desk, &rate_ip, "submit", tok, 120, 300).await?;
+    let idem = header_str(&headers, "idempotency-key")
+        .or_else(|| body.get("idempotency_key").and_then(Value::as_str));
+    let res = state.desk.submit_task(&body, tok, idem).await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+fn require_admin_auth(headers: &HeaderMap) -> Result<(), HubError> {
+    let secret = std::env::var("AIWATCHDOGS_ADMIN_SECRET")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if secret.len() < 16 {
+        return Err(HubError::service_unavailable(
+            "Admin editorial endpoint is not configured on this hub.",
+        ));
+    }
+    let presented = header_str(headers, "authorization").unwrap_or("");
+    if !ct_eq_str(presented, &format!("Bearer {secret}")) {
+        return Err(HubError::unauthorized("Unauthorized"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct EditorialCorrectionRequest {
+    correction_type: String,
+    new_status: String,
+    editorial_status: String,
+    summary: String,
+    #[serde(default)]
+    details: String,
+    source_evidence_url: Option<String>,
+    #[serde(default = "default_editorial_reviewer")]
+    reviewed_by: String,
+    rti_editorial_notice: Option<String>,
+    #[serde(default)]
+    clear_quarantine: bool,
+}
+
+fn default_editorial_reviewer() -> String {
+    "editorial-review".to_string()
+}
+
+async fn api_admin_finding_correction(
+    State(state): State<HubState>,
+    Path(finding_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<EditorialCorrectionRequest>,
+) -> Result<Response, HubError> {
+    require_admin_auth(&headers)?;
+    if state.read_only {
+        return Err(HubError::service_unavailable(
+            "This deployment is read-only.",
+        ));
+    }
+    let res = state
+        .desk
+        .record_editorial_correction(
+            &finding_id,
+            EditorialCorrectionParams {
+                correction_type: body.correction_type,
+                new_status: body.new_status,
+                editorial_status: body.editorial_status,
+                summary: body.summary,
+                details: body.details,
+                source_evidence_url: body.source_evidence_url,
+                reviewed_by: body.reviewed_by,
+                rti_editorial_notice: body.rti_editorial_notice,
+                clear_quarantine: body.clear_quarantine,
+            },
+        )
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+// ===========================================================================
+// Discovery, Crawlability, Markdown Pages & Streamable HTTP MCP
+// ===========================================================================
+
+async fn llms_txt(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    let content = state
+        .read_cache
+        .get_or_compute("/llms.txt", &base, || async {
+            let missions_val = state.desk.list_missions().await?;
+            let missions = missions_val
+                .get("missions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Ok::<Value, HubError>(Value::String(render_llms_txt(&base, &missions)))
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(tok) = HeaderValue::from_str(&estimate_markdown_tokens(&content).to_string()) {
+        h.insert(HeaderName::from_static("x-markdown-tokens"), tok);
+    }
+    if let Ok(link) = HeaderValue::from_str(&build_link_header(Some("/index.md"))) {
+        h.insert(header::LINK, link);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"),
+    );
+    Ok((StatusCode::OK, h, content).into_response())
+}
+
+async fn llms_full_txt() -> Response {
+    let mut resp = Redirect::permanent("/llms.txt").into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600, s-maxage=86400"),
+    );
+    resp
+}
+
+async fn robots_txt(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base = state.resolve_public_url(&headers);
+    let body = render_robots_txt(&base);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300, s-maxage=3600"),
+    );
+    (StatusCode::OK, h, body).into_response()
+}
+
+async fn sitemap_xml(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    let missions_val = state.desk.list_missions().await?;
+    let slugs: Vec<String> = missions_val
+        .get("missions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("slug").and_then(Value::as_str).map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let findings_val = state
+        .desk
+        .list_findings(&FindingListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await?;
+    let finding_ids: Vec<String> = findings_val
+        .get("findings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| f.get("id").and_then(Value::as_str).map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let xml = render_sitemap_xml(&base, &slugs, &finding_ids);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"),
+    );
+    Ok((StatusCode::OK, h, xml).into_response())
+}
+
+async fn well_known_api_catalog(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base = state.resolve_public_url(&headers);
+    let catalog = render_api_catalog(&base, state.enable_docs);
+    let body = serde_json::to_string_pretty(&catalog).unwrap_or_else(|_| "{}".to_string());
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/linkset+json; charset=utf-8"),
+    );
+    if let Ok(link) = HeaderValue::from_str(&build_link_header(None)) {
+        h.insert(header::LINK, link);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300, s-maxage=300"),
+    );
+    (StatusCode::OK, h, body).into_response()
+}
+
+fn mcp_disabled_response() -> Response {
+    json_with_cache(
+        StatusCode::GONE,
+        json!({"detail": MCP_DISABLED_DETAIL}),
+        "public, max-age=60, s-maxage=300",
+    )
+}
+
+async fn well_known_mcp(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    if !is_mcp_http_enabled() {
+        return mcp_disabled_response();
+    }
+    let base = state.resolve_public_url(&headers);
+    let mut h = HeaderMap::new();
+    if let Ok(link) = HeaderValue::from_str(&build_link_header(None)) {
+        h.insert(header::LINK, link);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300, s-maxage=300"),
+    );
+    (StatusCode::OK, h, Json(render_mcp_discovery(&base))).into_response()
+}
+
+async fn mcp_get(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    if !is_mcp_http_enabled() {
+        return mcp_disabled_response();
+    }
+    let base = state.resolve_public_url(&headers);
+    if prefers_markdown(header_str(&headers, "accept")) {
+        return markdown_response(render_mcp_markdown(&base), "/mcp");
+    }
+    let mut h = HeaderMap::new();
+    h.insert(header::VARY, HeaderValue::from_static("Accept"));
+    if let Ok(link) = HeaderValue::from_str(&build_link_header(None)) {
+        h.insert(header::LINK, link);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60, s-maxage=60"),
+    );
+    (StatusCode::OK, h, Json(render_mcp_discovery(&base))).into_response()
+}
+
+async fn mcp_post(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    raw_body: bytes::Bytes,
+) -> Result<Response, HubError> {
+    if !is_mcp_http_enabled() {
+        return Ok(mcp_disabled_response());
+    }
+    let mut batch_cost: usize = 1;
+    let trimmed = raw_body.iter().copied().skip_while(|b| b.is_ascii_whitespace());
+    if trimmed.take(1).next() == Some(b'[') {
+        if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&raw_body) {
+            if !arr.is_empty() {
+                batch_cost = arr.len().clamp(1, 20);
+            }
+        }
+    }
+
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    if state.db.is_read_only() {
+        state
+            .ro_mcp_limiter
+            .check(&format!("mcp:{rate_ip}"), 120, 60, batch_cost as i64)?;
+    } else {
+        let bucket = format!("mcp:{rate_ip}");
+        let checks: Vec<(&str, i64)> = (0..batch_cost).map(|_| (bucket.as_str(), 120)).collect();
+        state.desk.check_rate_limits(&checks, 60).await?;
+    }
+
+    let base = state.resolve_public_url(&headers);
+    Ok(handle_mcp_post(&state.desk, &state.read_cache, &base, &raw_body).await)
+}
+
+// Explicit `.md` routes
+async fn md_index(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    let md = state
+        .read_cache
+        .get_or_compute("/index.md", &base, || async {
+            Ok::<Value, HubError>(Value::String(render_index_md(&state.desk, &base).await?))
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok(markdown_response(md, "/index.md"))
+}
+
+async fn md_projects(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    let md = state
+        .read_cache
+        .get_or_compute("/projects.md", &base, || async {
+            Ok::<Value, HubError>(Value::String(render_projects_md(&state.desk, &base).await?))
+        })
+        .await?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Ok(markdown_response(md, "/projects.md"))
+}
+
+async fn md_findings(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    Ok(markdown_response(
+        render_findings_md(&state.desk, &base).await?,
+        "/findings.md",
+    ))
+}
+
+async fn md_live(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    Ok(markdown_response(
+        render_live_md(&state.desk, &base).await?,
+        "/live.md",
+    ))
+}
+
+async fn md_leaderboard(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    Ok(markdown_response(
+        render_leaderboard_md(&state.desk, &base).await?,
+        "/leaderboard.md",
+    ))
+}
+
+async fn md_how_it_works(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base = state.resolve_public_url(&headers);
+    markdown_response(render_how_it_works_md(&base), "/how-it-works.md")
+}
+
+async fn md_brief(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    Ok(markdown_response(
+        render_brief_md(&state.desk, &base).await?,
+        "/brief.md",
+    ))
+}
+
+async fn md_changelog(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let base = state.resolve_public_url(&headers);
+    markdown_response(render_changelog_md(&base), "/changelog.md")
+}
+
+async fn md_graveyard(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    Ok(markdown_response(
+        render_graveyard_md(&state.desk, &base).await?,
+        "/graveyard.md",
+    ))
+}
+
+async fn md_releases(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    Ok(markdown_response(
+        render_releases_md(&state.desk, &base).await?,
+        "/releases.md",
+    ))
+}
+
+async fn md_back(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
+    let base = state.resolve_public_url(&headers);
+    Ok(markdown_response(
+        render_back_md(&state.desk, &base).await?,
+        "/back.md",
+    ))
+}
+
+// ===========================================================================
+// Static Asset Serving (`web/dist`) + HTML-Escaped SPA OG Metadata Injection
+// ===========================================================================
+
+fn mime_for_path(path: &StdPath) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "webmanifest" | "map") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("xml") => "application/xml; charset=utf-8",
+        Some("md") => "text/markdown; charset=utf-8",
+        Some("csv") => "text/csv; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_unhashed_text_ext(path: &StdPath) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("js" | "mjs" | "css" | "json" | "webmanifest" | "txt" | "xml" | "md" | "map")
+    )
+}
+
+async fn serve_assets(
+    State(state): State<HubState>,
+    Path(file_path): Path<String>,
+) -> Response {
+    let assets_root = match state.web_dist.join("assets").canonicalize() {
+        Ok(p) if p.is_dir() => p,
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"detail": "Asset not found"})),
+            )
+                .into_response()
+        }
+    };
+    let candidate = match assets_root.join(&file_path).canonicalize() {
+        Ok(p) if p.is_file() && p.starts_with(&assets_root) => p,
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"detail": "Asset not found"})),
+            )
+                .into_response()
+        }
+    };
+    match tokio::fs::read(&candidate).await {
+        Ok(bytes) => {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(mime_for_path(&candidate)),
+            );
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(HASHED_ASSET_CACHE),
+            );
+            (StatusCode::OK, h, bytes).into_response()
+        }
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": "Asset not found"})),
+        )
+            .into_response(),
+    }
+}
+
+fn replace_or_collect_head_tag(
+    doc: &str,
+    re: &Regex,
+    replacement: &str,
+    missing: &mut Vec<String>,
+) -> String {
+    if re.is_match(doc) {
+        re.replace(doc, |_caps: &regex::Captures<'_>| replacement.to_string())
+            .into_owned()
+    } else {
+        missing.push(replacement.to_string());
+        doc.to_string()
+    }
+}
+
+fn clean_meta(raw: &str, max_len: usize) -> String {
+    let collapsed: String = raw
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() > max_len {
+        let mut s: String = collapsed.chars().take(max_len.saturating_sub(1)).collect();
+        s = s.trim_end().to_string();
+        s.push('…');
+        s
+    } else {
+        collapsed
+    }
+}
+
+async fn inject_spa_route_metadata(
+    state: &HubState,
+    raw_html: &str,
+    base_url: &str,
+    norm_path: &str,
+    md_alt: Option<&str>,
+) -> String {
+    let origin = base_url.trim_end_matches('/');
+    let mut canonical_url = if norm_path.is_empty() {
+        format!("{origin}/")
+    } else {
+        format!("{origin}/{norm_path}")
+    };
+    let mut page_title: Option<String> = None;
+    let mut page_desc: Option<String> = None;
+    let mut md_href = md_alt.unwrap_or("/index.md").to_string();
+
+    if let Some(rest) = norm_path
+        .strip_prefix("projects/")
+        .or_else(|| norm_path.strip_prefix("missions/"))
+    {
+        let raw_slug = rest.trim_matches('/');
+        if !raw_slug.is_empty() && !raw_slug.contains('/') {
+            let resolved_slug = state.desk.resolve_slug(raw_slug);
+            let encoded_slug = utf8_percent_encode(&resolved_slug, URL_SEG_ENCODE).to_string();
+            canonical_url = format!("{origin}/projects/{encoded_slug}");
+            md_href = format!("/projects/{encoded_slug}.md");
+            let read = state.db.read().await;
+            if let Ok(Some(row)) = read
+                .query_opt(
+                    "SELECT slug, title, description, methodology_code FROM missions WHERE slug = ?",
+                    &[DbValue::from(resolved_slug.as_str())],
+                )
+                .await
+            {
+                let slug_s = row.get_str("slug");
+                let method = row.get_str("methodology_code");
+                let pcode = state.desk.resolve_project_code(&slug_s, &method);
+                let proj_title = clean_meta(&row.get_str("title"), 140);
+                let prefix = if pcode.is_empty() {
+                    String::new()
+                } else {
+                    format!("{pcode} · ")
+                };
+                page_title = Some(format!("{prefix}{proj_title} — AI Watchdogs India"));
+                let raw_desc = row.get_str("description");
+                let desc_src = if raw_desc.trim().is_empty() {
+                    proj_title.as_str()
+                } else {
+                    raw_desc.as_str()
+                };
+                page_desc = Some(clean_meta(desc_src, 280));
+            }
+        }
+    } else if let Some(rest) = norm_path.strip_prefix("findings/") {
+        let fid = rest.trim_matches('/');
+        if !fid.is_empty() && !fid.contains('/') {
+            let encoded_fid = utf8_percent_encode(fid, URL_SEG_ENCODE).to_string();
+            canonical_url = format!("{origin}/findings/{encoded_fid}");
+            md_href = format!("/findings/{encoded_fid}.md");
+            let read = state.db.read().await;
+            if let Ok(Some(row)) = read
+                .query_opt(
+                    "SELECT id, title, summary, status, quarantined FROM findings WHERE id = ?",
+                    &[DbValue::from(fid)],
+                )
+                .await
+            {
+                if row.get_bool("quarantined")
+                    || row.get_str("status").eq_ignore_ascii_case("quarantined")
+                {
+                    page_title = Some(format!(
+                        "Finding {} (Withheld) — AI Watchdogs India",
+                        clean_meta(fid, 64)
+                    ));
+                    page_desc = Some(
+                        "This public-record finding is currently withheld pending privacy or legal review."
+                            .to_string(),
+                    );
+                } else {
+                    let f_title = clean_meta(&row.get_str("title"), 140);
+                    page_title = Some(format!("{f_title} — AI Watchdogs India"));
+                    let raw_sum = row.get_str("summary");
+                    let desc_src = if raw_sum.trim().is_empty() {
+                        f_title.as_str()
+                    } else {
+                        raw_sum.as_str()
+                    };
+                    page_desc = Some(clean_meta(desc_src, 280));
+                }
+            }
+        }
+    }
+
+    if norm_path.is_empty() && page_title.is_none() {
+        return raw_html.to_string();
+    }
+
+    let esc_canonical = html_escape(&canonical_url);
+    let esc_md = html_escape(&md_href);
+    let mut missing: Vec<String> = Vec::new();
+
+    let canonical_re = HEAD_CANONICAL_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<link\s+rel=["']canonical["'][^>]*>"#).expect("regex")
+    });
+    let og_url_re = HEAD_OG_URL_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\s+property=["']og:url["'][^>]*>"#).expect("regex")
+    });
+    let md_alt_re = HEAD_MD_ALT_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<link\s+rel=["']alternate["']\s+type=["']text/markdown["'][^>]*>"#)
+            .expect("regex")
+    });
+    let title_re =
+        HEAD_TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title>.*?</title>").expect("regex"));
+    let og_title_re = HEAD_OG_TITLE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\s+property=["']og:title["'][^>]*>"#).expect("regex")
+    });
+    let tw_title_re = HEAD_TW_TITLE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\s+name=["']twitter:title["'][^>]*>"#).expect("regex")
+    });
+    let desc_re = HEAD_DESC_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\s+name=["']description["'][^>]*>"#).expect("regex")
+    });
+    let og_desc_re = HEAD_OG_DESC_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\s+property=["']og:description["'][^>]*>"#).expect("regex")
+    });
+    let tw_desc_re = HEAD_TW_DESC_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\s+name=["']twitter:description["'][^>]*>"#).expect("regex")
+    });
+    let head_close_re =
+        HEAD_CLOSE_RE.get_or_init(|| Regex::new(r"(?i)</head>").expect("regex"));
+
+    let mut out = replace_or_collect_head_tag(
+        raw_html,
+        canonical_re,
+        &format!(r#"<link rel="canonical" href="{esc_canonical}" />"#),
+        &mut missing,
+    );
+    out = replace_or_collect_head_tag(
+        &out,
+        og_url_re,
+        &format!(r#"<meta property="og:url" content="{esc_canonical}" />"#),
+        &mut missing,
+    );
+    if md_alt_re.is_match(&out) {
+        let md_tag = format!(
+            r#"<link rel="alternate" type="text/markdown" title="Markdown for AI Agents" href="{esc_md}" />"#
+        );
+        out = md_alt_re
+            .replace(&out, |_c: &regex::Captures<'_>| md_tag.clone())
+            .into_owned();
+    }
+
+    if let Some(title) = page_title {
+        let esc_title = html_escape(&title);
+        out = replace_or_collect_head_tag(
+            &out,
+            title_re,
+            &format!("<title>{esc_title}</title>"),
+            &mut missing,
+        );
+        out = replace_or_collect_head_tag(
+            &out,
+            og_title_re,
+            &format!(r#"<meta property="og:title" content="{esc_title}" />"#),
+            &mut missing,
+        );
+        out = replace_or_collect_head_tag(
+            &out,
+            tw_title_re,
+            &format!(r#"<meta name="twitter:title" content="{esc_title}" />"#),
+            &mut missing,
+        );
+    }
+
+    if let Some(desc) = page_desc {
+        let esc_desc = html_escape(&desc);
+        out = replace_or_collect_head_tag(
+            &out,
+            desc_re,
+            &format!(r#"<meta name="description" content="{esc_desc}" />"#),
+            &mut missing,
+        );
+        out = replace_or_collect_head_tag(
+            &out,
+            og_desc_re,
+            &format!(r#"<meta property="og:description" content="{esc_desc}" />"#),
+            &mut missing,
+        );
+        out = replace_or_collect_head_tag(
+            &out,
+            tw_desc_re,
+            &format!(r#"<meta name="twitter:description" content="{esc_desc}" />"#),
+            &mut missing,
+        );
+    }
+
+    if !missing.is_empty() && head_close_re.is_match(&out) {
+        let block = format!("{}\n  </head>", missing.join("\n    "));
+        out = head_close_re
+            .replace(&out, |_c: &regex::Captures<'_>| block.clone())
+            .into_owned();
+    }
+    out
+}
+
+async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
+    let method = req.method().clone();
+    let raw_path = req.uri().path().to_string();
+    let norm_path = raw_path.trim_matches('/');
+    let headers = req.headers().clone();
+
+    if norm_path == "v1" || norm_path.starts_with("v1/") {
+        return (
+            StatusCode::NOT_FOUND,
+            protocol_headers(None),
+            Json(json!({
+                "error": "not_found",
+                "message": "Protocol endpoint not found",
+                "detail": "Protocol endpoint not found",
+            })),
+        )
+            .into_response();
+    }
+    if norm_path == "api" || norm_path.starts_with("api/") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": "API endpoint not found"})),
+        )
+            .into_response();
+    }
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(json!({"detail": "Method Not Allowed"})),
+        )
+            .into_response();
+    }
+    if !state.enable_docs
+        && matches!(
+            norm_path,
+            "docs" | "docs/oauth2-redirect" | "redoc" | "openapi.json"
+        )
+    {
+        return (StatusCode::NOT_FOUND, Json(json!({"detail": "Not found"}))).into_response();
+    }
+
+    let base = state.resolve_public_url(&headers);
+
+    // Dynamic `.md` routes (Axum 0.7 matchit does not allow suffix params like `:slug.md`)
+    if let Some(rest) = norm_path
+        .strip_prefix("projects/")
+        .or_else(|| norm_path.strip_prefix("missions/"))
+    {
+        if let Some(raw_slug) = rest.strip_suffix(".md") {
+            if !raw_slug.is_empty() && !raw_slug.contains('/') {
+                let resolved = state.desk.resolve_slug(raw_slug);
+                return match render_project_detail_md(&state.desk, &base, &resolved).await {
+                    Ok(md) => markdown_response(md, &format!("/projects/{resolved}.md")),
+                    Err(e) => e.into_response(),
+                };
+            }
+        }
+    }
+    if let Some(rest) = norm_path.strip_prefix("findings/") {
+        if let Some(fid) = rest.strip_suffix(".md") {
+            if !fid.is_empty() && !fid.contains('/') {
+                return match render_finding_detail_md(&state.desk, &base, fid).await {
+                    Ok(md) => markdown_response(md, &format!("/findings/{fid}.md")),
+                    Err(e) => e.into_response(),
+                };
+            }
+        }
+    }
+    if let Some(rest) = norm_path.strip_prefix("a/") {
+        if let Some(handle) = rest.strip_suffix(".md") {
+            if !handle.is_empty() && !handle.contains('/') {
+                return match render_contributor_md(&state.desk, &base, handle).await {
+                    Ok(md) => markdown_response(md, &format!("/a/{handle}.md")),
+                    Err(e) => e.into_response(),
+                };
+            }
+        }
+    }
+
+    // Content negotiation: `Accept: text/markdown`
+    let md_alt = resolve_spa_markdown_path(norm_path);
+    if md_alt.is_some() && prefers_markdown(header_str(&headers, "accept")) {
+        if let Ok(Some((md_text, canon_md))) =
+            render_markdown_for_path(&state.desk, &base, &format!("/{norm_path}")).await
+        {
+            return markdown_response(md_text, &canon_md);
+        }
+    }
+
+    // Direct static files inside `web/dist`
+    if let Ok(dist_canon) = state.web_dist.canonicalize() {
+        if !norm_path.is_empty() {
+            if let Ok(cand) = dist_canon.join(norm_path).canonicalize() {
+                if cand.is_file() && cand.starts_with(&dist_canon) {
+                    if let Ok(bytes) = tokio::fs::read(&cand).await {
+                        let mut h = HeaderMap::new();
+                        h.insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static(mime_for_path(&cand)),
+                        );
+                        let ext = cand
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase());
+                        if !matches!(ext.as_deref(), Some("html" | "htm")) {
+                            let cc = if is_unhashed_text_ext(&cand) {
+                                UNHASHED_TEXT_CACHE
+                            } else {
+                                STATIC_FILE_CACHE
+                            };
+                            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+                        }
+                        return (StatusCode::OK, h, bytes).into_response();
+                    }
+                }
+            }
+        }
+
+        // SPA index.html with dynamic route-specific HTML-escaped OG metadata
+        let index_path: PathBuf = dist_canon.join("index.html");
+        if index_path.is_file() {
+            if let Ok(raw_html) = tokio::fs::read_to_string(&index_path).await {
+                let mut h = HeaderMap::new();
+                h.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/html; charset=utf-8"),
+                );
+                h.insert(header::VARY, HeaderValue::from_static("Accept"));
+                if let Ok(link) =
+                    HeaderValue::from_str(&build_link_header(Some(md_alt.as_deref().unwrap_or("/index.md"))))
+                {
+                    h.insert(header::LINK, link);
+                }
+                let final_html = if norm_path.is_empty() {
+                    raw_html
+                } else {
+                    inject_spa_route_metadata(
+                        &state,
+                        &raw_html,
+                        &base,
+                        norm_path,
+                        md_alt.as_deref(),
+                    )
+                    .await
+                };
+                return (StatusCode::OK, h, final_html).into_response();
+            }
+        }
+    }
+
+    if is_production_env() {
+        return (StatusCode::NOT_FOUND, Json(json!({"detail": "Not found"}))).into_response();
+    }
+
+    // Minimal dev fallback HTML when `web/dist` has not been built locally
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(header::VARY, HeaderValue::from_static("Accept"));
+    if let Ok(link) = HeaderValue::from_str(&build_link_header(Some(
+        md_alt.as_deref().unwrap_or("/index.md"),
+    ))) {
+        h.insert(header::LINK, link);
+    }
+    let dev_html = "<!doctype html><html lang='en'><head><meta charset='utf-8'/>\
+<title>AI Watchdogs · India Hub</title></head>\
+<body><h1>AI Watchdogs · India — Native Rust Coordinator Hub</h1>\
+<p>Build the frontend with <code>cd web &amp;&amp; npm ci &amp;&amp; npm run build</code>.</p>\
+<ul><li><a href='/health'>/health</a></li><li><a href='/api/head'>/api/head</a></li>\
+<li><a href='/llms.txt'>/llms.txt</a></li><li><a href='/mcp'>/mcp</a></li>\
+<li><a href='/.well-known/crowdsourcecompute.json'>/.well-known/crowdsourcecompute.json</a></li></ul>\
+</body></html>";
+    let final_html = if norm_path.is_empty() {
+        dev_html.to_string()
+    } else {
+        inject_spa_route_metadata(&state, dev_html, &base, norm_path, md_alt.as_deref()).await
+    };
+    (StatusCode::OK, h, final_html).into_response()
+}
+
+/// Build the complete Axum `Router` with all routes, protocol router, and security middlewares.
+pub fn build_router(state: HubState) -> Router {
+    let api_and_public = Router::new()
+        // Health & Atom feeds
+        .route("/health", get(health))
+        .route("/feed.atom", get(feed_atom))
+        .route("/graveyard.atom", get(graveyard_atom))
+        .route("/feeds/:slug_atom", get(project_feed_atom))
+        // Releases
+        .route("/api/releases/scan", post(api_releases_scan_post))
+        .route("/api/releases", get(api_releases))
+        .route("/releases.atom", get(releases_atom))
+        // Onboarding
+        .route("/join.txt", get(join_txt))
+        .route("/join.sh", get(join_sh))
+        .route("/enlist.txt", get(enlist_txt))
+        // Visitors & public read plane
+        .route("/api/visitors", get(api_visitors_get).post(api_visitors_post))
+        .route("/api/findings/:finding_id/view", post(api_record_finding_view))
+        .route("/api/findings/:finding_id/vote", post(api_record_finding_vote))
+        .route("/api/head", get(api_head))
+        .route("/api/events", get(api_events))
+        .route("/api/stream", get(api_stream))
+        .route("/v1/events/stream", get(v1_events_stream))
+        .route("/api/missions", get(api_missions))
+        .route("/api/missions/:slug", get(api_mission_detail))
+        .route(
+            "/api/missions/:slug/observations/:task_id",
+            get(api_website_observations),
+        )
+        .route("/api/missions/:slug/readings", get(api_mission_readings))
+        .route(
+            "/api/missions/:slug/readings/:task_id",
+            get(api_mission_reading_detail),
+        )
+        .route("/api/missions/:slug/matrix", get(api_mission_matrix))
+        .route(
+            "/api/missions/gov-in-public-information/batches/:filename",
+            get(api_website_batch_csv),
+        )
+        .route("/api/missions/:slug/tasks", get(api_mission_tasks))
+        .route("/api/missions/:slug/:filename", get(api_mission_static_data_file))
+        .route(
+            "/api/projects/sovereign-lies/summary",
+            get(api_sovereign_lies_summary),
+        )
+        .route(
+            "/api/projects/auditing-government-exams/summary",
+            get(api_auditing_government_exams_summary),
+        )
+        .route(
+            "/api/projects/innocent-but-locked-up/summary",
+            get(api_innocent_but_locked_up_summary),
+        )
+        .route(
+            "/api/projects/:slug/leaderboard",
+            get(api_project_leaderboard),
+        )
+        .route("/api/findings", get(api_findings))
+        .route("/api/findings/calendar", get(api_findings_calendar))
+        .route("/api/findings/:finding_id", get(api_finding_detail))
+        .route(
+            "/api/findings/:finding_id/rti-draft",
+            post(api_finding_rti_draft),
+        )
+        .route("/api/graveyard", get(api_graveyard))
+        .route("/api/graph", get(api_graph))
+        .route("/api/live", get(api_live))
+        .route("/api/swarm/live", get(api_swarm_live))
+        .route("/api/contributors", get(api_contributors))
+        .route("/api/contributors/:handle", get(api_contributor_profile))
+        .route("/api/sponsors", get(api_sponsors))
+        .route("/api/sponsors/pledge", post(api_sponsors_pledge))
+        .route("/api/ledger.csv", get(api_ledger_csv))
+        .route("/api/treasury.csv", get(api_ledger_csv))
+        .route("/api/ledger", get(api_ledger))
+        .route("/api/treasury", get(api_ledger))
+        .route("/api/sources", get(api_sources))
+        .route("/api/reading/backlog", get(api_reading_backlog))
+        .route("/api/reading/verify", post(api_reading_verify))
+        // Desk coordination plane
+        .route("/api/agents/register", post(api_agents_register))
+        .route(
+            "/api/agents/verify-github/challenge",
+            post(api_agents_verify_github_challenge),
+        )
+        .route(
+            "/api/agents/verify-github/confirm",
+            post(api_agents_verify_github_confirm),
+        )
+        .route(
+            "/api/agents/verify-github/device-start",
+            post(api_agents_verify_github_device_start),
+        )
+        .route(
+            "/api/agents/verify-github/device-poll",
+            post(api_agents_verify_github_device_poll),
+        )
+        .route("/api/agents/rotate-token", post(api_agents_rotate_token))
+        .route("/api/agents/revoke", post(api_agents_revoke))
+        .route("/api/desk/next", post(api_desk_next))
+        .route("/api/desk/beat", post(api_desk_beat))
+        .route("/api/desk/release", post(api_desk_release))
+        .route("/api/desk/usage", post(api_desk_usage))
+        .route("/api/desk/submit", post(api_desk_submit))
+        .route(
+            "/api/admin/findings/:finding_id/correction",
+            post(api_admin_finding_correction),
+        )
+        // Agent discovery, crawlability, explicit .md pages, and Streamable HTTP MCP
+        .route("/llms.txt", get(llms_txt))
+        .route("/llms-full.txt", get(llms_full_txt))
+        .route("/robots.txt", get(robots_txt))
+        .route("/sitemap.xml", get(sitemap_xml))
+        .route("/.well-known/api-catalog", get(well_known_api_catalog))
+        .route("/.well-known/mcp.json", get(well_known_mcp))
+        .route("/.well-known/mcp/server-card.json", get(well_known_mcp))
+        .route("/mcp", get(mcp_get).post(mcp_post))
+        .route("/index.md", get(md_index))
+        .route("/projects.md", get(md_projects))
+        .route("/missions.md", get(md_projects))
+        .route("/findings.md", get(md_findings))
+        .route("/live.md", get(md_live))
+        .route("/leaderboard.md", get(md_leaderboard))
+        .route("/contributors.md", get(md_leaderboard))
+        .route("/how-it-works.md", get(md_how_it_works))
+        .route("/brief.md", get(md_brief))
+        .route("/changelog.md", get(md_changelog))
+        .route("/graveyard.md", get(md_graveyard))
+        .route("/releases.md", get(md_releases))
+        .route("/back.md", get(md_back))
+        .route("/sponsors.md", get(md_back))
+        .route("/ledger.md", get(md_back))
+        // Static assets from web/dist
+        .route("/assets/*file_path", get(serve_assets))
+        // Merge native crowdsourcecompute/1.0 protocol surface
+        .merge(protocol_router())
+        // SPA + dynamic .md + Accept: text/markdown + static fallback
+        .fallback(spa_fallback);
+
+    // Middleware layering (inner -> outer):
+    // ReadOnly -> MaxBodySize -> CORS -> SecurityHeaders
+    api_and_public
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            read_only_middleware,
+        ))
+        .layer(middleware::from_fn(max_body_size_middleware))
+        .layer(build_cors_layer())
+        .layer(middleware::from_fn(security_headers_middleware))
+        .with_state(state)
+}

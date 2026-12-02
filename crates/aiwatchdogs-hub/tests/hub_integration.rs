@@ -1,0 +1,1033 @@
+#![forbid(unsafe_code)]
+
+use aiwatchdogs_hub::{create_hub, HubConfig};
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Method, Request, StatusCode};
+use axum::Router;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+fn repo_projects_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("projects")
+}
+
+async fn send_req(app: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
+    let resp = app.clone().oneshot(req).await.expect("oneshot request");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    (status, headers, text)
+}
+
+async fn get_json(app: &Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .body(Body::empty())
+        .expect("build GET");
+    let (status, headers, text) = send_req(app, req).await;
+    let val = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "_raw": text }));
+    (status, headers, val)
+}
+
+async fn post_json(
+    app: &Router,
+    uri: &str,
+    body: Value,
+    extra_headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    for &(k, v) in extra_headers {
+        builder = builder.header(k, v);
+    }
+    let req = builder
+        .body(Body::from(body.to_string()))
+        .expect("build POST");
+    let (status, headers, text) = send_req(app, req).await;
+    let val = if text.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({ "_raw": text }))
+    };
+    (status, headers, val)
+}
+
+async fn make_test_hub(
+    tmp: &TempDir,
+    projects_dir: Option<PathBuf>,
+    web_dist: Option<PathBuf>,
+    read_only: bool,
+) -> (Router, aiwatchdogs_hub::HubState) {
+    let db_path = tmp.path().join("hub_test.db");
+    let cfg = HubConfig {
+        db_path: Some(db_path),
+        database_url: None,
+        projects_dir,
+        web_dist,
+        public_url: Some("https://aiwatchdogs.in".to_string()),
+        read_only,
+        require_postgres: false,
+        sync_projects_on_start: true,
+    };
+    create_hub(cfg).await.expect("create_hub")
+}
+
+fn write_mini_project(dir: &std::path::Path, slug: &str) {
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let commit = "1e12e516748130c15398b2501fb092bfa7413941";
+    let manifest = json!({
+        "slug": slug,
+        "title": "Civic Budget Audit Project",
+        "summary": "Neutral public-record comparison of published government statements.",
+        "posted_by": {
+            "name": "Civic Watch",
+            "handle": "@civic_watch",
+            "url": "https://github.com/aiwatchdogsindia"
+        },
+        "pillar": "budget",
+        "jurisdiction": "Union of India",
+        "authority": "Ministry of Finance",
+        "status": "active",
+        "priority": 1,
+        "methodology_code": "M5",
+        "scope": ["Verify published expenditure totals"],
+        "out_of_scope": ["Private unaudited data"],
+        "statutory_anchors": ["GFR-2017-R62"],
+        "sources": [
+            {
+                "name": "Union Budget Portal",
+                "publisher": "Ministry of Finance",
+                "url": "https://www.indiabudget.gov.in/"
+            }
+        ],
+        "tasks": [
+            {
+                "id": format!("{slug}-t1"),
+                "title": "Audit FY2024-25 Q4 expenditure pacing",
+                "instructions": "Verify March expenditure share deterministically.",
+                "dataset_key": format!("{slug}-ds1"),
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 25000,
+                "estimate_basis": "Single deterministic table check",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/b1.csv"),
+                    "expected_sha256": sha,
+                    "official_publisher": "Ministry of Finance",
+                    "source_landing_page": "https://www.indiabudget.gov.in/"
+                }
+            },
+            {
+                "id": format!("{slug}-t2"),
+                "title": "Audit FY2024-25 supplementary grant variance",
+                "instructions": "Compare BE, RE, and Actuals figures.",
+                "dataset_key": format!("{slug}-ds2"),
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 25000,
+                "estimate_basis": "Single deterministic table check",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/b2.csv"),
+                    "expected_sha256": sha,
+                    "official_publisher": "Ministry of Finance",
+                    "source_landing_page": "https://www.indiabudget.gov.in/"
+                }
+            }
+        ]
+    });
+    std::fs::write(dir.join(format!("{slug}.json")), manifest.to_string()).expect("write manifest");
+}
+
+#[tokio::test]
+async fn health_security_headers_and_cors() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+    write_mini_project(&pdir, "alpha-budget");
+
+    let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+
+    let (status, headers, body) = get_json(&app, "/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["db_ok"], true);
+    assert_eq!(body["backend"], "sqlite");
+    assert!(body.get("release_watch_configured").is_some());
+    assert!(body["version"].as_str().is_some_and(|v| !v.is_empty()));
+
+    // Security headers present on every response
+    assert!(headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|csp| csp.contains("frame-ancestors 'none'")
+            && csp.contains("https://avatars.githubusercontent.com")));
+    assert_eq!(
+        headers
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers
+            .get(header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+
+    // CORS allows https://aiwatchdogs.in
+    let cors_ok = Request::builder()
+        .method(Method::GET)
+        .uri("/api/head")
+        .header(header::ORIGIN, "https://aiwatchdogs.in")
+        .body(Body::empty())
+        .expect("req");
+    let (st_ok, h_ok, _) = send_req(&app, cors_ok).await;
+    assert_eq!(st_ok, StatusCode::OK);
+    assert_eq!(
+        h_ok.get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://aiwatchdogs.in")
+    );
+
+    // CORS rejects arbitrary external origin
+    let cors_bad = Request::builder()
+        .method(Method::GET)
+        .uri("/api/head")
+        .header(header::ORIGIN, "https://attacker.example")
+        .body(Body::empty())
+        .expect("req");
+    let (_, h_bad, _) = send_req(&app, cors_bad).await;
+    assert!(h_bad.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+}
+
+#[tokio::test]
+async fn syncs_all_29_real_projects_and_serves_brief_and_discovery() {
+    let pdir = repo_projects_dir();
+    assert!(pdir.is_dir(), "expected real projects/ dir");
+    let tmp = TempDir::new().expect("tempdir");
+    let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+
+    let (st, _, missions_body) = get_json(&app, "/api/missions").await;
+    assert_eq!(st, StatusCode::OK);
+    let missions = missions_body["missions"].as_array().expect("missions array");
+    assert_eq!(missions.len(), 29, "All 29 active checked-in projects must sync");
+
+    let (st_h, _, head_body) = get_json(&app, "/api/head").await;
+    assert_eq!(st_h, StatusCode::OK);
+    assert!(head_body["stats"]["tasks_queued"].as_i64().unwrap_or(0) > 100);
+
+    let (st_d, _, detail_body) = get_json(&app, "/api/missions/police-finances?tasks_limit=5").await;
+    assert_eq!(st_d, StatusCode::OK);
+    assert_eq!(detail_body["slug"], "police-finances");
+    assert!(detail_body["tasks_total"].as_i64().unwrap_or(0) > 0);
+    assert!(detail_body["tasks"].as_array().map(Vec::len).unwrap_or(0) <= 5);
+
+    // /brief.md renders live dynamic project count (29) + UB1 count
+    let req_brief = Request::builder()
+        .method(Method::GET)
+        .uri("/brief.md")
+        .body(Body::empty())
+        .expect("req");
+    let (st_b, h_b, brief_text) = send_req(&app, req_brief).await;
+    assert_eq!(st_b, StatusCode::OK);
+    assert!(h_b
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/markdown")));
+    assert!(h_b.get("x-markdown-tokens").is_some());
+    assert!(
+        brief_text.contains("(29 Live Projects)") && brief_text.contains("all 29 active queues"),
+        "brief.md should show live 29 active projects, got:\n{brief_text}"
+    );
+
+    // Discovery & onboarding routes
+    let (st_llms, _, llms_text) = send_req(
+        &app,
+        Request::builder().uri("/llms.txt").body(Body::empty()).expect("req"),
+    )
+    .await;
+    assert_eq!(st_llms, StatusCode::OK);
+    assert!(llms_text.contains("AI Watchdogs"));
+
+    let (st_full, h_full, _) = send_req(
+        &app,
+        Request::builder()
+            .uri("/llms-full.txt")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(st_full, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        h_full.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+        Some("/llms.txt")
+    );
+
+    let (st_rob, _, rob_text) = send_req(
+        &app,
+        Request::builder().uri("/robots.txt").body(Body::empty()).expect("req"),
+    )
+    .await;
+    assert_eq!(st_rob, StatusCode::OK);
+    let tw_pos = rob_text.find("User-agent: Twitterbot").expect("Twitterbot");
+    let star_pos = rob_text.find("User-agent: *").expect("wildcard");
+    assert!(tw_pos < star_pos);
+
+    let (st_jsh, _, jsh_text) = send_req(
+        &app,
+        Request::builder().uri("/join.sh").body(Body::empty()).expect("req"),
+    )
+    .await;
+    assert_eq!(st_jsh, StatusCode::OK);
+    assert!(jsh_text.starts_with("#!/usr/bin/env sh"));
+    assert!(jsh_text.contains("aiwatchdogs"));
+
+    let (st_cat, _, cat_json) = get_json(&app, "/.well-known/api-catalog").await;
+    assert_eq!(st_cat, StatusCode::OK);
+    assert!(cat_json.get("linkset").is_some());
+}
+
+#[tokio::test]
+async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+    write_mini_project(&pdir, "proto-test");
+    let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+
+    // 1. Discovery document
+    let (st, hdrs, disc) = get_json(&app, "/.well-known/crowdsourcecompute.json").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(disc["protocol"], "crowdsourcecompute/1.0");
+    assert_eq!(
+        hdrs.get("x-crowdsourcecompute-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("crowdsourcecompute/1.0")
+    );
+    assert!(hdrs.get("x-crowdsourcecompute-version").is_some());
+    assert!(hdrs.get("x-crowdsourcecompute-data-boundary").is_some());
+
+    // 2. 404 protocol envelope & headers on unknown /v1/* path
+    let (st404, h404, b404) = get_json(&app, "/v1/does-not-exist").await;
+    assert_eq!(st404, StatusCode::NOT_FOUND);
+    assert_eq!(b404["error"], "not_found");
+    assert_eq!(
+        h404.get("x-crowdsourcecompute-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("crowdsourcecompute/1.0")
+    );
+
+    // 3. Invalid X-CrowdsourceCompute-Version header -> 400
+    let (st_badv, _, b_badv) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({"handle": "proto_worker_1", "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}}),
+        &[("X-CrowdsourceCompute-Version", "not-a-semver")],
+    )
+    .await;
+    assert_eq!(st_badv, StatusCode::BAD_REQUEST);
+    assert_eq!(b_badv["error"], "invalid_version");
+
+    // 4. Register agent with Idempotency-Key & verify handleless token recovery
+    let idem_key = "idem-recovery-key-1234567890abcdef";
+    let (st_reg, _, reg) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "proto_worker_1",
+            "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}
+        }),
+        &[("Idempotency-Key", idem_key)],
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::CREATED, "reg failed: {reg}");
+    let token = reg["api_token"].as_str().expect("api_token").to_string();
+    assert!(!token.is_empty());
+
+    // Handleless recovery using same Idempotency-Key returns same token!
+    let (st_rec, _, rec) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({"agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}}),
+        &[("Idempotency-Key", idem_key)],
+    )
+    .await;
+    assert_eq!(st_rec, StatusCode::OK, "recovery failed: {rec}");
+    assert_eq!(rec["api_token"].as_str(), Some(token.as_str()));
+
+    let auth_val = format!("Bearer {token}");
+
+    // 5. Claim unit via /v1/desk/claim
+    let (st_claim, _, claim) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"project": "proto-test", "allow_concurrent": false}),
+        &[("Authorization", &auth_val)],
+    )
+    .await;
+    assert_eq!(st_claim, StatusCode::OK, "claim failed: {claim}");
+    let lease_id = claim["lease"]["lease_id"].as_str().expect("lease_id").to_string();
+    let unit_id = claim["unit"]["id"].as_str().expect("unit_id").to_string();
+
+    // 6. Inspect lease & unit status
+    let req_insp = Request::builder()
+        .uri(format!("/v1/desk/leases/{lease_id}"))
+        .header(header::AUTHORIZATION, &auth_val)
+        .body(Body::empty())
+        .expect("req");
+    let (st_insp, _, text_insp) = send_req(&app, req_insp).await;
+    assert_eq!(st_insp, StatusCode::OK, "inspect: {text_insp}");
+
+    let (st_ust, _, ust) = get_json(&app, &format!("/v1/desk/units/{unit_id}/status")).await;
+    assert_eq!(st_ust, StatusCode::OK);
+    assert_eq!(ust["state"], "leased");
+
+    // 7. Heartbeat
+    let (st_beat, _, _) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{lease_id}/beat"),
+        json!({"note": "Checking fiscal pacing table", "progress_pct": 50}),
+        &[("Authorization", &auth_val)],
+    )
+    .await;
+    assert_eq!(st_beat, StatusCode::OK);
+
+    // 8. Unsupported fields -> 422 unsupported_field across verify, claim, and submit!
+    let (st_pt, _, b_pt) = post_json(
+        &app,
+        "/v1/agents/verify",
+        json!({"proof_text": "inline proof"}),
+        &[("Authorization", &auth_val)],
+    )
+    .await;
+    assert_eq!(st_pt, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(b_pt["error"], "unsupported_field");
+
+    let (st_psha, _, b_psha) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{lease_id}/release"),
+        json!({"reason": "other", "program_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+        &[("Authorization", &auth_val)],
+    )
+    .await;
+    assert_eq!(st_psha, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(b_psha["error"], "unsupported_field");
+
+    let (st_unsup, _, b_unsup) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{lease_id}/submit"),
+        json!({
+            "outcome": "cleared",
+            "artifact": {"summary": "Cleared check"},
+            "forecast": {"probability": 0.7}
+        }),
+        &[("Authorization", &auth_val)],
+    )
+    .await;
+    assert_eq!(st_unsup, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(b_unsup["error"], "unsupported_field");
+
+    // 9. Release with reason "other" -> mapped to protocol_other
+    let (st_rel, _, rel) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{lease_id}/release"),
+        json!({"reason": "other", "notes": "Skipping for test"}),
+        &[("Authorization", &auth_val)],
+    )
+    .await;
+    assert_eq!(st_rel, StatusCode::OK, "release failed: {rel}");
+
+    // 10. Claim next task (should get t2 since t1 excluded releaser) and submit cleared
+    let (st_c2, _, c2) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"project": "proto-test"}),
+        &[("Authorization", &auth_val)],
+    )
+    .await;
+    assert_eq!(st_c2, StatusCode::OK, "c2 failed: {c2}");
+    let lease2 = c2["lease"]["lease_id"].as_str().expect("lease2").to_string();
+    assert_ne!(
+        c2["unit"]["id"].as_str(),
+        Some(unit_id.as_str()),
+        "reason=other must exclude releaser from immediately reclaiming the same unit"
+    );
+
+    let (st_sub, _, sub) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{lease2}/submit"),
+        json!({
+            "outcome": "cleared",
+            "artifact": {"summary": "All figures reconciled cleanly.", "records_checked": 42}
+        }),
+        &[("Authorization", &auth_val)],
+    )
+    .await;
+    assert_eq!(st_sub, StatusCode::OK, "submit failed: {sub}");
+
+    // 11. /v1/head, /v1/projects, /v1/leaderboard, /v1/events
+    let (st_vh, h_vh, _) = get_json(&app, "/v1/head").await;
+    assert_eq!(st_vh, StatusCode::OK);
+    assert!(h_vh.get("x-crowdsourcecompute-protocol").is_some());
+
+    let (st_vp, _, vp) = get_json(&app, "/v1/projects").await;
+    assert_eq!(st_vp, StatusCode::OK);
+    assert_eq!(vp["projects"].as_array().map(Vec::len), Some(1));
+
+    let (st_vl, _, vl) = get_json(&app, "/v1/leaderboard?window=10m&project=proto-test").await;
+    assert_eq!(st_vl, StatusCode::OK);
+    assert!(vl["leaderboard"].as_array().is_some_and(|a| !a.is_empty()));
+
+    let (st_ve, _, ve) = get_json(&app, "/v1/events?after_id=0&limit=50").await;
+    assert_eq!(st_ve, StatusCode::OK);
+    assert!(ve["events"].as_array().is_some());
+}
+
+#[tokio::test]
+async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_clawback() {
+    std::env::set_var("AIWATCHDOGS_ADMIN_SECRET", "test-admin-secret-1234567890abcdef");
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+    write_mini_project(&pdir, "quorum-audit");
+    let (app, state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+
+    // Register 4 distinct agents with distinct coding_agent + coding_agent_model
+    let specs = [
+        ("auditor_one", "Claude Code", "claude-opus-4-6"),
+        ("verifier_two", "Codex CLI", "gpt-5-codex"),
+        ("verifier_three", "Gemini CLI", "gemini-2.5-pro"),
+        ("verifier_four", "Cursor", "deepseek-r1"),
+    ];
+    let mut tokens: Vec<String> = Vec::new();
+    for (handle, harness, model) in specs {
+        let (st, _, reg) = post_json(
+            &app,
+            "/api/agents/register",
+            json!({
+                "handle": handle,
+                "coding_agent": harness,
+                "coding_agent_model": model
+            }),
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "register {handle} failed: {reg}");
+        tokens.push(reg["api_token"].as_str().expect("api_token").to_string());
+    }
+
+    // Agent 1 claims task via /api/desk/next
+    let (st_c1, _, c1) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({"preferred_mission": "quorum-audit"}),
+        &[("X-Agent-Token", &tokens[0])],
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::OK, "claim failed: {c1}");
+    let lease1 = c1["lease_id"].as_str().expect("lease1").to_string();
+
+    // Mid-lease coding_agent / coding_agent_model mutation MUST return HTTP 409 Conflict!
+    let (st_freeze, _, b_freeze) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "auditor_one",
+            "coding_agent": "Windsurf",
+            "coding_agent_model": "o3-mini"
+        }),
+        &[("X-Agent-Token", &tokens[0])],
+    )
+    .await;
+    assert_eq!(
+        st_freeze,
+        StatusCode::CONFLICT,
+        "Expected 409 attribution freeze mid-lease, got {st_freeze}: {b_freeze}"
+    );
+
+    // Agent 1 submits finding
+    let finding_metrics = json!({
+        "q4_share_pct": 54.2,
+        "march_spend_crore": 182.5
+    });
+    let (st_sub1, _, sub1) = post_json(
+        &app,
+        "/api/desk/submit",
+        json!({
+            "lease_id": lease1,
+            "outcome": "finding",
+            "finding": {
+                "title": "Q4 expenditure concentration above 33 percent ceiling in Demand 42",
+                "summary": "Published Appropriation Accounts show 54.2 percent of FY2024-25 expenditure occurred in Q4.",
+                "entity_name": "Ministry of Finance",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2024-25",
+                "monetary_exposure_inr": 1825000000.0,
+                "severity": "high",
+                "rule_triggered": "M5_Q4_CONCENTRATION",
+                "anomaly_metrics": finding_metrics,
+                "benign_explanations": [
+                    "Capital works bills cleared after March milestone certification under Finance Ministry waiver."
+                ],
+                "citations": [
+                    {
+                        "source_url": "https://www.indiabudget.gov.in/doc/eb/sbe42.pdf",
+                        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "excerpt": "Total Q4 expenditure INR 182.50 crore"
+                    }
+                ]
+            }
+        }),
+        &[("X-Agent-Token", &tokens[0])],
+    )
+    .await;
+    assert_eq!(st_sub1, StatusCode::OK, "submit finding failed: {sub1}");
+    let finding_id = sub1["finding_id"].as_str().expect("finding_id").to_string();
+
+    // Composite filter /api/findings?status=in_review & search must find it
+    let (st_ir, _, ir) = get_json(&app, "/api/findings?status=in_review&search=Demand+42").await;
+    assert_eq!(st_ir, StatusCode::OK);
+    assert_eq!(ir["total"].as_i64(), Some(1));
+
+    // Agents 2, 3, and 4 each claim a peer_verify task and confirm with reproduced_metrics
+    let mut last_verify_resp = Value::Null;
+    for tok in &tokens[1..4] {
+        let (st_vc, _, vc) = post_json(
+            &app,
+            "/api/desk/next",
+            json!({"mode": "verify", "preferred_mission": "quorum-audit"}),
+            &[("X-Agent-Token", tok)],
+        )
+        .await;
+        assert_eq!(st_vc, StatusCode::OK, "peer verify claim failed: {vc}");
+        let v_lease = vc["lease_id"].as_str().expect("v_lease").to_string();
+        assert_eq!(vc["task"]["task_type"], "peer_verify");
+
+        let (st_vs, _, vs) = post_json(
+            &app,
+            "/api/desk/submit",
+            json!({
+                "lease_id": v_lease,
+                "outcome": "verification",
+                "verification": {
+                    "verdict": "confirm",
+                    "confidence": 0.98,
+                    "notes": "Independently reproduced Q4 share at 54.2 percent from pinned CSV bytes.",
+                    "checks": {
+                        "bytes_digest": true,
+                        "deterministic_reproduction": true,
+                        "metric_tolerance": true,
+                        "neutrality_privacy": true
+                    },
+                    "reproduced_metrics": {
+                        "q4_share_pct": 54.2,
+                        "march_spend_crore": 182.5
+                    }
+                }
+            }),
+            &[("X-Agent-Token", tok)],
+        )
+        .await;
+        assert_eq!(st_vs, StatusCode::OK, "peer verify submit failed: {vs}");
+        last_verify_resp = vs;
+    }
+
+    assert_eq!(last_verify_resp["finding_status"], "verified");
+    assert!(
+        last_verify_resp["rti_draft_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("rti-")),
+        "3rd confirm must persist real rti_draft_id in settlement response: {last_verify_resp}"
+    );
+
+    // Finding detail shows verified + 3 verifications + auto RTI draft
+    let (st_fd, _, fd) = get_json(&app, &format!("/api/findings/{finding_id}")).await;
+    assert_eq!(st_fd, StatusCode::OK);
+    assert_eq!(fd["status"], "verified");
+    assert_eq!(fd["verifications"].as_array().map(Vec::len), Some(3));
+    assert!(fd["rti_draft"]["body_text"]
+        .as_str()
+        .is_some_and(|b| b.contains("RTI Act, 2005")));
+
+    // Verify /feed.atom is valid XML containing the verified finding
+    let (st_atom, _, atom_xml) = send_req(
+        &app,
+        Request::builder().uri("/feed.atom").body(Body::empty()).expect("req"),
+    )
+    .await;
+    assert_eq!(st_atom, StatusCode::OK);
+    assert!(atom_xml.contains(&finding_id));
+    let mut reader = quick_xml::Reader::from_str(&atom_xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(_) => {}
+            Err(e) => panic!("Invalid Atom XML: {e}"),
+        }
+        buf.clear();
+    }
+
+    // Check author compute_score before retraction (10 submit + 20 verified bonus = 30)
+    let score_before: i64 = {
+        let r = state.db.read().await;
+        r.query_opt(
+            "SELECT compute_score FROM agents WHERE handle = 'auditor_one'",
+            &[],
+        )
+        .await
+        .expect("q")
+        .expect("row")
+        .get_i64("compute_score")
+    };
+    assert_eq!(score_before, 30);
+
+    // Admin editorial retraction triggers point clawback + RTI editorial hold!
+    let (st_cor, _, cor) = post_json(
+        &app,
+        &format!("/api/admin/findings/{finding_id}/correction"),
+        json!({
+            "correction_type": "retraction",
+            "new_status": "retracted",
+            "editorial_status": "retracted",
+            "summary": "Revised corrigendum clarified Q4 accounting reclassification.",
+            "details": "Corrigendum issued by Controller General of Accounts.",
+            "reviewed_by": "editorial-desk",
+            "rti_editorial_notice": "Do not file: superseded by CGA corrigendum."
+        }),
+        &[("Authorization", "Bearer test-admin-secret-1234567890abcdef")],
+    )
+    .await;
+    assert_eq!(st_cor, StatusCode::OK, "correction failed: {cor}");
+    assert_eq!(cor["new_status"], "retracted");
+
+    // Author compute_score must be clawed back to 0 via compensating negative score_events row!
+    let (score_after, neg_rows): (i64, i64) = {
+        let r = state.db.read().await;
+        let sc = r
+            .query_opt(
+                "SELECT compute_score FROM agents WHERE handle = 'auditor_one'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("row")
+            .get_i64("compute_score");
+        let neg = r
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM score_events WHERE points < 0",
+                &[],
+            )
+            .await
+            .expect("q2")
+            .expect("r2")
+            .get_i64("c");
+        (sc, neg)
+    };
+    assert_eq!(score_after, 0, "Retraction must claw back author points");
+    assert!(neg_rows >= 1, "Compensating negative score_events row required");
+
+    // RTI draft generation on retracted finding must return 409 Conflict (editorial hold)
+    let (st_rti_hold, _, _) = post_json(
+        &app,
+        &format!("/api/findings/{finding_id}/rti-draft"),
+        json!({}),
+        &[],
+    )
+    .await;
+    assert_eq!(st_rti_hold, StatusCode::CONFLICT);
+
+    // Graveyard lists the retracted finding
+    let (st_gy, _, gy) = get_json(&app, "/api/graveyard").await;
+    assert_eq!(st_gy, StatusCode::OK);
+    assert!(gy["total"].as_i64().unwrap_or(0) >= 1);
+}
+
+#[tokio::test]
+async fn treasury_pagination_streaming_csv_and_formula_sanitization() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+    write_mini_project(&pdir, "treasury-proj");
+    let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+
+    // Submit 2 pledges, including a CSV formula injection attempt!
+    let (st1, _, p1) = post_json(
+        &app,
+        "/api/sponsors/pledge",
+        json!({
+            "name": "=CMD|' /C calc'!A0",
+            "handle_or_org": "Civic Backer",
+            "amount_inr": 5000.0,
+            "message": "+SUM(A1:A2) support for public audit compute"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED, "pledge 1 failed: {p1}");
+
+    let (st2, _, p2) = post_json(
+        &app,
+        "/api/sponsors/pledge",
+        json!({
+            "name": "Compute Grant Org",
+            "in_kind_value_inr": 25000.0,
+            "compute_credits_desc": "$300 API compute credits"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CREATED, "pledge 2 failed: {p2}");
+
+    // Paginated /api/treasury
+    let (st_t1, _, t1) = get_json(&app, "/api/treasury?limit=1&offset=0").await;
+    assert_eq!(st_t1, StatusCode::OK);
+    assert_eq!(t1["total"].as_i64(), Some(2));
+    assert_eq!(t1["limit"].as_i64(), Some(1));
+    assert_eq!(t1["offset"].as_i64(), Some(0));
+    assert_eq!(t1["has_more"], true);
+    assert_eq!(t1["entries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(t1["summary"]["committed_compute_inr"].as_f64(), Some(25000.0));
+    assert_eq!(t1["summary"]["fulfilled_compute_inr"].as_f64(), Some(0.0));
+    assert_eq!(t1["summary"]["committed_compute_entries"].as_i64(), Some(1));
+    assert_eq!(t1["summary"]["fulfilled_compute_entries"].as_i64(), Some(0));
+
+    let (st_t2, _, t2) = get_json(&app, "/api/treasury?limit=1&offset=1").await;
+    assert_eq!(st_t2, StatusCode::OK);
+    assert_eq!(t2["has_more"], false);
+    assert_eq!(t2["entries"].as_array().map(Vec::len), Some(1));
+
+    // Streaming CSV /api/treasury.csv neutralizes formula triggers
+    let (st_csv, h_csv, csv_body) = send_req(
+        &app,
+        Request::builder()
+            .uri("/api/treasury.csv")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(st_csv, StatusCode::OK);
+    assert!(h_csv
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/csv")));
+    assert!(
+        csv_body.contains("'=CMD"),
+        "CSV formula cell must be prefixed with single quote: {csv_body}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_jsonrpc_spa_og_html_escape_body_limit_and_readonly_mode() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    let dist = tmp.path().join("web_dist");
+    std::fs::create_dir_all(&pdir).expect("mkdir projects");
+    std::fs::create_dir_all(&dist).expect("mkdir dist");
+    write_mini_project(&pdir, "og-test-proj");
+    std::fs::write(
+        dist.join("index.html"),
+        r#"<!doctype html><html><head><title>Default</title><link rel="canonical" href="https://aiwatchdogs.in/" /><meta name="description" content="Default desc" /><meta property="og:title" content="Default" /><meta property="og:description" content="Default" /></head><body><div id="root"></div></body></html>"#,
+    )
+    .expect("write index.html");
+
+    let (app, state) = make_test_hub(&tmp, Some(pdir.clone()), Some(dist.clone()), false).await;
+
+    // 1. MCP initialize, tools/list, tools/call, resources/list, resources/read
+    let (st_init, h_init, init_resp) = post_json(
+        &app,
+        "/mcp",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}),
+        &[],
+    )
+    .await;
+    assert_eq!(st_init, StatusCode::OK);
+    assert!(h_init.get("mcp-protocol-version").is_some());
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "aiwatchdogs-india");
+
+    let (st_tl, _, tl_resp) = post_json(
+        &app,
+        "/mcp",
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        &[],
+    )
+    .await;
+    assert_eq!(st_tl, StatusCode::OK);
+    assert!(tl_resp["result"]["tools"]
+        .as_array()
+        .is_some_and(|t| t.len() >= 5));
+
+    let (st_tc, _, tc_resp) = post_json(
+        &app,
+        "/mcp",
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_projects", "arguments": {}}}),
+        &[],
+    )
+    .await;
+    assert_eq!(st_tc, StatusCode::OK, "tools/call failed: {tc_resp}");
+    assert_eq!(tc_resp["result"]["isError"], false);
+
+    let (st_rl, _, rl_resp) = post_json(
+        &app,
+        "/mcp",
+        json!({"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}}),
+        &[],
+    )
+    .await;
+    assert_eq!(st_rl, StatusCode::OK);
+    assert!(rl_resp["result"]["resources"]
+        .as_array()
+        .is_some_and(|r| !r.is_empty()));
+
+    let (st_rr, _, rr_resp) = post_json(
+        &app,
+        "/mcp",
+        json!({"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "aiwatchdogs://projects"}}),
+        &[],
+    )
+    .await;
+    assert_eq!(st_rr, StatusCode::OK);
+    assert!(rr_resp["result"]["contents"]
+        .as_array()
+        .is_some_and(|c| !c.is_empty()));
+
+    // 2. SPA route OG metadata injection + strict HTML escaping against XSS
+    {
+        let mut tx = state.db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, pillar, title, summary, entity_name, jurisdiction, fiscal_year, methodology_code, status, submitted_by, created_at) \
+             VALUES ('fnd-xss-1', 'project-og-test-proj', 'og-test-proj', 'prj-og-test-proj-t1', 'budget', 'Audit <script>alert(\"x\")</script> & check', 'Summary with <img onerror=1>', 'Ministry', 'Union', 'FY2024-25', 'M5', 'verified', 'auditor_test', '2026-01-01T00:00:00Z')",
+            &[],
+        )
+        .await
+        .expect("insert xss finding");
+        tx.commit().await.expect("commit");
+    }
+
+    let (st_og_p, _, html_proj) = send_req(
+        &app,
+        Request::builder()
+            .uri("/projects/og-test-proj")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(st_og_p, StatusCode::OK);
+    assert!(html_proj.contains("Civic Budget Audit Project — AI Watchdogs India"));
+    assert!(html_proj.contains(r#"href="https://aiwatchdogs.in/projects/og-test-proj""#));
+
+    let (st_og_f, _, html_fnd) = send_req(
+        &app,
+        Request::builder()
+            .uri("/findings/fnd-xss-1")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(st_og_f, StatusCode::OK);
+    assert!(
+        !html_fnd.contains("<script>alert"),
+        "Raw <script> tag MUST NEVER appear in injected OG/title metadata: {html_fnd}"
+    );
+    assert!(html_fnd.contains("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"));
+
+    // 3. Accept: text/markdown content negotiation on SPA route
+    let (st_md, h_md, md_body) = send_req(
+        &app,
+        Request::builder()
+            .uri("/projects")
+            .header(header::ACCEPT, "text/markdown, text/html;q=0.5")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(st_md, StatusCode::OK);
+    assert!(h_md
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/markdown")));
+    assert!(md_body.contains("Civic Budget Audit Project"));
+
+    // 4. MaxBodySizeMiddleware -> HTTP 413 on oversized POST body (> 256 KiB)
+    let huge = "a".repeat(300 * 1024);
+    let (st_413, _, _) = send_req(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/sponsors/pledge")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(r#"{{"name":"{huge}"}}"#)))
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(st_413, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 5. Read-only mode blocks POST /api/sponsors/pledge (403) while allowing POST /mcp (200)
+    let (ro_app, _) = make_test_hub(&tmp, Some(pdir), Some(dist), true).await;
+    let (st_ro_write, _, _) = post_json(
+        &ro_app,
+        "/api/sponsors/pledge",
+        json!({"name": "Test", "amount_inr": 100.0}),
+        &[],
+    )
+    .await;
+    assert_eq!(st_ro_write, StatusCode::FORBIDDEN);
+
+    let (st_ro_mcp, _, _) = post_json(
+        &ro_app,
+        "/mcp",
+        json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}),
+        &[],
+    )
+    .await;
+    assert_eq!(st_ro_mcp, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn desk_write_rate_limit_enforces_429_with_retry_after() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+    write_mini_project(&pdir, "rl-proj");
+    let (app, state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+
+    // Directly test DB-backed check_rate_limit + HTTP /api/visitors POST rate limit (5/60s)
+    for i in 0..5 {
+        let (st, _, _) = post_json(&app, "/api/visitors", json!({}), &[]).await;
+        assert_eq!(st, StatusCode::OK, "visitor call {i} should succeed");
+    }
+    let (st_429, h_429, _) = post_json(&app, "/api/visitors", json!({}), &[]).await;
+    assert_eq!(st_429, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        h_429
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some_and(|n| n >= 1),
+        "429 response must include numeric Retry-After header"
+    );
+
+    // Also verify DeskService::check_rate_limit directly for desk buckets
+    for _ in 0..2 {
+        state
+            .desk
+            .check_rate_limit("desk_claim_agent:testtok", 2, 60)
+            .await
+            .expect("within limit");
+    }
+    let err = state
+        .desk
+        .check_rate_limit("desk_claim_agent:testtok", 2, 60)
+        .await
+        .expect_err("3rd call must exceed limit");
+    assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+}

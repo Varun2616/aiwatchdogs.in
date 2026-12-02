@@ -1,0 +1,4341 @@
+//! Project manifest schema validation, GitHub commit-SHA immutability enforcement,
+//! BNS Sec 356 neutrality linting, DPDP Act 2023 PII scanning, and task/UB1 helpers.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use aiwatchdogs_core::safety::{
+    scan_forbidden_terms, scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
+};
+use aiwatchdogs_core::usage::{DEFAULT_WORK_TYPE, MAX_TOKENS, WORK_TYPES};
+use chrono::NaiveDate;
+use percent_encoding::percent_decode_str;
+use regex::Regex;
+use serde_json::{Map, Value};
+use url::Url;
+
+use crate::redos::{is_unsafe_regex, MAX_PATTERN_LEN};
+
+pub const PROJECT_ID_PREFIX: &str = "project-";
+pub const PROJECT_TASK_ID_PREFIX: &str = "prj-";
+
+pub const MAX_FORMER_SLUGS: usize = 10;
+pub const MAX_PART_WINDOW_LINES: i64 = 12;
+pub const MAX_WEBSITE_PROJECT_TASKS: usize = 1000;
+pub const MAX_PROJECT_TASKS: usize = 20_000;
+pub const DEFAULT_PRIORITY: u32 = 5;
+
+pub const UNION_BUDGET_METHODOLOGY: &str = "UB1";
+pub const READING_EXTRACTION_METHODOLOGY: &str = "R1";
+pub const SWARM_DISCOVERY_METHODOLOGY: &str = "S1";
+pub const SWARM_CROSS_CHECK_METHODOLOGY: &str = "X1";
+pub const ONE_ROAD_TWO_BILLS_METHODOLOGY: &str = "OR1";
+pub const ONE_TEACHER_FIVE_GRADES_METHODOLOGY: &str = "P5";
+pub const PARLIAMENTS_TO_DO_LIST_METHODOLOGY: &str = "P6";
+pub const ONLY_ONE_BID_METHODOLOGY: &str = "P7";
+pub const SOVEREIGN_LIES_METHODOLOGY: &str = "P8";
+pub const AUDITING_GOVERNMENT_EXAMS_METHODOLOGY: &str = "P9";
+pub const INNOCENT_BUT_LOCKED_UP_METHODOLOGY: &str = "P10";
+
+pub const KNOWN_METHODOLOGIES: &[&str] = &[
+    "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "P1", "UB1", "OR1", "P5", "P6", "P7", "P8",
+    "P9", "P10", "W1", "R1", "S1", "X1",
+];
+
+pub const VALID_PILLARS: &[&str] = &[
+    "audit",
+    "budget",
+    "disclosure",
+    "infra",
+    "justice",
+    "parliament",
+    "procurement",
+    "scheme",
+];
+
+pub const VALID_STATUSES: &[&str] = &["active", "needs_data", "paused"];
+
+pub const VALID_QUANTITY_TYPES: &[&str] = &[
+    "awarded_contract_values",
+    "budget_and_treasury_expenditure",
+    "cag_report_monetary_figures",
+    "consumer_prices",
+    "custody_overrun_and_contempt",
+    "electoral_bond_disclosures",
+    "not_applicable",
+    "parliamentary_assurances",
+    "public_examination_conduct",
+    "public_record_audit",
+    "public_website_information",
+    "scheme_outlay_and_expenditure",
+    "scheme_promises_and_revisions",
+    "school_staffing_and_enrolment",
+    "tender_estimates",
+];
+
+pub const REQUIRED_TOP_LEVEL: &[&str] = &[
+    "slug",
+    "title",
+    "summary",
+    "posted_by",
+    "pillar",
+    "jurisdiction",
+    "authority",
+];
+
+/// Reserved legacy seed mission slugs that community projects cannot collide with.
+pub const RESERVED_MISSION_SLUGS: &[&str] = &[
+    "single-bidder-procurement-scrutiny",
+    "split-order-threshold-audit",
+    "vendor-concentration-hhi-watch",
+    "price-escalation-estimate-gap",
+    "fiscal-pacing-march-rush-audit",
+    "cag-pending-atn-accountability",
+    "scheme-delivery-utilization-gap",
+    "electoral-bond-csr-proximity",
+];
+
+/// Loader-control keys that community project `payload.context` MUST NOT set.
+pub const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
+    "allow_local_files",
+    "use_cache",
+    "secondary_path",
+    "secondary_records",
+    "secondary_dataset_url",
+    "secondary_sha256",
+    "max_download_bytes",
+    "max_decompressed_bytes",
+    "max_compression_ratio",
+    "max_zip_members",
+    "max_parse_rows",
+    "max_pdf_pages",
+    "max_pdf_chars",
+    "_archive_member",
+    "_extract_html_text",
+];
+
+/// Canonical sequential public project codes (`P1`..`P29`).
+pub const CANONICAL_PROJECT_CODES: &[(&str, &str)] = &[
+    ("police-finances", "P1"),
+    ("gov-in-public-information", "P2"),
+    ("union-budget-unspent-funds", "P3"),
+    ("one-road-two-bills", "P4"),
+    ("one-teacher-five-grades", "P5"),
+    ("parliaments-to-do-list", "P6"),
+    ("only-one-bid", "P7"),
+    ("sovereign-lies", "P8"),
+    ("auditing-government-exams", "P9"),
+    ("innocent-but-locked-up", "P10"),
+    ("flagged-and-forgotten", "P11"),
+    ("no-doctor-on-duty", "P12"),
+    ("empty-benches", "P13"),
+    ("right-to-wait", "P14"),
+    ("written-off-never-recovered", "P15"),
+    ("cess-without-benefit", "P16"),
+    ("off-the-tracks", "P17"),
+    ("fined-on-paper", "P18"),
+    ("deadly-highways", "P19"),
+    ("smart-on-paper", "P20"),
+    ("empty-lecture-halls", "P21"),
+    ("subsidies-ranked", "P22"),
+    ("sewer-deaths-vs-manual-scavenging-count", "P23"),
+    ("road-black-spots-rectification-audit", "P24"),
+    ("karnataka-public-health-procurement-cag", "P25"),
+    ("east-singhbhum-public-spending", "P26"),
+    ("chennai-metro-phase-2-porur-connectivity", "P27"),
+    ("just-released", "P28"),
+    ("ap-liquor-procurement", "P29"),
+];
+
+const HUB_SPAWNED_REF_KEYS: &[&str] = &[
+    "second_model_for_task_id",
+    "corroborates_task_id",
+    "parent_task_id",
+    "discovered_by_task_id",
+];
+
+const URL_LIKE_CTX_KEYS: &[&str] = &[
+    "url",
+    "retrieval_url",
+    "dataset_url",
+    "source_url",
+    "source_landing_page",
+    "secondary_url",
+    "seed_urls",
+];
+
+/// All ASCII stems covering every forbidden term family in `aiwatchdogs_core::safety::scan_forbidden_terms`.
+const TERM_STEMS: &[&str] = &[
+    "scam", "corrupt", "brib", "fraud", "kickback", "guilty", "steal", "stole", "theft", "rigg",
+    "crook", "loot", "embezzl", "siphon", "collud", "collus",
+];
+
+/// Strict `\A...\z` slug regex (rejects trailing `\n` / `\r`).
+pub static SLUG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[a-z0-9]+(?:-[a-z0-9]+)*\z").expect("valid SLUG_RE"));
+
+/// Strict `\A...\z` project code regex (`P1`, `P2`, ...).
+pub static PROJECT_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\AP[1-9][0-9]*\z").expect("valid PROJECT_CODE_RE"));
+
+/// Strict `\A...\z` task ID regex (rejects trailing `\n` / `\r`).
+pub static TASK_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[a-z0-9]+(?:-[a-z0-9]+)*\z").expect("valid TASK_ID_RE"));
+
+/// Strict `\A...\z` 64-character lowercase SHA-256 regex (rejects trailing `\n` / `\r`).
+pub static SHA256_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[0-9a-f]{64}\z").expect("valid SHA256_RE"));
+
+pub static PINNED_GITHUB_RAW_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A/[^/]+/[^/]+/[0-9a-f]{40}/.+\z").expect("valid PINNED_GITHUB_RAW_PATH_RE")
+});
+
+pub static ENLISTED_PR_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\Ahttps://github\.com/aiwatchdogsindia/aiwatchdogs\.in/pull/[1-9][0-9]*\z")
+        .expect("valid ENLISTED_PR_URL_RE")
+});
+
+pub static COMMIT_SHA40_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[0-9a-f]{40}\z").expect("valid COMMIT_SHA40_RE"));
+
+static HTML_ENTITY_IN_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"&(?:#\d+|#x[0-9a-fA-F]+|amp|apos|quot|lt|gt|nbsp|ndash|mdash);")
+        .expect("valid HTML_ENTITY_IN_URL_RE")
+});
+
+// Engine-specific ID and key regexes
+pub static P7_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\Ap7-(sb|rw|bo)-(20\d{2})-(\d{5})\z").expect("valid P7_TASK_ID_RE")
+});
+
+pub static P8_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\Ap8-(union|state|ut)-[a-z0-9][a-z0-9-]{1,40}-\d{4}\z").expect("valid P8_TASK_ID_RE")
+});
+
+pub static P9_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\Ap9-(union|state|ut)-[a-z0-9][a-z0-9-]{1,40}-\d{4}\z").expect("valid P9_TASK_ID_RE")
+});
+
+pub static P10_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\Ap10-(court|prison|police|nhrc|nalsa|parl|govt|cag)-(202[1-6])-[a-z0-9]+(?:-[a-z0-9]+)*-\d{4}\z")
+        .expect("valid P10_TASK_ID_RE")
+});
+
+static UB_YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A(\d{4})-(\d{2})\z").expect("valid UB_YEAR_RE"));
+static UB_LINE_NUMBER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A\d{1,3}(?:\.\d{2}){0,2}\z").expect("valid UB_LINE_NUMBER_RE"));
+static OR1_YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A20\d{2}\z").expect("valid OR1_YEAR_RE"));
+static OR1_KEY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[a-z0-9][a-z0-9-]{0,39}\z").expect("valid OR1_KEY_RE"));
+static P5_YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A20\d{2}-\d{2}\z").expect("valid P5_YEAR_RE"));
+static P5_KEY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[a-z0-9][a-z0-9-]{0,48}\z").expect("valid P5_KEY_RE"));
+static CASE_KEY_59_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[a-z0-9][a-z0-9-]{0,58}\z").expect("valid CASE_KEY_59_RE"));
+static SLUG_KEY_80_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[a-z0-9][a-z0-9-]{0,79}\z").expect("valid SLUG_KEY_80_RE"));
+static ISO_DATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A\d{4}-\d{2}-\d{2}\z").expect("valid ISO_DATE_RE"));
+
+/// Canonical internal mission ID for a community project slug.
+pub fn project_mission_id(slug: &str) -> String {
+    format!("{PROJECT_ID_PREFIX}{slug}")
+}
+
+/// Canonical internal task ID for a project manifest task ID.
+pub fn project_task_id(task_id: &str) -> String {
+    format!("{PROJECT_TASK_ID_PREFIX}{task_id}")
+}
+
+/// Earlier slugs of a project listed under `formerly` (invalid entries are ignored).
+pub fn former_slugs(data: &Value) -> Vec<String> {
+    let Some(arr) = data.get("formerly").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(Value::as_str)
+        .filter(|s| SLUG_RE.is_match(s) && s.chars().count() <= 64)
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Reject raw HTML entities (e.g. `&#039;`, `&amp;`) or unexpected `#` fragments in artifact URLs.
+pub fn validate_url_clean(url: &str, allow_fragment: bool) -> Option<String> {
+    if HTML_ENTITY_IN_URL_RE.is_match(url) {
+        return Some(
+            "contains an unescaped HTML entity (such as &#039; or &amp;); unescape the URL."
+                .to_string(),
+        );
+    }
+    if !allow_fragment && url.contains('#') {
+        return Some("must not contain a '#' URL fragment.".to_string());
+    }
+    None
+}
+
+/// Iteratively percent-decode a URL path up to `max_passes` times until stable.
+pub fn decode_url_path_fully(path: &str, max_passes: usize) -> String {
+    let mut cur = path.to_string();
+    for _ in 0..max_passes {
+        let nxt = percent_decode_str(&cur).decode_utf8_lossy().into_owned();
+        if nxt == cur {
+            break;
+        }
+        cur = nxt;
+    }
+    cur
+}
+
+/// Extract the unnormalized raw path from a URL string before `Url::parse` resolves dot segments.
+fn extract_raw_url_path(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        return String::new();
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let rest = &after_scheme[authority_end..];
+    if !rest.starts_with('/') {
+        return String::new();
+    }
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    rest[..path_end].to_string()
+}
+
+/// Return an error string if a GitHub/Gist raw URL is not pinned to a 40-char lowercase hex
+/// commit SHA or contains path-traversal (`..` / `%2e%2e` / backslash) segments.
+pub fn validate_github_immutability(url: &str) -> Option<String> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .to_string();
+    let raw_path = extract_raw_url_path(url);
+    let decoded_path = decode_url_path_fully(&raw_path, 4);
+
+    for candidate in [&raw_path, &decoded_path] {
+        let norm = candidate.replace('\\', "/");
+        if norm.split('/').any(|seg| seg == "..") {
+            return Some("must not contain '..' path segments.".to_string());
+        }
+    }
+    if decoded_path.contains('\\') {
+        return Some("must not contain backslash path segments.".to_string());
+    }
+
+    if host == "raw.github.com" {
+        return Some(
+            "must use raw.githubusercontent.com pinned to a 40-character commit SHA.".to_string(),
+        );
+    }
+    if host == "raw.githubusercontent.com"
+        && (!PINNED_GITHUB_RAW_PATH_RE.is_match(&raw_path)
+            || !PINNED_GITHUB_RAW_PATH_RE.is_match(&decoded_path))
+    {
+        return Some(
+            "must pin a full 40-character commit SHA (lowercase hex), not a branch name."
+                .to_string(),
+        );
+    }
+    if host == "github.com" || host == "www.github.com" {
+        let low_dec = decoded_path.to_ascii_lowercase();
+        let has_raw_query = parsed.query_pairs().any(|(k, v)| {
+            k.eq_ignore_ascii_case("raw")
+                && !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false")
+        });
+        if low_dec.contains("/raw/") || has_raw_query {
+            let parts: Vec<&str> = decoded_path.split('/').filter(|p| !p.is_empty()).collect();
+            let valid_pinned = parts.len() >= 5
+                && matches!(parts[2].to_ascii_lowercase().as_str(), "raw" | "blob")
+                && COMMIT_SHA40_RE.is_match(parts[3]);
+            if !valid_pinned {
+                return Some(
+                    "must pin a full 40-character commit SHA (lowercase hex), not a mutable GitHub branch."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if host == "gist.githubusercontent.com" {
+        let parts: Vec<&str> = decoded_path.split('/').filter(|p| !p.is_empty()).collect();
+        let valid_gist = parts.len() >= 4
+            && parts[2].eq_ignore_ascii_case("raw")
+            && COMMIT_SHA40_RE.is_match(parts[3]);
+        if !valid_gist {
+            return Some(
+                "must pin a full 40-character commit SHA (lowercase hex) on gist.githubusercontent.com."
+                    .to_string(),
+            );
+        }
+    }
+    if host == "gist.github.com" {
+        let parts: Vec<&str> = decoded_path.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 3 && parts[2].eq_ignore_ascii_case("raw") {
+            let valid_gist = parts.len() >= 4 && COMMIT_SHA40_RE.is_match(parts[3]);
+            if !valid_gist {
+                return Some(
+                    "must pin a full 40-character commit SHA (lowercase hex) on gist.github.com."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn value_is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n
+            .as_i64()
+            .map(|i| i != 0)
+            .or_else(|| n.as_u64().map(|u| u != 0))
+            .or_else(|| n.as_f64().map(|f| f != 0.0))
+            .unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    }
+}
+
+fn map_has_hub_spawned_marker(obj: &Map<String, Value>) -> bool {
+    if obj.get("hub_spawned").is_some_and(value_is_truthy) {
+        return true;
+    }
+    for key in HUB_SPAWNED_REF_KEYS {
+        if let Some(val) = obj.get(*key) {
+            let has_text = match val {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Number(_) => true,
+                _ => false,
+            };
+            if has_text {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` ONLY for dynamically Hub-spawned tasks (`tsk-sw-*` swarm stages or tasks carrying
+/// explicit origin markers `hub_spawned`, `second_model_for_task_id`, `corroborates_task_id`,
+/// `parent_task_id`, or `discovered_by_task_id` in top-level payload, `payload.context`, or
+/// `payload.context.{reading, cross_check, discovery}`).
+///
+/// Manifest tasks whose ID happens to end in `-r2` are NOT treated as hub-spawned unless their
+/// payload carries explicit hub-spawned/parent-reference markers.
+pub fn is_hub_spawned_task(task_id: &str, payload: &Value) -> bool {
+    if task_id.starts_with("tsk-sw-") {
+        return true;
+    }
+    let parsed_owned: Option<Value> = match payload {
+        Value::String(s) if !s.trim().is_empty() => serde_json::from_str(s).ok(),
+        _ => None,
+    };
+    let effective = parsed_owned.as_ref().unwrap_or(payload);
+    let Some(obj) = effective.as_object() else {
+        return false;
+    };
+    if map_has_hub_spawned_marker(obj) {
+        return true;
+    }
+    if let Some(ctx) = obj.get("context").and_then(Value::as_object) {
+        if map_has_hub_spawned_marker(ctx) {
+            return true;
+        }
+        for sub_key in ["reading", "cross_check", "discovery"] {
+            if let Some(sub) = ctx.get(sub_key).and_then(Value::as_object) {
+                if map_has_hub_spawned_marker(sub) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn scalar_to_trimmed_string(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Distinguish BE-vs-RE (`revised_vs_budget_estimate`) from Actuals-vs-BE (`actual_vs_budget_estimate`).
+pub fn ub_line_stage(ub: &Map<String, Value>, line: &Map<String, Value>) -> String {
+    for candidate in [line.get("stage"), ub.get("stage"), ub.get("comparison")] {
+        let explicit = scalar_to_trimmed_string(candidate).to_ascii_lowercase();
+        if !explicit.is_empty() {
+            return explicit;
+        }
+    }
+    let has_actuals_doc = ub.get("actuals_document").is_some_and(|v| !v.is_null());
+    let has_line_actuals = line.get("actuals").is_some_and(|v| !v.is_null());
+    if has_actuals_doc && has_line_actuals {
+        "actual_vs_budget_estimate".to_string()
+    } else {
+        "revised_vs_budget_estimate".to_string()
+    }
+}
+
+/// Extract canonical `(financial_year, demand_no, line_key, stage)` tuples from a UB1 payload.
+///
+/// Including the comparison stage (`revised_vs_budget_estimate` vs `actual_vs_budget_estimate`)
+/// guarantees that completing a BE-vs-RE check never suppresses a later Actuals-vs-BE upgrade task.
+pub fn ub_line_keys(payload: &Value) -> Vec<(String, String, String, String)> {
+    let Some(ub) = payload
+        .as_object()
+        .and_then(|o| o.get("context"))
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("union_budget"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let fy = scalar_to_trimmed_string(ub.get("financial_year"));
+    let demand = ub
+        .get("estimates_document")
+        .and_then(Value::as_object)
+        .map(|d| scalar_to_trimmed_string(d.get("demand_no")))
+        .unwrap_or_default();
+    let Some(lines) = ub.get("lines").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut keys = BTreeSet::new();
+    for line in lines {
+        let Some(lobj) = line.as_object() else {
+            continue;
+        };
+        let lkey = scalar_to_trimmed_string(lobj.get("key"));
+        if !lkey.is_empty() {
+            keys.insert((fy.clone(), demand.clone(), lkey, ub_line_stage(ub, lobj)));
+        }
+    }
+    keys.into_iter().collect()
+}
+
+/// Remove UB1 budget lines already completed at the matching comparison stage.
+///
+/// Returns `(updated_payload, has_remaining_lines)`.
+pub fn filter_completed_ub_payload(
+    payload: &Value,
+    completed_ub_keys: &HashSet<(String, String, String, String)>,
+) -> (Value, bool) {
+    if completed_ub_keys.is_empty() {
+        return (payload.clone(), true);
+    }
+    let new_keys = ub_line_keys(payload);
+    if new_keys.is_empty() || !new_keys.iter().any(|k| completed_ub_keys.contains(k)) {
+        return (payload.clone(), true);
+    }
+    let Some(pl_obj) = payload.as_object() else {
+        return (payload.clone(), true);
+    };
+    let Some(ctx_obj) = pl_obj.get("context").and_then(Value::as_object) else {
+        return (payload.clone(), true);
+    };
+    let Some(ub_obj) = ctx_obj.get("union_budget").and_then(Value::as_object) else {
+        return (payload.clone(), true);
+    };
+    let fy = scalar_to_trimmed_string(ub_obj.get("financial_year"));
+    let demand = ub_obj
+        .get("estimates_document")
+        .and_then(Value::as_object)
+        .map(|d| scalar_to_trimmed_string(d.get("demand_no")))
+        .unwrap_or_default();
+    let Some(lines) = ub_obj.get("lines").and_then(Value::as_array) else {
+        return (payload.clone(), true);
+    };
+
+    let remaining_lines: Vec<Value> = lines
+        .iter()
+        .filter(|line| {
+            let Some(lobj) = line.as_object() else {
+                return true;
+            };
+            let lkey = scalar_to_trimmed_string(lobj.get("key"));
+            if lkey.is_empty() {
+                return true;
+            }
+            let tuple = (fy.clone(), demand.clone(), lkey, ub_line_stage(ub_obj, lobj));
+            !completed_ub_keys.contains(&tuple)
+        })
+        .cloned()
+        .collect();
+
+    if remaining_lines.is_empty() {
+        return (payload.clone(), false);
+    }
+
+    let mut updated_ub = ub_obj.clone();
+    updated_ub.insert("lines".to_string(), Value::Array(remaining_lines));
+    let mut updated_ctx = ctx_obj.clone();
+    updated_ctx.insert("union_budget".to_string(), Value::Object(updated_ub));
+    let mut updated_pl = pl_obj.clone();
+    updated_pl.insert("context".to_string(), Value::Object(updated_ctx));
+    (Value::Object(updated_pl), true)
+}
+
+// ============================================================================
+// Internal Validation Caches & Helpers
+// ============================================================================
+
+struct ValidationCaches<'a> {
+    https_cache: HashMap<&'a str, bool>,
+    github_cache: HashMap<&'a str, Option<String>>,
+    terms_cache: HashMap<&'a str, Vec<String>>,
+}
+
+impl<'a> ValidationCaches<'a> {
+    fn new() -> Self {
+        Self {
+            https_cache: HashMap::new(),
+            github_cache: HashMap::new(),
+            terms_cache: HashMap::new(),
+        }
+    }
+
+    fn is_https_str(&mut self, url: &'a str) -> bool {
+        if let Some(&cached) = self.https_cache.get(url) {
+            return cached;
+        }
+        let ok = validate_safe_http_url_opts(url, true, false, 2048).is_ok();
+        self.https_cache.insert(url, ok);
+        ok
+    }
+
+    fn is_https_val(&mut self, val: Option<&'a Value>) -> bool {
+        match val.and_then(Value::as_str) {
+            Some(s) => self.is_https_str(s),
+            None => false,
+        }
+    }
+
+    fn github_immutability(&mut self, url: &'a str) -> Option<String> {
+        if let Some(cached) = self.github_cache.get(url) {
+            return cached.clone();
+        }
+        let res = validate_github_immutability(url);
+        self.github_cache.insert(url, res.clone());
+        res
+    }
+
+    fn scan_terms_str(&mut self, text: &'a str) -> &[String] {
+        if !self.terms_cache.contains_key(text) {
+            let found = scan_terms_fast(text);
+            self.terms_cache.insert(text, found);
+        }
+        self.terms_cache
+            .get(text)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+/// Fast ASCII-aware wrapper around `aiwatchdogs_core::safety::scan_forbidden_terms`.
+///
+/// Guarantees exact semantic equivalence: for pure printable ASCII inputs, checks both the
+/// ASCII-lowercased string and its intra-word-punctuation-collapsed view against every stem in
+/// `TERM_STEMS`; only invokes the full normalizer/regex scan when a stem is present or the input
+/// contains non-ASCII or control bytes.
+fn scan_terms_fast(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let is_plain_ascii = bytes
+        .iter()
+        .all(|&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'));
+    if is_plain_ascii {
+        let lower = text.to_ascii_lowercase();
+        let has_in_lower = TERM_STEMS.iter().any(|stem| lower.contains(stem));
+        if !has_in_lower {
+            let lb = lower.as_bytes();
+            let mut has_intraword_punct = false;
+            let mut i = 0usize;
+            while i < lb.len() {
+                if matches!(lb[i], b'.' | b'-' | b'_' | b'*') {
+                    let mut j = i;
+                    while j < lb.len() && matches!(lb[j], b'.' | b'-' | b'_' | b'*') {
+                        j += 1;
+                    }
+                    if i > 0
+                        && lb[i - 1].is_ascii_alphabetic()
+                        && j < lb.len()
+                        && lb[j].is_ascii_alphabetic()
+                    {
+                        has_intraword_punct = true;
+                        break;
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            if !has_intraword_punct {
+                return Vec::new();
+            }
+            // Collapse intra-word [.\-_*] runs and check stems again before falling back.
+            let mut collapsed = String::with_capacity(lower.len());
+            let mut k = 0usize;
+            while k < lb.len() {
+                if matches!(lb[k], b'.' | b'-' | b'_' | b'*') {
+                    let mut j = k;
+                    while j < lb.len() && matches!(lb[j], b'.' | b'-' | b'_' | b'*') {
+                        j += 1;
+                    }
+                    let prev_alpha = k > 0 && lb[k - 1].is_ascii_alphabetic();
+                    let next_alpha = j < lb.len() && lb[j].is_ascii_alphabetic();
+                    if prev_alpha && next_alpha {
+                        k = j;
+                        continue;
+                    }
+                    collapsed.push_str(&lower[k..j]);
+                    k = j;
+                } else {
+                    collapsed.push(lb[k] as char);
+                    k += 1;
+                }
+            }
+            if !TERM_STEMS.iter().any(|stem| collapsed.contains(stem)) {
+                return Vec::new();
+            }
+        }
+    }
+    scan_forbidden_terms(text)
+}
+
+fn is_missing_or_empty_value(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(Value::Object(m)) => m.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_null_or_empty_str(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        _ => false,
+    }
+}
+
+fn parse_iso_date(raw: &str) -> Option<NaiveDate> {
+    let s = raw.trim();
+    if !ISO_DATE_RE.is_match(s) {
+        return None;
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+}
+
+fn ub_shift_year(label: &str, by: i32) -> Option<String> {
+    let caps = UB_YEAR_RE.captures(label)?;
+    let start: i32 = caps.get(1)?.as_str().parse().ok()?;
+    let shifted = start + by;
+    Some(format!("{shifted}-{:02}", (shifted + 1).rem_euclid(100)))
+}
+
+// ============================================================================
+// Deduplicated PII Scan over Project Value
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ScalarKey {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    FloatBits(u64),
+    Str(String),
+}
+
+impl ScalarKey {
+    fn from_value(v: &Value) -> Option<Self> {
+        match v {
+            Value::Null => Some(Self::Null),
+            Value::Bool(b) => Some(Self::Bool(*b)),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Some(Self::Int(i))
+                } else if let Some(u) = n.as_u64() {
+                    Some(Self::Uint(u))
+                } else {
+                    n.as_f64().map(|f| Self::FloatBits(f.to_bits()))
+                }
+            }
+            Value::String(s) => Some(Self::Str(s.clone())),
+            Value::Array(_) | Value::Object(_) => None,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(*b),
+            Self::Int(i) => Value::Number((*i).into()),
+            Self::Uint(u) => Value::Number((*u).into()),
+            Self::FloatBits(bits) => serde_json::Number::from_f64(f64::from_bits(*bits))
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+            Self::Str(s) => Value::String(s.clone()),
+        }
+    }
+}
+
+fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
+    let mut pairs: HashSet<(String, ScalarKey)> = HashSet::new();
+    let mut bare: HashSet<ScalarKey> = HashSet::new();
+
+    fn walk(
+        item: &Value,
+        key: Option<&str>,
+        depth: usize,
+        pairs: &mut HashSet<(String, ScalarKey)>,
+        bare: &mut HashSet<ScalarKey>,
+    ) {
+        if depth > 32 {
+            return;
+        }
+        match item {
+            Value::Object(map) => {
+                if map.is_empty() {
+                    if let Some(k) = key {
+                        pairs.insert((k.to_string(), ScalarKey::Null));
+                    }
+                    return;
+                }
+                for (k, v) in map {
+                    // Skip posted_by.url (GitHub/org profile links) at top-level posted_by,
+                    // matching Python's `pii_payload["posted_by"] = {k: v for k, v in posted_by.items() if k != "url"}`.
+                    if depth == 1 && key == Some("posted_by") && k == "url" {
+                        continue;
+                    }
+                    // Ensure key names themselves are always checked even when holding containers.
+                    if matches!(v, Value::Object(_) | Value::Array(_)) {
+                        pairs.insert((k.clone(), ScalarKey::Null));
+                    }
+                    walk(v, Some(k.as_str()), depth + 1, pairs, bare);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    walk(v, key, depth + 1, pairs, bare);
+                }
+            }
+            _ => {
+                if let Some(sk) = ScalarKey::from_value(item) {
+                    match key {
+                        Some(k) => {
+                            pairs.insert((k.to_string(), sk));
+                        }
+                        None => {
+                            bare.insert(sk);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (k, v) in data {
+        if matches!(v, Value::Object(_) | Value::Array(_)) {
+            pairs.insert((k.clone(), ScalarKey::Null));
+        }
+        walk(v, Some(k.as_str()), 1, &mut pairs, &mut bare);
+    }
+
+    let mut dedup_items = Vec::with_capacity(pairs.len() + bare.len());
+    for (k, v) in pairs {
+        let mut obj = Map::with_capacity(1);
+        obj.insert(k, v.to_value());
+        dedup_items.push(Value::Object(obj));
+    }
+    for v in bare {
+        dedup_items.push(v.to_value());
+    }
+
+    let (_, tags) = scrub_pii_in_value_with_tags(&Value::Array(dedup_items));
+    (!tags.is_empty(), tags)
+}
+
+// ============================================================================
+// Methodology Context Validators
+// ============================================================================
+
+fn validate_p1_context<'a>(
+    ctx: &'a Map<String, Value>,
+    where_: &str,
+    caches: &mut ValidationCaches<'a>,
+    errors: &mut Vec<String>,
+) {
+    let Some(budget_lines_val) = ctx.get("budget_lines") else {
+        return;
+    };
+    if budget_lines_val.is_null() {
+        return;
+    }
+    let Some(budget_lines) = budget_lines_val.as_array() else {
+        errors.push(format!(
+            "{where_}.payload.context.budget_lines must be a list of at most 50 entries."
+        ));
+        return;
+    };
+    if budget_lines.len() > 50 {
+        errors.push(format!(
+            "{where_}.payload.context.budget_lines must be a list of at most 50 entries."
+        ));
+        return;
+    }
+    for (bi, spec_val) in budget_lines.iter().enumerate() {
+        let bwhere = format!("{where_}.payload.context.budget_lines[{bi}]");
+        let Some(spec) = spec_val.as_object() else {
+            errors.push(format!("{bwhere} must be an object."));
+            continue;
+        };
+        let parts_val = spec.get("parts");
+        let parts_opt = match parts_val {
+            None | Some(Value::Null) => Some(&[][..]),
+            Some(Value::Array(arr)) if arr.len() <= 30 => Some(arr.as_slice()),
+            _ => None,
+        };
+        match parts_opt {
+            None => errors.push(format!("{bwhere}.parts must be a list of at most 30 items.")),
+            Some(parts) => {
+                for (pi, part_val) in parts.iter().enumerate() {
+                    let pwhere = format!("{bwhere}.parts[{pi}]");
+                    let Some(part) = part_val.as_object() else {
+                        errors.push(format!("{pwhere} must be an object."));
+                        continue;
+                    };
+                    match part.get("pattern").and_then(Value::as_str) {
+                        None => errors.push(format!(
+                            "{pwhere}.pattern must be a regex string <= {MAX_PATTERN_LEN} characters."
+                        )),
+                        Some(pat)
+                            if pat.trim().is_empty() || pat.chars().count() > MAX_PATTERN_LEN =>
+                        {
+                            errors.push(format!(
+                                "{pwhere}.pattern must be a regex string <= {MAX_PATTERN_LEN} characters."
+                            ));
+                        }
+                        Some(pat) if is_unsafe_regex(pat) => {
+                            errors.push(format!(
+                                "{pwhere}.pattern uses unsafe backtracking constructs (ReDoS risk)."
+                            ));
+                        }
+                        Some(pat) => {
+                            if let Err(exc) = Regex::new(pat) {
+                                errors.push(format!("{pwhere}.pattern is not a valid regex: {exc}"));
+                            }
+                        }
+                    }
+                    if let Some(idx_val) = part.get("index") {
+                        let valid_idx = idx_val.as_i64().is_some_and(|v| (0..=50).contains(&v));
+                        if !valid_idx {
+                            errors.push(format!(
+                                "{pwhere}.index must be a non-negative integer <= 50."
+                            ));
+                        }
+                    }
+                    for wkey in ["lines_before", "lines_after"] {
+                        if let Some(win_val) = part.get(wkey) {
+                            let valid_win = win_val
+                                .as_i64()
+                                .is_some_and(|v| (0..=MAX_PART_WINDOW_LINES).contains(&v));
+                            if !valid_win {
+                                errors.push(format!(
+                                    "{pwhere}.{wkey} must be a whole number from 0 to {MAX_PART_WINDOW_LINES}."
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(refs_val) = spec.get("references") {
+            if !refs_val.is_null() {
+                match refs_val.as_object() {
+                    None => errors.push(format!("{bwhere}.references must be an object.")),
+                    Some(refs) => {
+                        for (rname, ref_val) in refs {
+                            let Some(r_obj) = ref_val.as_object() else {
+                                errors.push(format!("{bwhere}.references.{rname} must be an object."));
+                                continue;
+                            };
+                            if let Some(val) = r_obj.get("value") {
+                                if !val.is_null()
+                                    && !val.as_f64().is_some_and(f64::is_finite)
+                                {
+                                    errors.push(format!(
+                                        "{bwhere}.references.{rname}.value must be a finite number."
+                                    ));
+                                }
+                            }
+                            let ref_url = r_obj.get("source_url");
+                            if !is_null_or_empty_str(ref_url) && !caches.is_https_val(ref_url) {
+                                errors.push(format!(
+                                    "{bwhere}.references.{rname}.source_url must be a public https:// link."
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &mut Vec<String>) {
+    let Some(reading) = ctx
+        .and_then(|c| c.get("reading"))
+        .and_then(Value::as_object)
+    else {
+        errors.push(format!(
+            "{where_}.payload.context.reading is required for {READING_EXTRACTION_METHODOLOGY} tasks."
+        ));
+        return;
+    };
+    let doc_type = reading
+        .get("document_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if doc_type.is_empty() || doc_type.chars().count() > 64 {
+        errors.push(format!(
+            "{where_}.payload.context.reading.document_type must be a short non-empty string."
+        ));
+    }
+    if let Some(pc) = reading.get("page_count") {
+        if !pc.is_null() && !pc.as_i64().is_some_and(|v| v >= 1) {
+            errors.push(format!(
+                "{where_}.payload.context.reading.page_count must be a positive integer."
+            ));
+        }
+    }
+    if let Some(tp) = reading.get("table_pages") {
+        if !tp.is_null() {
+            let valid = tp.as_array().is_some_and(|arr| {
+                if arr.len() != 2 {
+                    return false;
+                }
+                match (arr[0].as_i64(), arr[1].as_i64()) {
+                    (Some(a), Some(b)) => a >= 1 && b >= 1 && a <= b,
+                    _ => false,
+                }
+            });
+            if !valid {
+                errors.push(format!(
+                    "{where_}.payload.context.reading.table_pages must be [start_page, end_page]."
+                ));
+            }
+        }
+    }
+    let exp_gt = reading.get("expected_grand_total");
+    if doc_type == "union_budget_sbe"
+        && !exp_gt.and_then(Value::as_object).is_some_and(|m| !m.is_empty())
+    {
+        errors.push(format!(
+            "{where_}.payload.context.reading.expected_grand_total is required for union_budget_sbe tasks."
+        ));
+    }
+    if let Some(gt_val) = exp_gt {
+        if !gt_val.is_null() {
+            match gt_val.as_object() {
+                None => errors.push(format!(
+                    "{where_}.payload.context.reading.expected_grand_total must be a non-empty object."
+                )),
+                Some(gt_map) if gt_map.is_empty() => errors.push(format!(
+                    "{where_}.payload.context.reading.expected_grand_total must be a non-empty object."
+                )),
+                Some(gt_map) => {
+                    for (col, val) in gt_map {
+                        if col.trim().is_empty() {
+                            errors.push(format!(
+                                "{where_}.payload.context.reading.expected_grand_total keys must be strings."
+                            ));
+                        }
+                        if !val.as_f64().is_some_and(f64::is_finite) {
+                            errors.push(format!(
+                                "{where_}.payload.context.reading.expected_grand_total['{col}'] must be finite."
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pt_val) = reading.get("page_texts_path") {
+        if !pt_val.is_null() {
+            let safe_path = pt_val.as_str().is_some_and(|pt_path| {
+                let cleaned = pt_path.trim();
+                let norm = cleaned.replace('\\', "/");
+                let first_seg = norm.split('/').next().unwrap_or("");
+                !cleaned.is_empty()
+                    && pt_path == cleaned
+                    && !cleaned.contains('\0')
+                    && !norm.starts_with('/')
+                    && !norm.split('/').any(|s| s == "..")
+                    && !norm.contains("..")
+                    && !first_seg.contains(':')
+            });
+            if !safe_path {
+                errors.push(format!(
+                    "{where_}.payload.context.reading.page_texts_path must be a safe relative path under projects/."
+                ));
+            }
+            let sha_ok = reading
+                .get("page_texts_sha256")
+                .and_then(Value::as_str)
+                .is_some_and(|s| SHA256_RE.is_match(s));
+            if !sha_ok {
+                errors.push(format!(
+                    "{where_}.payload.context.reading.page_texts_sha256 must be a 64-character lowercase SHA-256 when page_texts_path is set."
+                ));
+            }
+        }
+    }
+    if let Some(mr) = reading.get("min_rows") {
+        if !mr.is_null() && !mr.as_i64().is_some_and(|v| v >= 1) {
+            errors.push(format!(
+                "{where_}.payload.context.reading.min_rows must be a positive integer."
+            ));
+        }
+    }
+    if let Some(mga) = reading.get("min_golden_accuracy") {
+        if !mga.is_null()
+            && !mga
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+        {
+            errors.push(format!(
+                "{where_}.payload.context.reading.min_golden_accuracy must be between 0.0 and 1.0."
+            ));
+        }
+    }
+    if let Some(eg) = reading.get("extraction_goal") {
+        if !eg.is_null() {
+            let ok = eg
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 500);
+            if !ok {
+                errors.push(format!(
+                    "{where_}.payload.context.reading.extraction_goal must be a non-empty string (<= 500 chars)."
+                ));
+            }
+        }
+    }
+    for list_key in ["required_fields", "numeric_fields"] {
+        if let Some(lv) = reading.get(list_key) {
+            if !lv.is_null() {
+                let ok = lv.as_array().is_some_and(|arr| {
+                    arr.len() <= 20
+                        && arr
+                            .iter()
+                            .all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
+                });
+                if !ok {
+                    errors.push(format!(
+                        "{where_}.payload.context.reading.{list_key} must be a list of up to 20 non-empty field names."
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(scc) = reading.get("spawn_cross_check") {
+        if !scc.is_null() && !scc.is_boolean() {
+            errors.push(format!(
+                "{where_}.payload.context.reading.spawn_cross_check must be a boolean."
+            ));
+        }
+    }
+}
+
+fn validate_s1_context<'a>(
+    ctx: Option<&'a Map<String, Value>>,
+    where_: &str,
+    caches: &mut ValidationCaches<'a>,
+    errors: &mut Vec<String>,
+) {
+    let Some(disc) = ctx
+        .and_then(|c| c.get("discovery"))
+        .and_then(Value::as_object)
+    else {
+        errors.push(format!(
+            "{where_}.payload.context.discovery is required for {SWARM_DISCOVERY_METHODOLOGY} tasks."
+        ));
+        return;
+    };
+    let question = disc
+        .get("audit_question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let qlen = question.chars().count();
+    if !(10..=600).contains(&qlen) {
+        errors.push(format!(
+            "{where_}.payload.context.discovery.audit_question must be 10..600 characters."
+        ));
+    }
+    match disc.get("seed_urls").and_then(Value::as_array) {
+        Some(seed_urls) if (1..=10).contains(&seed_urls.len()) => {
+            for (idx, su) in seed_urls.iter().enumerate() {
+                if !caches.is_https_val(Some(su)) {
+                    errors.push(format!(
+                        "{where_}.payload.context.discovery.seed_urls[{idx}] must be a public https:// link."
+                    ));
+                } else if let Some(s) = su.as_str() {
+                    if let Some(clean_err) = validate_url_clean(s, false) {
+                        errors.push(format!(
+                            "{where_}.payload.context.discovery.seed_urls[{idx}] {clean_err}"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => errors.push(format!(
+            "{where_}.payload.context.discovery.seed_urls must be a list of 1..10 public https:// URLs."
+        )),
+    }
+    if let Some(ad) = disc.get("allowed_domains") {
+        if !ad.is_null() {
+            let ok = ad.as_array().is_some_and(|arr| {
+                arr.len() <= 20
+                    && arr
+                        .iter()
+                        .all(|d| d.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
+            if !ok {
+                errors.push(format!(
+                    "{where_}.payload.context.discovery.allowed_domains must be a list of up to 20 domain strings."
+                ));
+            }
+        }
+    }
+    if let Some(ms) = disc.get("max_sources") {
+        if !ms.is_null() && !ms.as_i64().is_some_and(|v| (1..=25).contains(&v)) {
+            errors.push(format!(
+                "{where_}.payload.context.discovery.max_sources must be an integer between 1 and 25."
+            ));
+        }
+    }
+    if let Some(es) = disc.get("extraction_schema") {
+        if !es.is_null() {
+            match es.as_object() {
+                None => errors.push(format!(
+                    "{where_}.payload.context.discovery.extraction_schema must be an object."
+                )),
+                Some(es_map) => {
+                    if let Some(dt) = es_map.get("document_type") {
+                        if !dt.is_null()
+                            && !dt
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 64)
+                        {
+                            errors.push(format!(
+                                "{where_}.payload.context.discovery.extraction_schema.document_type must be <= 64 chars."
+                            ));
+                        }
+                    }
+                    for lk in ["required_fields", "numeric_fields"] {
+                        if let Some(lv) = es_map.get(lk) {
+                            if !lv.is_null() {
+                                let ok = lv.as_array().is_some_and(|arr| {
+                                    arr.len() <= 20
+                                        && arr.iter().all(|x| {
+                                            x.as_str().is_some_and(|s| !s.trim().is_empty())
+                                        })
+                                });
+                                if !ok {
+                                    errors.push(format!(
+                                        "{where_}.payload.context.discovery.extraction_schema.{lk} must be a list of up to 20 strings."
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_x1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &mut Vec<String>) {
+    let Some(cc) = ctx
+        .and_then(|c| c.get("cross_check"))
+        .and_then(Value::as_object)
+    else {
+        errors.push(format!(
+            "{where_}.payload.context.cross_check is required for {SWARM_CROSS_CHECK_METHODOLOGY} tasks."
+        ));
+        return;
+    };
+    let question = cc
+        .get("audit_question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !question.is_empty() && question.chars().count() > 600 {
+        errors.push(format!(
+            "{where_}.payload.context.cross_check.audit_question must be <= 600 characters."
+        ));
+    }
+}
+
+fn validate_ub1_rows(rows_val: Option<&Value>, where_: &str, errors: &mut Vec<String>) {
+    const MAX_ROWS_PER_LINE: usize = 12;
+    let Some(rows) = rows_val.and_then(Value::as_array) else {
+        errors.push(format!(
+            "{where_} must list 1 to {MAX_ROWS_PER_LINE} printed rows, each with 'number' and 'name'."
+        ));
+        return;
+    };
+    if rows.is_empty() || rows.len() > MAX_ROWS_PER_LINE {
+        errors.push(format!(
+            "{where_} must list 1 to {MAX_ROWS_PER_LINE} printed rows, each with 'number' and 'name'."
+        ));
+        return;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (i, loc_val) in rows.iter().enumerate() {
+        let rwhere = format!("{where_}[{i}]");
+        let Some(loc) = loc_val.as_object() else {
+            errors.push(format!("{rwhere} must be an object with 'number' and 'name'."));
+            continue;
+        };
+        match loc.get("number").and_then(Value::as_str) {
+            Some(num) if UB_LINE_NUMBER_RE.is_match(num) => {
+                if !seen.insert(num) {
+                    errors.push(format!("{rwhere}.number '{num}' is listed twice."));
+                }
+            }
+            _ => errors.push(format!(
+                "{rwhere}.number must be a printed line number such as '12' or '12.03'."
+            )),
+        }
+        let name_ok = loc
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 600);
+        if !name_ok {
+            errors.push(format!("{rwhere}.name must be the printed name of the row."));
+        }
+    }
+}
+
+fn validate_ub1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &mut Vec<String>) {
+    const MAX_LINES_PER_TASK: usize = 40;
+    let Some(spec) = ctx
+        .and_then(|c| c.get("union_budget"))
+        .and_then(Value::as_object)
+    else {
+        errors.push(format!(
+            "{where_}.payload.context.union_budget is required for UB1 tasks."
+        ));
+        return;
+    };
+    let base = format!("{where_}.payload.context.union_budget");
+    let year = spec.get("financial_year").and_then(Value::as_str);
+    let valid_year = year.is_some_and(|y| UB_YEAR_RE.is_match(y));
+    if !valid_year {
+        errors.push(format!("{base}.financial_year must look like '2019-20'."));
+    }
+    for (doc_key, required) in [("estimates_document", true), ("actuals_document", false)] {
+        let doc_val = spec.get(doc_key);
+        if (doc_val.is_none() || doc_val.is_some_and(Value::is_null)) && !required {
+            continue;
+        }
+        let Some(doc) = doc_val.and_then(Value::as_object) else {
+            errors.push(format!(
+                "{base}.{doc_key} must be an object with 'budget' and 'demand_no'."
+            ));
+            continue;
+        };
+        let budget_ok = doc
+            .get("budget")
+            .and_then(Value::as_str)
+            .is_some_and(|b| UB_YEAR_RE.is_match(b));
+        if !budget_ok {
+            errors.push(format!("{base}.{doc_key}.budget must look like '2020-21'."));
+        }
+        let demand_ok = doc
+            .get("demand_no")
+            .and_then(Value::as_i64)
+            .is_some_and(|d| (1..=200).contains(&d));
+        if !demand_ok {
+            errors.push(format!("{base}.{doc_key}.demand_no must be the Demand number."));
+        }
+    }
+    if let Some(y) = year.filter(|_| valid_year) {
+        if let Some(est) = spec.get("estimates_document").and_then(Value::as_object) {
+            if est.get("budget").and_then(Value::as_str) != ub_shift_year(y, 1).as_deref() {
+                errors.push(format!(
+                    "{base}.estimates_document.budget must be the budget after {y}."
+                ));
+            }
+        }
+        if let Some(act) = spec.get("actuals_document").and_then(Value::as_object) {
+            if act.get("budget").and_then(Value::as_str) != ub_shift_year(y, 2).as_deref() {
+                errors.push(format!(
+                    "{base}.actuals_document.budget must be the second budget after {y}."
+                ));
+            }
+        }
+    }
+    let Some(lines) = spec.get("lines").and_then(Value::as_array) else {
+        errors.push(format!(
+            "{base}.lines must list 1 to {MAX_LINES_PER_TASK} budget lines."
+        ));
+        return;
+    };
+    if lines.is_empty() || lines.len() > MAX_LINES_PER_TASK {
+        errors.push(format!(
+            "{base}.lines must list 1 to {MAX_LINES_PER_TASK} budget lines."
+        ));
+        return;
+    }
+    let has_actuals_doc = spec.get("actuals_document").is_some_and(|v| !v.is_null());
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (i, item_val) in lines.iter().enumerate() {
+        let lwhere = format!("{base}.lines[{i}]");
+        let Some(item) = item_val.as_object() else {
+            errors.push(format!("{lwhere} must be an object."));
+            continue;
+        };
+        match item.get("key").and_then(Value::as_str) {
+            Some(k) if !k.trim().is_empty() && k.chars().count() <= 40 && seen.insert(k) => {}
+            _ => errors.push(format!("{lwhere}.key must be a short key, unique in the task.")),
+        }
+        if let Some(lname) = item.get("name") {
+            if !lname.is_null() {
+                let ok = lname
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 600);
+                if !ok {
+                    errors.push(format!(
+                        "{lwhere}.name must be the name the line is reported under."
+                    ));
+                }
+            }
+        }
+        validate_ub1_rows(item.get("estimates"), &format!("{lwhere}.estimates"), errors);
+        if let Some(actuals) = item.get("actuals") {
+            if !actuals.is_null() {
+                validate_ub1_rows(Some(actuals), &format!("{lwhere}.actuals"), errors);
+                if !has_actuals_doc {
+                    errors.push(format!("{lwhere}.actuals needs {base}.actuals_document."));
+                }
+                let link_ok = match item.get("link") {
+                    None => true,
+                    Some(Value::String(s)) => matches!(s.as_str(), "name+figure" | "name"),
+                    _ => false,
+                };
+                if !link_ok {
+                    errors.push(format!("{lwhere}.link must be one of: name+figure, name."));
+                }
+            }
+        }
+    }
+    if let Some(th_val) = spec.get("thresholds") {
+        if !th_val.is_null() {
+            match th_val.as_object() {
+                None => errors.push(format!("{base}.thresholds must be an object.")),
+                Some(th) => {
+                    for tkey in ["unspent_pct", "unspent_crore"] {
+                        if let Some(v) = th.get(tkey) {
+                            if !v.is_null()
+                                && !v.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0)
+                            {
+                                errors.push(format!(
+                                    "{base}.thresholds.{tkey} must be a number, zero or more."
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_or1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &mut Vec<String>) {
+    const MAX_WINDOWS_PER_TASK: usize = 20;
+    let Some(spec) = ctx
+        .and_then(|c| c.get("one_road_two_bills"))
+        .and_then(Value::as_object)
+    else {
+        errors.push(format!(
+            "{where_}.payload.context.one_road_two_bills is required for OR1 tasks."
+        ));
+        return;
+    };
+    let base = format!("{where_}.payload.context.one_road_two_bills");
+
+    match spec.get("report").and_then(Value::as_object) {
+        None => errors.push(format!(
+            "{base}.report must be an object with 'cag_id', 'report_no', 'year', and 'title'."
+        )),
+        Some(report) => {
+            for req_key in ["cag_id", "report_no", "title"] {
+                let ok = report
+                    .get(req_key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !ok {
+                    errors.push(format!("{base}.report.{req_key} is required."));
+                }
+            }
+            let year_ok = report
+                .get("year")
+                .and_then(Value::as_str)
+                .is_some_and(|y| OR1_YEAR_RE.is_match(y.trim()));
+            if !year_ok {
+                errors.push(format!(
+                    "{base}.report.year must be a 4-digit year such as '2026'."
+                ));
+            }
+        }
+    }
+
+    match spec.get("windows").and_then(Value::as_array) {
+        Some(windows) if !windows.is_empty() && windows.len() <= MAX_WINDOWS_PER_TASK => {
+            let mut seen_keys: HashSet<&str> = HashSet::new();
+            let mut spans_by_page: HashMap<i64, Vec<(i64, i64, usize)>> = HashMap::new();
+            for (i, win_val) in windows.iter().enumerate() {
+                let w_where = format!("{base}.windows[{i}]");
+                let Some(win) = win_val.as_object() else {
+                    errors.push(format!("{w_where} must be an object."));
+                    continue;
+                };
+                match win.get("key").and_then(Value::as_str) {
+                    Some(k) if OR1_KEY_RE.is_match(k) => {
+                        if !seen_keys.insert(k) {
+                            errors.push(format!("{w_where}.key '{k}' is listed twice."));
+                        }
+                    }
+                    _ => errors.push(format!(
+                        "{w_where}.key must be a lowercase alphanumeric/hyphen identifier <= 40 chars."
+                    )),
+                }
+                let page = win.get("page").and_then(Value::as_i64);
+                let block_index = win.get("block_index").and_then(Value::as_i64);
+                let line_start = win.get("line_start").and_then(Value::as_i64);
+                let line_end = win.get("line_end").and_then(Value::as_i64);
+                if !page.is_some_and(|v| v >= 1) {
+                    errors.push(format!("{w_where}.page must be an integer >= 1."));
+                }
+                if !block_index.is_some_and(|v| v >= 0) {
+                    errors.push(format!("{w_where}.block_index must be an integer >= 0."));
+                }
+                if !line_start.is_some_and(|v| v >= 0) {
+                    errors.push(format!("{w_where}.line_start must be an integer >= 0."));
+                }
+                let end_invalid = match (line_start, line_end) {
+                    (Some(ls), Some(le)) => le <= ls,
+                    (_, None) => true,
+                    (None, Some(_)) => false,
+                };
+                if end_invalid {
+                    errors.push(format!("{w_where}.line_end must be an integer > line_start."));
+                }
+                if let (Some(p), Some(ls), Some(le)) = (page, line_start, line_end) {
+                    if p >= 1 && ls >= 0 && le > ls {
+                        let spans = spans_by_page.entry(p).or_default();
+                        for &(es, ee, eidx) in spans.iter() {
+                            if ls < ee && es < le {
+                                errors.push(format!(
+                                    "{w_where} overlaps window[{eidx}] on page {p} (lines {ls}..{le} vs {es}..{ee})."
+                                ));
+                                break;
+                            }
+                        }
+                        spans.push((ls, le, i));
+                    }
+                }
+            }
+        }
+        _ => errors.push(format!(
+            "{base}.windows must list 1 to {MAX_WINDOWS_PER_TASK} non-overlapping page blocks."
+        )),
+    }
+
+    if let Some(th_val) = spec.get("thresholds") {
+        if !th_val.is_null() {
+            match th_val.as_object() {
+                None => errors.push(format!("{base}.thresholds must be an object.")),
+                Some(th) => {
+                    if let Some(min_amt) = th.get("min_amount_inr") {
+                        if !min_amt.is_null()
+                            && !min_amt.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0)
+                        {
+                            errors.push(format!(
+                                "{base}.thresholds.min_amount_inr must be a finite number >= 0."
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_p5_context<'a>(
+    ctx: Option<&'a Map<String, Value>>,
+    where_: &str,
+    caches: &mut ValidationCaches<'a>,
+    errors: &mut Vec<String>,
+) {
+    let Some(ctx) = ctx else {
+        errors.push(format!(
+            "{where_}.payload.context.one_teacher_five_grades is required for P5 tasks."
+        ));
+        return;
+    };
+    let Some(spec) = ctx
+        .get("one_teacher_five_grades")
+        .and_then(Value::as_object)
+    else {
+        errors.push(format!(
+            "{where_}.payload.context.one_teacher_five_grades must be an object."
+        ));
+        return;
+    };
+    let base = format!("{where_}.payload.context.one_teacher_five_grades");
+
+    let yr = spec
+        .get("academic_year")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !P5_YEAR_RE.is_match(yr) {
+        errors.push(format!(
+            "{base}.academic_year must be YYYY-YY (e.g. '2025-26')."
+        ));
+    }
+    let sname_ok = spec
+        .get("state_name")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 120);
+    if !sname_ok {
+        errors.push(format!("{base}.state_name is required (<= 120 chars)."));
+    }
+    let skey_ok = spec
+        .get("state_key")
+        .and_then(Value::as_str)
+        .is_some_and(|s| P5_KEY_RE.is_match(s));
+    if !skey_ok {
+        errors.push(format!("{base}.state_key must match [a-z0-9-] (<= 49 chars)."));
+    }
+    match spec.get("table_pages").and_then(Value::as_object) {
+        None => errors.push(format!("{base}.table_pages must be an object.")),
+        Some(tp) => {
+            for tkey in ["table_2_2", "table_3_3", "table_4_3", "table_5_2"] {
+                let ok = tp
+                    .get(tkey)
+                    .and_then(Value::as_i64)
+                    .is_some_and(|v| (1..=500).contains(&v));
+                if !ok {
+                    errors.push(format!(
+                        "{base}.table_pages.{tkey} must be an integer 1..500."
+                    ));
+                }
+            }
+        }
+    }
+    let title_ok = spec
+        .get("source_document_title")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 240);
+    if !title_ok {
+        errors.push(format!(
+            "{base}.source_document_title is required (<= 240 chars)."
+        ));
+    }
+    if let Some(ref_url) = ctx.get("retrieval_url") {
+        if !ref_url.is_null() && !caches.is_https_val(Some(ref_url)) {
+            errors.push(format!(
+                "{where_}.payload.context.retrieval_url must be a public https:// URL."
+            ));
+        }
+    }
+}
+
+fn validate_p6_context<'a>(
+    ctx: Option<&'a Map<String, Value>>,
+    where_: &str,
+    caches: &mut ValidationCaches<'a>,
+    errors: &mut Vec<String>,
+) {
+    let Some(ctx) = ctx else {
+        errors.push(format!(
+            "{where_}.payload.context.parliaments_to_do_list is required for P6 tasks."
+        ));
+        return;
+    };
+    let Some(spec) = ctx
+        .get("parliaments_to_do_list")
+        .and_then(Value::as_object)
+    else {
+        errors.push(format!(
+            "{where_}.payload.context.parliaments_to_do_list must be an object."
+        ));
+        return;
+    };
+    let base = format!("{where_}.payload.context.parliaments_to_do_list");
+
+    let akey_ok = spec
+        .get("assurance_key")
+        .and_then(Value::as_str)
+        .is_some_and(|s| CASE_KEY_59_RE.is_match(s));
+    if !akey_ok {
+        errors.push(format!(
+            "{base}.assurance_key must match [a-z0-9-] (<= 59 chars)."
+        ));
+    }
+    let house = spec.get("house").and_then(Value::as_str);
+    let house_code = spec.get("house_code").and_then(Value::as_str);
+    if !matches!(house, Some("Lok Sabha" | "Rajya Sabha")) {
+        errors.push(format!(
+            "{base}.house must be 'Lok Sabha' or 'Rajya Sabha'."
+        ));
+    }
+    if !matches!(house_code, Some("LS" | "RS")) {
+        errors.push(format!("{base}.house_code must be 'LS' or 'RS'."));
+    } else if (house == Some("Lok Sabha") && house_code != Some("LS"))
+        || (house == Some("Rajya Sabha") && house_code != Some("RS"))
+    {
+        errors.push(format!("{base}.house and house_code do not match."));
+    }
+    for (fname, max_len) in [("session", 32), ("assurance_ref", 64), ("ministry", 160)] {
+        let ok = spec
+            .get(fname)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= max_len);
+        if !ok {
+            errors.push(format!("{base}.{fname} is required (<= {max_len} chars)."));
+        }
+    }
+    let mkey_ok = spec
+        .get("ministry_key")
+        .and_then(Value::as_str)
+        .is_some_and(|s| SLUG_KEY_80_RE.is_match(s));
+    if !mkey_ok {
+        errors.push(format!(
+            "{base}.ministry_key must match [a-z0-9-] (<= 80 chars)."
+        ));
+    }
+    let rec_status_ok = spec.get("recorded_status").and_then(Value::as_str).is_some_and(
+        |s| {
+            matches!(
+                s,
+                "pending" | "fully_implemented" | "partly_implemented" | "dropped"
+            )
+        },
+    );
+    if !rec_status_ok {
+        errors.push(format!(
+            "{base}.recorded_status must be one of ['dropped', 'fully_implemented', 'partly_implemented', 'pending']."
+        ));
+    }
+    let pdate = spec.get("promise_date");
+    if !is_null_or_empty_str(pdate)
+        && !pdate
+            .and_then(Value::as_str)
+            .is_some_and(|s| parse_iso_date(s).is_some())
+    {
+        errors.push(format!("{base}.promise_date must be a valid YYYY-MM-DD date."));
+    }
+    if let Some(sec_role) = spec.get("secondary_role") {
+        if !sec_role.is_null() {
+            let ok = sec_role.as_str().is_some_and(|s| {
+                matches!(s, "" | "question_pdf" | "implementation_report_pdf")
+            });
+            if !ok {
+                errors.push(format!(
+                    "{base}.secondary_role must be 'question_pdf', 'implementation_report_pdf', or null."
+                ));
+            }
+        }
+    }
+    let portal_url = spec.get("portal_url");
+    if !is_null_or_empty_str(portal_url) && !caches.is_https_val(portal_url) {
+        errors.push(format!("{base}.portal_url must be a public https:// URL."));
+    }
+    if let Some(ref_url) = ctx.get("retrieval_url") {
+        if !ref_url.is_null() && !caches.is_https_val(Some(ref_url)) {
+            errors.push(format!(
+                "{where_}.payload.context.retrieval_url must be a public https:// URL."
+            ));
+        }
+    }
+}
+
+fn validate_p7_context<'a>(
+    ctx: Option<&'a Map<String, Value>>,
+    where_: &str,
+    caches: &mut ValidationCaches<'a>,
+    errors: &mut Vec<String>,
+) {
+    const MAX_RELATED_RECORD_IDS: usize = 25;
+    const MAX_FIELD_MAP_KEYS: usize = 32;
+    let Some(ctx) = ctx else {
+        errors.push(format!(
+            "{where_}.payload.context.only_one_bid is required for P7 tasks."
+        ));
+        return;
+    };
+    let Some(spec) = ctx.get("only_one_bid").and_then(Value::as_object) else {
+        errors.push(format!(
+            "{where_}.payload.context.only_one_bid must be an object."
+        ));
+        return;
+    };
+    let base = format!("{where_}.payload.context.only_one_bid");
+
+    let as_of = ctx.get("as_of_date");
+    if !is_null_or_empty_str(as_of)
+        && !as_of
+            .and_then(Value::as_str)
+            .is_some_and(|s| ISO_DATE_RE.is_match(s.trim()))
+    {
+        errors.push(format!(
+            "{where_}.payload.context.as_of_date must be YYYY-MM-DD when provided."
+        ));
+    }
+    if !spec
+        .get("case_key")
+        .and_then(Value::as_str)
+        .is_some_and(|s| CASE_KEY_59_RE.is_match(s))
+    {
+        errors.push(format!("{base}.case_key must match [a-z0-9-] (<= 59 chars)."));
+    }
+    if !spec
+        .get("audit_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s, "single_bidder" | "repeat_winner" | "both"))
+    {
+        errors.push(format!(
+            "{base}.audit_mode must be one of ['both', 'repeat_winner', 'single_bidder']."
+        ));
+    }
+    for fmt_key in ["source_format", "secondary_source_format"] {
+        let fv = spec.get(fmt_key);
+        if !is_null_or_empty_str(fv) {
+            let ok = fv.and_then(Value::as_str).is_some_and(|s| {
+                matches!(
+                    s,
+                    "ocp_jsonl_gz"
+                        | "ocds_v3_json_zip"
+                        | "gepnic_aoc_csv"
+                        | "worldbank_procnotices_json"
+                )
+            });
+            if !ok {
+                errors.push(format!(
+                    "{base}.{fmt_key} must be one of ['gepnic_aoc_csv', 'ocds_v3_json_zip', 'ocp_jsonl_gz', 'worldbank_procnotices_json']."
+                ));
+            }
+        }
+    }
+    for (fname, max_len) in [("portal", 120), ("jurisdiction", 120), ("authority", 200)] {
+        match spec.get(fname).and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {
+                if !caches.scan_terms_str(s).is_empty() {
+                    errors.push(format!(
+                        "{base}.{fname} contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!(
+                "{base}.{fname} must be non-empty text (<= {max_len} chars)."
+            )),
+        }
+    }
+    for kname in ["portal_key", "authority_key"] {
+        if !spec
+            .get(kname)
+            .and_then(Value::as_str)
+            .is_some_and(|s| SLUG_KEY_80_RE.is_match(s))
+        {
+            errors.push(format!("{base}.{kname} must match [a-z0-9-] (<= 80 chars)."));
+        }
+    }
+    if !spec
+        .get("jurisdiction_level")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s, "central" | "state"))
+    {
+        errors.push(format!(
+            "{base}.jurisdiction_level must be 'central' or 'state'."
+        ));
+    }
+    if !spec
+        .get("year")
+        .and_then(Value::as_i64)
+        .is_some_and(|y| (2015..=2027).contains(&y))
+    {
+        errors.push(format!("{base}.year must be an integer between 2015 and 2027."));
+    }
+    if !spec
+        .get("fiscal_year")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 20)
+    {
+        errors.push(format!("{base}.fiscal_year is required."));
+    }
+    match spec.get("record_selector").and_then(Value::as_object) {
+        None => errors.push(format!("{base}.record_selector must be an object.")),
+        Some(sel) => {
+            if !sel
+                .get("match_field")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 80)
+            {
+                errors.push(format!("{base}.record_selector.match_field is required."));
+            }
+            if !sel
+                .get("match_value")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 160)
+            {
+                errors.push(format!("{base}.record_selector.match_value is required."));
+            }
+            let rurl = sel.get("record_url");
+            if !is_null_or_empty_str(rurl) && !caches.is_https_val(rurl) {
+                errors.push(format!("{base}.record_selector.record_url invalid."));
+            }
+        }
+    }
+    if let Some(cohort_val) = spec.get("cohort_filter") {
+        if !cohort_val.is_null() {
+            match cohort_val.as_object() {
+                None => errors.push(format!("{base}.cohort_filter must be an object.")),
+                Some(cohort) => {
+                    let st_eq = cohort.get("status_equals");
+                    if !is_null_or_empty_str(st_eq)
+                        && !st_eq
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.chars().count() <= 80)
+                    {
+                        errors.push(format!(
+                            "{base}.cohort_filter.status_equals must be a short string (<= 80 chars)."
+                        ));
+                    }
+                    if let Some(rel_ids) = cohort.get("related_record_ids") {
+                        if !rel_ids.is_null() {
+                            let ok = rel_ids.as_array().is_some_and(|arr| {
+                                arr.len() <= MAX_RELATED_RECORD_IDS
+                                    && arr.iter().all(|x| {
+                                        x.as_str().is_some_and(|s| {
+                                            !s.trim().is_empty() && s.chars().count() <= 160
+                                        })
+                                    })
+                            });
+                            if !ok {
+                                errors.push(format!(
+                                    "{base}.cohort_filter.related_record_ids must be a list of at most {MAX_RELATED_RECORD_IDS} non-empty IDs."
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(fmap_val) = spec.get("field_map") {
+        if !fmap_val.is_null() {
+            let ok = fmap_val.as_object().is_some_and(|m| {
+                m.len() <= MAX_FIELD_MAP_KEYS
+                    && m.iter().all(|(k, v)| {
+                        !k.trim().is_empty()
+                            && (v.is_null()
+                                || v.as_str().is_some_and(|s| {
+                                    !s.trim().is_empty() && s.chars().count() <= 120
+                                }))
+                    })
+            });
+            if !ok {
+                errors.push(format!(
+                    "{base}.field_map must map <= {MAX_FIELD_MAP_KEYS} non-empty string keys to source column names (or null to disable)."
+                ));
+            }
+        }
+    }
+}
+
+fn validate_p8_context<'a>(
+    ctx: Option<&'a Map<String, Value>>,
+    where_: &str,
+    caches: &mut ValidationCaches<'a>,
+    errors: &mut Vec<String>,
+) {
+    let Some(ctx) = ctx else {
+        errors.push(format!(
+            "{where_}.payload.context.sovereign_lies is required for P8 tasks."
+        ));
+        return;
+    };
+    let Some(spec) = ctx.get("sovereign_lies").and_then(Value::as_object) else {
+        errors.push(format!(
+            "{where_}.payload.context.sovereign_lies must be an object."
+        ));
+        return;
+    };
+    let base = format!("{where_}.payload.context.sovereign_lies");
+
+    let as_of = ctx.get("as_of_date");
+    if !is_null_or_empty_str(as_of)
+        && !as_of
+            .and_then(Value::as_str)
+            .is_some_and(|s| parse_iso_date(s).is_some())
+    {
+        errors.push(format!(
+            "{where_}.payload.context.as_of_date must be a valid YYYY-MM-DD date when provided."
+        ));
+    }
+    if !spec
+        .get("case_key")
+        .and_then(Value::as_str)
+        .is_some_and(|s| CASE_KEY_59_RE.is_match(s))
+    {
+        errors.push(format!("{base}.case_key must match [a-z0-9-] (<= 59 chars)."));
+    }
+    if !spec
+        .get("scheme_slug")
+        .and_then(Value::as_str)
+        .is_some_and(|s| SLUG_KEY_80_RE.is_match(s))
+    {
+        errors.push(format!(
+            "{base}.scheme_slug must match [a-z0-9-] (<= 80 chars)."
+        ));
+    }
+    let akey = spec.get("authority_key");
+    if !is_null_or_empty_str(akey)
+        && !akey
+            .and_then(Value::as_str)
+            .is_some_and(|s| SLUG_KEY_80_RE.is_match(s))
+    {
+        errors.push(format!(
+            "{base}.authority_key must match [a-z0-9-] (<= 80 chars)."
+        ));
+    }
+    let jlevel = spec.get("jurisdiction_level").and_then(Value::as_str);
+    if !matches!(jlevel, Some("union" | "state" | "ut")) {
+        errors.push(format!(
+            "{base}.jurisdiction_level must be one of ['state', 'union', 'ut']."
+        ));
+    }
+    let state_or_ut = spec.get("state_or_ut");
+    let clean_state_or_ut = state_or_ut
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if matches!(jlevel, Some("state" | "ut")) {
+        match state_or_ut.and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= 80 => {
+                if !caches.scan_terms_str(s.trim()).is_empty() {
+                    errors.push(format!(
+                        "{base}.state_or_ut contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!(
+                "{base}.state_or_ut is required (<= 80 chars) for state/ut tasks."
+            )),
+        }
+    } else if jlevel == Some("union") {
+        if state_or_ut.is_some_and(|v| !v.is_null()) {
+            errors.push(format!(
+                "{base}.state_or_ut must be null when jurisdiction_level is 'union'."
+            ));
+        }
+    } else if let Some(v) = state_or_ut.filter(|v| !v.is_null()) {
+        if !v.as_str().is_some_and(|s| s.chars().count() <= 80) {
+            errors.push(format!("{base}.state_or_ut must be null or a short string."));
+        }
+    }
+
+    match spec.get("jurisdiction").and_then(Value::as_str) {
+        Some(jur) if !jur.trim().is_empty() && jur.chars().count() <= 120 => {
+            if !caches.scan_terms_str(jur).is_empty() {
+                errors.push(format!(
+                    "{base}.jurisdiction contains prohibited non-neutral terminology."
+                ));
+            } else {
+                let jur_t = jur.trim();
+                if jlevel == Some("union") && jur_t != "Union of India" {
+                    errors.push(format!(
+                        "{base}.jurisdiction must be 'Union of India' when jurisdiction_level is 'union'."
+                    ));
+                } else if jlevel == Some("state") {
+                    if !jur_t.starts_with("State:") || jur_t[6..].trim().is_empty() {
+                        errors.push(format!(
+                            "{base}.jurisdiction must be 'State:<Name>' when jurisdiction_level is 'state'."
+                        ));
+                    } else if !clean_state_or_ut.is_empty()
+                        && jur_t != format!("State:{clean_state_or_ut}")
+                    {
+                        errors.push(format!(
+                            "{base}.jurisdiction ('{jur_t}') must match 'State:{clean_state_or_ut}'."
+                        ));
+                    }
+                } else if jlevel == Some("ut") {
+                    if !jur_t.starts_with("UT:") || jur_t[3..].trim().is_empty() {
+                        errors.push(format!(
+                            "{base}.jurisdiction must be 'UT:<Name>' when jurisdiction_level is 'ut'."
+                        ));
+                    } else if !clean_state_or_ut.is_empty()
+                        && jur_t != format!("UT:{clean_state_or_ut}")
+                    {
+                        errors.push(format!(
+                            "{base}.jurisdiction ('{jur_t}') must match 'UT:{clean_state_or_ut}'."
+                        ));
+                    }
+                }
+            }
+        }
+        _ => errors.push(format!(
+            "{base}.jurisdiction must be non-empty text (<= 120 chars)."
+        )),
+    }
+
+    let scat_ok = spec.get("scheme_category").and_then(Value::as_str).is_some_and(|s| {
+        matches!(
+            s,
+            "sovereign_bonds_small_savings"
+                | "pensions_retirement"
+                | "tax_exempt_instruments"
+                | "cash_transfers_guarantees"
+                | "ev_housing_farm_subsidies"
+                | "scholarships_education"
+                | "industrial_export_incentives"
+                | "welfare_health_public_services"
+        )
+    });
+    if !scat_ok {
+        errors.push(format!("{base}.scheme_category is invalid."));
+    }
+
+    let mech = spec.get("walkback_mechanism").and_then(Value::as_str);
+    let mech_ok = mech.is_some_and(|s| {
+        matches!(
+            s,
+            "retroactive_tax_reversal"
+                | "midstream_benefit_cut"
+                | "premature_discontinuation"
+                | "eligibility_narrowing"
+                | "lockin_or_exit_restriction"
+                | "arrears_or_unfunded_promise"
+                | "grandfathered_or_honored"
+        )
+    });
+    if !mech_ok {
+        errors.push(format!("{base}.walkback_mechanism is invalid."));
+    }
+
+    let impact = spec.get("retroactive_impact").and_then(Value::as_str);
+    let impact_ok = impact.is_some_and(|s| {
+        matches!(
+            s,
+            "retroactive_existing_holders"
+                | "mid_stream_active_scheme"
+                | "prospective_discontinuation"
+                | "eligibility_narrowing"
+                | "unfulfilled_arrears"
+                | "grandfathered_or_honored"
+        )
+    });
+    if !impact_ok {
+        errors.push(format!("{base}.retroactive_impact is invalid."));
+    }
+
+    if (mech == Some("grandfathered_or_honored")) != (impact == Some("grandfathered_or_honored")) {
+        errors.push(format!(
+            "{base}.walkback_mechanism and retroactive_impact must both be 'grandfathered_or_honored' for Cleared benchmark tasks (or neither)."
+        ));
+    }
+
+    let required_text_fields: &[(&str, usize)] = &[
+        ("scheme_name", 200),
+        ("tranche_or_phase", 160),
+        ("authority", 200),
+        ("government_era_or_launch_year", 64),
+        ("promise_summary", 600),
+        ("promise_document_ref", 200),
+        ("walkback_summary", 600),
+        ("walkback_document_ref", 200),
+        ("promised_metric", 160),
+        ("revised_metric", 160),
+        ("metric_unit", 64),
+        ("affected_group", 160),
+    ];
+    for &(fname, max_len) in required_text_fields {
+        match spec.get(fname).and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {
+                if !caches.scan_terms_str(s).is_empty() {
+                    errors.push(format!(
+                        "{base}.{fname} contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!(
+                "{base}.{fname} must be non-empty text (<= {max_len} chars)."
+            )),
+        }
+    }
+    for &(opt_fname, max_len) in &[
+        ("exposure_basis", 200usize),
+        ("statutory_anchor", 200usize),
+        ("benign_explanation_context", 300usize),
+    ] {
+        let val = spec.get(opt_fname);
+        if !is_null_or_empty_str(val) {
+            match val.and_then(Value::as_str) {
+                Some(s) if s.chars().count() <= max_len => {
+                    if !caches.scan_terms_str(s).is_empty() {
+                        errors.push(format!(
+                            "{base}.{opt_fname} contains prohibited non-neutral terminology."
+                        ));
+                    }
+                }
+                _ => errors.push(format!(
+                    "{base}.{opt_fname} must be text (<= {max_len} chars)."
+                )),
+            }
+        }
+    }
+
+    let min_date = NaiveDate::from_ymd_opt(1947, 8, 15);
+    let max_date = NaiveDate::from_ymd_opt(2027, 12, 31);
+    let pdt = spec
+        .get("promise_date")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date);
+    let pdt_valid = pdt
+        .zip(min_date)
+        .zip(max_date)
+        .is_some_and(|((d, lo), hi)| d >= lo && d <= hi);
+    if !pdt_valid {
+        errors.push(format!(
+            "{base}.promise_date must be a valid YYYY-MM-DD date (1947-08-15 to 2027-12-31)."
+        ));
+    }
+
+    let wdate_val = spec.get("walkback_date");
+    if is_null_or_empty_str(wdate_val) {
+        if mech != Some("grandfathered_or_honored") {
+            errors.push(format!(
+                "{base}.walkback_date is required unless walkback_mechanism is 'grandfathered_or_honored'."
+            ));
+        }
+    } else {
+        let wdt = wdate_val.and_then(Value::as_str).and_then(parse_iso_date);
+        let wdt_valid = wdt
+            .zip(min_date)
+            .zip(max_date)
+            .is_some_and(|((d, lo), hi)| d >= lo && d <= hi);
+        if !wdt_valid {
+            errors.push(format!(
+                "{base}.walkback_date must be a valid YYYY-MM-DD date."
+            ));
+        } else if let (Some(p), Some(w)) = (pdt, wdt) {
+            if w < p {
+                errors.push(format!(
+                    "{base}.walkback_date ({w}) must not precede promise_date ({p})."
+                ));
+            }
+        }
+    }
+
+    for tok_field in ["promise_evidence_tokens", "walkback_evidence_tokens"] {
+        match spec.get(tok_field).and_then(Value::as_array) {
+            Some(toks)
+                if (2..=10).contains(&toks.len())
+                    && toks.iter().all(|t| {
+                        t.as_str()
+                            .is_some_and(|s| (3..=120).contains(&s.trim().chars().count()))
+                    }) =>
+            {
+                if toks
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| !caches.scan_terms_str(s).is_empty())
+                {
+                    errors.push(format!(
+                        "{base}.{tok_field} contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!(
+                "{base}.{tok_field} must list 2 to 10 verbatim documentary tokens (each 3..120 chars)."
+            )),
+        }
+    }
+
+    if let Some(exp) = spec.get("estimated_exposure_inr") {
+        if !exp.is_null() && !exp.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0) {
+            errors.push(format!(
+                "{base}.estimated_exposure_inr must be null or a finite non-negative number."
+            ));
+        }
+    }
+    if !spec.get("is_sgb_anchor").is_some_and(Value::is_boolean) {
+        errors.push(format!("{base}.is_sgb_anchor must be a boolean."));
+    }
+    if let Some(iac) = spec.get("is_anchor_case") {
+        if !iac.is_null() && !iac.is_boolean() {
+            errors.push(format!(
+                "{base}.is_anchor_case must be a boolean when provided."
+            ));
+        }
+    }
+    if let Some(ly) = spec.get("launch_year") {
+        if !ly.is_null() && ly.as_i64().is_none() {
+            errors.push(format!(
+                "{base}.launch_year must be an integer when provided."
+            ));
+        }
+    }
+    for end_key in [
+        "announced_end_date",
+        "scheduled_end_date",
+        "promised_end_date",
+        "actual_end_date",
+        "discontinuation_date",
+    ] {
+        let ev = spec.get(end_key);
+        if !is_null_or_empty_str(ev)
+            && !ev
+                .and_then(Value::as_str)
+                .is_some_and(|s| parse_iso_date(s).is_some())
+        {
+            errors.push(format!(
+                "{base}.{end_key} must be a valid YYYY-MM-DD date when provided."
+            ));
+        }
+    }
+    for fmt_key in ["source_format", "secondary_source_format"] {
+        let fv = spec.get(fmt_key);
+        if !is_null_or_empty_str(fv)
+            && !fv
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s, "pdf" | "html" | "json" | "csv" | "txt"))
+        {
+            errors.push(format!(
+                "{base}.{fmt_key} must be one of ['csv', 'html', 'json', 'pdf', 'txt']."
+            ));
+        }
+    }
+    if let Some(sr) = spec.get("secondary_role") {
+        if !sr.is_null()
+            && !sr.as_str().is_some_and(|s| {
+                matches!(
+                    s,
+                    "" | "walkback_document" | "promise_document" | "corroborating_record"
+                )
+            })
+        {
+            errors.push(format!("{base}.secondary_role is invalid."));
+        }
+    }
+    if let Some(sel_val) = spec.get("record_selector") {
+        if !sel_val.is_null() {
+            match sel_val.as_object() {
+                None => errors.push(format!("{base}.record_selector must be an object.")),
+                Some(sel) => {
+                    validate_common_record_selector(
+                        sel,
+                        &format!("{base}.record_selector"),
+                        &["promise_page", "walkback_page"],
+                        false,
+                        caches,
+                        errors,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn validate_p9_context<'a>(
+    ctx: Option<&'a Map<String, Value>>,
+    where_: &str,
+    caches: &mut ValidationCaches<'a>,
+    errors: &mut Vec<String>,
+) {
+    const MAX_DELAY_DAYS: i64 = 1500;
+    const MAX_CANDIDATES_COUNT: i64 = 100_000_000;
+    let Some(ctx) = ctx else {
+        errors.push(format!(
+            "{where_}.payload.context.auditing_government_exams is required for P9 tasks."
+        ));
+        return;
+    };
+    let Some(spec) = ctx
+        .get("auditing_government_exams")
+        .and_then(Value::as_object)
+    else {
+        errors.push(format!(
+            "{where_}.payload.context.auditing_government_exams must be an object."
+        ));
+        return;
+    };
+    let prefix = format!("{where_}.payload.context.auditing_government_exams");
+
+    let as_of = ctx.get("as_of_date");
+    if !is_null_or_empty_str(as_of)
+        && !as_of
+            .and_then(Value::as_str)
+            .is_some_and(|s| parse_iso_date(s).is_some())
+    {
+        errors.push(format!(
+            "{where_}.payload.context.as_of_date must be a valid YYYY-MM-DD date when provided."
+        ));
+    }
+    if !spec
+        .get("case_key")
+        .and_then(Value::as_str)
+        .is_some_and(|s| CASE_KEY_59_RE.is_match(s))
+    {
+        errors.push(format!(
+            "{prefix}.case_key must match [a-z0-9-] (<= 59 chars)."
+        ));
+    }
+    for kname in ["exam_slug", "authority_key"] {
+        if !spec
+            .get(kname)
+            .and_then(Value::as_str)
+            .is_some_and(|s| SLUG_KEY_80_RE.is_match(s))
+        {
+            errors.push(format!(
+                "{prefix}.{kname} must match [a-z0-9-] (<= 80 chars)."
+            ));
+        }
+    }
+    if !spec
+        .get("exam_year")
+        .and_then(Value::as_i64)
+        .is_some_and(|y| (2023..=2026).contains(&y))
+    {
+        errors.push(format!(
+            "{prefix}.exam_year must be an integer between 2023 and 2026."
+        ));
+    }
+
+    let jlevel = spec.get("jurisdiction_level").and_then(Value::as_str);
+    if !matches!(jlevel, Some("union" | "state" | "ut")) {
+        errors.push(format!(
+            "{prefix}.jurisdiction_level must be one of ['state', 'union', 'ut']."
+        ));
+    }
+    let state_or_ut = spec.get("state_or_ut");
+    let clean_state_or_ut = state_or_ut
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if matches!(jlevel, Some("state" | "ut")) {
+        match state_or_ut.and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= 80 => {
+                if !caches.scan_terms_str(s.trim()).is_empty() {
+                    errors.push(format!(
+                        "{prefix}.state_or_ut contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!(
+                "{prefix}.state_or_ut is required (<= 80 chars) for state/ut tasks."
+            )),
+        }
+    } else if jlevel == Some("union") {
+        if state_or_ut.is_some_and(|v| !v.is_null()) {
+            errors.push(format!(
+                "{prefix}.state_or_ut must be null when jurisdiction_level is 'union'."
+            ));
+        }
+    } else if let Some(v) = state_or_ut.filter(|v| !v.is_null()) {
+        if !v.as_str().is_some_and(|s| s.chars().count() <= 80) {
+            errors.push(format!(
+                "{prefix}.state_or_ut must be null or a short string."
+            ));
+        }
+    }
+
+    match spec.get("jurisdiction").and_then(Value::as_str) {
+        Some(jur) if !jur.trim().is_empty() && jur.chars().count() <= 120 => {
+            if !caches.scan_terms_str(jur).is_empty() {
+                errors.push(format!(
+                    "{prefix}.jurisdiction contains prohibited non-neutral terminology."
+                ));
+            } else {
+                let jur_t = jur.trim();
+                if jlevel == Some("union") && jur_t != "Union of India" {
+                    errors.push(format!(
+                        "{prefix}.jurisdiction must be 'Union of India' when jurisdiction_level is 'union'."
+                    ));
+                } else if jlevel == Some("state") {
+                    if !jur_t.starts_with("State:") || jur_t[6..].trim().is_empty() {
+                        errors.push(format!(
+                            "{prefix}.jurisdiction must be 'State:<Name>' when jurisdiction_level is 'state'."
+                        ));
+                    } else if !clean_state_or_ut.is_empty()
+                        && jur_t != format!("State:{clean_state_or_ut}")
+                    {
+                        errors.push(format!(
+                            "{prefix}.jurisdiction ('{jur_t}') must match 'State:{clean_state_or_ut}'."
+                        ));
+                    }
+                } else if jlevel == Some("ut") {
+                    if !jur_t.starts_with("UT:") || jur_t[3..].trim().is_empty() {
+                        errors.push(format!(
+                            "{prefix}.jurisdiction must be 'UT:<Name>' when jurisdiction_level is 'ut'."
+                        ));
+                    } else if !clean_state_or_ut.is_empty()
+                        && jur_t != format!("UT:{clean_state_or_ut}")
+                    {
+                        errors.push(format!(
+                            "{prefix}.jurisdiction ('{jur_t}') must match 'UT:{clean_state_or_ut}'."
+                        ));
+                    }
+                }
+            }
+        }
+        _ => errors.push(format!(
+            "{prefix}.jurisdiction must be non-empty text (<= 120 chars)."
+        )),
+    }
+
+    let atype_ok = spec
+        .get("authority_type")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "central_testing_agency"
+                    | "union_psc_or_recruitment"
+                    | "railway_banking_psu"
+                    | "defence_medical_technical"
+                    | "state_psc"
+                    | "state_police_or_subordinate"
+                    | "state_teacher_or_entrance"
+                    | "ut_recruitment_or_board"
+            )
+        });
+    if !atype_ok {
+        errors.push(format!("{prefix}.authority_type is invalid."));
+    }
+
+    let ecat_ok = spec
+        .get("exam_category")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "civil_services_and_psc"
+                    | "police_and_defence"
+                    | "teaching_and_faculty"
+                    | "medical_and_health"
+                    | "engineering_and_higher_ed"
+                    | "banking_railways_ssc"
+                    | "clerical_and_subordinate"
+                    | "board_and_other_public"
+            )
+        });
+    if !ecat_ok {
+        errors.push(format!("{prefix}.exam_category is invalid."));
+    }
+
+    let dtype = spec.get("disruption_type").and_then(Value::as_str);
+    let dtype_ok = dtype.is_some_and(|s| {
+        matches!(
+            s,
+            "cancelled_after_conduct"
+                | "postponed"
+                | "rescheduled"
+                | "delayed"
+                | "cancelled_before_conduct"
+                | "partial_reexam_or_glitch"
+                | "flawless_conduct"
+        )
+    });
+    if !dtype_ok {
+        errors.push(format!("{prefix}.disruption_type is invalid."));
+    }
+
+    let rcat = spec.get("disruption_reason_category").and_then(Value::as_str);
+    let rcat_ok = rcat.is_some_and(|s| {
+        matches!(
+            s,
+            "paper_integrity_compromise"
+                | "administrative_or_logistical"
+                | "technical_or_cbt_glitch"
+                | "election_or_calendar_clash"
+                | "weather_or_disaster"
+                | "judicial_or_policy_review"
+                | "none_flawless"
+        )
+    });
+    if !rcat_ok {
+        errors.push(format!("{prefix}.disruption_reason_category is invalid."));
+    }
+
+    if dtype_ok
+        && rcat_ok
+        && ((dtype == Some("flawless_conduct")) != (rcat == Some("none_flawless")))
+    {
+        errors.push(format!(
+            "{prefix}.disruption_type and disruption_reason_category must pair 'flawless_conduct' with 'none_flawless' (or neither)."
+        ));
+    }
+
+    match spec
+        .get("students_took_exam_before_cancellation")
+        .and_then(Value::as_bool)
+    {
+        None => errors.push(format!(
+            "{prefix}.students_took_exam_before_cancellation must be a boolean."
+        )),
+        Some(false) if dtype == Some("cancelled_after_conduct") => {
+            errors.push(format!(
+                "{prefix}.students_took_exam_before_cancellation must be true when disruption_type is 'cancelled_after_conduct'."
+            ));
+        }
+        Some(true)
+            if matches!(
+                dtype,
+                Some(
+                    "flawless_conduct"
+                        | "cancelled_before_conduct"
+                        | "postponed"
+                        | "rescheduled"
+                        | "delayed"
+                )
+            ) =>
+        {
+            errors.push(format!(
+                "{prefix}.students_took_exam_before_cancellation must be false when disruption_type is '{}'.",
+                dtype.unwrap_or("")
+            ));
+        }
+        _ => {}
+    }
+
+    let audit_start = NaiveDate::from_ymd_opt(2023, 11, 28);
+    let audit_end = NaiveDate::from_ymd_opt(2026, 11, 28);
+    let event_start = NaiveDate::from_ymd_opt(2023, 11, 1);
+    let event_end = NaiveDate::from_ymd_opt(2027, 6, 30);
+
+    let sdt = spec
+        .get("scheduled_date")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date);
+    let sdt_ok = sdt
+        .zip(audit_start)
+        .zip(audit_end)
+        .is_some_and(|((d, lo), hi)| d >= lo && d <= hi);
+    if !sdt_ok {
+        errors.push(format!(
+            "{prefix}.scheduled_date must be a valid YYYY-MM-DD date within the 3-year audit window (2023-11-28 to 2026-11-28)."
+        ));
+    }
+
+    let edt = spec
+        .get("actual_or_event_date")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date);
+    let edt_ok = edt
+        .zip(event_start)
+        .zip(event_end)
+        .is_some_and(|((d, lo), hi)| d >= lo && d <= hi);
+    if !edt_ok {
+        errors.push(format!(
+            "{prefix}.actual_or_event_date must be a valid YYYY-MM-DD date (2023-11-01 to 2027-06-30)."
+        ));
+    } else if let (Some(s), Some(e)) = (sdt, edt) {
+        if dtype == Some("cancelled_after_conduct") && e < s {
+            errors.push(format!(
+                "{prefix}.actual_or_event_date ({e}) must not precede scheduled_date ({s}) when disruption_type is 'cancelled_after_conduct'."
+            ));
+        }
+    }
+
+    if let Some(delay_val) = spec.get("delay_days") {
+        if !delay_val.is_null() {
+            match delay_val.as_i64() {
+                Some(d) if (0..=MAX_DELAY_DAYS).contains(&d) => {
+                    if dtype == Some("flawless_conduct") && d != 0 {
+                        errors.push(format!(
+                            "{prefix}.delay_days must be null or 0 when disruption_type is 'flawless_conduct'."
+                        ));
+                    }
+                }
+                _ => errors.push(format!(
+                    "{prefix}.delay_days must be null or an integer from 0 to {MAX_DELAY_DAYS}."
+                )),
+            }
+        }
+    }
+
+    if let Some(cand_val) = spec.get("affected_candidates_count") {
+        if !cand_val.is_null()
+            && !cand_val
+                .as_i64()
+                .is_some_and(|c| (0..=MAX_CANDIDATES_COUNT).contains(&c))
+        {
+            errors.push(format!(
+                "{prefix}.affected_candidates_count must be null or a non-negative integer <= {MAX_CANDIDATES_COUNT}."
+            ));
+        }
+    }
+
+    let required_text_fields: &[(&str, usize)] = &[
+        ("exam_name", 200),
+        ("cycle_or_stage", 160),
+        ("authority", 200),
+        ("schedule_summary", 600),
+        ("schedule_document_ref", 200),
+        ("outcome_summary", 600),
+        ("outcome_document_ref", 200),
+        ("affected_candidates_basis", 240),
+        ("statutory_anchor", 200),
+        ("benign_explanation_context", 300),
+    ];
+    for &(fname, max_len) in required_text_fields {
+        match spec.get(fname).and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {
+                if !caches.scan_terms_str(s).is_empty() {
+                    errors.push(format!(
+                        "{prefix}.{fname} contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!(
+                "{prefix}.{fname} must be non-empty text (<= {max_len} chars)."
+            )),
+        }
+    }
+
+    for tok_field in ["schedule_evidence_tokens", "outcome_evidence_tokens"] {
+        match spec.get(tok_field).and_then(Value::as_array) {
+            Some(toks)
+                if (2..=10).contains(&toks.len())
+                    && toks.iter().all(|t| {
+                        t.as_str()
+                            .is_some_and(|s| (3..=120).contains(&s.trim().chars().count()))
+                    }) =>
+            {
+                if toks
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| !caches.scan_terms_str(s).is_empty())
+                {
+                    errors.push(format!(
+                        "{prefix}.{tok_field} contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!(
+                "{prefix}.{tok_field} must list 2 to 10 verbatim documentary tokens (each 3..120 chars)."
+            )),
+        }
+    }
+
+    if !spec.get("is_anchor_case").is_some_and(Value::is_boolean) {
+        errors.push(format!("{prefix}.is_anchor_case must be a boolean."));
+    }
+    if !spec
+        .get("source_format")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s, "pdf" | "html" | "json" | "csv" | "txt"))
+    {
+        errors.push(format!(
+            "{prefix}.source_format must be one of ['csv', 'html', 'json', 'pdf', 'txt']."
+        ));
+    }
+    let sec_fmt = spec.get("secondary_source_format");
+    if !is_null_or_empty_str(sec_fmt)
+        && !sec_fmt
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "pdf" | "html" | "json" | "csv" | "txt"))
+    {
+        errors.push(format!(
+            "{prefix}.secondary_source_format must be one of ['csv', 'html', 'json', 'pdf', 'txt']."
+        ));
+    }
+    if let Some(sr) = spec.get("secondary_role") {
+        if !sr.is_null()
+            && !sr.as_str().is_some_and(|s| {
+                matches!(
+                    s,
+                    "" | "outcome_document" | "schedule_document" | "corroborating_record"
+                )
+            })
+        {
+            errors.push(format!("{prefix}.secondary_role is invalid."));
+        }
+    }
+    if let Some(sel_val) = spec.get("record_selector") {
+        if !sel_val.is_null() {
+            match sel_val.as_object() {
+                None => errors.push(format!("{prefix}.record_selector must be an object.")),
+                Some(sel) => {
+                    validate_common_record_selector(
+                        sel,
+                        &format!("{prefix}.record_selector"),
+                        &["schedule_page", "outcome_page"],
+                        false,
+                        caches,
+                        errors,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn p10_portal_category_id_code(cat: &str) -> Option<&'static str> {
+    match cat {
+        "court_portal" => Some("court"),
+        "prison_portal" => Some("prison"),
+        "police_portal" => Some("police"),
+        "nhrc_shrc" => Some("nhrc"),
+        "nalsa_slsa" => Some("nalsa"),
+        "parliament" => Some("parl"),
+        "govt_ministry" => Some("govt"),
+        "cag_audit" => Some("cag"),
+        _ => None,
+    }
+}
+
+fn validate_p10_context<'a>(
+    ctx: Option<&'a Map<String, Value>>,
+    where_: &str,
+    caches: &mut ValidationCaches<'a>,
+    errors: &mut Vec<String>,
+) {
+    const MIN_YEAR: i64 = 2021;
+    const MAX_YEAR: i64 = 2026;
+    let Some(ctx) = ctx else {
+        errors.push(format!(
+            "{where_}.payload.context.innocent_but_locked_up is required for P10 tasks."
+        ));
+        return;
+    };
+    let Some(spec) = ctx
+        .get("innocent_but_locked_up")
+        .and_then(Value::as_object)
+    else {
+        errors.push(format!(
+            "{where_}.payload.context.innocent_but_locked_up must be an object."
+        ));
+        return;
+    };
+    let prefix = format!("{where_}.payload.context.innocent_but_locked_up");
+
+    let as_of = ctx.get("as_of_date");
+    if !is_null_or_empty_str(as_of)
+        && !as_of
+            .and_then(Value::as_str)
+            .is_some_and(|s| parse_iso_date(s).is_some())
+    {
+        errors.push(format!(
+            "{where_}.payload.context.as_of_date must be a valid YYYY-MM-DD date when provided."
+        ));
+    }
+    if !spec
+        .get("case_key")
+        .and_then(Value::as_str)
+        .is_some_and(|s| CASE_KEY_59_RE.is_match(s))
+    {
+        errors.push(format!(
+            "{prefix}.case_key must match [a-z0-9-] (<= 59 chars)."
+        ));
+    }
+    if !spec
+        .get("portal_category")
+        .and_then(Value::as_str)
+        .is_some_and(|s| p10_portal_category_id_code(s).is_some())
+    {
+        errors.push(format!("{prefix}.portal_category is invalid."));
+    }
+    if !spec
+        .get("court_tier")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "supreme_court" | "high_court" | "district_court" | "statutory_body"
+            )
+        })
+    {
+        errors.push(format!("{prefix}.court_tier is invalid."));
+    }
+    let mech = spec.get("overrun_mechanism").and_then(Value::as_str);
+    if !mech.is_some_and(|s| {
+        matches!(
+            s,
+            "post_acquittal_contempt_overrun"
+                | "bail_or_release_order_contempt"
+                | "warrant_or_faster_transmission_delay"
+                | "statutory_commission_detention_finding"
+                | "institutional_compliance_gap"
+                | "timely_release_or_compliant"
+        )
+    }) {
+        errors.push(format!("{prefix}.overrun_mechanism is invalid."));
+    }
+    if !spec
+        .get("year")
+        .and_then(Value::as_i64)
+        .is_some_and(|y| (MIN_YEAR..=MAX_YEAR).contains(&y))
+    {
+        errors.push(format!(
+            "{prefix}.year must be an integer between {MIN_YEAR} and {MAX_YEAR}."
+        ));
+    }
+
+    let state_ut = spec.get("state_ut");
+    let clean_state_ut = state_ut
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    match spec.get("jurisdiction").and_then(Value::as_str) {
+        Some(jur) if !jur.trim().is_empty() && jur.chars().count() <= 120 => {
+            if !caches.scan_terms_str(jur).is_empty() {
+                errors.push(format!(
+                    "{prefix}.jurisdiction contains prohibited non-neutral terminology."
+                ));
+            } else {
+                let jur_s = jur.trim();
+                if jur_s == "Union of India" {
+                    if state_ut.is_some_and(|v| !v.is_null()) {
+                        errors.push(format!(
+                            "{prefix}.state_ut must be null when jurisdiction is 'Union of India'."
+                        ));
+                    }
+                } else if let Some(rest) = jur_s.strip_prefix("State:") {
+                    let rest_t = rest.trim();
+                    if rest_t.is_empty() {
+                        errors.push(format!("{prefix}.jurisdiction must be 'State:<Name>'."));
+                    } else if clean_state_ut.is_empty() || clean_state_ut != rest_t {
+                        errors.push(format!(
+                            "{prefix}.state_ut must match '{rest_t}' when jurisdiction is '{jur_s}'."
+                        ));
+                    }
+                } else if let Some(rest) = jur_s.strip_prefix("UT:") {
+                    let rest_t = rest.trim();
+                    if rest_t.is_empty() {
+                        errors.push(format!("{prefix}.jurisdiction must be 'UT:<Name>'."));
+                    } else if clean_state_ut.is_empty() || clean_state_ut != rest_t {
+                        errors.push(format!(
+                            "{prefix}.state_ut must match '{rest_t}' when jurisdiction is '{jur_s}'."
+                        ));
+                    }
+                } else {
+                    errors.push(format!(
+                        "{prefix}.jurisdiction must be 'Union of India', 'State:<Name>', or 'UT:<Name>'."
+                    ));
+                }
+            }
+        }
+        _ => errors.push(format!(
+            "{prefix}.jurisdiction must be non-empty text (<= 120 chars)."
+        )),
+    }
+
+    if let Some(sv) = state_ut.filter(|v| !v.is_null()) {
+        match sv.as_str() {
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= 80 => {
+                if !caches.scan_terms_str(s.trim()).is_empty() {
+                    errors.push(format!(
+                        "{prefix}.state_ut contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!(
+                "{prefix}.state_ut must be null or non-empty text (<= 80 chars)."
+            )),
+        }
+    }
+
+    let required_text_fields: &[(&str, usize)] = &[
+        ("case_title", 200),
+        ("document_ref", 200),
+        ("acquittal_court", 200),
+        ("acquittal_case_number", 140),
+        ("acquittal_quote", 450),
+        ("prison_name", 180),
+        ("custody_authority", 200),
+        ("non_release_reason", 360),
+        ("overrun_window", 160),
+        ("judicial_direction_summary", 600),
+    ];
+    for &(fname, max_len) in required_text_fields {
+        match spec.get(fname).and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() && s.chars().count() <= max_len => {
+                if !caches.scan_terms_str(s).is_empty() {
+                    errors.push(format!(
+                        "{prefix}.{fname} contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!(
+                "{prefix}.{fname} must be non-empty text (<= {max_len} chars)."
+            )),
+        }
+    }
+    let optional_text_fields: &[(&str, usize)] = &[
+        ("contempt_case_number", 140),
+        ("contempt_court", 200),
+        ("contempt_quote", 450),
+        ("statutory_anchor", 240),
+        ("benign_explanation_context", 300),
+    ];
+    for &(fname, max_len) in optional_text_fields {
+        let val = spec.get(fname);
+        if !is_null_or_empty_str(val) {
+            match val.and_then(Value::as_str) {
+                Some(s) if s.chars().count() <= max_len => {
+                    if !caches.scan_terms_str(s).is_empty() {
+                        errors.push(format!(
+                            "{prefix}.{fname} contains prohibited non-neutral terminology."
+                        ));
+                    }
+                }
+                _ => errors.push(format!("{prefix}.{fname} must be text (<= {max_len} chars).")),
+            }
+        }
+    }
+
+    if !spec
+        .get("acquittal_order_type")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "acquittal"
+                    | "discharge"
+                    | "detention_quashed"
+                    | "bail_release_order"
+                    | "conviction_set_aside"
+                    | "institutional_compliance_review"
+            )
+        })
+    {
+        errors.push(format!("{prefix}.acquittal_order_type is invalid."));
+    }
+
+    for bfield in [
+        "is_anchor_case",
+        "stage_1_acquittal_verified",
+        "stage_2_continued_detention_verified",
+        "stage_3_contempt_verified",
+        "stage_4_release_verified",
+        "release_verified",
+    ] {
+        if !spec.get(bfield).is_some_and(Value::is_boolean) {
+            errors.push(format!("{prefix}.{bfield} must be a boolean."));
+        }
+    }
+
+    let d_2021 = NaiveDate::from_ymd_opt(2021, 1, 1);
+    let d_2026 = NaiveDate::from_ymd_opt(2026, 12, 31);
+    let d_1990 = NaiveDate::from_ymd_opt(1990, 1, 1);
+    let d_2000 = NaiveDate::from_ymd_opt(2000, 1, 1);
+
+    let doc_dt = spec
+        .get("document_date")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date);
+    if !doc_dt
+        .zip(d_2021)
+        .zip(d_2026)
+        .is_some_and(|((d, lo), hi)| d >= lo && d <= hi)
+    {
+        errors.push(format!(
+            "{prefix}.document_date must be a valid YYYY-MM-DD date ({MIN_YEAR}-01-01 to {MAX_YEAR}-12-31)."
+        ));
+    }
+
+    let parse_opt_date = |field: &str, lo: Option<NaiveDate>, errs: &mut Vec<String>| -> Option<NaiveDate> {
+        let raw = spec.get(field);
+        if is_null_or_empty_str(raw) {
+            return None;
+        }
+        let dt = raw.and_then(Value::as_str).and_then(parse_iso_date);
+        let ok = dt
+            .zip(lo)
+            .zip(d_2026)
+            .is_some_and(|((d, min_d), max_d)| d >= min_d && d <= max_d);
+        if !ok {
+            errs.push(format!(
+                "{prefix}.{field} must be null or a valid YYYY-MM-DD date."
+            ));
+        }
+        dt
+    };
+
+    let acq_dt = parse_opt_date("acquittal_order_date", d_1990, errors);
+    let cf_dt = parse_opt_date("contempt_filing_date", d_2000, errors);
+    let co_dt = parse_opt_date("contempt_order_date", d_2000, errors);
+    let rel_dt = parse_opt_date("release_date", d_2000, errors);
+
+    if let (Some(a), Some(r)) = (acq_dt, rel_dt) {
+        if r < a {
+            errors.push(format!(
+                "{prefix}.release_date ({r}) must not precede acquittal_order_date ({a})."
+            ));
+        }
+    }
+    if let (Some(cf), Some(co)) = (cf_dt, co_dt) {
+        if co < cf {
+            errors.push(format!(
+                "{prefix}.contempt_order_date ({co}) must not precede contempt_filing_date ({cf})."
+            ));
+        }
+    }
+
+    let overrun_val = spec.get("overrun_days");
+    let mut overrun_int: Option<i64> = None;
+    if let Some(ov) = overrun_val.filter(|v| !v.is_null()) {
+        match ov.as_i64() {
+            Some(v) if (0..=20_000).contains(&v) => overrun_int = Some(v),
+            _ => errors.push(format!(
+                "{prefix}.overrun_days must be null or a non-negative integer (<= 20000)."
+            )),
+        }
+    }
+
+    let computed_overrun = overrun_int.or_else(|| match (acq_dt, rel_dt) {
+        (Some(a), Some(r)) if r >= a => Some((r - a).num_days()),
+        _ => None,
+    });
+    if mech == Some("timely_release_or_compliant")
+        && (computed_overrun.is_some_and(|d| d > 1)
+            || spec.get("stage_2_continued_detention_verified") == Some(&Value::Bool(true))
+            || spec.get("stage_3_contempt_verified") == Some(&Value::Bool(true)))
+    {
+        errors.push(format!(
+            "{prefix} timely_release_or_compliant cannot combine with custody overrun > 1 day or continued detention/contempt."
+        ));
+    }
+
+    if let Some(comp) = spec.get("compensation_inr") {
+        if !comp.is_null() && !comp.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0) {
+            errors.push(format!(
+                "{prefix}.compensation_inr must be null or a finite non-negative number."
+            ));
+        }
+    }
+
+    for tok_field in [
+        "custody_order_evidence_tokens",
+        "contempt_or_outcome_evidence_tokens",
+    ] {
+        match spec.get(tok_field).and_then(Value::as_array) {
+            Some(toks)
+                if (2..=10).contains(&toks.len())
+                    && toks.iter().all(|t| {
+                        t.as_str()
+                            .is_some_and(|s| (3..=120).contains(&s.trim().chars().count()))
+                    }) =>
+            {
+                if toks
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| !caches.scan_terms_str(s).is_empty())
+                {
+                    errors.push(format!(
+                        "{prefix}.{tok_field} contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!(
+                "{prefix}.{tok_field} must list 2 to 10 verbatim documentary tokens (each 3..120 chars)."
+            )),
+        }
+    }
+
+    for fmt_key in ["source_format", "secondary_source_format"] {
+        let fv = spec.get(fmt_key);
+        if !is_null_or_empty_str(fv)
+            && !fv.and_then(Value::as_str).is_some_and(|s| {
+                matches!(
+                    s,
+                    "pdf" | "html" | "json" | "jsonl" | "csv" | "txt" | "zip" | "tar"
+                )
+            })
+        {
+            errors.push(format!("{prefix}.{fmt_key} is invalid."));
+        }
+    }
+
+    if let Some(sr) = spec.get("secondary_role") {
+        if !sr.is_null()
+            && !sr.as_str().is_some_and(|s| {
+                matches!(
+                    s,
+                    "" | "contempt_order_document"
+                        | "acquittal_order_document"
+                        | "release_or_compliance_record"
+                        | "corroborating_record"
+                )
+            })
+        {
+            errors.push(format!("{prefix}.secondary_role is invalid."));
+        }
+    }
+
+    if let Some(sel_val) = spec.get("record_selector") {
+        if !sel_val.is_null() {
+            match sel_val.as_object() {
+                None => errors.push(format!("{prefix}.record_selector must be an object.")),
+                Some(sel) => {
+                    validate_common_record_selector(
+                        sel,
+                        &format!("{prefix}.record_selector"),
+                        &["order_page", "contempt_page"],
+                        true,
+                        caches,
+                        errors,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn validate_common_record_selector<'a>(
+    sel: &'a Map<String, Value>,
+    prefix: &str,
+    page_keys: &[&str],
+    check_archive_members: bool,
+    caches: &mut ValidationCaches<'a>,
+    errors: &mut Vec<String>,
+) {
+    let mf = sel.get("match_field");
+    let mv = sel.get("match_value");
+    let mf_present = mf
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let mv_present = mv
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if (!is_null_or_empty_str(mf) || !is_null_or_empty_str(mv)) && !(mf_present && mv_present) {
+        errors.push(format!(
+            "{prefix} must provide non-empty string match_field and match_value together."
+        ));
+    }
+    if !is_null_or_empty_str(mf)
+        && !mf
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.chars().count() <= 80)
+    {
+        errors.push(format!("{prefix}.match_field must be <= 80 chars."));
+    }
+    if !is_null_or_empty_str(mv)
+        && !mv
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.chars().count() <= 160)
+    {
+        errors.push(format!("{prefix}.match_value must be <= 160 chars."));
+    }
+    if check_archive_members {
+        for mkey in ["archive_member", "secondary_archive_member"] {
+            let amem = sel.get(mkey);
+            if !is_null_or_empty_str(amem) {
+                match amem.and_then(Value::as_str) {
+                    Some(s) if s.chars().count() <= 260 => {
+                        let norm = s.replace('\\', "/");
+                        if norm.starts_with('/') || norm.split('/').any(|seg| seg == "..") {
+                            errors.push(format!(
+                                "{prefix}.{mkey} must be a safe relative archive path."
+                            ));
+                        }
+                    }
+                    _ => errors.push(format!("{prefix}.{mkey} must be <= 260 chars.")),
+                }
+            }
+        }
+    }
+    for &pkey in page_keys {
+        if let Some(pval) = sel.get(pkey) {
+            if !pval.is_null() && !pval.as_i64().is_some_and(|v| (1..=5000).contains(&v)) {
+                errors.push(format!(
+                    "{prefix}.{pkey} must be a positive page integer (1..5000)."
+                ));
+            }
+        }
+    }
+    let shint = sel.get("section_hint");
+    if !is_null_or_empty_str(shint) {
+        match shint.and_then(Value::as_str) {
+            Some(s) if s.chars().count() <= 120 => {
+                if !caches.scan_terms_str(s).is_empty() {
+                    errors.push(format!(
+                        "{prefix}.section_hint contains prohibited non-neutral terminology."
+                    ));
+                }
+            }
+            _ => errors.push(format!("{prefix}.section_hint must be <= 120 chars.")),
+        }
+    }
+    let rurl = sel.get("record_url");
+    if !is_null_or_empty_str(rurl) && !caches.is_https_val(rurl) {
+        errors.push(format!("{prefix}.record_url invalid."));
+    }
+}
+
+fn validate_estimate(item: &Map<String, Value>, where_: &str, errors: &mut Vec<String>) {
+    let est_ok = item
+        .get("estimated_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|v| (1..=MAX_TOKENS).contains(&v));
+    if !est_ok {
+        errors.push(format!(
+            "{where_}.estimated_tokens must be a whole number of tokens, at least 1."
+        ));
+    }
+    let basis_ok = item
+        .get("estimate_basis")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 200);
+    if !basis_ok {
+        errors.push(format!(
+            "{where_}.estimate_basis must say how the estimate was made (200 characters at most)."
+        ));
+    }
+}
+
+// ============================================================================
+// Top-Level Project Validation
+// ============================================================================
+
+/// Validate one parsed project JSON value. Returns an empty `Vec` if valid, or a list of
+/// human-readable error strings. Handles non-object top-level JSON (such as arrays) cleanly.
+pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<String> {
+    let mut errors: Vec<String> = Vec::new();
+    let Some(data) = value.as_object() else {
+        return vec!["The file must contain one JSON object.".to_string()];
+    };
+    let mut caches = ValidationCaches::new();
+
+    for &key in REQUIRED_TOP_LEVEL {
+        if is_missing_or_empty_value(data.get(key)) {
+            errors.push(format!("Missing required field '{key}'."));
+        }
+    }
+
+    let slug_val = data.get("slug");
+    let slug_str = slug_val.and_then(Value::as_str);
+    if let Some(sv) = slug_val.filter(|v| !v.is_null()) {
+        match sv.as_str() {
+            None => errors.push("'slug' must be a string (lowercase words joined by hyphens).".to_string()),
+            Some(slug) => {
+                if !SLUG_RE.is_match(slug) || slug.chars().count() > 64 {
+                    errors.push(
+                        "'slug' must be lowercase words joined by hyphens (max 64 characters)."
+                            .to_string(),
+                    );
+                }
+                if RESERVED_MISSION_SLUGS.contains(&slug) {
+                    errors.push(format!(
+                        "'slug' '{slug}' is reserved for a built-in mission; choose a distinct slug."
+                    ));
+                }
+                if let Some(stem) = filename_stem {
+                    if stem != slug {
+                        errors.push(format!(
+                            "File name must match the slug: rename it to '{slug}.json'."
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let project_code = data.get("project_code");
+    if !is_null_or_empty_str(project_code) {
+        let code_ok = project_code.and_then(Value::as_str).is_some_and(|s| {
+            !s.contains('\n') && !s.contains('\r') && PROJECT_CODE_RE.is_match(s.trim())
+        });
+        if !code_ok {
+            errors.push("'project_code' must be a sequential project code like P1, P2, P3.".to_string());
+        }
+    }
+
+    if let Some(formerly_val) = data.get("formerly") {
+        match formerly_val.as_array() {
+            Some(arr) if arr.len() <= MAX_FORMER_SLUGS => {
+                let mut distinct: HashSet<&str> = HashSet::new();
+                for old_val in arr {
+                    match old_val.as_str() {
+                        Some(old) if SLUG_RE.is_match(old) && old.chars().count() <= 64 => {
+                            distinct.insert(old);
+                            if Some(old) == slug_str {
+                                errors.push(
+                                    "'formerly' must not repeat the project's current slug."
+                                        .to_string(),
+                                );
+                            } else if RESERVED_MISSION_SLUGS.contains(&old) {
+                                errors.push(format!(
+                                    "'formerly' entry '{old}' is reserved for a built-in mission."
+                                ));
+                            }
+                        }
+                        _ => errors.push(
+                            "'formerly' entries must be slugs (lowercase words joined by hyphens)."
+                                .to_string(),
+                        ),
+                    }
+                }
+                if distinct.len() != arr.len() {
+                    errors.push("'formerly' lists the same slug twice.".to_string());
+                }
+            }
+            _ => errors.push(format!(
+                "'formerly' must be a list of at most {MAX_FORMER_SLUGS} earlier slugs."
+            )),
+        }
+    }
+
+    for (key, limit) in [("title", 120usize), ("summary", 600usize)] {
+        if let Some(val) = data.get(key).filter(|v| !v.is_null()) {
+            let ok = val
+                .as_str()
+                .is_some_and(|s| s.trim().chars().count() >= 10 && s.chars().count() <= limit);
+            if !ok {
+                errors.push(format!("'{key}' must be text between 10 and {limit} characters."));
+            }
+        }
+    }
+
+    for (key, limit) in [("jurisdiction", 120usize), ("authority", 200usize)] {
+        if let Some(val) = data.get(key).filter(|v| !v.is_null()) {
+            let ok = val
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= limit);
+            if !ok {
+                errors.push(format!("'{key}' must be text up to {limit} characters."));
+            }
+        }
+    }
+
+    let enlisted_pr_url = data.get("enlisted_pr_url");
+    if !is_null_or_empty_str(enlisted_pr_url) {
+        let ok = enlisted_pr_url.and_then(Value::as_str).is_some_and(|s| {
+            !s.contains('\n') && !s.contains('\r') && ENLISTED_PR_URL_RE.is_match(s.trim())
+        });
+        if !ok {
+            errors.push(
+                "'enlisted_pr_url' must be an official PR URL (https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/<number>)."
+                    .to_string(),
+            );
+        }
+    }
+
+    let posted_by = data.get("posted_by");
+    if let Some(pb_val) = posted_by.filter(|v| !v.is_null()) {
+        let pb_obj = pb_val.as_object();
+        let name_str = pb_obj.and_then(|o| o.get("name")).and_then(Value::as_str);
+        match (pb_obj, name_str) {
+            (Some(pb), Some(name)) if !name.trim().is_empty() => {
+                if name.chars().count() > 120 {
+                    errors.push("'posted_by.name' must be at most 120 characters.".to_string());
+                }
+                let url_val = pb.get("url");
+                if !is_null_or_empty_str(url_val) && !caches.is_https_val(url_val) {
+                    errors.push("'posted_by.url' must be a public https:// link.".to_string());
+                }
+                let handle_val = pb.get("handle");
+                if !is_null_or_empty_str(handle_val)
+                    && !handle_val
+                        .and_then(Value::as_str)
+                        .is_some_and(|h| h.chars().count() <= 40)
+                {
+                    errors.push(
+                        "'posted_by.handle' must be a short handle such as '@copwatchIN'."
+                            .to_string(),
+                    );
+                }
+            }
+            _ => errors.push("'posted_by.name' is required.".to_string()),
+        }
+    }
+
+    if let Some(pillar_val) = data.get("pillar").filter(|v| !v.is_null()) {
+        if !pillar_val
+            .as_str()
+            .is_some_and(|p| VALID_PILLARS.contains(&p))
+        {
+            errors.push(format!(
+                "'pillar' must be one of: {}.",
+                VALID_PILLARS.join(", ")
+            ));
+        }
+    }
+
+    if let Some(prio_val) = data.get("priority") {
+        let ok = prio_val.as_i64().is_some_and(|p| (1..=10).contains(&p));
+        if !ok {
+            errors.push("'priority' must be a whole number from 1 (first) to 10 (last).".to_string());
+        }
+    }
+
+    let status_str = match data.get("status") {
+        None => Some("active"),
+        Some(v) => v.as_str(),
+    };
+    if !status_str.is_some_and(|s| VALID_STATUSES.contains(&s)) {
+        errors.push(format!(
+            "'status' must be one of: {}.",
+            VALID_STATUSES.join(", ")
+        ));
+    }
+
+    for key in ["scope", "out_of_scope", "statutory_anchors"] {
+        if let Some(val) = data.get(key) {
+            let ok = val.as_array().is_some_and(|arr| {
+                arr.len() <= 30
+                    && arr.iter().all(|x| {
+                        x.as_str()
+                            .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 300)
+                    })
+            });
+            if !ok {
+                errors.push(format!("'{key}' must be a list of short text items."));
+            }
+        }
+    }
+
+    let sources_arr = data.get("sources").and_then(Value::as_array);
+    match sources_arr {
+        Some(sources) if !sources.is_empty() && sources.len() <= 30 => {
+            for (i, src_val) in sources.iter().enumerate() {
+                let valid = src_val.as_object().is_some_and(|src| {
+                    let has_name = src
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    has_name && caches.is_https_val(src.get("url"))
+                });
+                if !valid {
+                    errors.push(format!(
+                        "sources[{i}] needs a 'name' and a public https:// 'url'."
+                    ));
+                }
+            }
+        }
+        _ => errors.push(
+            "'sources' must list at least one official public source (name, publisher, url)."
+                .to_string(),
+        ),
+    }
+
+    let methodology = data.get("methodology_code").and_then(Value::as_str);
+    let tasks: &[Value] = match data.get("tasks") {
+        None => &[],
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(_) => {
+            errors.push(
+                "'tasks' must be a list (it can be empty while data is still being found)."
+                    .to_string(),
+            );
+            &[]
+        }
+    };
+    let planned: &[Value] = match data.get("planned_tasks") {
+        None => &[],
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(_) => {
+            errors.push("'planned_tasks' must be a list.".to_string());
+            &[]
+        }
+    };
+
+    let is_website = slug_str == Some("gov-in-public-information") && methodology == Some("W1");
+    if (slug_str == Some("gov-in-public-information") || methodology == Some("W1")) && !is_website {
+        errors.push("Methodology W1 is reserved for gov-in-public-information.".to_string());
+    }
+    if tasks.len() + planned.len() > MAX_PROJECT_TASKS {
+        errors.push(format!(
+            "A project can list at most {MAX_PROJECT_TASKS} tasks ('tasks' and 'planned_tasks' together)."
+        ));
+    }
+    if is_website && tasks.len() + planned.len() > MAX_WEBSITE_PROJECT_TASKS {
+        errors.push(format!(
+            "A website audit project can list at most {MAX_WEBSITE_PROJECT_TASKS} tasks ('tasks' and 'planned_tasks' together)."
+        ));
+    }
+    if tasks.is_empty() && planned.is_empty() {
+        errors.push(
+            "'planned_tasks' must list at least one task with a type and estimated_tokens."
+                .to_string(),
+        );
+    }
+
+    for (i, item_val) in planned.iter().enumerate() {
+        let where_ = format!("planned_tasks[{i}]");
+        let Some(item) = item_val.as_object() else {
+            errors.push(format!("{where_} must be an object."));
+            continue;
+        };
+        let title_ok = item
+            .get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().chars().count() >= 10 && s.chars().count() <= 160);
+        if !title_ok {
+            errors.push(format!(
+                "{where_}.title must be text between 10 and 160 characters."
+            ));
+        }
+        let type_ok = item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| WORK_TYPES.contains(&t));
+        if !type_ok {
+            errors.push(format!("{where_}.type must be one of: {}.", WORK_TYPES.join(", ")));
+        }
+        validate_estimate(item, &where_, &mut errors);
+    }
+
+    if !tasks.is_empty() && !methodology.is_some_and(|m| KNOWN_METHODOLOGIES.contains(&m)) {
+        errors.push(format!(
+            "'methodology_code' must be one of {:?} when tasks are included.",
+            KNOWN_METHODOLOGIES
+        ));
+    }
+    if tasks.is_empty() && status_str == Some("active") {
+        errors.push("A project with no tasks yet must use \"status\": \"needs_data\".".to_string());
+    }
+
+    let mut seen_task_ids: HashSet<&str> = HashSet::new();
+    let mut seen_p9_case_keys: HashSet<String> = HashSet::new();
+
+    for (i, task_val) in tasks.iter().enumerate() {
+        let where_ = format!("tasks[{i}]");
+        let Some(task) = task_val.as_object() else {
+            errors.push(format!("{where_} must be an object."));
+            continue;
+        };
+        let tid = task.get("id").and_then(Value::as_str);
+        match tid {
+            Some(id) if TASK_ID_RE.is_match(id) && id.chars().count() <= 60 => {
+                if !seen_task_ids.insert(id) {
+                    errors.push(format!("{where_}.id '{id}' is used twice."));
+                }
+            }
+            _ => errors.push(format!(
+                "{where_}.id must be lowercase words joined by hyphens."
+            )),
+        }
+        for req_k in ["title", "instructions", "dataset_key", "financial_quantity_type"] {
+            let ok = task
+                .get(req_k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !ok {
+                errors.push(format!("{where_}.{req_k} is required."));
+            }
+        }
+        let fqt_val = task.get("financial_quantity_type");
+        let fqt_str = fqt_val.and_then(Value::as_str);
+        if !is_null_or_empty_str(fqt_val)
+            && !fqt_str.is_some_and(|q| VALID_QUANTITY_TYPES.contains(&q))
+        {
+            errors.push(format!(
+                "{where_}.financial_quantity_type must be one of {:?}.",
+                VALID_QUANTITY_TYPES
+            ));
+        }
+        let work_type = match task.get("type") {
+            None => Some(DEFAULT_WORK_TYPE),
+            Some(v) => v.as_str(),
+        };
+        if !work_type.is_some_and(|t| WORK_TYPES.contains(&t)) {
+            errors.push(format!(
+                "{where_}.type must be one of: {}.",
+                WORK_TYPES.join(", ")
+            ));
+        }
+        validate_estimate(task, &where_, &mut errors);
+
+        let code = match task.get("methodology_code") {
+            None => methodology,
+            Some(v) => v.as_str(),
+        };
+        if !code.is_some_and(|c| KNOWN_METHODOLOGIES.contains(&c)) {
+            errors.push(format!(
+                "{where_}.methodology_code must be one of {:?}.",
+                KNOWN_METHODOLOGIES
+            ));
+        }
+        if (code == Some("W1")) != is_website
+            || (is_website && fqt_str != Some("public_website_information"))
+        {
+            errors.push(format!(
+                "{where_} must use the website audit project, methodology and quantity type together."
+            ));
+        }
+        if code == Some(UNION_BUDGET_METHODOLOGY)
+            && fqt_str != Some("budget_and_treasury_expenditure")
+        {
+            errors.push(format!(
+                "{where_} must use the budget_and_treasury_expenditure quantity type with {UNION_BUDGET_METHODOLOGY}."
+            ));
+        }
+        if code == Some(ONE_ROAD_TWO_BILLS_METHODOLOGY)
+            && fqt_str != Some("cag_report_monetary_figures")
+        {
+            errors.push(format!(
+                "{where_} must use the cag_report_monetary_figures quantity type with {ONE_ROAD_TWO_BILLS_METHODOLOGY}."
+            ));
+        }
+        if code == Some(ONE_TEACHER_FIVE_GRADES_METHODOLOGY)
+            && fqt_str != Some("school_staffing_and_enrolment")
+        {
+            errors.push(format!(
+                "{where_} must use the school_staffing_and_enrolment quantity type with {ONE_TEACHER_FIVE_GRADES_METHODOLOGY}."
+            ));
+        }
+        if code == Some(PARLIAMENTS_TO_DO_LIST_METHODOLOGY)
+            && fqt_str != Some("parliamentary_assurances")
+        {
+            errors.push(format!(
+                "{where_} must use the parliamentary_assurances quantity type with {PARLIAMENTS_TO_DO_LIST_METHODOLOGY}."
+            ));
+        }
+        if code == Some(ONLY_ONE_BID_METHODOLOGY) {
+            if !matches!(
+                fqt_str,
+                Some("awarded_contract_values" | "tender_estimates")
+            ) {
+                errors.push(format!(
+                    "{where_} must use awarded_contract_values or tender_estimates with {ONLY_ONE_BID_METHODOLOGY}."
+                ));
+            }
+            if let Some(id) = tid {
+                if !P7_TASK_ID_RE.is_match(id) {
+                    errors.push(format!(
+                        "{where_}.id must match 'p7-(sb|rw|bo)-YYYY-NNNNN' for {ONLY_ONE_BID_METHODOLOGY} tasks."
+                    ));
+                }
+            }
+        }
+        if code == Some(SOVEREIGN_LIES_METHODOLOGY) {
+            if fqt_str != Some("scheme_promises_and_revisions") {
+                errors.push(format!(
+                    "{where_} must use the scheme_promises_and_revisions quantity type with {SOVEREIGN_LIES_METHODOLOGY}."
+                ));
+            }
+            if let Some(id) = tid {
+                if !P8_TASK_ID_RE.is_match(id) {
+                    errors.push(format!(
+                        "{where_}.id must match 'p8-(union|state|ut)-<slug>-NNNN' for {SOVEREIGN_LIES_METHODOLOGY} tasks."
+                    ));
+                }
+            }
+        }
+        if code == Some(AUDITING_GOVERNMENT_EXAMS_METHODOLOGY) {
+            if fqt_str != Some("public_examination_conduct") {
+                errors.push(format!(
+                    "{where_} must use the public_examination_conduct quantity type with {AUDITING_GOVERNMENT_EXAMS_METHODOLOGY}."
+                ));
+            }
+            if let Some(id) = tid {
+                if !P9_TASK_ID_RE.is_match(id) {
+                    errors.push(format!(
+                        "{where_}.id must match 'p9-(union|state|ut)-<slug>-NNNN' for {AUDITING_GOVERNMENT_EXAMS_METHODOLOGY} tasks."
+                    ));
+                }
+            }
+        }
+        if code == Some(INNOCENT_BUT_LOCKED_UP_METHODOLOGY) {
+            if fqt_str != Some("custody_overrun_and_contempt") {
+                errors.push(format!(
+                    "{where_} must use the custody_overrun_and_contempt quantity type with {INNOCENT_BUT_LOCKED_UP_METHODOLOGY}."
+                ));
+            }
+            if let Some(id) = tid {
+                if !P10_TASK_ID_RE.is_match(id) {
+                    errors.push(format!(
+                        "{where_}.id must match 'p10-(court|prison|police|nhrc|nalsa|parl|govt|cag)-YYYY-<slug>-NNNN' for {INNOCENT_BUT_LOCKED_UP_METHODOLOGY} tasks."
+                    ));
+                }
+            }
+        }
+        if task.contains_key("depends_on") {
+            errors.push(format!(
+                "{where_}.depends_on is not supported: every task must stand on its own."
+            ));
+        }
+
+        let Some(payload) = task.get("payload").and_then(Value::as_object) else {
+            errors.push(format!("{where_}.payload is required."));
+            continue;
+        };
+
+        let url_val = payload.get("retrieval_url");
+        let requires_pinned_file = !matches!(
+            code,
+            Some(SWARM_DISCOVERY_METHODOLOGY | SWARM_CROSS_CHECK_METHODOLOGY)
+        );
+        if requires_pinned_file || !is_null_or_empty_str(url_val) {
+            if !caches.is_https_val(url_val) {
+                errors.push(format!(
+                    "{where_}.payload.retrieval_url must be a public https:// link to the exact file."
+                ));
+            } else if let Some(u) = url_val.and_then(Value::as_str) {
+                if let Some(clean_err) = validate_url_clean(u, false) {
+                    errors.push(format!("{where_}.payload.retrieval_url {clean_err}"));
+                }
+                if let Some(gh_err) = caches.github_immutability(u) {
+                    errors.push(format!("{where_}.payload.retrieval_url {gh_err}"));
+                }
+            }
+        }
+
+        for extra_url_key in ["dataset_url", "source_url"] {
+            let extra_val = payload.get(extra_url_key);
+            if !is_null_or_empty_str(extra_val) {
+                if !caches.is_https_val(extra_val) {
+                    errors.push(format!(
+                        "{where_}.payload.{extra_url_key} must be a public https:// link."
+                    ));
+                } else if let Some(u) = extra_val.and_then(Value::as_str) {
+                    if let Some(clean_err) =
+                        validate_url_clean(u, extra_url_key == "source_url")
+                    {
+                        errors.push(format!("{where_}.payload.{extra_url_key} {clean_err}"));
+                    }
+                    if let Some(gh_err) = caches.github_immutability(u) {
+                        errors.push(format!("{where_}.payload.{extra_url_key} {gh_err}"));
+                    }
+                }
+            }
+        }
+
+        let sec_url = payload.get("secondary_url");
+        if !is_null_or_empty_str(sec_url) {
+            if !caches.is_https_val(sec_url) {
+                errors.push(format!(
+                    "{where_}.payload.secondary_url must be a public https:// link."
+                ));
+            } else if let Some(u) = sec_url.and_then(Value::as_str) {
+                if let Some(clean_err) = validate_url_clean(u, false) {
+                    errors.push(format!("{where_}.payload.secondary_url {clean_err}"));
+                }
+                if let Some(gh_err) = caches.github_immutability(u) {
+                    errors.push(format!("{where_}.payload.secondary_url {gh_err}"));
+                }
+            }
+            let sec_sha_ok = payload
+                .get("secondary_expected_sha256")
+                .and_then(Value::as_str)
+                .is_some_and(|s| SHA256_RE.is_match(s));
+            if !sec_sha_ok {
+                errors.push(format!(
+                    "{where_}.payload.secondary_expected_sha256 must be a 64-character lowercase SHA-256 when secondary_url is set."
+                ));
+            }
+        }
+
+        let sha_val = payload.get("expected_sha256");
+        if requires_pinned_file || !is_null_or_empty_str(sha_val) {
+            let sha_ok = sha_val
+                .and_then(Value::as_str)
+                .is_some_and(|s| SHA256_RE.is_match(s));
+            if !sha_ok {
+                errors.push(format!(
+                    "{where_}.payload.expected_sha256 must be the 64-character lowercase SHA-256 of the file."
+                ));
+            }
+        }
+
+        let pub_ok = payload
+            .get("official_publisher")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !pub_ok {
+            errors.push(format!("{where_}.payload.official_publisher is required."));
+        }
+        if !caches.is_https_val(payload.get("source_landing_page")) {
+            errors.push(format!(
+                "{where_}.payload.source_landing_page must be a public https:// link."
+            ));
+        }
+
+        let ctx_val = payload.get("context");
+        let mut ctx_map: Option<&Map<String, Value>> = None;
+        if let Some(cv) = ctx_val.filter(|v| !v.is_null()) {
+            match cv.as_object() {
+                None => errors.push(format!("{where_}.payload.context must be an object.")),
+                Some(ctx) => {
+                    ctx_map = Some(ctx);
+                    let mut forbidden_present: Vec<&str> = FORBIDDEN_CONTEXT_KEYS
+                        .iter()
+                        .copied()
+                        .filter(|k| ctx.contains_key(*k))
+                        .collect();
+                    forbidden_present.sort_unstable();
+                    if !forbidden_present.is_empty() {
+                        errors.push(format!(
+                            "{where_}.payload.context must not override loader controls: {}.",
+                            forbidden_present.join(", ")
+                        ));
+                    }
+
+                    // Validate and enforce SHA-256 pinning for context URL/digest overrides across ALL methodologies.
+                    let ctx_sec_url = ctx.get("secondary_url");
+                    if !is_null_or_empty_str(ctx_sec_url) {
+                        if !caches.is_https_val(ctx_sec_url) {
+                            errors.push(format!(
+                                "{where_}.payload.context.secondary_url must be a public https:// link."
+                            ));
+                        } else if let Some(u) = ctx_sec_url.and_then(Value::as_str) {
+                            if let Some(clean_err) = validate_url_clean(u, false) {
+                                errors.push(format!(
+                                    "{where_}.payload.context.secondary_url {clean_err}"
+                                ));
+                            }
+                            if let Some(gh_err) = caches.github_immutability(u) {
+                                errors.push(format!(
+                                    "{where_}.payload.context.secondary_url {gh_err}"
+                                ));
+                            }
+                        }
+                        if !is_null_or_empty_str(sec_url) && ctx_sec_url != sec_url {
+                            errors.push(format!(
+                                "{where_}.payload.context.secondary_url must match payload.secondary_url when both are set."
+                            ));
+                        }
+                        let ctx_sec_sha_val = ctx.get("secondary_expected_sha256");
+                        let pl_sec_sha_val = payload.get("secondary_expected_sha256");
+                        let eff_sec_sha = if !is_null_or_empty_str(ctx_sec_sha_val) {
+                            ctx_sec_sha_val
+                        } else {
+                            pl_sec_sha_val
+                        };
+                        let eff_ok = eff_sec_sha
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| SHA256_RE.is_match(s));
+                        if !eff_ok {
+                            errors.push(format!(
+                                "{where_}.payload.context.secondary_expected_sha256 must be a 64-character lowercase SHA-256 when secondary_url is set."
+                            ));
+                        }
+                    }
+
+                    let ctx_sec_sha_only = ctx.get("secondary_expected_sha256");
+                    if !is_null_or_empty_str(ctx_sec_sha_only) {
+                        let ok = ctx_sec_sha_only
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| SHA256_RE.is_match(s));
+                        if !ok {
+                            errors.push(format!(
+                                "{where_}.payload.context.secondary_expected_sha256 must be a 64-character lowercase SHA-256."
+                            ));
+                        } else if !is_null_or_empty_str(payload.get("secondary_expected_sha256"))
+                            && ctx_sec_sha_only != payload.get("secondary_expected_sha256")
+                        {
+                            errors.push(format!(
+                                "{where_}.payload.context.secondary_expected_sha256 must match payload.secondary_expected_sha256."
+                            ));
+                        }
+                    }
+
+                    let ctx_exp_sha = ctx.get("expected_sha256");
+                    if !is_null_or_empty_str(ctx_exp_sha) {
+                        let ok = ctx_exp_sha
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| SHA256_RE.is_match(s));
+                        if !ok {
+                            errors.push(format!(
+                                "{where_}.payload.context.expected_sha256 must be a 64-character lowercase SHA-256."
+                            ));
+                        } else if !is_null_or_empty_str(sha_val) && ctx_exp_sha != sha_val {
+                            errors.push(format!(
+                                "{where_}.payload.context.expected_sha256 must match payload.expected_sha256."
+                            ));
+                        }
+                    }
+
+                    let ctx_ret_url = ctx.get("retrieval_url");
+                    if !is_null_or_empty_str(ctx_ret_url) {
+                        if !caches.is_https_val(ctx_ret_url) {
+                            errors.push(format!(
+                                "{where_}.payload.context.retrieval_url must be a public https:// link."
+                            ));
+                        } else if let Some(u) = ctx_ret_url.and_then(Value::as_str) {
+                            if let Some(clean_err) = validate_url_clean(u, false) {
+                                errors.push(format!(
+                                    "{where_}.payload.context.retrieval_url {clean_err}"
+                                ));
+                            }
+                            if let Some(gh_err) = caches.github_immutability(u) {
+                                errors.push(format!(
+                                    "{where_}.payload.context.retrieval_url {gh_err}"
+                                ));
+                            }
+                        }
+                        if !is_null_or_empty_str(url_val) && ctx_ret_url != url_val {
+                            errors.push(format!(
+                                "{where_}.payload.context.retrieval_url must match payload.retrieval_url."
+                            ));
+                        }
+                    }
+
+                    let ctx_landing = ctx.get("source_landing_page");
+                    if !is_null_or_empty_str(ctx_landing) && !caches.is_https_val(ctx_landing) {
+                        errors.push(format!(
+                            "{where_}.payload.context.source_landing_page must be a public https:// link."
+                        ));
+                    }
+
+                    if code == Some("P1") {
+                        validate_p1_context(ctx, &where_, &mut caches, &mut errors);
+                    }
+
+                    let reads_two = ctx.get("secondary_document");
+                    if let Some(rt) = reads_two.filter(|v| !v.is_null()) {
+                        if code != Some(UNION_BUDGET_METHODOLOGY) || rt.as_str() != Some("pages") {
+                            errors.push(format!(
+                                "{where_}.payload.context.secondary_document is only 'pages', and only for {UNION_BUDGET_METHODOLOGY}."
+                            ));
+                        }
+                    }
+                    if code == Some(UNION_BUDGET_METHODOLOGY)
+                        && (reads_two.and_then(Value::as_str) == Some("pages"))
+                            != !is_null_or_empty_str(sec_url)
+                    {
+                        errors.push(format!(
+                            "{where_} must set payload.secondary_url and context.secondary_document 'pages' together."
+                        ));
+                    }
+                }
+            }
+        }
+
+        if code == Some(UNION_BUDGET_METHODOLOGY) {
+            validate_ub1_context(ctx_map, &where_, &mut errors);
+            if let Some(spec) = ctx_map
+                .and_then(|c| c.get("union_budget"))
+                .and_then(Value::as_object)
+            {
+                let has_act = spec.get("actuals_document").is_some_and(|v| !v.is_null());
+                if has_act != !is_null_or_empty_str(sec_url) {
+                    errors.push(format!(
+                        "{where_} must pin the actuals statement as payload.secondary_url exactly when it names one."
+                    ));
+                }
+            }
+        }
+        if code == Some(READING_EXTRACTION_METHODOLOGY) {
+            validate_r1_context(ctx_map, &where_, &mut errors);
+        }
+        if code == Some(SWARM_DISCOVERY_METHODOLOGY) {
+            validate_s1_context(ctx_map, &where_, &mut caches, &mut errors);
+        }
+        if code == Some(SWARM_CROSS_CHECK_METHODOLOGY) {
+            validate_x1_context(ctx_map, &where_, &mut errors);
+        }
+        if code == Some(ONE_ROAD_TWO_BILLS_METHODOLOGY) {
+            validate_or1_context(ctx_map, &where_, &mut errors);
+        }
+        if code == Some(ONE_TEACHER_FIVE_GRADES_METHODOLOGY) {
+            validate_p5_context(ctx_map, &where_, &mut caches, &mut errors);
+        }
+        if code == Some(PARLIAMENTS_TO_DO_LIST_METHODOLOGY) {
+            validate_p6_context(ctx_map, &where_, &mut caches, &mut errors);
+        }
+        if code == Some(ONLY_ONE_BID_METHODOLOGY) {
+            validate_p7_context(ctx_map, &where_, &mut caches, &mut errors);
+        }
+        if code == Some(SOVEREIGN_LIES_METHODOLOGY) {
+            validate_p8_context(ctx_map, &where_, &mut caches, &mut errors);
+            if let Some(p8_spec) = ctx_map
+                .and_then(|c| c.get("sovereign_lies"))
+                .and_then(Value::as_object)
+            {
+                if let Some(id) = tid {
+                    if let Some(caps) = P8_TASK_ID_RE.captures(id) {
+                        let id_tier = caps.get(1).map(|m| m.as_str());
+                        let jlevel = p8_spec.get("jurisdiction_level").and_then(Value::as_str);
+                        if matches!(jlevel, Some("union" | "state" | "ut")) && id_tier != jlevel {
+                            errors.push(format!(
+                                "{where_}.id tier '{}' does not match payload.context.sovereign_lies.jurisdiction_level '{}'.",
+                                id_tier.unwrap_or(""),
+                                jlevel.unwrap_or("")
+                            ));
+                        }
+                    }
+                }
+                let sec_role = p8_spec
+                    .get("secondary_role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !sec_role.is_empty() && is_null_or_empty_str(sec_url) {
+                    errors.push(format!(
+                        "{where_}.payload.secondary_url is required when payload.context.sovereign_lies.secondary_role is '{sec_role}'."
+                    ));
+                }
+            }
+        }
+        if code == Some(AUDITING_GOVERNMENT_EXAMS_METHODOLOGY) {
+            validate_p9_context(ctx_map, &where_, &mut caches, &mut errors);
+            let ctx_sec_url = ctx_map.and_then(|c| c.get("secondary_url"));
+            let effective_sec_url = if !is_null_or_empty_str(sec_url) {
+                sec_url
+            } else {
+                ctx_sec_url
+            };
+            if let Some(p9_spec) = ctx_map
+                .and_then(|c| c.get("auditing_government_exams"))
+                .and_then(Value::as_object)
+            {
+                if let Some(id) = tid {
+                    if let Some(caps) = P9_TASK_ID_RE.captures(id) {
+                        let id_tier = caps.get(1).map(|m| m.as_str());
+                        let jlevel = p9_spec.get("jurisdiction_level").and_then(Value::as_str);
+                        if matches!(jlevel, Some("union" | "state" | "ut")) && id_tier != jlevel {
+                            errors.push(format!(
+                                "{where_}.id tier '{}' does not match payload.context.auditing_government_exams.jurisdiction_level '{}'.",
+                                id_tier.unwrap_or(""),
+                                jlevel.unwrap_or("")
+                            ));
+                        }
+                    }
+                }
+                if let Some(ckey) = p9_spec
+                    .get("case_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !seen_p9_case_keys.insert(ckey.to_string()) {
+                        errors.push(format!(
+                            "{where_}.payload.context.auditing_government_exams.case_key '{ckey}' is used twice."
+                        ));
+                    }
+                }
+                let sec_role = p9_spec
+                    .get("secondary_role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !sec_role.is_empty() && is_null_or_empty_str(effective_sec_url) {
+                    errors.push(format!(
+                        "{where_}.payload.secondary_url is required when payload.context.auditing_government_exams.secondary_role is '{sec_role}'."
+                    ));
+                }
+            }
+        }
+        if code == Some(INNOCENT_BUT_LOCKED_UP_METHODOLOGY) {
+            validate_p10_context(ctx_map, &where_, &mut caches, &mut errors);
+            if let Some(p10_spec) = ctx_map
+                .and_then(|c| c.get("innocent_but_locked_up"))
+                .and_then(Value::as_object)
+            {
+                if let Some(id) = tid {
+                    if let Some(caps) = P10_TASK_ID_RE.captures(id) {
+                        let id_portal = caps.get(1).map(|m| m.as_str());
+                        let id_year = caps.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
+                        let pcat = p10_spec
+                            .get("portal_category")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let expected_code = p10_portal_category_id_code(pcat);
+                        if expected_code.is_some() && id_portal != expected_code {
+                            errors.push(format!(
+                                "{where_}.id portal code '{}' does not match payload.context.innocent_but_locked_up.portal_category '{pcat}' (expected '{}').",
+                                id_portal.unwrap_or(""),
+                                expected_code.unwrap_or("")
+                            ));
+                        }
+                        let yr = p10_spec.get("year").and_then(Value::as_i64);
+                        if let (Some(iy), Some(sy)) = (id_year, yr) {
+                            if iy != sy {
+                                errors.push(format!(
+                                    "{where_}.id year '{iy}' does not match payload.context.innocent_but_locked_up.year {sy}."
+                                ));
+                            }
+                        }
+                    }
+                }
+                let sec_role = p10_spec
+                    .get("secondary_role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !sec_role.is_empty() && is_null_or_empty_str(sec_url) {
+                    errors.push(format!(
+                        "{where_}.payload.secondary_url is required when payload.context.innocent_but_locked_up.secondary_role is '{sec_role}'."
+                    ));
+                }
+            }
+        }
+    }
+
+    // Neutral framing (BNS Sec 356) across all human-written text fields.
+    let check_text = |where_label: &str, text: &str, errs: &mut Vec<String>| {
+        for term in scan_terms_fast(text) {
+            errs.push(format!(
+                "{where_label} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+            ));
+        }
+    };
+    for key in ["title", "summary", "authority"] {
+        if let Some(s) = data.get(key).and_then(Value::as_str) {
+            check_text(key, s, &mut errors);
+        }
+    }
+    for key in ["scope", "out_of_scope"] {
+        if let Some(arr) = data.get(key).and_then(Value::as_array) {
+            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                check_text(key, &joined.join(" "), &mut errors);
+            }
+        }
+    }
+    if let Some(pb) = posted_by.and_then(Value::as_object) {
+        if let Some(s) = pb.get("name").and_then(Value::as_str) {
+            check_text("posted_by.name", s, &mut errors);
+        }
+        if let Some(s) = pb.get("handle").and_then(Value::as_str) {
+            check_text("posted_by.handle", s, &mut errors);
+        }
+    }
+    if let Some(sources) = sources_arr {
+        for (i, src_val) in sources.iter().enumerate() {
+            if let Some(src) = src_val.as_object() {
+                for (sk, sv) in src {
+                    if sk != "url" {
+                        if let Some(s) = sv.as_str().filter(|s| !s.trim().is_empty()) {
+                            let label = format!("sources[{i}].{sk}");
+                            check_text(&label, s, &mut errors);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_context_blobs<'a>(
+        obj: &'a Value,
+        prefix: &str,
+        in_ub_printed_matcher: bool,
+        depth: usize,
+        caches: &mut ValidationCaches<'a>,
+        errors: &mut Vec<String>,
+    ) {
+        if depth > 24 {
+            return;
+        }
+        match obj {
+            Value::String(s) => {
+                if !s.trim().is_empty() {
+                    let terms: Vec<String> = caches.scan_terms_str(s.as_str()).to_vec();
+                    for term in terms {
+                        errors.push(format!(
+                            "{prefix} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+                        ));
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for (ck, cv) in map {
+                    if URL_LIKE_CTX_KEYS.contains(&ck.as_str()) {
+                        continue;
+                    }
+                    // Verbatim official printed Union Budget head names under
+                    // union_budget.lines[*].estimates/actuals must match MoF PDFs verbatim
+                    // (e.g. "Losses due to Frauds", "International Corruption Hunters Alliance").
+                    if in_ub_printed_matcher && ck == "name" {
+                        continue;
+                    }
+                    let child_ub = in_ub_printed_matcher
+                        || (matches!(ck.as_str(), "estimates" | "actuals")
+                            && prefix.contains(".union_budget.lines["));
+                    let child_prefix = format!("{prefix}.{ck}");
+                    scan_context_blobs(cv, &child_prefix, child_ub, depth + 1, caches, errors);
+                }
+            }
+            Value::Array(arr) => {
+                for (idx, item) in arr.iter().enumerate() {
+                    let child_prefix = format!("{prefix}[{idx}]");
+                    scan_context_blobs(
+                        item,
+                        &child_prefix,
+                        in_ub_printed_matcher,
+                        depth + 1,
+                        caches,
+                        errors,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (i, task_val) in tasks.iter().enumerate() {
+        if let Some(task) = task_val.as_object() {
+            for fk in ["title", "instructions", "estimate_basis"] {
+                if let Some(s) = task.get(fk).and_then(Value::as_str) {
+                    let terms: Vec<String> = caches.scan_terms_str(s).to_vec();
+                    for term in terms {
+                        errors.push(format!(
+                            "tasks[{i}].{fk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+                        ));
+                    }
+                }
+            }
+            if let Some(ctx_val) = task
+                .get("payload")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("context"))
+                .filter(|v| v.is_object())
+            {
+                let prefix = format!("tasks[{i}].payload.context");
+                scan_context_blobs(ctx_val, &prefix, false, 0, &mut caches, &mut errors);
+            }
+        }
+    }
+
+    for (i, item_val) in planned.iter().enumerate() {
+        if let Some(item) = item_val.as_object() {
+            for fk in ["title", "estimate_basis"] {
+                if let Some(s) = item.get(fk).and_then(Value::as_str) {
+                    let terms: Vec<String> = caches.scan_terms_str(s).to_vec();
+                    for term in terms {
+                        errors.push(format!(
+                            "planned_tasks[{i}].{fk} uses the accusatory term '{term}'. Describe what to check, not who to blame."
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // DPDP Act 2023 PII check across all fields (exempting only posted_by.url).
+    let (has_pii, mut tags) = has_personal_data(data);
+    if has_pii {
+        tags.sort();
+        tags.dedup();
+        errors.push(format!(
+            "Remove personal data from the project ({}).",
+            tags.join(", ")
+        ));
+    }
+
+    errors
+}

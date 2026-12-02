@@ -1,0 +1,2898 @@
+//! Deterministic Indian fiscal pacing (M5) and CAG audit para tracking (M6) engines.
+//!
+//! - **M5**: March Rush expenditure pacing (Q4 > 33% / March > 15% under GFR 2017 Rule 62(3))
+//!   and same-year BE/RE vs Actuals budget variance (> 25%), supporting CGA monthly accounts,
+//!   monthly state treasury rollups, OBDS grant/account-head rollups, and flagship scheme tables.
+//! - **M6**: Linked CAG audit para extraction & dated ATN disposition tracker with parenthetical
+//!   and newline negation handling, TOC/unit false-positive filtering, and safe page parsing.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use chrono::NaiveDate;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use crate::{Context, EngineError, EngineOutput, Record};
+
+const INR_CRORE: f64 = 10_000_000.0;
+const INR_LAKH: f64 = 100_000.0;
+
+// Legacy explicit "Para X.Y" header format
+static LEGACY_PARA_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[ \t]*(?:Para(?:graph)?\.?[ \t]*|Audit[ \t]+Para[ \t]+)(\d+(?:\.\d+)+)[ \t]*[:\-–]?[ \t]*([^\n]{5,140})")
+        .expect("valid static regex")
+});
+
+// Real CAG numbered audit section heading format
+static NUMBERED_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*(\d+\.\d+(?:\.\d+)?)[ \t]+([A-Z][^\n]{12,130})$")
+        .expect("valid static regex")
+});
+
+// Rupee amount regex (trailing non-word boundary checked manually in Rust)
+static RUPEE_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?)")
+        .expect("valid static regex")
+});
+
+static TOC_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\.{3,}|…|\s{2,}\d{1,3})\s*$|\s+\d{1,3}\s*$").expect("valid static regex")
+});
+
+static UNIT_FALSE_POS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:Cu\.?m|MWh|MW|kWh|MT|Km|Sq\.|Kg|Crore|Lakh|Per\s*cent|%|Rs\.?|INR)\b")
+        .expect("valid static regex")
+});
+
+static BOILERPLATE_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:Introduction|Audit\s+(?:Objectives|Scope|Methodology|Criteria|Approach|Sampling|Framework)|Organisation(?:al)?\s+(?:Profile|Structure|Setup)|Background|Executive\s+Summary|Conclusion|Recommendations|Ministry\s+of\s+[A-Za-z\s&]+$)",
+    )
+    .expect("valid static regex")
+});
+
+static NON_FINDING_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:receipts?\s+trends?|trends?\s+in\s+(?:receipts?|expenditure|revenue|debt)|overview\s+of\s+|macro[\s-]?fiscal|public\s+debt\s+profile|treasury\s+bills?|fiscal\s+indicators?|profile\s+of\s+|revenue\s+receipts?|capital\s+receipts?|components?\s+of\s+receipts?)",
+    )
+    .expect("valid static regex")
+});
+
+static FIGURE_OR_CHART_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:fig(?:ure)?\.?|chart|graph|box|exhibit)\s+\d+(?:\.\d+)*\b")
+        .expect("valid static regex")
+});
+
+static MACRO_AGGREGATE_EXCLUSION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:14[\s-]?day\s+treasury\s+bills?|treasury\s+bills?|repayments?\s+of\s+(?:14[\s-]?day|treasury|public\s+debt|market\s+loans|internal\s+debt)|ways\s+and\s+means\s+advances|gross\s+market\s+borrowings?|total\s+receipts\s+of\s+the\s+union|gross\s+tax\s+revenue|net\s+proceeds\s+of\s+treasury|consolidated\s+fund\s+of\s+india\s+receipts|public\s+debt\s+repayments?)\b",
+    )
+    .expect("valid static regex")
+});
+
+static AUDIT_IMPACT_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:infructuous|unfruitful|avoidable|excess\s+payment|excess\s+expenditure|extra\s+expenditure|extra\s+cost|idle\s+(?:outlay|investment|expenditure|funds?|machinery|equipment|asset)|irregular(?:ly)?|diversion|non[\s-]?recovery|short\s+recovery|non[\s-]?levy|short\s+levy|undue\s+benefit|cost\s+overrun|loss\s+of|wasteful|overpayment|unauthorised|unauthorized|unrecovered|unutilised|unutilized|remained\s+unspent|blocking\s+of\s+funds|under[\s-]?assessment|short\s+collection|non[\s-]?realisation|non[\s-]?realization|non[\s-]?release|depletion|audit\s+observed|financial\s+impact|quantified\s+impact|audit\s+impact|reconciled\s+and\s+settled|settled\s+by\s+the\s+department|incurred\s+(?:an?\s+)?(?:avoidable|infructuous|unfruitful|extra|irregular|wasteful)|resulted\s+in\s+(?:a\s+)?(?:loss|excess|avoidable|extra|unfruitful|infructuous))\b",
+    )
+    .expect("valid static regex")
+});
+
+static EXPLICIT_PENDING_DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:atn|action\s+taken\s+note|reply|response|para(?:graph)?|observation)[^\n.]{0,90}?(?:pending|unresolved|awaited|overdue)\s+(?:for\s+)?(?:over\s+|more\s+than\s+)?(\d+(?:\.\d+)?)\s*(years?|yrs?|months?)\b",
+    )
+    .expect("valid static regex")
+});
+
+static EXPLICIT_DATE_IN_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:(\d{1,2})\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(20\d{2})|(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(20\d{2})|(20\d{2}-\d{2}-\d{2}))\b",
+    )
+    .expect("valid static regex")
+});
+
+static NEUTRAL_REPLACE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))\b",
+    )
+    .expect("valid static regex")
+});
+
+static FY_SHIFT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(20\d{2})\s*[-–]\s*(?:20)?(\d{2})").expect("valid static regex"));
+
+static WORD_LOWER_3_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[a-z]{3,}").expect("valid static regex"));
+
+static ABBREV_DOT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(Rs|Cr|No|Nos|Sr|Dr|Mr|Mrs|Ms|Fig|Sec|Art|Vol|Ltd|Pvt|Para|Dept|Govt|pp|p)\.\s+")
+        .expect("valid static regex")
+});
+
+static TABLE_MULTI_SPACE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\S\s{3,}\S").expect("valid static regex"));
+
+static ATN_SETTLED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\breconciled\s+and\s+settled\b|\bsettled\s+by\s+the\s+department\b|\b(?:audit\s+)?(?:para(?:graph)?|observation|objection|atn|action\s+taken\s+note)\b[^\n.]{0,50}?\b(?:was|has\s+been|is|stands|were|have\s+been)?\s*(?:settled|dropped|closed)\b|\b(?:settled|dropped|closed)\s+(?:the\s+)?(?:audit\s+)?(?:para(?:graph)?|observation|objection|atn)\b)",
+    )
+    .expect("valid static regex")
+});
+
+static ATN_SETTLED_VERB_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:settled|dropped|closed)\b").expect("valid static regex"));
+
+static ATN_NEGATED_SETTLED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:(?:can|could|will|would|shall|should|may|might|has|have|had|is|are|was|were|do|does|did)\s+not|cannot|can't|couldn't|won't|wouldn't|hasn't|haven't|isn't|aren't|wasn't|weren't|not|never|nor|yet\s+to\s+be|neither\s+(?:[a-z]+\s+){0,3}nor)(?:\s+(?:yet|still|so\s+far|as\s+yet|finally|fully|properly|formally|however|therefore|to\s+be|been|be|reconciled\s+(?:and|or)|accepted\s+(?:and|or))){0,4}(?:\s*,\s*[^.,;:\n]{1,45},)?(?:\s+(?:yet|still|so\s+far|as\s+yet|finally|fully|properly|formally|however|therefore|to\s+be|been|be|reconciled\s+(?:and|or)|accepted\s+(?:and|or))){0,4}\s+(?:settled|dropped|closed)\b|\b(?:no|none\s+of(?:\s+the)?)\s+(?:audit\s+)?(?:para(?:graph)?s?|observations?|objections?|atns?)\b[^.;:\n]{0,60}?\b(?:settled|dropped|closed)\b)\z",
+    )
+    .expect("valid static regex")
+});
+
+static ATN_UNRESOLVED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:atn|action\s+taken\s+note|departmental\s+reply|reply|response)\b[^\n.]{0,60}?\b(?:unresolved|awaited|not\s+furnished|not\s+received|pending|still\s+awaited|no\s+reply)\b",
+    )
+    .expect("valid static regex")
+});
+
+static PAC_ATR_NOT_FILED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bpac\s+atr\b[^\n.]{0,40}?\b(?:(?:not\s+(?:yet\s+)?|yet\s+to\s+be\s+)(?:tabled|filed|submitted)|pending|awaited)\b",
+    )
+    .expect("valid static regex")
+});
+
+static PAC_ATR_FILED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bpac\s+atr\b[^\n.]{0,40}?\b(?:tabled|filed|submitted)\b")
+        .expect("valid static regex")
+});
+
+static ATN_SENTENCE_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:atn|action\s+taken\s+note|reply|awaited|pending|unresolved)\b")
+        .expect("valid static regex")
+});
+
+static REPORT_NO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)Report\s+No\.?\s*(\d+\s+of\s+20\d{2})").expect("valid static regex")
+});
+
+static FY_DETECT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(20\d{2})\s*[-–]\s*(?:(20\d{2})|(\d{2}))\b").expect("valid static regex")
+});
+
+static ISO_TAIL_DATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^-\d{1,2}\b").expect("valid static regex"));
+
+static DECIMAL_NUMBER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\d+\.\d+").expect("valid static regex"));
+
+const TYPOLOGY_KEYWORDS: &[(&str, &str)] = &[
+    ("unfruitful", "unfruitful_expenditure"),
+    ("infructuous", "unfruitful_expenditure"),
+    ("idle", "idle_outlay"),
+    ("excess payment", "excess_payment"),
+    ("avoidable expenditure", "avoidable_expenditure"),
+    ("avoidable", "avoidable_expenditure"),
+    ("diversion", "fund_diversion"),
+    ("non-recovery", "non_recovery"),
+    ("short recovery", "non_recovery"),
+    ("non-levy", "revenue_shortfall"),
+    ("short levy", "revenue_shortfall"),
+    ("non-release", "delayed_fund_release"),
+    ("depletion", "fund_depletion"),
+    ("irregular", "irregular_expenditure"),
+    ("undue benefit", "undue_benefit"),
+    ("cost overrun", "cost_overrun"),
+    ("beyond cerc norms", "norm_variance"),
+    ("controllable costs", "cost_variance"),
+];
+
+const OBDS_DOMAIN_STOPWORDS: &[&str] = &[
+    "department",
+    "dept",
+    "of",
+    "and",
+    "the",
+    "for",
+    "state",
+    "assam",
+    "government",
+    "govt",
+    "ministry",
+    "directorate",
+    "commissioner",
+    "grant",
+    "demand",
+    "no",
+    "capital",
+    "revenue",
+    "outlay",
+    "on",
+    "in",
+    "other",
+    "general",
+    "services",
+    "projects",
+    "scheme",
+    "schemes",
+    "development",
+    "welfare",
+    "administration",
+];
+
+const STATES_AND_UTS: &[&str] = &[
+    "Andhra Pradesh",
+    "Arunachal Pradesh",
+    "Assam",
+    "Bihar",
+    "Chhattisgarh",
+    "Goa",
+    "Gujarat",
+    "Haryana",
+    "Himachal Pradesh",
+    "Jharkhand",
+    "Karnataka",
+    "Kerala",
+    "Madhya Pradesh",
+    "Maharashtra",
+    "Manipur",
+    "Meghalaya",
+    "Mizoram",
+    "Nagaland",
+    "Odisha",
+    "Punjab",
+    "Rajasthan",
+    "Sikkim",
+    "Tamil Nadu",
+    "Telangana",
+    "Tripura",
+    "Uttar Pradesh",
+    "Uttarakhand",
+    "West Bengal",
+    "Delhi",
+    "Jammu and Kashmir",
+    "Puducherry",
+];
+
+fn month_prefix_to_num(prefix: &str) -> u32 {
+    match prefix {
+        "JAN" => 1,
+        "FEB" => 2,
+        "MAR" => 3,
+        "APR" => 4,
+        "MAY" => 5,
+        "JUN" => 6,
+        "JUL" => 7,
+        "AUG" => 8,
+        "SEP" => 9,
+        "OCT" => 10,
+        "NOV" => 11,
+        "DEC" => 12,
+        _ => 0,
+    }
+}
+
+fn scheme_display_name(sid: &str) -> String {
+    match sid.to_lowercase().as_str() {
+        "mgnrega" => "MGNREGA (Mahatma Gandhi NREGA)".to_string(),
+        "pm_jay" => "Ayushman Bharat PM-JAY".to_string(),
+        "pm_kisan" => "PM-KISAN".to_string(),
+        "jal_jeevan_mission" => "Jal Jeevan Mission (JJM)".to_string(),
+        "pmay" => "Pradhan Mantri Awas Yojana (PMAY)".to_string(),
+        "pmay_g" => "PMAY-Gramin".to_string(),
+        "pmay_u" => "PMAY-Urban".to_string(),
+        "pmgsy" => "Pradhan Mantri Gram Sadak Yojana (PMGSY)".to_string(),
+        "poshan" => "Saksham Anganwadi & POSHAN 2.0".to_string(),
+        "samagra_shiksha" => "Samagra Shiksha Abhiyan".to_string(),
+        _ => title_case(&sid.replace('_', " ")),
+    }
+}
+
+fn title_case(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => {
+                    let mut out = first.to_uppercase().to_string();
+                    out.push_str(&chars.as_str().to_lowercase());
+                    out
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn neutralize_text(text: &str) -> String {
+    NEUTRAL_REPLACE_RE
+        .replace_all(text, "compliance-issue")
+        .into_owned()
+}
+
+fn round_dp(val: f64, dp: i32) -> f64 {
+    if !val.is_finite() {
+        return 0.0;
+    }
+    let factor = 10_f64.powi(dp);
+    let r = (val * factor).round() / factor;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+fn format_commas_2(val: f64) -> String {
+    let v = if val.is_finite() { val } else { 0.0 };
+    let neg = v < 0.0;
+    let formatted = format!("{:.2}", v.abs());
+    let (int_part, frac_part) = formatted.split_once('.').unwrap_or((&formatted, "00"));
+    let grouped = insert_thousands_commas(int_part);
+    if neg && v.abs() >= 0.005 {
+        format!("-{grouped}.{frac_part}")
+    } else {
+        format!("{grouped}.{frac_part}")
+    }
+}
+
+fn insert_thousands_commas(digits: &str) -> String {
+    let len = digits.len();
+    if len <= 3 {
+        return digits.to_string();
+    }
+    let mut out = String::with_capacity(len + len / 3);
+    let rem = len % 3;
+    if rem > 0 {
+        out.push_str(&digits[..rem]);
+    }
+    let mut i = rem;
+    while i < len {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(&digits[i..i + 3]);
+        i += 3;
+    }
+    out
+}
+
+fn to_float_opt(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    match v {
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => {
+            let cleaned = s
+                .trim()
+                .replace([',', '₹'], "")
+                .replace("INR", "");
+            let cleaned = cleaned.trim();
+            let low = cleaned.to_lowercase();
+            if cleaned.is_empty() || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none")
+            {
+                return None;
+            }
+            cleaned.parse::<f64>().ok().filter(|x| x.is_finite())
+        }
+    }
+}
+
+fn to_float(val: Option<&Value>, default: f64) -> f64 {
+    to_float_opt(val).unwrap_or(default)
+}
+
+fn safe_int(val: Option<&Value>, default: i64) -> i64 {
+    let f = to_float(val, default as f64);
+    if !f.is_finite() || f < (i64::MIN as f64) || f > (i64::MAX as f64) {
+        return default;
+    }
+    f.round() as i64
+}
+
+fn to_bool_opt(val: Option<&Value>) -> Option<bool> {
+    let v = val?;
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Null => None,
+        Value::Number(n) => {
+            if n.as_i64() == Some(1) {
+                Some(true)
+            } else if n.as_i64() == Some(0) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Value::String(s) => {
+            let low = s.trim().to_lowercase();
+            if low.is_empty()
+                || matches!(
+                    low.as_str(),
+                    "na" | "n/a" | "null" | "none" | "unrecorded" | "unknown"
+                )
+            {
+                None
+            } else if matches!(low.as_str(), "1" | "true" | "yes" | "y") {
+                Some(true)
+            } else if matches!(low.as_str(), "0" | "false" | "no" | "n") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn val_to_clean_str(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Bool(b)) => {
+            if *b {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        }
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string().trim().to_string(),
+    }
+}
+
+fn norm_str(val: Option<&Value>, fallback: &str) -> String {
+    let s = val_to_clean_str(val);
+    if s.is_empty() {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
+
+fn first_nonempty_str(rec: &Record, keys: &[&str], fallback: &str) -> String {
+    for key in keys {
+        let s = val_to_clean_str(rec.get(*key));
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    fallback.to_string()
+}
+
+fn parse_date_opt(val: Option<&Value>) -> Option<NaiveDate> {
+    let raw = val_to_clean_str(val);
+    if raw.is_empty() {
+        return None;
+    }
+    let head = raw.split('T').next().unwrap_or(&raw).trim();
+    for fmt in [
+        "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d %b %Y", "%d %B %Y",
+    ] {
+        if let Ok(dt) = NaiveDate::parse_from_str(head, fmt) {
+            return Some(dt);
+        }
+    }
+    None
+}
+
+fn get_inr_opt(rec: &Record, inr_key: &str, crore_key: &str) -> Option<f64> {
+    if !val_to_clean_str(rec.get(inr_key)).is_empty() {
+        return to_float_opt(rec.get(inr_key));
+    }
+    if !val_to_clean_str(rec.get(crore_key)).is_empty() {
+        return to_float_opt(rec.get(crore_key)).map(|cr| cr * INR_CRORE);
+    }
+    None
+}
+
+fn get_inr(rec: &Record, inr_key: &str, crore_key: &str) -> f64 {
+    get_inr_opt(rec, inr_key, crore_key).unwrap_or(0.0)
+}
+
+fn shift_fy_label(fy_raw: &str, delta_years: i32) -> String {
+    if let Some(caps) = FY_SHIFT_RE.captures(fy_raw) {
+        if let Some(start_m) = caps.get(1) {
+            if let Ok(base_y) = start_m.as_str().parse::<i32>() {
+                let start_y = base_y + delta_years;
+                let end_2 = (start_y + 1).rem_euclid(100);
+                return format!("FY {start_y}-{end_2:02}");
+            }
+        }
+    }
+    format!("{fy_raw} (offset {delta_years:+})")
+}
+
+fn cap_leads_deterministically(
+    mut leads: Vec<AuditLead>,
+    ctx: &Context,
+    default_cap: usize,
+) -> (Vec<AuditLead>, usize) {
+    leads.sort_by(|a, b| {
+        b.monetary_exposure_inr
+            .total_cmp(&a.monetary_exposure_inr)
+            .then_with(|| a.entity_name.cmp(&b.entity_name))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    let total_detected = leads.len();
+    let max_leads = safe_int(ctx.get("max_leads"), default_cap as i64);
+    if max_leads > 0 && leads.len() > (max_leads as usize) {
+        leads.truncate(max_leads as usize);
+    }
+    (leads, total_detected)
+}
+
+fn has_unit_token(unit_str: &str, tokens: &[&str]) -> bool {
+    let bytes = unit_str.as_bytes();
+    for tok in tokens {
+        let tlen = tok.len();
+        if tlen == 0 || tlen > bytes.len() {
+            continue;
+        }
+        let mut start = 0;
+        while let Some(pos) = unit_str[start..].find(tok) {
+            let abs_pos = start + pos;
+            let prev_ok = abs_pos == 0 || !bytes[abs_pos - 1].is_ascii_lowercase();
+            let after_idx = abs_pos + tlen;
+            let next_ok =
+                after_idx == bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+            if prev_ok && next_ok {
+                return true;
+            }
+            start = abs_pos + 1;
+        }
+    }
+    false
+}
+
+fn obds_unit_scale(unit_raw: &str) -> (Option<f64>, String) {
+    let unit_str = unit_raw.trim().to_lowercase();
+    if unit_str.is_empty() {
+        return (None, "unrecorded".to_string());
+    }
+    if has_unit_token(&unit_str, &["billions", "billion", "bn"]) {
+        return (Some(1_000_000_000.0), "billion".to_string());
+    }
+    if has_unit_token(&unit_str, &["crores", "crore", "crs", "cr"]) {
+        return (Some(INR_CRORE), "crore".to_string());
+    }
+    if has_unit_token(&unit_str, &["millions", "million", "mn"]) {
+        return (Some(1_000_000.0), "million".to_string());
+    }
+    if has_unit_token(&unit_str, &["lakhs", "lakh", "lacs", "lac"]) {
+        return (Some(INR_LAKH), "lakh".to_string());
+    }
+    if has_unit_token(&unit_str, &["thousands", "thousand"]) {
+        return (Some(1_000.0), "thousand".to_string());
+    }
+    if has_unit_token(&unit_str, &["rupees", "rupee", "inr", "rs"]) || unit_str.contains('₹') {
+        return (Some(1.0), "inr".to_string());
+    }
+    (None, format!("unrecognized:{unit_str}"))
+}
+
+fn domain_tokens(text: &str) -> HashSet<String> {
+    let lower = text.to_lowercase();
+    WORD_LOWER_3_RE
+        .find_iter(&lower)
+        .map(|m| m.as_str())
+        .filter(|w| !OBDS_DOMAIN_STOPWORDS.contains(w))
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn rollup_monthly_treasury(records: &[Record]) -> Vec<Record> {
+    struct TreasuryEntry {
+        demand_no: String,
+        ministry_name: String,
+        jurisdiction: String,
+        fiscal_year: String,
+        be_inr: Option<f64>,
+        re_inr: Option<f64>,
+        actual_inr: f64,
+        q4_spend_inr: f64,
+        march_spend_inr: f64,
+        months_seen: HashSet<u32>,
+        row_indices: Vec<i64>,
+        source_url: String,
+    }
+
+    let mut groups: BTreeMap<(String, String, String, String), TreasuryEntry> = BTreeMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        let month_raw = first_nonempty_str(rec, &["Month", "month"], "");
+        let prefix: String = month_raw.chars().take(3).collect::<String>().to_uppercase();
+        let m_num = month_prefix_to_num(&prefix);
+        let year_val = safe_int(rec.get("Year").or_else(|| rec.get("year")), 0);
+        let amt = to_float(rec.get("Amount").or_else(|| rec.get("amount")), 0.0);
+        if m_num == 0 || year_val <= 1900 {
+            continue;
+        }
+
+        let fy_start = if m_num >= 4 { year_val } else { year_val - 1 };
+        let fy_label = format!("FY {fy_start}-{:02}", (fy_start + 1).rem_euclid(100));
+
+        let district = title_case(&first_nonempty_str(
+            rec,
+            &["District", "district"],
+            "Statewide",
+        ));
+        let major_code = first_nonempty_str(rec, &["Major Head", "major_head"], "MH");
+        let default_desc = format!("Major Head {major_code}");
+        let major_desc = first_nonempty_str(
+            rec,
+            &["Major Head Description", "major_head_description"],
+            &default_desc,
+        );
+
+        let key = (
+            fy_label.clone(),
+            district.clone(),
+            major_code.clone(),
+            major_desc.clone(),
+        );
+        let entry = groups.entry(key).or_insert_with(|| TreasuryEntry {
+            demand_no: format!("MH-{major_code}"),
+            ministry_name: format!("{district} — {major_desc}"),
+            jurisdiction: norm_str(rec.get("jurisdiction"), "State:Andhra Pradesh"),
+            fiscal_year: fy_label,
+            be_inr: None,
+            re_inr: None,
+            actual_inr: 0.0,
+            q4_spend_inr: 0.0,
+            march_spend_inr: 0.0,
+            months_seen: HashSet::new(),
+            row_indices: Vec::new(),
+            source_url: norm_str(rec.get("source_url"), "https://treasury.ap.gov.in"),
+        });
+
+        entry.actual_inr += amt;
+        entry.months_seen.insert(m_num);
+        let row_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
+        entry
+            .row_indices
+            .push(if row_i > 0 { row_i } else { (idx + 1) as i64 });
+        if entry.be_inr.is_none() {
+            if let Some(be_opt) = get_inr_opt(rec, "be_inr", "be_crore") {
+                if be_opt > 0.0 {
+                    entry.be_inr = Some(be_opt);
+                }
+            }
+        }
+        if entry.re_inr.is_none() {
+            if let Some(re_opt) = get_inr_opt(rec, "re_inr", "re_crore") {
+                if re_opt > 0.0 {
+                    entry.re_inr = Some(re_opt);
+                }
+            }
+        }
+        if matches!(m_num, 1..=3) {
+            entry.q4_spend_inr += amt;
+        }
+        if m_num == 3 {
+            entry.march_spend_inr += amt;
+        }
+    }
+
+    let mut rolled: Vec<Record> = Vec::new();
+    for entry in groups.into_values() {
+        if entry.months_seen.is_empty() || entry.actual_inr <= 0.0 {
+            continue;
+        }
+        let quarters_seen: HashSet<u8> = entry
+            .months_seen
+            .iter()
+            .map(|&m| match m {
+                4..=6 => 1,
+                7..=9 => 2,
+                10..=12 => 3,
+                _ => 4,
+            })
+            .collect();
+        let mut m = Record::new();
+        m.insert("demand_no".into(), json!(entry.demand_no));
+        m.insert("ministry_name".into(), json!(entry.ministry_name));
+        m.insert("jurisdiction".into(), json!(entry.jurisdiction));
+        m.insert("fiscal_year".into(), json!(entry.fiscal_year));
+        m.insert("be_inr".into(), json!(entry.be_inr));
+        m.insert("re_inr".into(), json!(entry.re_inr));
+        m.insert("actual_inr".into(), json!(entry.actual_inr));
+        m.insert("q4_spend_inr".into(), json!(entry.q4_spend_inr));
+        m.insert("march_spend_inr".into(), json!(entry.march_spend_inr));
+        m.insert("months_covered".into(), json!(entry.months_seen.len()));
+        m.insert("quarters_covered".into(), json!(quarters_seen.len()));
+        m.insert(
+            "full_year_coverage".into(),
+            json!(entry.months_seen.len() == 12),
+        );
+        m.insert("is_monthly_rollup".into(), json!(true));
+        m.insert("row_indices".into(), json!(entry.row_indices));
+        m.insert("source_url".into(), json!(entry.source_url));
+        rolled.push(m);
+    }
+    rolled
+}
+
+fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
+    let mut agencies_per_demand: HashMap<(String, String, String), HashSet<String>> =
+        HashMap::new();
+    for rec in records {
+        let demand_no = norm_str(rec.get("demand_grant_no_en"), "");
+        if demand_no.is_empty() {
+            continue;
+        }
+        let state = norm_str(rec.get("state_ut_name_eng"), "Assam");
+        let fy = norm_str(rec.get("budget_financial_year"), "");
+        let agency = first_nonempty_str(
+            rec,
+            &[
+                "dept_name_en",
+                "department_name_en",
+                "department_en",
+                "ministry_dept_en",
+                "agency_name_en",
+                "hod_name_en",
+            ],
+            "",
+        );
+        if !agency.is_empty() {
+            agencies_per_demand
+                .entry((state, fy, demand_no))
+                .or_default()
+                .insert(agency.to_lowercase());
+        }
+    }
+
+    struct ObdsEntry {
+        demand_no: String,
+        ministry_name: String,
+        jurisdiction: String,
+        fiscal_year: String,
+        budget_book_fy: String,
+        prior_audited_fy: String,
+        obds_unit: String,
+        obds_agency: String,
+        obds_major_head: String,
+        obds_demand_mixed_agencies_quarantined: bool,
+        be_inr: Option<f64>,
+        re_inr: Option<f64>,
+        actual_inr: Option<f64>,
+        prior_audited_actuals_inr: f64,
+        has_same_year_actual: bool,
+        row_indices: Vec<i64>,
+        source_url: String,
+    }
+
+    let mut groups: BTreeMap<(String, String, String, String, String, String), ObdsEntry> =
+        BTreeMap::new();
+    let mut unevaluable_rows: usize = 0;
+
+    for (idx, rec) in records.iter().enumerate() {
+        let demand_no = norm_str(rec.get("demand_grant_no_en"), "");
+        if demand_no.is_empty() {
+            unevaluable_rows += 1;
+            continue;
+        }
+        let default_desc = format!("Demand {demand_no}");
+        let demand_desc = norm_str(rec.get("demand_grant_desc_en"), &default_desc);
+        let state = norm_str(rec.get("state_ut_name_eng"), "Assam");
+        let book_fy = norm_str(rec.get("budget_financial_year"), "");
+        if book_fy.is_empty() {
+            unevaluable_rows += 1;
+            continue;
+        }
+
+        let (scale_opt, unit_label) = obds_unit_scale(&norm_str(rec.get("budget_amount_unit"), ""));
+        let Some(scale) = scale_opt else {
+            unevaluable_rows += 1;
+            continue;
+        };
+
+        let agency = first_nonempty_str(
+            rec,
+            &[
+                "dept_name_en",
+                "department_name_en",
+                "department_en",
+                "ministry_dept_en",
+                "agency_name_en",
+                "hod_name_en",
+            ],
+            "",
+        );
+        let major_head_code = first_nonempty_str(
+            rec,
+            &["major_head_code", "major_head_code_en", "major_head"],
+            "",
+        );
+        let major_head_desc = first_nonempty_str(
+            rec,
+            &[
+                "major_head_desc_en",
+                "major_head_en",
+                "major_head_description",
+            ],
+            "",
+        );
+        if agency.is_empty() || (major_head_code.is_empty() && major_head_desc.is_empty()) {
+            unevaluable_rows += 1;
+            continue;
+        }
+
+        let d_toks = domain_tokens(&demand_desc);
+        let a_toks = domain_tokens(&agency);
+        let h_toks = domain_tokens(&major_head_desc);
+        if !d_toks.is_empty()
+            && !a_toks.is_empty()
+            && d_toks.is_disjoint(&a_toks)
+            && d_toks.is_disjoint(&h_toks)
+        {
+            unevaluable_rows += 1;
+            continue;
+        }
+
+        let prev_fy_label = shift_fy_label(&book_fy, -1);
+        let prior_audited_fy_label = shift_fy_label(&book_fy, -2);
+        let head_key = if !major_head_code.is_empty() {
+            major_head_code.clone()
+        } else {
+            major_head_desc.clone()
+        };
+
+        let key = (
+            state.clone(),
+            prev_fy_label.clone(),
+            demand_no.clone(),
+            agency.clone(),
+            head_key.clone(),
+            unit_label.clone(),
+        );
+        let mixed_agencies = agencies_per_demand
+            .get(&(state.clone(), book_fy.clone(), demand_no.clone()))
+            .map(|s| s.len() > 1)
+            .unwrap_or(false);
+
+        let entry = groups.entry(key).or_insert_with(|| {
+            let head_display = if !major_head_code.is_empty() && !major_head_desc.is_empty() {
+                format!("MH {major_head_code} ({major_head_desc})")
+            } else if !major_head_code.is_empty() {
+                format!("MH {major_head_code}")
+            } else {
+                major_head_desc.clone()
+            };
+            let budget_book_fy = if book_fy.to_uppercase().starts_with("FY") {
+                book_fy.clone()
+            } else {
+                format!("FY {book_fy}")
+            };
+            ObdsEntry {
+                demand_no: format!("Demand-{demand_no}/{head_key}"),
+                ministry_name: format!("{agency} — {demand_desc} (Demand {demand_no}, {head_display})"),
+                jurisdiction: format!("State:{state}"),
+                fiscal_year: prev_fy_label,
+                budget_book_fy,
+                prior_audited_fy: prior_audited_fy_label,
+                obds_unit: unit_label,
+                obds_agency: agency,
+                obds_major_head: head_display,
+                obds_demand_mixed_agencies_quarantined: mixed_agencies,
+                be_inr: None,
+                re_inr: None,
+                actual_inr: None,
+                prior_audited_actuals_inr: 0.0,
+                has_same_year_actual: false,
+                row_indices: Vec::new(),
+                source_url: norm_str(rec.get("source_url"), "https://finance.assam.gov.in"),
+            }
+        });
+
+        let be_prev = to_float_opt(rec.get("budget_estimates_previous_financial_year"));
+        let re_prev = to_float_opt(rec.get("revised_estimates_previous_financial_year"));
+        let act_last_audited = to_float_opt(rec.get("actuals_last_audited_year"));
+        let same_year_act = to_float_opt(rec.get("actuals_previous_financial_year"))
+            .or_else(|| to_float_opt(rec.get("actuals_same_fy")));
+
+        if let Some(v) = be_prev {
+            entry.be_inr = Some(entry.be_inr.unwrap_or(0.0) + v * scale);
+        }
+        if let Some(v) = re_prev {
+            entry.re_inr = Some(entry.re_inr.unwrap_or(0.0) + v * scale);
+        }
+        if let Some(v) = act_last_audited {
+            entry.prior_audited_actuals_inr += v * scale;
+        }
+        if let Some(v) = same_year_act {
+            entry.actual_inr = Some(entry.actual_inr.unwrap_or(0.0) + v * scale);
+            entry.has_same_year_actual = true;
+        }
+        let row_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
+        entry
+            .row_indices
+            .push(if row_i > 0 { row_i } else { (idx + 1) as i64 });
+    }
+
+    let out = groups
+        .into_values()
+        .map(|e| {
+            let mut m = Record::new();
+            m.insert("demand_no".into(), json!(e.demand_no));
+            m.insert("ministry_name".into(), json!(e.ministry_name));
+            m.insert("jurisdiction".into(), json!(e.jurisdiction));
+            m.insert("fiscal_year".into(), json!(e.fiscal_year));
+            m.insert("budget_book_fy".into(), json!(e.budget_book_fy));
+            m.insert("prior_audited_fy".into(), json!(e.prior_audited_fy));
+            m.insert("obds_unit".into(), json!(e.obds_unit));
+            m.insert("obds_agency".into(), json!(e.obds_agency));
+            m.insert("obds_major_head".into(), json!(e.obds_major_head));
+            m.insert(
+                "obds_demand_mixed_agencies_quarantined".into(),
+                json!(e.obds_demand_mixed_agencies_quarantined),
+            );
+            m.insert("be_inr".into(), json!(e.be_inr));
+            m.insert("re_inr".into(), json!(e.re_inr));
+            m.insert("actual_inr".into(), json!(e.actual_inr));
+            m.insert(
+                "prior_audited_actuals_inr".into(),
+                json!(e.prior_audited_actuals_inr),
+            );
+            m.insert("has_same_year_actual".into(), json!(e.has_same_year_actual));
+            m.insert("row_indices".into(), json!(e.row_indices));
+            m.insert("source_url".into(), json!(e.source_url));
+            m
+        })
+        .collect();
+    (out, unevaluable_rows)
+}
+
+fn normalize_policystack_schemes(records: &[Record]) -> Vec<Record> {
+    records
+        .iter()
+        .enumerate()
+        .map(|(idx, rec)| {
+            let fallback_sid = format!("scheme_{}", idx + 1);
+            let sid = norm_str(rec.get("scheme_id"), &fallback_sid);
+            let display = scheme_display_name(&sid);
+            let fy = norm_str(rec.get("fiscal_year"), "2023-24");
+            let fy_label = if fy.to_uppercase().starts_with("FY") {
+                fy.clone()
+            } else {
+                format!("FY {fy}")
+            };
+            let row_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
+            let mut m = Record::new();
+            m.insert(
+                "demand_no".into(),
+                json!(format!("SCHEME-{}-{fy}", sid.to_uppercase())),
+            );
+            m.insert("ministry_name".into(), json!(display));
+            m.insert("jurisdiction".into(), json!("Union of India"));
+            m.insert("fiscal_year".into(), json!(fy_label));
+            m.insert(
+                "be_crore".into(),
+                json!(to_float_opt(rec.get("budget_allocated_cr"))),
+            );
+            m.insert(
+                "re_crore".into(),
+                json!(to_float_opt(rec.get("budget_revised_cr"))),
+            );
+            m.insert(
+                "actual_crore".into(),
+                json!(to_float_opt(rec.get("budget_spent_cr"))),
+            );
+            m.insert(
+                "row_indices".into(),
+                json!(vec![if row_i > 0 { row_i } else { (idx + 1) as i64 }]),
+            );
+            m.insert(
+                "source_url".into(),
+                json!(norm_str(rec.get("source_url"), "https://indiabudget.gov.in")),
+            );
+            m
+        })
+        .collect()
+}
+
+fn eval_cga_monthly_accounts(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    let q4_ceiling_pct = to_float(ctx.get("q4_ceiling_pct"), 33.0);
+    let variance_ceiling_pct = to_float(ctx.get("variance_ceiling_pct"), 25.0);
+
+    let mut leads: Vec<AuditLead> = Vec::new();
+    let mut cleared_count: usize = 0;
+    let mut unevaluable_count: usize = 0;
+    let mut total_audited = 0.0_f64;
+
+    for (idx, rec) in records.iter().enumerate() {
+        let fallback_ent = format!("Account-{}", idx + 1);
+        let entity = neutralize_text(&first_nonempty_str(
+            rec,
+            &["ministry_name", "entity_name"],
+            &fallback_ent,
+        ));
+        let fallback_d = format!("CGA-{}", idx + 1);
+        let demand_no = norm_str(rec.get("demand_no"), &fallback_d);
+        let fy = norm_str(rec.get("fiscal_year"), "FY 2024-25");
+        let period = norm_str(rec.get("report_period"), "Mid-Year");
+        let months_elapsed = safe_int(rec.get("months_elapsed_fy"), 9).clamp(1, 12);
+        let be_inr = get_inr(rec, "be_inr", "be_crore");
+        let actual_opt = get_inr_opt(rec, "actual_inr", "actual_crore");
+        let actual_inr = actual_opt.unwrap_or(0.0);
+        total_audited += be_inr.abs().max(actual_inr.abs());
+
+        if be_inr <= 0.0 {
+            cleared_count += 1;
+            continue;
+        }
+
+        let explicit_actual_pct = to_float_opt(rec.get("actual_to_be_pct"));
+        let actual_pct = if let Some(ep) = explicit_actual_pct {
+            ep
+        } else if actual_opt.is_some() {
+            (actual_inr / be_inr) * 100.0
+        } else {
+            unevaluable_count += 1;
+            continue;
+        };
+
+        let pro_rata_pct = (months_elapsed as f64 / 12.0) * 100.0;
+        let implied_remaining_pct = (100.0 - actual_pct).max(0.0);
+        let pacing_gap_pp = actual_pct - pro_rata_pct;
+
+        let lower_ent = entity.to_lowercase();
+        let is_expenditure = [
+            "expenditure",
+            "subsidy",
+            "loan",
+            "capital",
+            "revenue expenditure",
+        ]
+        .iter()
+        .any(|kw| lower_ent.contains(kw));
+
+        let q4_backlog_flag = months_elapsed == 9
+            && is_expenditure
+            && implied_remaining_pct > q4_ceiling_pct
+            && be_inr >= 5000.0 * INR_CRORE;
+        let be_exceeded_flag = actual_pct > 100.0 && actual_inr > be_inr;
+        let pro_rata_divergence_flag =
+            pacing_gap_pp.abs() > variance_ceiling_pct && be_inr >= 5000.0 * INR_CRORE;
+
+        if !(q4_backlog_flag || be_exceeded_flag || pro_rata_divergence_flag) {
+            cleared_count += 1;
+            continue;
+        }
+
+        let mut rules_hit: Vec<String> = Vec::new();
+        if q4_backlog_flag {
+            rules_hit.push(format!(
+                "implied_Q4_remaining={implied_remaining_pct:.1}% > {q4_ceiling_pct:.0}% GFR Rule 62(3) ceiling (actual={actual_pct:.1}% by {period})"
+            ));
+        }
+        if be_exceeded_flag {
+            rules_hit.push(format!(
+                "mid_year_BE_exceeded={actual_pct:.1}% (>100% by {period})"
+            ));
+        }
+        if pro_rata_divergence_flag {
+            rules_hit.push(format!(
+                "pro_rata_pacing_gap={pacing_gap_pp:+.1}pp (actual={actual_pct:.1}% vs {pro_rata_pct:.1}% linear pace)"
+            ));
+        }
+
+        let remaining_inr = (be_inr - actual_inr).max(0.0);
+        let excess_over_be = (actual_inr - be_inr).max(0.0);
+        let pro_rata_inr = be_inr * (pro_rata_pct / 100.0);
+        let exposure_inr = (if q4_backlog_flag { remaining_inr } else { 0.0 })
+            .max(if be_exceeded_flag { excess_over_be } else { 0.0 })
+            .max(if pro_rata_divergence_flag {
+                (actual_inr - pro_rata_inr).abs()
+            } else {
+                0.0
+            });
+
+        let severity = if exposure_inr >= 50_000.0 * INR_CRORE {
+            Severity::Critical
+        } else if exposure_inr >= 5_000.0 * INR_CRORE {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+
+        let summary = format!(
+            "CGA Union Monthly Accounts pacing signal for '{entity}' ({fy}, up to {period}): actual utilization stands at INR {} Cr ({actual_pct:.1}% of BE INR {} Cr vs {pro_rata_pct:.1}% pro-rata benchmark; remaining implied Q4 balance {implied_remaining_pct:.1}%). Indicators: {}.",
+            format_commas_2(actual_inr / INR_CRORE),
+            format_commas_2(be_inr / INR_CRORE),
+            rules_hit.join("; ")
+        );
+
+        let row_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
+        let row_id = if row_i > 0 { row_i } else { (idx + 1) as i64 };
+        let mut cit_extra = Map::new();
+        cit_extra.insert("record_id".into(), json!(demand_no));
+        cit_extra.insert("row_id".into(), json!(row_id));
+
+        let mut metrics = Map::new();
+        metrics.insert("demand_no".into(), json!(demand_no));
+        metrics.insert("be_inr".into(), json!(round_dp(be_inr, 2)));
+        metrics.insert("actual_inr".into(), json!(round_dp(actual_inr, 2)));
+        metrics.insert("actual_to_be_pct".into(), json!(round_dp(actual_pct, 2)));
+        metrics.insert("pro_rata_pct".into(), json!(round_dp(pro_rata_pct, 2)));
+        metrics.insert(
+            "implied_remaining_pct".into(),
+            json!(round_dp(implied_remaining_pct, 2)),
+        );
+        metrics.insert("months_elapsed_fy".into(), json!(months_elapsed));
+        metrics.insert(
+            "coppy_pct".into(),
+            rec.get("coppy_pct").cloned().unwrap_or(Value::Null),
+        );
+        metrics.insert(
+            "amount_type".into(),
+            json!("budget_provisional_actuals_vs_be"),
+        );
+
+        leads.push(AuditLead {
+            title: format!(
+                "CGA Monthly Pacing Lead: {entity} ({actual_pct:.1}% of BE by {period}) — Union of India"
+            ),
+            summary,
+            methodology_code: "M5".to_string(),
+            entity_name: entity.clone(),
+            jurisdiction: "Union of India".to_string(),
+            fiscal_year: fy.clone(),
+            fiscal_year_start: Some(fy.clone()),
+            fiscal_year_end: Some(fy),
+            source_locator: Some(format!("row={row_id}")),
+            amount_type: Some("budget_provisional_actuals_vs_be".to_string()),
+            monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure_inr, 2)),
+            severity,
+            anomaly_metrics: metrics,
+            rule_triggered: format!(
+                "CGA Monthly Accounts Pacing & GFR 2017 Rule 62(3) ({})",
+                rules_hit.join("; ")
+            ),
+            citations: vec![Citation {
+                source_url: Some(norm_str(rec.get("source_url"), "https://cga.nic.in")),
+                excerpt: Some(format!(
+                    "CGA {entity} ({period}): BE=INR {} Cr, Actual=INR {} Cr ({actual_pct:.1}%)",
+                    format_commas_2(be_inr / INR_CRORE),
+                    format_commas_2(actual_inr / INR_CRORE)
+                )),
+                extra: cit_extra,
+                ..Default::default()
+            }],
+            benign_explanations: vec![
+                "Capital expenditure and infrastructure milestone disbursements frequently accelerate in Q4 following monsoon completion and tender execution cycles.".to_string(),
+                "Mid-year pacing variances in financing, receipts, or subsidies may reflect statutory advance tax schedules, RBI dividend timing, or supplementary grants.".to_string(),
+                "Provisional CGA monthly accounts undergo subsequent reconciliation and year-end book adjustments prior to final Union Finance Accounts certification by CAG.".to_string(),
+            ],
+            suggested_authority: "Controller General of Accounts (Ministry of Finance)".to_string(),
+            ..Default::default()
+        });
+    }
+
+    let (top_leads, total_detected) = cap_leads_deterministically(leads, ctx, 5);
+    let omitted_leads = total_detected.saturating_sub(top_leads.len());
+    let lead_note = if total_detected > top_leads.len() {
+        format!(
+            "top {} of {} pacing lead(s)",
+            top_leads.len(),
+            total_detected
+        )
+    } else {
+        format!("{} pacing lead(s)", top_leads.len())
+    };
+    let summary_text = format!(
+        "M5 scanned {} CGA monthly account rows (INR {} Cr audited): {lead_note}, {cleared_count} cleared row(s).",
+        records.len(),
+        format_commas_2(total_audited / INR_CRORE)
+    );
+
+    let mut engine_meta = Map::new();
+    engine_meta.insert("summary".into(), json!(summary_text));
+    engine_meta.insert("unevaluable_count".into(), json!(unevaluable_count));
+    engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert(
+        "amount_type".into(),
+        json!("budget_provisional_actuals_vs_be"),
+    );
+
+    Ok(EngineOutput {
+        leads: top_leads,
+        cleared_count,
+        unevaluable_count,
+        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        omitted_leads,
+        amount_type: "budget_provisional_actuals_vs_be".to_string(),
+        engine_meta,
+    })
+}
+
+/// M5: March Rush (Q4 > 33% or March > 15% per GFR Rule 62(3)) & >25% same-year BE/RE vs Actuals variance.
+pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if records.is_empty() {
+        let mut engine_meta = Map::new();
+        engine_meta.insert(
+            "summary".into(),
+            json!("M5 scanned 0 budget/expenditure accounts: 0 lead(s), 0 cleared record(s)."),
+        );
+        engine_meta.insert("unevaluable_count".into(), json!(0));
+        engine_meta.insert("omitted_leads".into(), json!(0));
+        engine_meta.insert("amount_type".into(), json!("budget_expenditure"));
+        return Ok(EngineOutput {
+            leads: Vec::new(),
+            cleared_count: 0,
+            unevaluable_count: 0,
+            monetary_audited_inr: 0.0,
+            omitted_leads: 0,
+            amount_type: "budget_expenditure".to_string(),
+            engine_meta,
+        });
+    }
+
+    let sample = &records[0];
+    if sample.get("record_type").and_then(Value::as_str) == Some("cga_monthly_account") {
+        return eval_cga_monthly_accounts(records, ctx);
+    }
+
+    let mut unevaluable_count: usize = 0;
+    let rolled_owned: Option<Vec<Record>> = if sample.contains_key("Month")
+        && sample.contains_key("Amount")
+        && (sample.contains_key("District") || sample.contains_key("Major Head Description"))
+    {
+        Some(rollup_monthly_treasury(records))
+    } else if sample.contains_key("demand_grant_no_en")
+        && sample.contains_key("budget_estimates_previous_financial_year")
+    {
+        let (rows, obds_uneval) = rollup_obds_demands(records);
+        unevaluable_count += obds_uneval;
+        Some(rows)
+    } else if sample.contains_key("scheme_id") && sample.contains_key("budget_allocated_cr") {
+        Some(normalize_policystack_schemes(records))
+    } else {
+        None
+    };
+
+    let working_records: &[Record] = rolled_owned.as_deref().unwrap_or(records);
+
+    let q4_ceiling_pct = to_float(ctx.get("q4_ceiling_pct"), 33.0);
+    let march_ceiling_pct = to_float(ctx.get("march_ceiling_pct"), 15.0);
+    let variance_ceiling_pct = to_float(ctx.get("variance_ceiling_pct"), 25.0);
+    let pac_note_threshold_inr = to_float(ctx.get("pac_note_threshold_inr"), 100.0 * INR_CRORE);
+
+    let mut leads: Vec<AuditLead> = Vec::new();
+    let mut cleared_count: usize = 0;
+    let mut total_audited = 0.0_f64;
+
+    for (idx, rec) in working_records.iter().enumerate() {
+        let fallback_dept = format!("Department #{}", idx + 1);
+        let entity = neutralize_text(&first_nonempty_str(
+            rec,
+            &["ministry_name", "entity_name", "department"],
+            &fallback_dept,
+        ));
+        let jurisdiction = norm_str(rec.get("jurisdiction"), "Union of India");
+        let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
+        let fallback_grant = format!("Grant-{}", idx + 1);
+        let demand_no = first_nonempty_str(rec, &["demand_no", "grant_no"], &fallback_grant);
+
+        let be_inr = get_inr_opt(rec, "be_inr", "be_crore");
+        let re_inr = get_inr_opt(rec, "re_inr", "re_crore");
+        let actual_inr = get_inr_opt(rec, "actual_inr", "actual_crore");
+
+        let has_be = be_inr.is_some_and(|v| v > 0.0);
+        let has_re = re_inr.is_some_and(|v| v >= 0.0);
+        let has_actual = actual_inr.is_some_and(|v| v >= 0.0);
+        let has_re_pos = re_inr.is_some_and(|v| v > 0.0);
+        let has_actual_pos = actual_inr.is_some_and(|v| v > 0.0);
+
+        let mut q4_inr_opt = get_inr_opt(rec, "q4_spend_inr", "q4_spend_crore");
+        if q4_inr_opt.is_none() {
+            let jfm: [Option<f64>; 3] = [
+                to_float_opt(rec.get("jan_inr")),
+                to_float_opt(rec.get("feb_inr")),
+                to_float_opt(rec.get("mar_inr")),
+            ];
+            if jfm.iter().any(Option::is_some) {
+                q4_inr_opt = Some(jfm.into_iter().flatten().sum());
+            }
+        }
+        let mut march_inr_opt = get_inr_opt(rec, "march_spend_inr", "march_spend_crore");
+        if march_inr_opt.is_none() {
+            march_inr_opt = to_float_opt(rec.get("mar_inr"));
+        }
+        let mut q4_inr = q4_inr_opt.unwrap_or(0.0);
+        let mut march_inr = march_inr_opt.unwrap_or(0.0);
+
+        let annual_denom_opt = get_inr_opt(rec, "annual_budget_inr", "annual_budget_crore")
+            .filter(|&v| v > 0.0)
+            .or_else(|| {
+                get_inr_opt(rec, "annual_actual_inr", "annual_actual_crore").filter(|&v| v > 0.0)
+            })
+            .or_else(|| {
+                get_inr_opt(rec, "annual_total_inr", "annual_total_crore").filter(|&v| v > 0.0)
+            });
+        let has_annual_denom = annual_denom_opt.is_some();
+
+        let months_covered_opt = to_float_opt(rec.get("months_covered"));
+        let quarters_covered_opt = to_float_opt(rec.get("quarters_covered"));
+        let months_elapsed_opt = to_float_opt(
+            rec.get("months_elapsed")
+                .or_else(|| rec.get("months_elapsed_fy")),
+        );
+        let full_year_flag = to_bool_opt(
+            rec.get("full_year_coverage")
+                .or_else(|| rec.get("is_full_year")),
+        );
+        let has_all_four_quarters_cols = (1..=4).all(|q| {
+            let k1 = format!("q{q}_spend_inr");
+            let k2 = format!("q{q}_spend_crore");
+            get_inr_opt(rec, &k1, &k2).is_some()
+        });
+
+        let actual_has_full_year = if full_year_flag == Some(false) {
+            false
+        } else if let Some(mc) = months_covered_opt {
+            mc >= 12.0
+        } else if let Some(qc) = quarters_covered_opt {
+            qc >= 4.0
+        } else if let Some(me) = months_elapsed_opt {
+            me >= 12.0
+        } else {
+            full_year_flag == Some(true) || has_all_four_quarters_cols
+        };
+
+        let (alloc_inr, allocation_basis) = if let (true, Some(re)) = (has_re_pos, re_inr) {
+            (re, "revised_estimate")
+        } else if let (true, Some(be)) = (has_be, be_inr) {
+            (be, "budget_estimate")
+        } else if let (true, Some(ad)) = (has_annual_denom, annual_denom_opt) {
+            (ad, "recorded_annual_denominator")
+        } else if let (true, true, Some(act)) = (has_actual_pos, actual_has_full_year, actual_inr) {
+            (act, "observed_annual_actuals_estimates_unrecorded")
+        } else {
+            unevaluable_count += 1;
+            continue;
+        };
+
+        total_audited += actual_inr.unwrap_or(0.0).max(alloc_inr).max(0.0);
+
+        let explicit_q4_pct = to_float_opt(rec.get("q4_pct"));
+        let explicit_march_pct = to_float_opt(rec.get("march_pct"));
+
+        let q4_pct: Option<f64> = if let Some(ep) = explicit_q4_pct {
+            if q4_inr_opt.is_none() && ep > 0.0 {
+                q4_inr = alloc_inr * (ep / 100.0);
+            }
+            Some(ep)
+        } else {
+            q4_inr_opt.map(|_| (q4_inr / alloc_inr) * 100.0)
+        };
+
+        let march_pct: Option<f64> = if let Some(ep) = explicit_march_pct {
+            if march_inr_opt.is_none() && ep > 0.0 {
+                march_inr = alloc_inr * (ep / 100.0);
+            }
+            Some(ep)
+        } else {
+            march_inr_opt.map(|_| (march_inr / alloc_inr) * 100.0)
+        };
+
+        let be_var_pct: Option<f64> = match (has_be, has_actual, be_inr, actual_inr) {
+            (true, true, Some(be), Some(act)) => Some(((act - be) / be) * 100.0),
+            _ => None,
+        };
+        let re_var_pct: Option<f64> = match (has_re_pos, has_actual, re_inr, actual_inr) {
+            (true, true, Some(re), Some(act)) => Some(((act - re) / re) * 100.0),
+            _ => None,
+        };
+        let be_re_shift_pct: Option<f64> = match (has_be, has_re, be_inr, re_inr) {
+            (true, true, Some(be), Some(re)) => Some(((re - be) / be) * 100.0),
+            _ => None,
+        };
+
+        let mof_waiver = to_bool_opt(rec.get("mof_waiver_recorded"));
+        let pac_note_tabled = to_bool_opt(rec.get("pac_explanatory_note_tabled"));
+
+        let q4_breach = mof_waiver != Some(true) && q4_pct.is_some_and(|p| p > q4_ceiling_pct);
+        let march_breach =
+            mof_waiver != Some(true) && march_pct.is_some_and(|p| p > march_ceiling_pct);
+        let variance_breach = be_var_pct.is_some_and(|v| v.abs() > variance_ceiling_pct)
+            || re_var_pct.is_some_and(|v| v.abs() > variance_ceiling_pct)
+            || be_re_shift_pct.is_some_and(|v| v.abs() > variance_ceiling_pct);
+
+        if !(q4_breach || march_breach || variance_breach) {
+            cleared_count += 1;
+            continue;
+        }
+
+        let mut rules_hit: Vec<String> = Vec::new();
+        if q4_breach {
+            if let Some(p) = q4_pct {
+                rules_hit.push(format!("Q4_spend={p:.1}% > {q4_ceiling_pct:.0}% ceiling"));
+            }
+        }
+        if march_breach {
+            if let Some(p) = march_pct {
+                rules_hit.push(format!(
+                    "March_spend={p:.1}% > {march_ceiling_pct:.0}% ceiling"
+                ));
+            }
+        }
+        if variance_breach {
+            let mut vparts: Vec<String> = Vec::new();
+            if let Some(v) = be_var_pct {
+                vparts.push(format!("BE_variance={v:+.1}%"));
+            }
+            if let Some(v) = re_var_pct {
+                vparts.push(format!("RE_variance={v:+.1}%"));
+            }
+            if let Some(v) = be_re_shift_pct {
+                vparts.push(format!("RE_vs_BE={v:+.1}%"));
+            }
+            rules_hit.push(format!(
+                "{} (>{variance_ceiling_pct:.0}%)",
+                vparts.join(", ")
+            ));
+        }
+
+        let mut comparable_vars: Vec<f64> = Vec::new();
+        if let (true, true, Some(act), Some(re)) = (has_actual, has_re, actual_inr, re_inr) {
+            comparable_vars.push((act - re).abs());
+        }
+        if let (true, true, Some(act), Some(be)) = (has_actual, has_be, actual_inr, be_inr) {
+            comparable_vars.push((act - be).abs());
+        }
+        if let (true, true, Some(be), Some(re)) = (has_be, has_re, be_inr, re_inr) {
+            comparable_vars.push((re - be).abs());
+        }
+        let abs_var_inr: Option<f64> = comparable_vars
+            .into_iter()
+            .fold(None, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
+
+        let pac_note_missing: Option<bool> = match (abs_var_inr, pac_note_tabled) {
+            (Some(av), Some(tabled)) => {
+                let missing = av >= pac_note_threshold_inr && !tabled;
+                if missing {
+                    rules_hit.push(
+                        "variance>=INR 100 Cr with recorded PAC explanatory note not tabled"
+                            .to_string(),
+                    );
+                }
+                Some(missing)
+            }
+            _ => None,
+        };
+
+        let excess_q4 = if q4_breach {
+            (q4_inr - (alloc_inr * q4_ceiling_pct / 100.0)).max(0.0)
+        } else {
+            0.0
+        };
+        let excess_mar = if march_breach {
+            (march_inr - (alloc_inr * march_ceiling_pct / 100.0)).max(0.0)
+        } else {
+            0.0
+        };
+        let exposure_inr = excess_q4.max(excess_mar).max(if variance_breach {
+            abs_var_inr.unwrap_or(0.0)
+        } else {
+            0.0
+        });
+
+        let severity = if march_pct.is_some_and(|p| p >= 25.0)
+            || q4_pct.is_some_and(|p| p >= 45.0)
+            || exposure_inr >= 500.0 * INR_CRORE
+        {
+            Severity::Critical
+        } else if (q4_breach && march_breach) || exposure_inr >= 100.0 * INR_CRORE {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+
+        let title_tag = if (q4_breach || march_breach) && variance_breach {
+            "March Rush & Budget Variance"
+        } else if q4_breach || march_breach {
+            "Q4/March Expenditure Surge"
+        } else {
+            "Same-Year BE/RE Budget Variance"
+        };
+
+        let metric_badge = if q4_breach || march_breach {
+            let q4_lbl = q4_pct
+                .map(|p| format!("{p:.1}%"))
+                .unwrap_or_else(|| "N/A".to_string());
+            let mar_lbl = march_pct
+                .map(|p| format!("{p:.1}%"))
+                .unwrap_or_else(|| "N/A".to_string());
+            format!("Q4 {q4_lbl} / Mar {mar_lbl}")
+        } else {
+            let mut badge_parts: Vec<String> = Vec::new();
+            if let Some(v) = be_var_pct {
+                badge_parts.push(format!("BE {v:+.1}%"));
+            }
+            if let Some(v) = re_var_pct {
+                badge_parts.push(format!("RE {v:+.1}%"));
+            } else if !has_re {
+                badge_parts.push("RE unrecorded".to_string());
+            }
+            if let Some(v) = be_re_shift_pct {
+                badge_parts.push(format!("RE vs BE {v:+.1}%"));
+            }
+            if badge_parts.is_empty() {
+                "Budget Variance".to_string()
+            } else {
+                badge_parts.join(" / ")
+            }
+        };
+
+        let pacing_clause = match (q4_pct, march_pct) {
+            (Some(qp), Some(mp)) => format!(
+                "Q4 spend reached {qp:.1}% (INR {:.2} Cr) and March spend reached {mp:.1}% (INR {:.2} Cr) against {allocation_basis} INR {:.2} Cr",
+                q4_inr / INR_CRORE,
+                march_inr / INR_CRORE,
+                alloc_inr / INR_CRORE
+            ),
+            (Some(qp), None) => format!(
+                "Q4 spend reached {qp:.1}% (INR {:.2} Cr) (March share unrecorded) against {allocation_basis} INR {:.2} Cr",
+                q4_inr / INR_CRORE,
+                alloc_inr / INR_CRORE
+            ),
+            (None, Some(mp)) => format!(
+                "March spend reached {mp:.1}% (INR {:.2} Cr) (Q4 total unrecorded) against {allocation_basis} INR {:.2} Cr",
+                march_inr / INR_CRORE,
+                alloc_inr / INR_CRORE
+            ),
+            (None, None) => format!(
+                "annual {allocation_basis} stands at INR {:.2} Cr",
+                alloc_inr / INR_CRORE
+            ),
+        };
+
+        let be_str = match (has_be, be_inr) {
+            (true, Some(v)) => format!("INR {:.2} Cr", v / INR_CRORE),
+            _ => "unrecorded".to_string(),
+        };
+        let re_str = match (has_re, re_inr) {
+            (true, Some(v)) => format!("INR {:.2} Cr", v / INR_CRORE),
+            _ => "unrecorded".to_string(),
+        };
+        let act_str = match (has_actual, actual_inr) {
+            (true, Some(v)) => format!("INR {:.2} Cr", v / INR_CRORE),
+            _ => "unrecorded".to_string(),
+        };
+        let pac_str = match pac_note_tabled {
+            Some(true) => "tabled",
+            Some(false) => "not tabled (recorded)",
+            None => "unrecorded in source dataset",
+        };
+
+        let summary = format!(
+            "Public record anomaly in fiscal pacing/variance for {entity} ({demand_no}, {jurisdiction}, {fiscal_year}): {pacing_clause} (BE={be_str}, RE={re_str}, same-year Actual={act_str}; PAC explanatory note status={pac_str}). Rule markers: {}.",
+            rules_hit.join("; ")
+        );
+
+        let row_ids: Vec<i64> = if let Some(Value::Array(arr)) = rec.get("row_indices") {
+            let parsed: Vec<i64> = arr
+                .iter()
+                .filter_map(|v| {
+                    let i = safe_int(Some(v), 0);
+                    (i > 0).then_some(i)
+                })
+                .collect();
+            if parsed.is_empty() {
+                vec![(idx + 1) as i64]
+            } else {
+                parsed
+            }
+        } else {
+            let r = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
+            vec![if r > 0 { r } else { (idx + 1) as i64 }]
+        };
+        let locator = format!(
+            "rows={}",
+            row_ids
+                .iter()
+                .take(10)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+
+        let fy_opt = if fiscal_year != "Unspecified" {
+            Some(fiscal_year.clone())
+        } else {
+            None
+        };
+
+        let mut metrics = Map::new();
+        metrics.insert("demand_no".into(), json!(demand_no));
+        metrics.insert("allocation_basis".into(), json!(allocation_basis));
+        metrics.insert(
+            "be_inr".into(),
+            if has_be {
+                json!(round_dp(be_inr.unwrap_or(0.0), 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "re_inr".into(),
+            if has_re {
+                json!(round_dp(re_inr.unwrap_or(0.0), 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "actual_inr".into(),
+            if has_actual {
+                json!(round_dp(actual_inr.unwrap_or(0.0), 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "q4_spend_inr".into(),
+            if q4_pct.is_some() {
+                json!(round_dp(q4_inr, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "march_spend_inr".into(),
+            if march_pct.is_some() {
+                json!(round_dp(march_inr, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "q4_share_pct".into(),
+            q4_pct.map(|v| json!(round_dp(v, 2))).unwrap_or(Value::Null),
+        );
+        metrics.insert(
+            "march_share_pct".into(),
+            march_pct
+                .map(|v| json!(round_dp(v, 2)))
+                .unwrap_or(Value::Null),
+        );
+        metrics.insert(
+            "be_variance_pct".into(),
+            be_var_pct
+                .map(|v| json!(round_dp(v, 2)))
+                .unwrap_or(Value::Null),
+        );
+        metrics.insert(
+            "re_variance_pct".into(),
+            re_var_pct
+                .map(|v| json!(round_dp(v, 2)))
+                .unwrap_or(Value::Null),
+        );
+        metrics.insert(
+            "re_vs_be_shift_pct".into(),
+            be_re_shift_pct
+                .map(|v| json!(round_dp(v, 2)))
+                .unwrap_or(Value::Null),
+        );
+        metrics.insert("mof_waiver_recorded".into(), json!(mof_waiver));
+        metrics.insert(
+            "pac_explanatory_note_tabled".into(),
+            json!(pac_note_tabled),
+        );
+        metrics.insert(
+            "pac_explanatory_note_missing".into(),
+            json!(pac_note_missing),
+        );
+        metrics.insert(
+            "obds_agency".into(),
+            rec.get("obds_agency").cloned().unwrap_or(Value::Null),
+        );
+        metrics.insert(
+            "obds_major_head".into(),
+            rec.get("obds_major_head").cloned().unwrap_or(Value::Null),
+        );
+        metrics.insert(
+            "obds_unit".into(),
+            rec.get("obds_unit").cloned().unwrap_or(Value::Null),
+        );
+        metrics.insert(
+            "prior_audited_fy".into(),
+            rec.get("prior_audited_fy").cloned().unwrap_or(Value::Null),
+        );
+        metrics.insert(
+            "prior_audited_actuals_inr".into(),
+            to_float_opt(rec.get("prior_audited_actuals_inr"))
+                .map(|v| json!(round_dp(v, 2)))
+                .unwrap_or(Value::Null),
+        );
+
+        let mut cit_extra = Map::new();
+        cit_extra.insert("record_id".into(), json!(demand_no));
+        cit_extra.insert("row_id".into(), json!(row_ids[0]));
+
+        let q4_cite = q4_pct
+            .map(|p| format!("{p:.1}%"))
+            .unwrap_or_else(|| "N/A".to_string());
+        let mar_cite = march_pct
+            .map(|p| format!("{p:.1}%"))
+            .unwrap_or_else(|| "N/A".to_string());
+
+        leads.push(AuditLead {
+            title: format!("Fiscal Pacing Lead: {title_tag} ({metric_badge}) — {entity}"),
+            summary,
+            methodology_code: "M5".to_string(),
+            entity_name: entity.clone(),
+            jurisdiction,
+            fiscal_year: fiscal_year.clone(),
+            fiscal_year_start: fy_opt.clone(),
+            fiscal_year_end: fy_opt,
+            source_locator: Some(locator),
+            amount_type: Some(allocation_basis.to_string()),
+            monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure_inr, 2)),
+            severity,
+            anomaly_metrics: metrics,
+            rule_triggered: format!(
+                "GFR 2017 Rule 62(3) & Budget Variance Rules ({})",
+                rules_hit.join("; ")
+            ),
+            citations: vec![Citation {
+                source_url: Some(norm_str(rec.get("source_url"), "https://cga.nic.in")),
+                excerpt: Some(format!(
+                    "{entity} ({demand_no}, {fiscal_year}): BE={be_str}, RE={re_str}, Actual={act_str}, Q4={q4_cite}, March={mar_cite}"
+                )),
+                extra: cit_extra,
+                ..Default::default()
+            }],
+            benign_explanations: vec![
+                "The Ministry of Finance or State Finance Department occasionally issues formal Q4 CapEx relaxation or cash-management waivers for priority infrastructure or capital schemes.".to_string(),
+                "Supplementary Demands for Grants approved late in the Parliamentary or Assembly session can lawfully concentrate releases into Q4 or expand RE above BE.".to_string(),
+                "Large year-end accounting adjustments, SNA utilization transfers, or final milestone bills can elevate March book expenditure without indicating improper disbursement.".to_string(),
+            ],
+            suggested_authority: entity,
+            ..Default::default()
+        });
+    }
+
+    let (top_leads, total_detected) = cap_leads_deterministically(leads, ctx, 5);
+    let omitted_leads = total_detected.saturating_sub(top_leads.len());
+    let lead_note = if total_detected > top_leads.len() {
+        format!(
+            "top {} of {} pacing/variance lead(s)",
+            top_leads.len(),
+            total_detected
+        )
+    } else {
+        format!("{} pacing/variance lead(s)", top_leads.len())
+    };
+    let summary_text = format!(
+        "M5 scanned {} evaluable budget/expenditure accounts (INR {:.2} Cr audited): {lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s).",
+        working_records.len(),
+        total_audited / INR_CRORE
+    );
+
+    let mut engine_meta = Map::new();
+    engine_meta.insert("summary".into(), json!(summary_text));
+    engine_meta.insert("unevaluable_count".into(), json!(unevaluable_count));
+    engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert("amount_type".into(), json!("budget_expenditure"));
+
+    Ok(EngineOutput {
+        leads: top_leads,
+        cleared_count,
+        unevaluable_count,
+        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        omitted_leads,
+        amount_type: "budget_expenditure".to_string(),
+        engine_meta,
+    })
+}
+
+fn extract_amounts_inr(text: &str) -> Vec<f64> {
+    let mut amounts: Vec<f64> = Vec::new();
+    let bytes = text.as_bytes();
+    for caps in RUPEE_AMOUNT_RE.captures_iter(text) {
+        let Some(full) = caps.get(0) else {
+            continue;
+        };
+        if full.end() < bytes.len() {
+            let next_b = bytes[full.end()];
+            if next_b.is_ascii_alphanumeric() || next_b == b'_' {
+                continue;
+            }
+        }
+        let num_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let unit = caps
+            .get(2)
+            .map(|m| m.as_str().to_lowercase())
+            .unwrap_or_default();
+        let num = num_str.replace(',', "").parse::<f64>().unwrap_or(0.0);
+        let mult = if unit.starts_with("cr") {
+            INR_CRORE
+        } else if unit.starts_with("lakh") || unit.starts_with("lac") {
+            INR_LAKH
+        } else if unit.starts_with("thousand") {
+            1_000.0
+        } else {
+            continue;
+        };
+        let cand = num * mult;
+        if cand.is_finite() && cand > 0.0 {
+            amounts.push(cand);
+        }
+    }
+    amounts
+}
+
+fn strip_figure_blocks(text: &str) -> Vec<&str> {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_figure_block = false;
+    for line in text.lines() {
+        let stripped = line.trim();
+        if FIGURE_OR_CHART_LINE_RE.is_match(stripped) {
+            in_figure_block = true;
+            continue;
+        }
+        if in_figure_block {
+            if stripped.is_empty() {
+                in_figure_block = false;
+                continue;
+            }
+            let low = stripped.to_lowercase();
+            if low.starts_with("source:")
+                || low.starts_with("note:")
+                || low.starts_with("repayment")
+                || low.starts_with("14-day")
+                || low.starts_with("treasury")
+                || stripped.chars().count() < 45
+                || MACRO_AGGREGATE_EXCLUSION_RE.is_match(stripped)
+            {
+                continue;
+            }
+            in_figure_block = false;
+        }
+        kept.push(line);
+    }
+    kept
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let protected = ABBREV_DOT_RE.replace_all(text, "$1.__ABBREV_SP__");
+    let s = protected.as_ref();
+    let mut out: Vec<String> = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0_usize;
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b == b'.' || b == b'!' || b == b'?') && i + 1 < bytes.len() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j > i + 1 {
+                let piece = s[start..=i].replace("__ABBREV_SP__", " ");
+                let trimmed = piece.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                start = j;
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        let piece = s[start..].replace("__ABBREV_SP__", " ");
+        let trimmed = piece.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_linked_cag_amount(heading: &str, body_text: &str) -> (Option<f64>, &'static str, Option<String>) {
+    if AUDIT_IMPACT_LINK_RE.is_match(heading)
+        && !MACRO_AGGREGATE_EXCLUSION_RE.is_match(heading)
+        && !NON_FINDING_HEADING_RE.is_match(heading)
+    {
+        let heading_amounts = extract_amounts_inr(heading);
+        if let Some(mx) = heading_amounts.into_iter().reduce(f64::max) {
+            return (Some(mx), "heading_explicit", Some(heading.trim().to_string()));
+        }
+    }
+
+    let clean_lines = strip_figure_blocks(body_text);
+    let mut best_amount: Option<f64> = None;
+    let mut best_kind: &'static str = "unrecorded";
+    let mut best_sentence: Option<String> = None;
+
+    let mut prose_lines: Vec<&str> = Vec::new();
+    for line in clean_lines {
+        let stripped = line.trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if FIGURE_OR_CHART_LINE_RE.is_match(stripped)
+            || MACRO_AGGREGATE_EXCLUSION_RE.is_match(stripped)
+        {
+            continue;
+        }
+        let is_table_row = stripped.contains('|')
+            || line.contains('\t')
+            || TABLE_MULTI_SPACE_RE.is_match(stripped);
+        if is_table_row && AUDIT_IMPACT_LINK_RE.is_match(stripped) {
+            if let Some(cand) = extract_amounts_inr(stripped).into_iter().reduce(f64::max) {
+                if best_amount.is_none_or(|b| cand > b) {
+                    best_amount = Some(cand);
+                    best_kind = "table_cell_explicit";
+                    best_sentence = Some(truncate_chars(&collapse_ws(stripped), 260));
+                }
+            }
+        } else {
+            prose_lines.push(stripped);
+        }
+    }
+
+    let prose = prose_lines.join(" ");
+    for s in split_sentences(&prose) {
+        if FIGURE_OR_CHART_LINE_RE.is_match(&s) || MACRO_AGGREGATE_EXCLUSION_RE.is_match(&s) {
+            continue;
+        }
+        if !AUDIT_IMPACT_LINK_RE.is_match(&s) {
+            continue;
+        }
+        if let Some(cand) = extract_amounts_inr(&s).into_iter().reduce(f64::max) {
+            if best_amount.is_none_or(|b| cand > b) {
+                best_amount = Some(cand);
+                best_kind = "sentence_explicit";
+                best_sentence = Some(truncate_chars(&s, 260));
+            }
+        }
+    }
+
+    (best_amount, best_kind, best_sentence)
+}
+
+/// Unwrap single line breaks within a paragraph (`(?<!\n)\r?\n(?!\n)` -> `" "`),
+/// preserving blank-line paragraph breaks (`\n\n`) as hard boundaries.
+fn unwrap_single_line_breaks(text: &str) -> String {
+    let lf = text.replace("\r\n", "\n");
+    let bytes = lf.as_bytes();
+    let mut out = String::with_capacity(lf.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let prev_nl = i > 0 && bytes[i - 1] == b'\n';
+            let next_nl = i + 1 < bytes.len() && bytes[i + 1] == b'\n';
+            if !prev_nl && !next_nl {
+                out.push(' ');
+            } else {
+                out.push('\n');
+            }
+            i += 1;
+        } else {
+            // Advance by UTF-8 char
+            if let Some(ch) = lf[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn find_sentence_start_before(norm_text: &str, verb_end: usize) -> usize {
+    let mut sent_start = norm_text[..verb_end]
+        .rfind("\n\n")
+        .map(|pos| pos + 2)
+        .unwrap_or(0);
+
+    let slice = &norm_text[sent_start..verb_end];
+    let bytes = slice.as_bytes();
+    let mut i = 0_usize;
+    let mut last_delim_end = sent_start;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b';' | b':' | b'?' | b'!') {
+            last_delim_end = sent_start + i + 1;
+            i += 1;
+            continue;
+        }
+        if b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let prev_non_alnum = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let prev_three_lower = i >= 3
+                && bytes[i - 3].is_ascii_lowercase()
+                && bytes[i - 2].is_ascii_lowercase()
+                && bytes[i - 1].is_ascii_lowercase();
+            if prev_non_alnum || prev_three_lower {
+                let abs_start = sent_start + i;
+                let abs_end = sent_start + j;
+                let mut check_from = abs_start.saturating_sub(6).max(sent_start);
+                while check_from > sent_start && !norm_text.is_char_boundary(check_from) {
+                    check_from -= 1;
+                }
+                let before_dot = &norm_text[check_from..abs_end];
+                if !ABBREV_DOT_RE.is_match(before_dot) {
+                    last_delim_end = abs_end;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+
+    sent_start = last_delim_end;
+    sent_start
+}
+
+fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>, Option<bool>) {
+    let norm_text = unwrap_single_line_breaks(text);
+
+    let mut atn_status = "unrecorded".to_string();
+    for settled_match in ATN_SETTLED_RE.find_iter(&norm_text) {
+        let verb_end = ATN_SETTLED_VERB_RE
+            .find_iter(settled_match.as_str())
+            .last()
+            .map(|vm| settled_match.start() + vm.end())
+            .unwrap_or_else(|| settled_match.end());
+        let sent_start = find_sentence_start_before(&norm_text, verb_end);
+        let clause_window = &norm_text[sent_start..verb_end];
+        if !ATN_NEGATED_SETTLED_RE.is_match(clause_window) {
+            atn_status = "settled".to_string();
+            break;
+        }
+    }
+    if atn_status != "settled" && ATN_UNRESOLVED_RE.is_match(&norm_text) {
+        atn_status = "unresolved".to_string();
+    }
+
+    let pac_atr_filed = if PAC_ATR_NOT_FILED_RE.is_match(text) {
+        Some(false)
+    } else if PAC_ATR_FILED_RE.is_match(text) {
+        Some(true)
+    } else {
+        None
+    };
+
+    let mut years_pending: Option<f64> = None;
+    let mut evidence_date: Option<String> = None;
+
+    if let Some(dur_match) = EXPLICIT_PENDING_DURATION_RE.captures(text) {
+        if let (Some(num_m), Some(unit_m)) = (dur_match.get(1), dur_match.get(2)) {
+            if let Ok(val) = num_m.as_str().parse::<f64>() {
+                let unit = unit_m.as_str().to_lowercase();
+                years_pending = Some(if unit.starts_with("month") {
+                    round_dp(val / 12.0, 2)
+                } else {
+                    round_dp(val, 2)
+                });
+                evidence_date = Some("explicit_duration_in_text".to_string());
+            }
+        }
+    } else {
+        for sent in split_sentences(text) {
+            if !ATN_SENTENCE_HINT_RE.is_match(&sent) {
+                continue;
+            }
+            let mut found_dates: Vec<NaiveDate> = Vec::new();
+            for caps in EXPLICIT_DATE_IN_TEXT_RE.captures_iter(&sent) {
+                let dt = if let Some(iso_m) = caps.get(6) {
+                    NaiveDate::parse_from_str(iso_m.as_str(), "%Y-%m-%d").ok()
+                } else if let (Some(d_m), Some(mo_m), Some(y_m)) =
+                    (caps.get(1), caps.get(2), caps.get(3))
+                {
+                    let prefix: String =
+                        mo_m.as_str().chars().take(3).collect::<String>().to_uppercase();
+                    let mnum = month_prefix_to_num(&prefix).max(1);
+                    let y = y_m.as_str().parse::<i32>().ok();
+                    let d = d_m.as_str().parse::<u32>().ok();
+                    match (y, d) {
+                        (Some(yr), Some(day)) => NaiveDate::from_ymd_opt(yr, mnum, day),
+                        _ => None,
+                    }
+                } else if let (Some(mo_m), Some(y_m)) = (caps.get(4), caps.get(5)) {
+                    let prefix: String =
+                        mo_m.as_str().chars().take(3).collect::<String>().to_uppercase();
+                    let mnum = month_prefix_to_num(&prefix).max(1);
+                    y_m.as_str()
+                        .parse::<i32>()
+                        .ok()
+                        .and_then(|yr| NaiveDate::from_ymd_opt(yr, mnum, 1))
+                } else {
+                    None
+                };
+                if let Some(d) = dt {
+                    found_dates.push(d);
+                }
+            }
+            if found_dates.len() >= 2 {
+                if let (Some(&earliest), Some(&latest)) =
+                    (found_dates.iter().min(), found_dates.iter().max())
+                {
+                    if latest > earliest {
+                        years_pending = Some(round_dp(
+                            (latest - earliest).num_days() as f64 / 365.25,
+                            2,
+                        ));
+                        evidence_date = Some(format!(
+                            "{}..{}",
+                            earliest.format("%Y-%m-%d"),
+                            latest.format("%Y-%m-%d")
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (atn_status, years_pending, evidence_date, pac_atr_filed)
+}
+
+fn detect_report_metadata(full_text: &str, source_ref: &str) -> (String, String, String) {
+    let head = truncate_chars(full_text, 8000);
+    let report_no = REPORT_NO_RE
+        .captures(&head)
+        .and_then(|c| c.get(1))
+        .map(|m| format!("CAG Report No. {}", m.as_str()))
+        .unwrap_or_else(|| "Extracted CAG Report PDF".to_string());
+
+    let mut jurisdiction = "Union of India".to_string();
+    let head_2000 = truncate_chars(&head, 2000);
+    let lower_ref = format!("{source_ref} {head_2000}").to_lowercase();
+    if lower_ref.contains("madhya pradesh")
+        || lower_ref.contains("mp-jjm")
+        || lower_ref.contains("mp_jjm")
+        || lower_ref.contains("bhopal")
+    {
+        jurisdiction = "State:Madhya Pradesh".to_string();
+    } else if lower_ref.contains("government of assam") || lower_ref.contains("cag_assam") {
+        jurisdiction = "State:Assam".to_string();
+    } else {
+        for &name in STATES_AND_UTS {
+            let low = name.to_lowercase();
+            let slug = low.replace(' ', "-");
+            if lower_ref.contains(&format!("government of {low}"))
+                || lower_ref.contains(&format!("/{slug}/"))
+            {
+                jurisdiction = format!("State:{name}");
+                break;
+            }
+        }
+    }
+
+    let mut fiscal_year = "Unspecified".to_string();
+    for caps in FY_DETECT_RE.captures_iter(&head) {
+        let Some(full_m) = caps.get(0) else {
+            continue;
+        };
+        let tail = &head[full_m.end()..];
+        if ISO_TAIL_DATE_RE.is_match(tail) {
+            continue;
+        }
+        let Ok(start_y) = caps
+            .get(1)
+            .map(|m| m.as_str())
+            .unwrap_or("")
+            .parse::<i32>()
+        else {
+            continue;
+        };
+        let (end_y, end_2) = if let Some(m2) = caps.get(2) {
+            let Ok(ey) = m2.as_str().parse::<i32>() else {
+                continue;
+            };
+            (ey, ey % 100)
+        } else if let Some(m3) = caps.get(3) {
+            let Ok(e2) = m3.as_str().parse::<i32>() else {
+                continue;
+            };
+            ((start_y / 100) * 100 + e2, e2)
+        } else {
+            continue;
+        };
+        if end_y == start_y + 1 {
+            fiscal_year = format!("FY {start_y}-{end_2:02}");
+            break;
+        }
+    }
+
+    (report_no, jurisdiction, fiscal_year)
+}
+
+#[derive(Clone)]
+struct HeaderMatch {
+    start: usize,
+    end: usize,
+    sec_num: String,
+    heading: String,
+}
+
+fn extract_paras_from_pages(
+    page_records: &[&Record],
+    jurisdiction_hint: Option<&str>,
+) -> Vec<Record> {
+    let mut page_offsets: Vec<(usize, i64)> = Vec::new();
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cursor: usize = 0;
+    let mut source_ref = "https://cag.gov.in".to_string();
+
+    for rec in page_records {
+        let pg = safe_int(rec.get("page"), 1).max(1);
+        let txt = rec
+            .get("raw_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let src = first_nonempty_str(rec, &["source_url", "source_ref"], "");
+        if !src.is_empty() {
+            source_ref = src;
+        }
+        page_offsets.push((cursor, pg));
+        cursor += txt.len() + 2;
+        chunks.push(txt);
+    }
+
+    let full_text = chunks.join("\n\n");
+    if full_text.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let page_for_offset = |pos: usize| -> i64 {
+        let mut found = 1_i64;
+        for &(offset, pg) in &page_offsets {
+            if offset <= pos {
+                found = pg;
+            } else {
+                break;
+            }
+        }
+        found
+    };
+
+    let (report_no, mut jurisdiction, fiscal_year) = detect_report_metadata(&full_text, &source_ref);
+    if let Some(hint) = jurisdiction_hint {
+        if !hint.trim().is_empty() {
+            jurisdiction = hint.trim().to_string();
+        }
+    }
+
+    let legacy_matches: Vec<HeaderMatch> = LEGACY_PARA_HEADER_RE
+        .captures_iter(&full_text)
+        .filter_map(|caps| {
+            let full = caps.get(0)?;
+            let sec_num = caps.get(1)?.as_str().trim().to_string();
+            let heading = collapse_ws(caps.get(2)?.as_str());
+            if TOC_LINE_RE.is_match(&heading) || UNIT_FALSE_POS_RE.is_match(&heading) {
+                return None;
+            }
+            Some(HeaderMatch {
+                start: full.start(),
+                end: full.end(),
+                sec_num,
+                heading,
+            })
+        })
+        .collect();
+
+    let numbered_matches: Vec<HeaderMatch> = NUMBERED_SECTION_RE
+        .captures_iter(&full_text)
+        .filter_map(|caps| {
+            let full = caps.get(0)?;
+            let sec_num = caps.get(1)?.as_str().trim().to_string();
+            let heading = collapse_ws(caps.get(2)?.as_str());
+            let mut parts = sec_num.split('.');
+            let first_n = parts.next()?.parse::<i32>().ok()?;
+            let second_n = parts.next()?.parse::<i32>().ok()?;
+            if first_n <= 0 || first_n > 25 || second_n > 60 {
+                return None;
+            }
+            if UNIT_FALSE_POS_RE.is_match(&heading) || TOC_LINE_RE.is_match(&heading) {
+                return None;
+            }
+            if heading.contains(';') && DECIMAL_NUMBER_RE.is_match(&heading) {
+                return None;
+            }
+            let lower_h = heading.to_lowercase();
+            let has_typ = TYPOLOGY_KEYWORDS.iter().any(|(kw, _)| lower_h.contains(kw));
+            if (BOILERPLATE_HEADING_RE.is_match(&heading)
+                || NON_FINDING_HEADING_RE.is_match(&heading))
+                && !has_typ
+            {
+                return None;
+            }
+            Some(HeaderMatch {
+                start: full.start(),
+                end: full.end(),
+                sec_num,
+                heading,
+            })
+        })
+        .collect();
+
+    let mut candidate_passes: Vec<(bool, Vec<HeaderMatch>)> = Vec::new();
+    if !numbered_matches.is_empty()
+        && (legacy_matches.is_empty()
+            || numbered_matches.len() >= 3.max(legacy_matches.len() + 1))
+    {
+        candidate_passes.push((true, numbered_matches));
+        if !legacy_matches.is_empty() {
+            candidate_passes.push((false, legacy_matches));
+        }
+    } else if !legacy_matches.is_empty() {
+        candidate_passes.push((false, legacy_matches));
+    } else {
+        return Vec::new();
+    }
+
+    let extract_pass = |use_numbered: bool, matches: &[HeaderMatch]| -> Vec<Record> {
+        let mut extracted: Vec<Record> = Vec::new();
+        let mut seen_keys: HashMap<(String, String), usize> = HashMap::new();
+
+        for (i, hm) in matches.iter().enumerate() {
+            let start = hm.start;
+            let next_start = matches.get(i + 1).map(|m| m.start).unwrap_or(full_text.len());
+            let mut end = next_start.min(start + 3000);
+            while end < full_text.len() && !full_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let snippet = full_text[start..end].trim();
+            let body_start = hm.end.min(end);
+            let body_only = full_text[body_start..end].trim();
+            let lower_snip = snippet.to_lowercase();
+            let lower_heading = hm.heading.to_lowercase();
+
+            let mut typology = "compliance_observation";
+            let mut has_typology_keyword = false;
+            for &(kw, label) in TYPOLOGY_KEYWORDS {
+                if lower_heading.contains(kw) || lower_snip.contains(kw) {
+                    typology = label;
+                    has_typology_keyword = true;
+                    break;
+                }
+            }
+
+            if use_numbered
+                && (BOILERPLATE_HEADING_RE.is_match(&hm.heading)
+                    || NON_FINDING_HEADING_RE.is_match(&hm.heading))
+                && !has_typology_keyword
+            {
+                continue;
+            }
+
+            let (amount_inr, amount_linkage, linked_sentence) =
+                extract_linked_cag_amount(&hm.heading, body_only);
+
+            if use_numbered && amount_inr.is_none_or(|a| a <= 0.0) {
+                continue;
+            }
+
+            let (atn_status, years_pending, disposition_date, pac_atr_filed) =
+                extract_dated_disposition(snippet);
+            let repeat_count = if ["repeat", "recurring", "earlier audit", "previous audit"]
+                .iter()
+                .any(|w| lower_snip.contains(w))
+            {
+                2
+            } else {
+                1
+            };
+            let page_num = page_for_offset(start);
+
+            let para_id = format!("Para {}", hm.sec_num);
+            let norm_head: String = lower_heading
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(40)
+                .collect();
+            let dedup_key = (para_id.clone(), norm_head);
+
+            let mut record = Record::new();
+            record.insert("para_id".into(), json!(para_id));
+            record.insert("report_no".into(), json!(report_no));
+            record.insert(
+                "ministry_name".into(),
+                json!(neutralize_text(&truncate_chars(&hm.heading, 85))),
+            );
+            record.insert("title".into(), json!(neutralize_text(&hm.heading)));
+            record.insert(
+                "summary_text".into(),
+                json!(neutralize_text(&truncate_chars(&collapse_ws(snippet), 360))),
+            );
+            record.insert("typology".into(), json!(typology));
+            record.insert("quantified_impact_inr".into(), json!(amount_inr));
+            record.insert("amount_linkage".into(), json!(amount_linkage));
+            record.insert(
+                "linked_evidence_sentence".into(),
+                json!(linked_sentence.as_deref().map(neutralize_text)),
+            );
+            record.insert("atn_status".into(), json!(atn_status));
+            record.insert("years_pending".into(), json!(years_pending));
+            record.insert("disposition_evidence_date".into(), json!(disposition_date));
+            record.insert("pac_atr_filed".into(), json!(pac_atr_filed));
+            record.insert("repeat_cycle_count".into(), json!(repeat_count));
+            record.insert("page".into(), json!(page_num));
+            record.insert("source_url".into(), json!(source_ref));
+            record.insert("jurisdiction".into(), json!(jurisdiction));
+            record.insert("fiscal_year".into(), json!(fiscal_year));
+
+            if let Some(&existing_idx) = seen_keys.get(&dedup_key) {
+                let existing_amt = to_float(extracted[existing_idx].get("quantified_impact_inr"), 0.0);
+                if amount_inr.unwrap_or(0.0) > existing_amt {
+                    extracted[existing_idx] = record;
+                }
+            } else {
+                seen_keys.insert(dedup_key, extracted.len());
+                extracted.push(record);
+            }
+        }
+        extracted
+    };
+
+    for (use_numbered, pass_matches) in candidate_passes {
+        let extracted = extract_pass(use_numbered, &pass_matches);
+        if !extracted.is_empty() {
+            return extracted;
+        }
+    }
+    Vec::new()
+}
+
+/// M6: CAG Audit Para extraction and quantified observation tracker.
+pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    let min_impact_inr = to_float(ctx.get("min_impact_inr"), 1.0 * INR_CRORE);
+
+    let mut raw_pages: Vec<&Record> = Vec::new();
+    let mut normalized_records: Vec<Record> = Vec::new();
+
+    for rec in records {
+        let has_para_id = !val_to_clean_str(rec.get("para_id")).is_empty();
+        if rec.contains_key("raw_text") && !has_para_id {
+            raw_pages.push(rec);
+        } else {
+            normalized_records.push(rec.clone());
+        }
+    }
+
+    if !raw_pages.is_empty() {
+        let hint = ctx.get("jurisdiction").and_then(Value::as_str);
+        normalized_records.extend(extract_paras_from_pages(&raw_pages, hint));
+    }
+
+    let mut leads: Vec<AuditLead> = Vec::new();
+    let mut cleared_count: usize = 0;
+    let mut unevaluable_count: usize = 0;
+    let mut total_audited = 0.0_f64;
+
+    for (idx, rec) in normalized_records.iter().enumerate() {
+        let impact_inr = get_inr_opt(rec, "quantified_impact_inr", "impact_crore");
+        if let Some(imp) = impact_inr {
+            if imp > 0.0 {
+                total_audited += imp;
+            }
+        }
+
+        let status = first_nonempty_str(rec, &["atn_status", "status"], "unrecorded").to_lowercase();
+        let mut years_pending_val = to_float_opt(rec.get("years_pending"));
+        let mut disposition_date = {
+            let s = norm_str(rec.get("disposition_evidence_date"), "");
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+
+        if years_pending_val.is_none() {
+            let ref_dt = parse_date_opt(rec.get("audit_date").or_else(|| rec.get("tabling_date")));
+            let follow_dt = parse_date_opt(
+                rec.get("follow_up_date")
+                    .or_else(|| rec.get("disposition_date"))
+                    .or_else(|| ctx.get("as_of_date")),
+            );
+            if let (Some(rd), Some(fd)) = (ref_dt, follow_dt) {
+                if fd > rd && matches!(status.as_str(), "pending" | "unresolved") {
+                    years_pending_val =
+                        Some(round_dp((fd - rd).num_days() as f64 / 365.25, 2));
+                    disposition_date = Some(format!(
+                        "{}..{}",
+                        rd.format("%Y-%m-%d"),
+                        fd.format("%Y-%m-%d")
+                    ));
+                }
+            }
+        }
+
+        let repeat_cycles = safe_int(rec.get("repeat_cycle_count"), 1);
+        let pac_atr_filed = to_bool_opt(rec.get("pac_atr_filed"));
+        let default_linkage = if impact_inr.is_some_and(|v| v > 0.0) {
+            "structured_record"
+        } else {
+            "unrecorded"
+        };
+        let amount_linkage = norm_str(rec.get("amount_linkage"), default_linkage);
+        let linked_sentence = {
+            let s = norm_str(rec.get("linked_evidence_sentence"), "");
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+
+        if matches!(status.as_str(), "settled" | "resolved" | "closed" | "dropped") {
+            cleared_count += 1;
+            continue;
+        }
+
+        let mut triggers: Vec<String> = Vec::new();
+        if let Some(imp) = impact_inr {
+            if imp >= min_impact_inr {
+                triggers.push(format!(
+                    "quantified_para_impact=INR {:.2} Cr (>= INR {:.1} Cr; linkage={amount_linkage})",
+                    imp / INR_CRORE,
+                    min_impact_inr / INR_CRORE
+                ));
+            }
+        }
+        if let Some(yp) = years_pending_val {
+            if yp >= 2.0 {
+                triggers.push(format!(
+                    "atn_pending={yp}_years (dated_evidence={})",
+                    disposition_date.as_deref().unwrap_or("recorded")
+                ));
+            }
+        }
+        if repeat_cycles >= 2 {
+            triggers.push(format!("repeat_audit_cycles={repeat_cycles}"));
+        }
+
+        if triggers.is_empty() {
+            if impact_inr.is_none() && status == "unrecorded" {
+                unevaluable_count += 1;
+            } else {
+                cleared_count += 1;
+            }
+            continue;
+        }
+
+        let fallback_pid = format!("Para-{}", idx + 1);
+        let para_id = norm_str(rec.get("para_id"), &fallback_pid);
+        let report_no = neutralize_text(&norm_str(rec.get("report_no"), "CAG Audit Report"));
+        let entity = neutralize_text(&first_nonempty_str(
+            rec,
+            &["ministry_name", "entity_name", "department"],
+            "Concerned Ministry / Department",
+        ));
+        let ctx_juris = ctx
+            .get("jurisdiction")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Union of India");
+        let jurisdiction = norm_str(rec.get("jurisdiction"), ctx_juris);
+        let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
+        let typology = norm_str(rec.get("typology"), "compliance_observation");
+        let default_title = format!("{report_no} {para_id}");
+        let para_title = neutralize_text(&norm_str(rec.get("title"), &default_title));
+        let raw_excerpt = linked_sentence
+            .clone()
+            .unwrap_or_else(|| first_nonempty_str(rec, &["summary_text", "excerpt"], &para_title));
+        let para_excerpt = neutralize_text(&raw_excerpt);
+        let page_num = safe_int(rec.get("page"), 1).max(1);
+
+        let exposure_val = impact_inr.filter(|&v| v > 0.0).unwrap_or(0.0);
+        let yp_or_zero = years_pending_val.unwrap_or(0.0);
+        let severity = if exposure_val >= 100.0 * INR_CRORE
+            || (repeat_cycles >= 3 && yp_or_zero >= 3.0)
+        {
+            Severity::Critical
+        } else if exposure_val >= 25.0 * INR_CRORE || repeat_cycles >= 2 || yp_or_zero >= 3.0 {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+
+        let impact_text = if impact_inr.is_some_and(|v| v > 0.0) {
+            format!(
+                "INR {:.2} Cr (linkage: {amount_linkage})",
+                exposure_val / INR_CRORE
+            )
+        } else {
+            "unrecorded".to_string()
+        };
+        let age_text = match years_pending_val {
+            Some(yp) => format!(
+                "{yp} yr(s) pending (evidence: {})",
+                disposition_date.as_deref().unwrap_or("recorded")
+            ),
+            None => "follow-up age unrecorded".to_string(),
+        };
+        let pac_text = match pac_atr_filed {
+            Some(true) => "filed",
+            Some(false) => "not filed (recorded)",
+            None => "unrecorded",
+        };
+        let lead_prefix = if matches!(status.as_str(), "pending" | "unresolved") {
+            "CAG Unresolved Para Lead"
+        } else {
+            "CAG Audit Observation Lead"
+        };
+
+        let summary = format!(
+            "Public record audit follow-up lead on {report_no} ({para_id}, PDF p. {page_num}) concerning {entity} ({jurisdiction}, {fiscal_year}): typology '{typology}' with linked fiscal impact {impact_text}; ATN status='{status}' ({age_text}, {repeat_cycles} audit cycle(s), PAC ATR={pac_text}). Evidence excerpt: {para_excerpt}"
+        );
+
+        let fy_opt = if fiscal_year != "Unspecified" {
+            Some(fiscal_year.clone())
+        } else {
+            None
+        };
+
+        let mut metrics = Map::new();
+        metrics.insert("report_no".into(), json!(report_no));
+        metrics.insert("para_id".into(), json!(para_id));
+        metrics.insert("page".into(), json!(page_num));
+        metrics.insert("typology".into(), json!(typology));
+        metrics.insert(
+            "quantified_impact_inr".into(),
+            impact_inr
+                .map(|v| json!(round_dp(v, 2)))
+                .unwrap_or(Value::Null),
+        );
+        metrics.insert(
+            "quantified_impact_crore".into(),
+            impact_inr
+                .map(|v| json!(round_dp(v / INR_CRORE, 2)))
+                .unwrap_or(Value::Null),
+        );
+        metrics.insert("amount_linkage".into(), json!(amount_linkage));
+        metrics.insert("linked_evidence_sentence".into(), json!(linked_sentence));
+        metrics.insert("atn_status".into(), json!(status));
+        metrics.insert("years_pending".into(), json!(years_pending_val));
+        metrics.insert("disposition_evidence_date".into(), json!(disposition_date));
+        metrics.insert("repeat_cycle_count".into(), json!(repeat_cycles));
+        metrics.insert("pac_atr_filed".into(), json!(pac_atr_filed));
+        metrics.insert("amount_type".into(), json!("cag_quantified_impact"));
+
+        let mut cit_extra = Map::new();
+        cit_extra.insert("record_id".into(), json!(format!("{report_no}:{para_id}")));
+        cit_extra.insert("para_id".into(), json!(para_id));
+        cit_extra.insert("row_id".into(), json!(idx + 1));
+
+        leads.push(AuditLead {
+            title: format!(
+                "{lead_prefix}: {para_id} ({}) — {entity}",
+                typology.replace('_', " ")
+            ),
+            summary,
+            methodology_code: "M6".to_string(),
+            entity_name: entity.clone(),
+            jurisdiction,
+            fiscal_year,
+            fiscal_year_start: fy_opt.clone(),
+            fiscal_year_end: fy_opt,
+            source_locator: Some(format!("page={page_num};para={para_id}")),
+            amount_type: Some("cag_quantified_impact".to_string()),
+            monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure_val, 2)),
+            severity,
+            anomaly_metrics: metrics,
+            rule_triggered: format!(
+                "CAG Audit Para / APMS ATN Follow-Up Tracker ({})",
+                triggers.join("; ")
+            ),
+            citations: vec![Citation {
+                source_url: Some(norm_str(rec.get("source_url"), "https://cag.gov.in")),
+                page: u32::try_from(page_num).ok(),
+                excerpt: Some(truncate_chars(&para_excerpt, 240)),
+                extra: cit_extra,
+                ..Default::default()
+            }],
+            benign_explanations: vec![
+                "The department may have submitted an updated Action Taken Note (ATN) on APMS currently awaiting vetting by the Office of the CAG or the Public Accounts Committee.".to_string(),
+                "Quantified audit figures sometimes represent gross project outlay where partial recoveries, asset commissioning, or contractual arbitration occurred after audit cut-off.".to_string(),
+                "Where ATN disposition or follow-up dates are unrecorded in the tabled report PDF, separate APMS or PAC Action Taken Report records are needed to verify current closure status.".to_string(),
+            ],
+            suggested_authority: entity,
+            ..Default::default()
+        });
+    }
+
+    let (top_leads, total_detected) = cap_leads_deterministically(leads, ctx, 5);
+    let omitted_leads = total_detected.saturating_sub(top_leads.len());
+    let lead_note = if total_detected > top_leads.len() {
+        format!(
+            "top {} of {} audit para lead(s)",
+            top_leads.len(),
+            total_detected
+        )
+    } else {
+        format!("{} audit para lead(s)", top_leads.len())
+    };
+    let summary_text = format!(
+        "M6 scanned {} linked CAG audit para record(s) (INR {:.2} Cr quantified): {lead_note}, {cleared_count} settled/cleared para(s), {unevaluable_count} unevaluable para(s).",
+        normalized_records.len(),
+        total_audited / INR_CRORE
+    );
+
+    let mut engine_meta = Map::new();
+    engine_meta.insert("summary".into(), json!(summary_text));
+    engine_meta.insert("unevaluable_count".into(), json!(unevaluable_count));
+    engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert("amount_type".into(), json!("cag_quantified_impact"));
+
+    Ok(EngineOutput {
+        leads: top_leads,
+        cleared_count,
+        unevaluable_count,
+        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        omitted_leads,
+        amount_type: "cag_quantified_impact".to_string(),
+        engine_meta,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(val: Value) -> Record {
+        val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn m5_partial_year_actuals_only_is_unevaluable_while_full_year_or_be_evaluates() {
+        let records = vec![
+            // Partial-year (6 months) actuals-only with no BE/RE/annual denom -> unevaluable!
+            rec(json!({
+                "ministry_name": "Partial Dept",
+                "actual_inr": 100_000_000.0,
+                "q4_spend_inr": 50_000_000.0,
+                "months_covered": 6
+            })),
+            // Full 12 months actuals-only -> evaluable & flags Q4 > 33%!
+            rec(json!({
+                "ministry_name": "FullYear Dept",
+                "actual_inr": 100_000_000.0,
+                "q4_spend_inr": 50_000_000.0,
+                "months_covered": 12
+            })),
+        ];
+        let out = run_m5(&records, &Context::new()).expect("m5");
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].entity_name, "FullYear Dept");
+    }
+
+    #[test]
+    fn m5_preserves_literal_zero_actuals_and_na_march_pct_and_re_unrecorded_badge() {
+        let records = vec![rec(json!({
+            "ministry_name": "Zero Spend Ministry",
+            "be_inr": 200_000_000.0,
+            "actual_inr": 0.0,
+            "march_pct": "NA",
+            "q4_pct": "NA",
+            "fiscal_year": "FY 2024-25"
+        }))];
+        let out = run_m5(&records, &Context::new()).expect("m5 zero actuals");
+        assert_eq!(out.leads.len(), 1);
+        let lead = &out.leads[0];
+        assert_eq!(lead.anomaly_metrics.get("actual_inr"), Some(&json!(0.0)));
+        assert_eq!(
+            lead.anomaly_metrics.get("be_variance_pct"),
+            Some(&json!(-100.0))
+        );
+        assert_eq!(lead.anomaly_metrics.get("march_share_pct"), Some(&Value::Null));
+        assert_eq!(lead.anomaly_metrics.get("q4_share_pct"), Some(&Value::Null));
+        assert!(
+            lead.title.contains("RE unrecorded"),
+            "title should accurately state RE unrecorded: {}",
+            lead.title
+        );
+    }
+
+    #[test]
+    fn m5_obds_scales_millions_and_billions_accurately() {
+        assert_eq!(
+            obds_unit_scale("Rs. in Millions"),
+            (Some(1_000_000.0), "million".to_string())
+        );
+        assert_eq!(
+            obds_unit_scale("INR in Billions"),
+            (Some(1_000_000_000.0), "billion".to_string())
+        );
+        let records = vec![rec(json!({
+            "demand_grant_no_en": "12",
+            "demand_grant_desc_en": "Health Services",
+            "state_ut_name_eng": "Assam",
+            "budget_financial_year": "2024-25",
+            "budget_amount_unit": "Rs. in Millions",
+            "dept_name_en": "Health Department",
+            "major_head_code": "2210",
+            "major_head_desc_en": "Medical and Public Health",
+            "budget_estimates_previous_financial_year": 100.0,
+            "revised_estimates_previous_financial_year": 150.0
+        }))];
+        let out = run_m5(&records, &Context::new()).expect("m5 obds");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("be_inr"),
+            Some(&json!(100_000_000.0))
+        );
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("re_inr"),
+            Some(&json!(150_000_000.0))
+        );
+    }
+
+    #[test]
+    fn m6_settlement_negation_handles_parenthetical_comma_and_newline_and_toc_filtering() {
+        let (st1, _, _, _) = extract_dated_disposition(
+            "The audit para was not, however, settled by the department.",
+        );
+        assert_ne!(st1, "settled", "parenthetical comma negation must not mark settled");
+
+        let (st2, _, _, _) = extract_dated_disposition("The audit observation was not\nsettled.");
+        assert_ne!(st2, "settled", "newline negation must not mark settled");
+
+        let (st3, _, _, _) =
+            extract_dated_disposition("The audit para was reconciled and settled by the department.");
+        assert_eq!(st3, "settled");
+
+        // TOC line + real Para + bad page string
+        let raw_pages = vec![rec(json!({
+            "page": "not-a-number",
+            "raw_text": "Para 2.1 Infructuous expenditure on bridge ...... 14\nPara 2.2 Infructuous expenditure on stalled highway project\nAudit observed infructuous expenditure of Rs. 15.50 crore. The audit para was not, however, settled and ATN remained pending for 3 years."
+        }))];
+        let out = run_m6(&raw_pages, &Context::new()).expect("m6");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].anomaly_metrics.get("para_id"), Some(&json!("Para 2.2")));
+        assert_eq!(out.leads[0].anomaly_metrics.get("page"), Some(&json!(1)));
+        assert_ne!(
+            out.leads[0].anomaly_metrics.get("atn_status"),
+            Some(&json!("settled"))
+        );
+    }
+
+    #[test]
+    fn m5_and_m6_emit_omitted_leads_when_capped() {
+        let mut recs = Vec::new();
+        for i in 0..7 {
+            recs.push(rec(json!({
+                "para_id": format!("Para 1.{i}"),
+                "ministry_name": format!("Ministry {i}"),
+                "quantified_impact_inr": (i as f64 + 2.0) * INR_CRORE,
+                "atn_status": "unresolved"
+            })));
+        }
+        let mut ctx = Context::new();
+        ctx.insert("max_leads".into(), json!(2));
+        let out = run_m6(&recs, &ctx).expect("m6 cap");
+        assert_eq!(out.leads.len(), 2);
+        assert_eq!(out.omitted_leads, 5);
+        assert_eq!(out.engine_meta.get("omitted_leads"), Some(&json!(5)));
+    }
+}

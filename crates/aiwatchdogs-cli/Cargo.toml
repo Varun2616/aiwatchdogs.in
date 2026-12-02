@@ -1,0 +1,46 @@
+[package]
+name = "aiwatchdogs-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "aiwatchdogs_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aiwatchdogs"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aiwatchdogs-core.workspace = true
+aiwatchdogs-connectors.workspace = true
+aiwatchdogs-projects.workspace = true
+aiwatchdogs-engines.workspace = true
+aiwatchdogs-hub.workspace = true
+crowdsourcecompute.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+fs2.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+unicode-normalization.workspace = true
+url.workspace = true

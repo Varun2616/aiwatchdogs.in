@@ -1,0 +1,28 @@
+[package]
+name = "aiwatchdogs-engines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aiwatchdogs-core.workspace = true
+aiwatchdogs-connectors.workspace = true
+aiwatchdogs-projects.workspace = true
+chrono.workspace = true
+hex.workspace = true
+percent-encoding.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+scraper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,51 @@
+[package]
+name = "aiwatchdogs-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aiwatchdogs-hub"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aiwatchdogs-core.workspace = true
+aiwatchdogs-projects.workspace = true
+aiwatchdogs-engines.workspace = true
+crowdsourcecompute.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+csv.workspace = true
+dirs.workspace = true
+hex.workspace = true
+ipnet.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+quick-xml.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true

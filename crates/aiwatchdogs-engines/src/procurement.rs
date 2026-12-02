@@ -1,0 +1,2884 @@
+//! Deterministic Indian public procurement audit engines (M1, M2, M3, M4).
+//!
+//! - **M1**: Single-bidder share >35%, repeat single-bidder vendor >=3, shortened bid windows (<14d).
+//! - **M2**: Split-tendering & jurisdiction-aware threshold hugging (pre/post 10 Jul 2024 GFR 2017 & Assam APPR 2020).
+//! - **M3**: Repeat-winner vendor concentration (HHI > 0.35, top supplier share > 40%, narrow L1-L2 bid spread <= 3%).
+//! - **M4**: Unit-price outliers (>2.5 MAD or >1.75x peer median with peer_n >= 4), post-award escalation, and award-vs-estimate variance.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use chrono::NaiveDate;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use crate::{Context, EngineError, EngineOutput, Record};
+
+/// Effective date of MoF DoE O.M. No. F.1/3/2024-PPD revising Central GFR 2017 thresholds.
+const GFR_JULY_2024_EFFECTIVE_DATE_YMD: (i32, u32, u32) = (2024, 7, 10);
+
+fn gfr_july_2024_effective_date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(
+        GFR_JULY_2024_EFFECTIVE_DATE_YMD.0,
+        GFR_JULY_2024_EFFECTIVE_DATE_YMD.1,
+        GFR_JULY_2024_EFFECTIVE_DATE_YMD.2,
+    )
+    .unwrap_or(NaiveDate::MIN)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ThresholdRule {
+    amount_inr: f64,
+    label: &'static str,
+    rule_anchor: &'static str,
+}
+
+/// Central Government GFR 2017 thresholds (original: effective 2017-03-08 to 2024-07-09).
+const UNION_GFR_2017_PRE_JUL2024: &[ThresholdRule] = &[
+    ThresholdRule {
+        amount_inr: 25_000.0,
+        label: "INR 25,000",
+        rule_anchor: "GFR 2017 Rule 149(i)/154 (GeM Direct / Without Quotation ceiling, pre-Jul 2024)",
+    },
+    ThresholdRule {
+        amount_inr: 250_000.0,
+        label: "INR 2.5 Lakh",
+        rule_anchor: "GFR 2017 Rule 155 (Local Purchase Committee ceiling, pre-Jul 2024)",
+    },
+    ThresholdRule {
+        amount_inr: 500_000.0,
+        label: "INR 5 Lakh",
+        rule_anchor: "GFR 2017 Rule 149(ii) (GeM L1 vs Online Bidding/RA ceiling, pre-Jul 2024)",
+    },
+    ThresholdRule {
+        amount_inr: 2_500_000.0,
+        label: "INR 25 Lakh",
+        rule_anchor: "GFR 2017 Rule 161 (Limited vs Open Advertised Tender ceiling, pre-Jul 2024)",
+    },
+];
+
+/// Central Government GFR 2017 thresholds (revised by MoF DoE O.M. F.1/3/2024-PPD dated 10 July 2024).
+const UNION_GFR_2017_POST_JUL2024: &[ThresholdRule] = &[
+    ThresholdRule {
+        amount_inr: 50_000.0,
+        label: "INR 50,000",
+        rule_anchor: "GFR 2017 Rule 149(i)/154 (GeM Direct / Without Quotation ceiling, Jul 2024 PPD revision)",
+    },
+    ThresholdRule {
+        amount_inr: 500_000.0,
+        label: "INR 5 Lakh",
+        rule_anchor: "GFR 2017 Rule 155 (Local Purchase Committee ceiling, Jul 2024 PPD revision)",
+    },
+    ThresholdRule {
+        amount_inr: 1_000_000.0,
+        label: "INR 10 Lakh",
+        rule_anchor: "GFR 2017 Rule 149(ii) (GeM L1 vs Online Bidding/RA ceiling, Jul 2024 PPD revision)",
+    },
+    ThresholdRule {
+        amount_inr: 5_000_000.0,
+        label: "INR 50 Lakh",
+        rule_anchor: "GFR 2017 Rule 161 (Limited vs Open Advertised Tender ceiling, Jul 2024 PPD revision)",
+    },
+];
+
+/// Assam State reference thresholds (Assam Public Procurement Act 2017 / APPR 2020 & DFP Rules).
+const ASSAM_APPR_2020_THRESHOLDS: &[ThresholdRule] = &[ThresholdRule {
+    amount_inr: 2_500_000.0,
+    label: "INR 25 Lakh",
+    rule_anchor: "Assam Public Procurement Rules 2020 / Assam e-Procurement Open Tender reference threshold (subject to Assam DFP Rules)",
+}];
+
+static NEUTRAL_REPLACE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))\b",
+    )
+    .expect("valid static regex")
+});
+
+static FY_YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(20\d{2})").expect("valid static regex"));
+
+const M1_COMPETITIVE_METHODS: &[&str] = &[
+    "open",
+    "open tender",
+    "open_tender",
+    "open competitive",
+    "open bidding",
+    "competitive",
+    "selective",
+    "limited",
+    "limited tender",
+    "limited_tender",
+    "e-tender",
+    "etender",
+    "e-procurement",
+    "two-stage",
+    "two stage",
+    "rfb",
+    "rfp",
+    "rfq",
+    "ncb",
+    "icb",
+    "lcb",
+    "eot",
+    "public tender",
+    "advertised",
+    "advertised tender",
+    "national competitive bidding",
+    "international competitive bidding",
+];
+
+const M1_EXEMPT_NONCOMPETITIVE_METHODS: &[&str] = &[
+    "direct",
+    "direct_exempt",
+    "direct award",
+    "direct_award",
+    "direct contracting",
+    "direct procurement",
+    "direct selection",
+    "proprietary",
+    "pac",
+    "oem",
+    "sole source",
+    "sole_source",
+    "single source",
+    "single_source",
+    "single tender",
+    "single_tender",
+    "nomination",
+    "emergency",
+];
+
+const GENERIC_JURISDICTIONS: &[&str] = &[
+    "",
+    "union of india",
+    "india",
+    "unspecified",
+    "union",
+    "central",
+];
+
+fn neutralize_external_text(text: &str) -> String {
+    NEUTRAL_REPLACE_RE
+        .replace_all(text, "compliance-review")
+        .into_owned()
+}
+
+fn round_dp(val: f64, dp: i32) -> f64 {
+    if !val.is_finite() {
+        return 0.0;
+    }
+    let factor = 10_f64.powi(dp);
+    let r = (val * factor).round() / factor;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+fn format_commas_0(val: f64) -> String {
+    let v = if val.is_finite() { val.round() } else { 0.0 };
+    let neg = v < 0.0;
+    let abs_int = v.abs() as u128;
+    let s = abs_int.to_string();
+    let grouped = insert_thousands_commas(&s);
+    if neg && abs_int > 0 {
+        format!("-{grouped}")
+    } else {
+        grouped
+    }
+}
+
+fn format_commas_2(val: f64) -> String {
+    let v = if val.is_finite() { val } else { 0.0 };
+    let neg = v < 0.0;
+    let formatted = format!("{:.2}", v.abs());
+    let (int_part, frac_part) = formatted.split_once('.').unwrap_or((&formatted, "00"));
+    let grouped = insert_thousands_commas(int_part);
+    if neg && v.abs() >= 0.005 {
+        format!("-{grouped}.{frac_part}")
+    } else {
+        format!("{grouped}.{frac_part}")
+    }
+}
+
+fn insert_thousands_commas(digits: &str) -> String {
+    let bytes = digits.as_bytes();
+    let len = bytes.len();
+    if len <= 3 {
+        return digits.to_string();
+    }
+    let mut out = String::with_capacity(len + len / 3);
+    let rem = len % 3;
+    if rem > 0 {
+        out.push_str(&digits[..rem]);
+    }
+    let mut i = rem;
+    while i < len {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(&digits[i..i + 3]);
+        i += 3;
+    }
+    out
+}
+
+fn to_float_opt(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    match v {
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => {
+            let cleaned = s
+                .trim()
+                .replace([',', '₹'], "")
+                .replace("INR", "");
+            let cleaned = cleaned.trim();
+            if cleaned.is_empty()
+                || matches!(cleaned, "--" | "-" | "NA" | "N/A" | "null" | "None")
+            {
+                return None;
+            }
+            cleaned.parse::<f64>().ok().filter(|x| x.is_finite())
+        }
+    }
+}
+
+fn to_float(val: Option<&Value>, default: f64) -> f64 {
+    to_float_opt(val).unwrap_or(default)
+}
+
+fn to_int_opt(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    match v {
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i)
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u).ok()
+            } else {
+                let f = n.as_f64()?;
+                if !f.is_finite() || f < (i64::MIN as f64) || f > (i64::MAX as f64) {
+                    return None;
+                }
+                Some(f.round() as i64)
+            }
+        }
+        Value::String(s) => {
+            let text = s.trim();
+            if text.is_empty() || matches!(text, "--" | "-" | "NA" | "N/A" | "null" | "None") {
+                return None;
+            }
+            let cleaned = text.replace(',', "");
+            let f = cleaned.parse::<f64>().ok()?;
+            if !f.is_finite() || f < (i64::MIN as f64) || f > (i64::MAX as f64) {
+                return None;
+            }
+            Some(f.round() as i64)
+        }
+    }
+}
+
+fn first_num(rec: &Record, keys: &[&str], default: f64) -> f64 {
+    for key in keys {
+        if let Some(val) = to_float_opt(rec.get(*key)) {
+            return val;
+        }
+    }
+    default
+}
+
+fn first_int_opt(rec: &Record, keys: &[&str]) -> Option<i64> {
+    for key in keys {
+        if let Some(val) = to_int_opt(rec.get(*key)) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn val_to_clean_str(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Bool(b)) => {
+            if *b {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        }
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string().trim().to_string(),
+    }
+}
+
+fn norm_str(val: Option<&Value>, fallback: &str) -> String {
+    let s = val_to_clean_str(val);
+    if s.is_empty() {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
+
+fn first_nonempty_str(rec: &Record, keys: &[&str], fallback: &str) -> String {
+    for key in keys {
+        let s = val_to_clean_str(rec.get(*key));
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    fallback.to_string()
+}
+
+fn norm_key_str(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    let base = if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    };
+    base.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
+    let raw = val_to_clean_str(val);
+    if raw.is_empty() || matches!(raw.as_str(), "--" | "-" | "NA" | "N/A") {
+        return None;
+    }
+    if let Some((iso_part, _)) = raw.split_once('T') {
+        if let Ok(dt) = NaiveDate::parse_from_str(iso_part, "%Y-%m-%d") {
+            return Some(dt);
+        }
+    }
+    const FMTS: &[&str] = &[
+        "%Y-%m-%d",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%d-%m %H:%M:%S",
+        "%Y-%d-%m %H:%M",
+        "%Y-%d-%m",
+        "%d-%b-%Y %I:%M %p",
+        "%d-%b-%Y %H:%M",
+        "%d-%b-%Y",
+        "%d/%b/%Y %I:%M %p",
+        "%d/%b/%Y",
+        "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+        "%Y/%m/%d",
+    ];
+    for fmt in FMTS {
+        if let Ok(dt) = NaiveDate::parse_from_str(&raw, fmt) {
+            return Some(dt);
+        }
+        if let Ok(dtm) = chrono::NaiveDateTime::parse_from_str(&raw, fmt) {
+            return Some(dtm.date());
+        }
+    }
+    None
+}
+
+fn first_date(rec: &Record, keys: &[&str]) -> Option<NaiveDate> {
+    for key in keys {
+        if let Some(d) = parse_date(rec.get(*key)) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn fy_sort_key(fy_label: &str) -> (i32, String) {
+    let yr = FY_YEAR_RE
+        .captures(fy_label)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<i32>().ok())
+        .unwrap_or(9999);
+    (yr, fy_label.to_string())
+}
+
+fn extract_fiscal_year_span(rows: &[&Record]) -> (String, Option<String>, Option<String>, Vec<String>) {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for rec in rows {
+        let fy = norm_str(rec.get("fiscal_year"), "");
+        let lower = fy.to_lowercase();
+        if !fy.is_empty() && !matches!(lower.as_str(), "unspecified" | "unknown" | "na" | "n/a") {
+            seen.insert(fy);
+        }
+    }
+    if seen.is_empty() {
+        return ("Unspecified".to_string(), None, None, Vec::new());
+    }
+    let mut ordered: Vec<String> = seen.into_iter().collect();
+    ordered.sort_by_key(|a| fy_sort_key(a));
+    if ordered.len() == 1 {
+        let single = ordered[0].clone();
+        return (single.clone(), Some(single.clone()), Some(single), ordered);
+    }
+    let start = ordered[0].clone();
+    let end = ordered[ordered.len() - 1].clone();
+    (format!("{start} to {end}"), Some(start), Some(end), ordered)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MethodClass {
+    Competitive,
+    NonCompetitive,
+    Unknown,
+}
+
+fn classify_m1_procurement_method(rec: &Record) -> MethodClass {
+    let has_method_key =
+        rec.contains_key("procurement_method") || rec.contains_key("tender/procurementMethod");
+    let raw_primary = rec.get("procurement_method");
+    let raw_val = match raw_primary {
+        Some(Value::Null) | None => rec.get("tender/procurementMethod"),
+        Some(Value::String(s)) if s.is_empty() => rec.get("tender/procurementMethod"),
+        other => other,
+    };
+    let raw_str = val_to_clean_str(raw_val);
+    if raw_str.is_empty() {
+        return if has_method_key {
+            MethodClass::Unknown
+        } else {
+            MethodClass::Competitive
+        };
+    }
+    let method = norm_key_str(&raw_str, "");
+    if M1_COMPETITIVE_METHODS.contains(&method.as_str()) {
+        MethodClass::Competitive
+    } else if M1_EXEMPT_NONCOMPETITIVE_METHODS.contains(&method.as_str()) {
+        MethodClass::NonCompetitive
+    } else {
+        MethodClass::Unknown
+    }
+}
+
+fn canonical_display_label(counts: &HashMap<String, usize>, fallback: &str) -> String {
+    counts
+        .iter()
+        .min_by(|(ka, va), (kb, vb)| {
+            vb.cmp(va)
+                .then_with(|| {
+                    let a_has_upper = ka.chars().any(char::is_uppercase);
+                    let b_has_upper = kb.chars().any(char::is_uppercase);
+                    let a_rank = usize::from(!a_has_upper);
+                    let b_rank = usize::from(!b_has_upper);
+                    a_rank.cmp(&b_rank)
+                })
+                .then_with(|| ka.cmp(kb))
+        })
+        .map(|(k, _)| k.clone())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn resolve_group_jurisdiction(rows: &[&Record], default: &str) -> String {
+    let mut specific_counts: HashMap<String, usize> = HashMap::new();
+    let mut generic_counts: HashMap<String, usize> = HashMap::new();
+    for rec in rows {
+        let jur = norm_str(rec.get("jurisdiction"), "");
+        if jur.is_empty() {
+            continue;
+        }
+        if GENERIC_JURISDICTIONS.contains(&jur.to_lowercase().as_str()) {
+            *generic_counts.entry(jur).or_insert(0) += 1;
+        } else {
+            *specific_counts.entry(jur).or_insert(0) += 1;
+        }
+    }
+    if !specific_counts.is_empty() {
+        return canonical_display_label(&specific_counts, default);
+    }
+    if !generic_counts.is_empty() {
+        return canonical_display_label(&generic_counts, default);
+    }
+    default.to_string()
+}
+
+fn extract_m3_award_value(rec: &Record) -> f64 {
+    if rec.get("has_award") == Some(&Value::Bool(false)) {
+        return 0.0;
+    }
+    if rec.get("has_award") == Some(&Value::Bool(true)) {
+        return first_num(
+            rec,
+            &[
+                "award_amount_inr",
+                "awarded_value_inr",
+                "award_value_inr",
+                "contract_value_inr",
+                "awards/0/value/amount",
+            ],
+            0.0,
+        );
+    }
+    first_num(
+        rec,
+        &[
+            "award_amount_inr",
+            "awarded_value_inr",
+            "award_value_inr",
+            "contract_value_inr",
+            "awards/0/value/amount",
+            "value_inr",
+            "l1_bid_inr",
+        ],
+        0.0,
+    )
+}
+
+fn extract_typed_value(rec: &Record) -> (f64, String) {
+    let has_award_false = rec.get("has_award") == Some(&Value::Bool(false));
+
+    if !has_award_false {
+        for key in [
+            "awarded_value_inr",
+            "award_amount_inr",
+            "contract_value_inr",
+            "awards/0/value/amount",
+        ] {
+            if let Some(val) = to_float_opt(rec.get(key)) {
+                if val > 0.0 {
+                    return (val, "award_value".to_string());
+                }
+            }
+        }
+        if let Some(aw_val) = to_float_opt(rec.get("award_value_inr")) {
+            if aw_val > 0.0 {
+                return (aw_val, "award_value".to_string());
+            }
+        }
+    }
+
+    for key in [
+        "tender_estimate_inr",
+        "tender_value_inr",
+        "tender/value/amount",
+    ] {
+        if let Some(val) = to_float_opt(rec.get(key)) {
+            if val > 0.0 {
+                return (val, "tender_estimate".to_string());
+            }
+        }
+    }
+
+    for key in ["po_value_inr", "value_inr", "amount_inr", "l1_bid_inr"] {
+        if let Some(val) = to_float_opt(rec.get(key)) {
+            if val > 0.0 {
+                let explicit = norm_str(rec.get("amount_type"), "");
+                return (
+                    val,
+                    if explicit.is_empty() {
+                        "award_value".to_string()
+                    } else {
+                        explicit
+                    },
+                );
+            }
+        }
+    }
+
+    (0.0, "unrecorded".to_string())
+}
+
+fn summarize_amount_type(types: &[String]) -> String {
+    let non_empty: BTreeSet<&str> = types
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !t.is_empty() && *t != "unrecorded")
+        .collect();
+    if non_empty.is_empty() {
+        return "unrecorded".to_string();
+    }
+    if non_empty.len() == 1 {
+        if let Some(only) = non_empty.into_iter().next() {
+            return only.to_string();
+        }
+    }
+    "mixed_award_and_estimate".to_string()
+}
+
+fn extract_proc_value(rec: &Record) -> f64 {
+    extract_typed_value(rec).0
+}
+
+fn extract_bid_window_days(rec: &Record) -> Option<i64> {
+    let start = first_date(
+        rec,
+        &[
+            "tender_start_date",
+            "tender/tenderPeriod/startDate",
+            "tender_published_date",
+            "published_date",
+            "tender/datePublished",
+        ],
+    );
+    let end = first_date(
+        rec,
+        &[
+            "tender_end_date",
+            "tender/tenderPeriod/endDate",
+            "closing_date",
+        ],
+    );
+    if let (Some(s), Some(e)) = (start, end) {
+        return Some((e - s).num_days().max(0));
+    }
+    first_int_opt(rec, &["bid_window_days", "tender/tenderPeriod/durationInDays"])
+}
+
+fn row_index_for(rec: &Record, idx: usize) -> i64 {
+    to_int_opt(rec.get("source_row_index"))
+        .filter(|&v| v > 0)
+        .unwrap_or((idx + 1) as i64)
+}
+
+fn row_locator(rows: &[(usize, &Record)], limit: usize) -> String {
+    let ids: Vec<String> = rows
+        .iter()
+        .take(limit)
+        .map(|(idx, rec)| row_index_for(rec, *idx).to_string())
+        .collect();
+    if ids.is_empty() {
+        "rows=none".to_string()
+    } else {
+        format!("rows={}", ids.join(","))
+    }
+}
+
+fn build_citation(rec: &Record, idx: usize, excerpt: String) -> Citation {
+    let fallback_id = format!("row-{}", idx + 1);
+    let record_id = first_nonempty_str(
+        rec,
+        &["tender_id", "tender/id", "ocid", "po_id", "contract_id"],
+        &fallback_id,
+    );
+    let row_id = row_index_for(rec, idx);
+    let source_url = norm_str(rec.get("source_url"), "https://eprocure.gov.in");
+    let mut extra = Map::new();
+    extra.insert("record_id".into(), Value::String(record_id));
+    extra.insert("row_id".into(), Value::Number(row_id.into()));
+    Citation {
+        source_url: Some(source_url),
+        excerpt: Some(excerpt),
+        extra,
+        ..Default::default()
+    }
+}
+
+fn severity_from_exposure(exposure_inr: f64, high_signal: bool) -> Severity {
+    if exposure_inr >= 100_000_000.0 || (high_signal && exposure_inr >= 50_000_000.0) {
+        Severity::Critical
+    } else if exposure_inr >= 10_000_000.0 || high_signal {
+        Severity::High
+    } else if exposure_inr >= 1_000_000.0 {
+        Severity::Medium
+    } else {
+        Severity::Low
+    }
+}
+
+fn cap_leads_deterministically(
+    mut leads: Vec<AuditLead>,
+    ctx: &Context,
+    default_cap: usize,
+) -> (Vec<AuditLead>, usize) {
+    leads.sort_by(|a, b| {
+        b.monetary_exposure_inr
+            .total_cmp(&a.monetary_exposure_inr)
+            .then_with(|| a.entity_name.cmp(&b.entity_name))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    let total_detected = leads.len();
+    let max_leads = to_int_opt(ctx.get("max_leads")).unwrap_or(default_cap as i64);
+    if max_leads > 0 && leads.len() > (max_leads as usize) {
+        leads.truncate(max_leads as usize);
+    }
+    (leads, total_detected)
+}
+
+struct ThresholdSchedule {
+    thresholds: &'static [ThresholdRule],
+    governing_instrument: String,
+    threshold_scope: &'static str,
+    threshold_effective_date: &'static str,
+    statutory_applicability_verified: bool,
+}
+
+fn resolve_threshold_schedule(
+    jurisdiction: &str,
+    event_dates: &[NaiveDate],
+    fiscal_years: &[String],
+) -> ThresholdSchedule {
+    let jur_lower = jurisdiction.trim().to_lowercase();
+    let is_central = matches!(
+        jur_lower.as_str(),
+        "" | "union" | "union of india" | "central" | "india" | "government of india"
+    );
+    let cutoff = gfr_july_2024_effective_date();
+
+    if is_central {
+        if let (Some(&min_dt), Some(&max_dt)) = (event_dates.iter().min(), event_dates.iter().max())
+        {
+            if min_dt >= cutoff {
+                return ThresholdSchedule {
+                    thresholds: UNION_GFR_2017_POST_JUL2024,
+                    governing_instrument: "Central GFR 2017 (as revised by MoF DoE O.M. F.1/3/2024-PPD dated 10 Jul 2024)".to_string(),
+                    threshold_scope: "central_union_gfr_post_2024_07_10",
+                    threshold_effective_date: "2024-07-10",
+                    statutory_applicability_verified: true,
+                };
+            }
+            if max_dt < cutoff {
+                return ThresholdSchedule {
+                    thresholds: UNION_GFR_2017_PRE_JUL2024,
+                    governing_instrument: "Central GFR 2017 (original ceilings prior to 10 Jul 2024 PPD revision)".to_string(),
+                    threshold_scope: "central_union_gfr_pre_2024_07_10",
+                    threshold_effective_date: "2017-03-08",
+                    statutory_applicability_verified: true,
+                };
+            }
+            return ThresholdSchedule {
+                thresholds: UNION_GFR_2017_PRE_JUL2024,
+                governing_instrument: "Central GFR 2017 (records span 10 Jul 2024 PPD revision — verify effective date per order)".to_string(),
+                threshold_scope: "central_union_gfr_mixed_pre_post_2024_07_10",
+                threshold_effective_date: "2017-03-08/2024-07-10",
+                statutory_applicability_verified: false,
+            };
+        }
+
+        let start_years: Vec<i32> = fiscal_years
+            .iter()
+            .map(|fy| fy_sort_key(fy).0)
+            .filter(|&y| y < 9999)
+            .collect();
+        if let Some(&max_y) = start_years.iter().max() {
+            if max_y <= 2023 {
+                return ThresholdSchedule {
+                    thresholds: UNION_GFR_2017_PRE_JUL2024,
+                    governing_instrument: "Central GFR 2017 (original ceilings prior to 10 Jul 2024 PPD revision)".to_string(),
+                    threshold_scope: "central_union_gfr_pre_2024_07_10",
+                    threshold_effective_date: "2017-03-08",
+                    statutory_applicability_verified: false,
+                };
+            }
+        }
+        if let Some(&min_y) = start_years.iter().min() {
+            if min_y >= 2025 {
+                return ThresholdSchedule {
+                    thresholds: UNION_GFR_2017_POST_JUL2024,
+                    governing_instrument: "Central GFR 2017 (as revised by MoF DoE O.M. F.1/3/2024-PPD dated 10 Jul 2024)".to_string(),
+                    threshold_scope: "central_union_gfr_post_2024_07_10",
+                    threshold_effective_date: "2024-07-10",
+                    statutory_applicability_verified: false,
+                };
+            }
+        }
+        return ThresholdSchedule {
+            thresholds: UNION_GFR_2017_POST_JUL2024,
+            governing_instrument: "Central GFR 2017 (date unrecorded — confirm applicable pre/post 10 Jul 2024 regime)".to_string(),
+            threshold_scope: "central_union_gfr_date_unverified",
+            threshold_effective_date: "unverified",
+            statutory_applicability_verified: false,
+        };
+    }
+
+    if jur_lower.contains("assam") {
+        return ThresholdSchedule {
+            thresholds: ASSAM_APPR_2020_THRESHOLDS,
+            governing_instrument: "Assam Public Procurement Act 2017 / Assam Public Procurement Rules 2020 (subject to Assam DFP Rules)".to_string(),
+            threshold_scope: "state_assam_appr_2020_reference",
+            threshold_effective_date: "2020-07-01",
+            statutory_applicability_verified: false,
+        };
+    }
+
+    ThresholdSchedule {
+        thresholds: UNION_GFR_2017_PRE_JUL2024,
+        governing_instrument: format!(
+            "Reference price-band benchmark only ({jurisdiction} State procurement rules & DFP thresholds unverified)"
+        ),
+        threshold_scope: "reference_benchmark_only_state_rules_unverified",
+        threshold_effective_date: "unverified",
+        statutory_applicability_verified: false,
+    }
+}
+
+fn m4_sku_key(rec: &Record, unit_price: f64) -> ((String, String), String, String) {
+    let cat_display = first_nonempty_str(
+        rec,
+        &[
+            "item_category",
+            "tenderclassification/description",
+            "sku_category",
+            "item_name",
+        ],
+        "Standard Item",
+    );
+    let unit_fallback = if unit_price <= 0.0 {
+        "contract"
+    } else {
+        "unit"
+    };
+    let unit_display = norm_str(rec.get("unit"), unit_fallback);
+    let key = (
+        norm_key_str(&cat_display, "standard item"),
+        norm_key_str(&unit_display, "unit"),
+    );
+    (key, cat_display, unit_display)
+}
+
+fn median_f64(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    }
+}
+
+/// M1: Single-bidder share >35%, repeat single-bidder vendor >=3, shortened bid windows (<14d).
+pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    let min_tenders = to_int_opt(ctx.get("min_tenders")).unwrap_or(4).max(1) as usize;
+    let single_bid_share_threshold = to_float(ctx.get("single_bid_share_threshold"), 0.35);
+    let short_window_limit = to_int_opt(ctx.get("short_window_days")).unwrap_or(14);
+
+    let mut total_audited = 0.0_f64;
+    let mut all_amount_types: Vec<String> = Vec::with_capacity(records.len());
+    let mut by_buyer: BTreeMap<String, Vec<(usize, &Record)>> = BTreeMap::new();
+    let mut buyer_label_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+
+    for (idx, rec) in records.iter().enumerate() {
+        let (val, vtype) = extract_typed_value(rec);
+        total_audited += val.max(0.0);
+        all_amount_types.push(vtype);
+        let buyer_raw = first_nonempty_str(
+            rec,
+            &["buyer_name", "buyer/name", "entity_name", "department"],
+            "Unspecified Public Buyer",
+        );
+        let buyer_key = norm_key_str(&buyer_raw, "unspecified public buyer");
+        by_buyer.entry(buyer_key.clone()).or_default().push((idx, rec));
+        *buyer_label_counts
+            .entry(buyer_key)
+            .or_default()
+            .entry(buyer_raw)
+            .or_insert(0) += 1;
+    }
+
+    let mut leads: Vec<AuditLead> = Vec::new();
+    let mut cleared_count: usize = 0;
+    let mut unevaluable_count: usize = 0;
+    let mut unevaluable_buyer_groups: usize = 0;
+
+    for (buyer_key, indexed_rows) in &by_buyer {
+        let buyer = buyer_label_counts
+            .get(buyer_key)
+            .map(|c| canonical_display_label(c, "Unspecified Public Buyer"))
+            .unwrap_or_else(|| "Unspecified Public Buyer".to_string());
+
+        let mut competitive: Vec<(usize, &Record)> = Vec::new();
+        let mut non_competitive_count: usize = 0;
+        let mut unknown_method_count: usize = 0;
+
+        for &(idx, rec) in indexed_rows {
+            match classify_m1_procurement_method(rec) {
+                MethodClass::Competitive => competitive.push((idx, rec)),
+                MethodClass::NonCompetitive => non_competitive_count += 1,
+                MethodClass::Unknown => unknown_method_count += 1,
+            }
+        }
+
+        if competitive.is_empty() {
+            if non_competitive_count > 0 {
+                cleared_count += non_competitive_count;
+            }
+            if unknown_method_count > 0 {
+                unevaluable_count += unknown_method_count;
+                unevaluable_buyer_groups += 1;
+            }
+            continue;
+        }
+
+        let mut positive_bid_count: usize = 0;
+        let mut multi_bid_count: usize = 0;
+        let mut zero_bid_count: usize = 0;
+        let mut unknown_bid_count: usize = 0;
+        let mut single_bid_rows: Vec<(usize, &Record)> = Vec::new();
+        let mut short_window_single_rows: Vec<(usize, &Record)> = Vec::new();
+        let mut vendor_single_rows: BTreeMap<String, Vec<(usize, &Record)>> = BTreeMap::new();
+        let mut vendor_label_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+
+        for &(idx, rec) in &competitive {
+            let bid_count = first_int_opt(
+                rec,
+                &[
+                    "bid_count",
+                    "num_bids",
+                    "number_of_tenderers",
+                    "tender/numberOfTenderers",
+                ],
+            );
+            let Some(bc) = bid_count.filter(|&v| v >= 0) else {
+                unknown_bid_count += 1;
+                continue;
+            };
+            if bc == 0 {
+                zero_bid_count += 1;
+                continue;
+            }
+
+            positive_bid_count += 1;
+            let window_days = extract_bid_window_days(rec);
+            if bc == 1 {
+                single_bid_rows.push((idx, rec));
+                let vendor_raw = first_nonempty_str(
+                    rec,
+                    &[
+                        "vendor_name",
+                        "supplier_name",
+                        "awardee",
+                        "awards/0/suppliers/0/name",
+                    ],
+                    "",
+                );
+                let vendor_key = norm_key_str(&vendor_raw, "");
+                if !vendor_key.is_empty() && vendor_key != "unspecified vendor" {
+                    vendor_single_rows
+                        .entry(vendor_key.clone())
+                        .or_default()
+                        .push((idx, rec));
+                    *vendor_label_counts
+                        .entry(vendor_key)
+                        .or_default()
+                        .entry(vendor_raw)
+                        .or_insert(0) += 1;
+                }
+                if let Some(wd) = window_days {
+                    if wd < short_window_limit {
+                        short_window_single_rows.push((idx, rec));
+                    }
+                }
+            } else {
+                multi_bid_count += 1;
+            }
+        }
+
+        if positive_bid_count == 0 {
+            unevaluable_count += competitive.len() + unknown_method_count;
+            cleared_count += non_competitive_count;
+            unevaluable_buyer_groups += 1;
+            continue;
+        }
+
+        let single_share = (single_bid_rows.len() as f64) / (positive_bid_count as f64);
+        let mut repeat_vendors: BTreeMap<String, Vec<(usize, &Record)>> = BTreeMap::new();
+        for (vk, rows) in vendor_single_rows {
+            if rows.len() >= 3 {
+                let label = vendor_label_counts
+                    .get(&vk)
+                    .map(|c| canonical_display_label(c, &vk))
+                    .unwrap_or(vk);
+                repeat_vendors.insert(label, rows);
+            }
+        }
+
+        let share_triggered =
+            positive_bid_count >= min_tenders && single_share > single_bid_share_threshold;
+        let repeat_triggered = !repeat_vendors.is_empty();
+        let short_window_triggered = short_window_single_rows.len() >= 2;
+
+        if !(share_triggered || repeat_triggered || short_window_triggered) {
+            cleared_count += competitive.len() + non_competitive_count;
+            unevaluable_count += unknown_method_count;
+            continue;
+        }
+
+        let typed_single: Vec<(f64, String)> = single_bid_rows
+            .iter()
+            .map(|(_, r)| extract_typed_value(r))
+            .collect();
+        let exposure_inr: f64 = typed_single.iter().map(|(v, _)| *v).sum();
+        let lead_amount_type =
+            summarize_amount_type(&typed_single.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
+        let all_buyer_recs: Vec<&Record> = indexed_rows.iter().map(|(_, r)| *r).collect();
+        let comp_recs: Vec<&Record> = competitive.iter().map(|(_, r)| *r).collect();
+        let jurisdiction = resolve_group_jurisdiction(&all_buyer_recs, "Union of India");
+        let (fy_display, fy_start, fy_end, fy_list) = extract_fiscal_year_span(&comp_recs);
+        let safe_buyer = neutralize_external_text(&buyer);
+        let coverage_pct = round_dp((positive_bid_count as f64 / competitive.len() as f64) * 100.0, 2);
+
+        let mut rules_hit: Vec<String> = Vec::new();
+        if share_triggered {
+            rules_hit.push(format!(
+                "single_bid_share={}/{} ({:.2}%) > {:.0}%",
+                single_bid_rows.len(),
+                positive_bid_count,
+                single_share * 100.0,
+                single_bid_share_threshold * 100.0
+            ));
+        }
+        if repeat_triggered {
+            if let Some((vname, vrows)) = repeat_vendors
+                .iter()
+                .max_by(|(ka, va), (kb, vb)| va.len().cmp(&vb.len()).then_with(|| ka.cmp(kb)))
+            {
+                rules_hit.push(format!(
+                    "repeat_single_bid_vendor={} ({} awards)",
+                    neutralize_external_text(vname),
+                    vrows.len()
+                ));
+            }
+        }
+        if short_window_triggered {
+            rules_hit.push(format!(
+                "short_bid_window<{}d_with_single_bid={}",
+                short_window_limit,
+                short_window_single_rows.len()
+            ));
+        }
+
+        let amount_label = if lead_amount_type == "award_value" {
+            "award values"
+        } else if lead_amount_type == "tender_estimate" {
+            "tender estimates"
+        } else {
+            "recorded amounts"
+        };
+
+        let citations: Vec<Citation> = single_bid_rows
+            .iter()
+            .take(5)
+            .map(|&(idx, rec)| {
+                let tid = first_nonempty_str(rec, &["tender_id", "ocid"], "None");
+                let bc = first_int_opt(rec, &["bid_count", "tender/numberOfTenderers"]).unwrap_or(1);
+                let wd_str = extract_bid_window_days(rec)
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "None".to_string());
+                let (v, vt) = extract_typed_value(rec);
+                build_citation(
+                    rec,
+                    idx,
+                    format!(
+                        "Tender {tid}: bids={bc}, window={wd_str}d, {vt}=INR {}",
+                        format_commas_0(v)
+                    ),
+                )
+            })
+            .collect();
+
+        let summary = format!(
+            "Public record anomaly observed in {safe_buyer} ({jurisdiction}, {fy_display}): {} of {} competitive tenders with positive bidder counts ({:.2}%; total group rows={}, multi-bid={}, literal zero-bid={}, blank/unknown bid count={}) recorded a single bidder totaling INR {} in {amount_label}, including {} single-bid tender(s) with bid windows under {} days. Triggers noted under CVC Single-Tender Guidelines and GFR 2017 Rule 166 (or state equivalent): {}.",
+            single_bid_rows.len(),
+            positive_bid_count,
+            single_share * 100.0,
+            indexed_rows.len(),
+            multi_bid_count,
+            zero_bid_count,
+            unknown_bid_count,
+            format_commas_0(exposure_inr),
+            short_window_single_rows.len(),
+            short_window_limit,
+            rules_hit.join("; ")
+        );
+
+        let repeat_map: Map<String, Value> = repeat_vendors
+            .iter()
+            .map(|(v, rows)| (v.clone(), Value::Number((rows.len() as u64).into())))
+            .collect();
+
+        let mut metrics = Map::new();
+        metrics.insert("numerator".into(), json!(single_bid_rows.len()));
+        metrics.insert("denominator".into(), json!(positive_bid_count));
+        metrics.insert("competitive_tenders".into(), json!(positive_bid_count));
+        metrics.insert("competitive_tenders_total".into(), json!(competitive.len()));
+        metrics.insert("total_buyer_tenders".into(), json!(indexed_rows.len()));
+        metrics.insert("single_bid_count".into(), json!(single_bid_rows.len()));
+        metrics.insert("multi_bid_count".into(), json!(multi_bid_count));
+        metrics.insert("zero_bid_count".into(), json!(zero_bid_count));
+        metrics.insert("unknown_bid_count".into(), json!(unknown_bid_count));
+        metrics.insert("positive_bid_coverage_pct".into(), json!(coverage_pct));
+        metrics.insert(
+            "single_bid_share_pct".into(),
+            json!(round_dp(single_share * 100.0, 2)),
+        );
+        metrics.insert(
+            "short_window_single_bid_count".into(),
+            json!(short_window_single_rows.len()),
+        );
+        metrics.insert(
+            "repeat_single_bid_vendors".into(),
+            Value::Object(repeat_map),
+        );
+        metrics.insert(
+            "flagged_value_inr".into(),
+            json!(round_dp(exposure_inr, 2)),
+        );
+        metrics.insert("amount_type".into(), json!(lead_amount_type));
+        metrics.insert("fiscal_year_start".into(), json!(fy_start));
+        metrics.insert("fiscal_year_end".into(), json!(fy_end));
+        metrics.insert("fiscal_years_observed".into(), json!(fy_list));
+
+        let high_signal =
+            single_share >= 0.50 || !repeat_vendors.is_empty() || short_window_single_rows.len() >= 3;
+
+        leads.push(AuditLead {
+            title: format!(
+                "Procurement Red-Flag Lead: Single-Bidder Concentration ({:.1}%) — {safe_buyer}",
+                single_share * 100.0
+            ),
+            summary,
+            methodology_code: "M1".to_string(),
+            entity_name: safe_buyer.clone(),
+            jurisdiction,
+            fiscal_year: fy_display,
+            fiscal_year_start: fy_start,
+            fiscal_year_end: fy_end,
+            source_locator: Some(row_locator(&single_bid_rows, 10)),
+            amount_type: Some(lead_amount_type),
+            monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure_inr, 2)),
+            severity: severity_from_exposure(exposure_inr, high_signal),
+            anomaly_metrics: metrics,
+            rule_triggered: format!(
+                "CVC Single-Tender Guidelines & GFR 2017 Rule 166 / State Equivalent ({})",
+                rules_hit.join("; ")
+            ),
+            citations,
+            benign_explanations: vec![
+                "Specialized proprietary equipment or OEM spares may lawfully qualify for single-tender procurement under GFR 2017 Rule 166 or applicable state rules with recorded competent authority justification.".to_string(),
+                "Shortened bid windows can reflect urgent public-health, flood-relief, or emergency infrastructure restoration timelines approved by the department.".to_string(),
+                "A single responsive bid may occur after open advertisement if other participating bidders failed routine technical or statutory eligibility checks.".to_string(),
+            ],
+            suggested_authority: safe_buyer,
+            ..Default::default()
+        });
+    }
+
+    let (top_leads, total_detected) = cap_leads_deterministically(leads, ctx, 5);
+    let omitted_leads = total_detected.saturating_sub(top_leads.len());
+    let lead_note = if total_detected > top_leads.len() {
+        format!("top {} of {} lead(s)", top_leads.len(), total_detected)
+    } else {
+        format!("{} lead(s)", top_leads.len())
+    };
+    let overall_amount_type = summarize_amount_type(&all_amount_types);
+    let summary_text = format!(
+        "M1 scanned {} procurement records across {} buyers (INR {} in {overall_amount_type}): {lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s) across {unevaluable_buyer_groups} buyer group(s) with no positive bidder counts.",
+        records.len(),
+        by_buyer.len(),
+        format_commas_0(total_audited)
+    );
+
+    let mut engine_meta = Map::new();
+    engine_meta.insert("summary".into(), json!(summary_text));
+    engine_meta.insert("unevaluable_count".into(), json!(unevaluable_count));
+    engine_meta.insert(
+        "unevaluable_buyer_groups".into(),
+        json!(unevaluable_buyer_groups),
+    );
+    engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert("amount_type".into(), json!(overall_amount_type));
+
+    Ok(EngineOutput {
+        leads: top_leads,
+        cleared_count,
+        unevaluable_count,
+        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        omitted_leads,
+        amount_type: overall_amount_type,
+        engine_meta,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct M2Row<'a> {
+    idx: usize,
+    rec: &'a Record,
+    val: f64,
+    val_type_is_award: bool,
+    val_type: &'a str,
+    order_dt: Option<NaiveDate>,
+    tender_pub_dt: Option<NaiveDate>,
+    bid_open_dt: Option<NaiveDate>,
+}
+
+/// M2: Split-tendering & threshold-hugging detection with strict date/value & jurisdiction discipline.
+pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    let lower_ratio = to_float(ctx.get("lower_ratio"), 0.85);
+    let upper_ratio = to_float(ctx.get("upper_ratio"), 0.999);
+    let window_days_limit = to_int_opt(ctx.get("window_days")).unwrap_or(60).max(0);
+    let min_cluster_count = to_int_opt(ctx.get("min_cluster_count")).unwrap_or(3).max(1) as usize;
+
+    let mut total_audited = 0.0_f64;
+    let mut all_amount_types: Vec<String> = Vec::with_capacity(records.len());
+
+    // Store val_type strings in a Vec indexed by record idx so M2Row can borrow cleanly
+    let mut record_types: Vec<String> = Vec::with_capacity(records.len());
+    let mut record_vals: Vec<f64> = Vec::with_capacity(records.len());
+    for rec in records {
+        let (val, vtype) = extract_typed_value(rec);
+        total_audited += val.max(0.0);
+        all_amount_types.push(vtype.clone());
+        record_vals.push(val);
+        record_types.push(vtype);
+    }
+
+    let mut grouped: BTreeMap<(String, String), Vec<M2Row<'_>>> = BTreeMap::new();
+    let mut m2_buyer_labels: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut m2_cat_labels: HashMap<String, HashMap<String, usize>> = HashMap::new();
+
+    for (idx, rec) in records.iter().enumerate() {
+        let buyer_raw = first_nonempty_str(
+            rec,
+            &["buyer_name", "buyer/name", "entity_name", "department"],
+            "Unspecified Public Buyer",
+        );
+        let cat_raw = first_nonempty_str(
+            rec,
+            &[
+                "item_category",
+                "tenderclassification/description",
+                "tender/classification/description",
+                "category",
+            ],
+            "General Goods & Services",
+        );
+        let buyer_key = norm_key_str(&buyer_raw, "unspecified public buyer");
+        let cat_key = norm_key_str(&cat_raw, "general goods & services");
+        *m2_buyer_labels
+            .entry(buyer_key.clone())
+            .or_default()
+            .entry(buyer_raw)
+            .or_insert(0) += 1;
+        *m2_cat_labels
+            .entry(cat_key.clone())
+            .or_default()
+            .entry(cat_raw)
+            .or_insert(0) += 1;
+
+        let order_dt = first_date(
+            rec,
+            &[
+                "award_date",
+                "po_date",
+                "order_date",
+                "award/date",
+                "awards/0/date",
+            ],
+        );
+        let tender_pub_dt = first_date(
+            rec,
+            &[
+                "tender_published_date",
+                "tender/datePublished",
+                "tender_start_date",
+                "tender/tenderPeriod/startDate",
+            ],
+        );
+        let bid_open_dt = first_date(rec, &["bid_opening_date", "tender/bidOpening/date"]);
+
+        let val_type = record_types[idx].as_str();
+        grouped
+            .entry((buyer_key, cat_key))
+            .or_default()
+            .push(M2Row {
+                idx,
+                rec,
+                val: record_vals[idx],
+                val_type_is_award: val_type == "award_value",
+                val_type,
+                order_dt,
+                tender_pub_dt,
+                bid_open_dt,
+            });
+    }
+
+    let mut leads: Vec<AuditLead> = Vec::new();
+    let mut flagged_record_indices: HashSet<usize> = HashSet::new();
+    let mut unevaluable_indices: HashSet<usize> = HashSet::new();
+    let cutoff = gfr_july_2024_effective_date();
+
+    for ((buyer_key, cat_key), group_rows) in &grouped {
+        let buyer = m2_buyer_labels
+            .get(buyer_key)
+            .map(|c| canonical_display_label(c, "Unspecified Public Buyer"))
+            .unwrap_or_else(|| "Unspecified Public Buyer".to_string());
+        let category = m2_cat_labels
+            .get(cat_key)
+            .map(|c| canonical_display_label(c, "General Goods & Services"))
+            .unwrap_or_else(|| "General Goods & Services".to_string());
+
+        let group_recs: Vec<&Record> = group_rows.iter().map(|r| r.rec).collect();
+        let sample_jur = resolve_group_jurisdiction(&group_recs, "Union of India");
+        let jur_lower = sample_jur.trim().to_lowercase();
+        let is_central_group = matches!(
+            jur_lower.as_str(),
+            "" | "union" | "union of india" | "central" | "india" | "government of india"
+        );
+
+        let partitions: Vec<Vec<M2Row<'_>>> = if is_central_group {
+            let mut pre = Vec::new();
+            let mut post = Vec::new();
+            let mut undated = Vec::new();
+            for &item in group_rows {
+                let ref_dt = item.order_dt.or(item.tender_pub_dt);
+                if let Some(dt) = ref_dt {
+                    if dt >= cutoff {
+                        post.push(item);
+                    } else {
+                        pre.push(item);
+                    }
+                } else {
+                    let fy_y = fy_sort_key(&norm_str(item.rec.get("fiscal_year"), "")).0;
+                    if fy_y <= 2023 {
+                        pre.push(item);
+                    } else if fy_y >= 2025 {
+                        post.push(item);
+                    } else {
+                        undated.push(item);
+                    }
+                }
+            }
+            [pre, post, undated]
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect()
+        } else {
+            vec![group_rows.clone()]
+        };
+
+        for rows in partitions {
+            let all_group_event_dates: Vec<NaiveDate> = rows
+                .iter()
+                .flat_map(|item| [item.order_dt, item.tender_pub_dt])
+                .flatten()
+                .collect();
+            let part_recs: Vec<&Record> = rows.iter().map(|item| item.rec).collect();
+            let (_, _, _, group_fys) = extract_fiscal_year_span(&part_recs);
+            let schedule =
+                resolve_threshold_schedule(&sample_jur, &all_group_event_dates, &group_fys);
+
+            for rule in schedule.thresholds {
+                let threshold_inr = rule.amount_inr;
+                let threshold_label = rule.label;
+                let rule_anchor = rule.rule_anchor;
+                let low_bound = lower_ratio * threshold_inr;
+                let high_bound = upper_ratio * threshold_inr;
+
+                let hugging: Vec<M2Row<'_>> = rows
+                    .iter()
+                    .copied()
+                    .filter(|item| item.val >= low_bound && item.val <= high_bound)
+                    .collect();
+                if hugging.len() < min_cluster_count {
+                    continue;
+                }
+
+                // Track A: Genuine award/PO temporal clustering
+                let mut dated_awards: Vec<M2Row<'_>> = hugging
+                    .iter()
+                    .copied()
+                    .filter(|h| h.val_type_is_award && h.order_dt.is_some())
+                    .collect();
+                dated_awards.sort_by_key(|item| (item.order_dt, item.idx));
+
+                let mut best_award_cluster: Vec<M2Row<'_>> = Vec::new();
+                let mut best_award_sum = 0.0_f64;
+                if dated_awards.len() >= min_cluster_count {
+                    let mut right = 0_usize;
+                    let mut running_sum = 0.0_f64;
+                    for left in 0..dated_awards.len() {
+                        let Some(start_dt) = dated_awards[left].order_dt else {
+                            continue;
+                        };
+                        while right < dated_awards.len() {
+                            let Some(r_dt) = dated_awards[right].order_dt else {
+                                break;
+                            };
+                            if (r_dt - start_dt).num_days() <= window_days_limit {
+                                running_sum += dated_awards[right].val;
+                                right += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let count = right.saturating_sub(left);
+                        if count >= min_cluster_count
+                            && running_sum > threshold_inr
+                            && running_sum > best_award_sum
+                        {
+                            best_award_sum = running_sum;
+                            best_award_cluster = dated_awards[left..right].to_vec();
+                        }
+                        running_sum -= dated_awards[left].val;
+                    }
+                }
+
+                if !best_award_cluster.is_empty() {
+                    for item in &best_award_cluster {
+                        flagged_record_indices.insert(item.idx);
+                    }
+                    let dates: Vec<NaiveDate> = best_award_cluster
+                        .iter()
+                        .filter_map(|x| x.order_dt)
+                        .collect();
+                    let min_dt = dates.iter().min().copied();
+                    let max_dt = dates.iter().max().copied();
+                    let span_days: Option<i64> = match (min_dt, max_dt) {
+                        (Some(mn), Some(mx)) if dates.len() >= 2 => Some((mx - mn).num_days()),
+                        _ => None,
+                    };
+                    let ratios: Vec<f64> = best_award_cluster
+                        .iter()
+                        .map(|x| round_dp((x.val / threshold_inr) * 100.0, 2))
+                        .collect();
+                    let min_ratio = ratios.iter().copied().fold(f64::INFINITY, f64::min);
+                    let max_ratio = ratios.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let cluster_recs: Vec<&Record> =
+                        best_award_cluster.iter().map(|x| x.rec).collect();
+                    let (fy_display, fy_start, fy_end, fy_list) =
+                        extract_fiscal_year_span(&cluster_recs);
+                    let cluster_sched = resolve_threshold_schedule(&sample_jur, &dates, &fy_list);
+                    let safe_buyer = neutralize_external_text(&buyer);
+                    let safe_cat = neutralize_external_text(&category);
+
+                    let citations: Vec<Citation> = best_award_cluster
+                        .iter()
+                        .take(6)
+                        .map(|item| {
+                            let id = first_nonempty_str(
+                                item.rec,
+                                &["po_id", "award_id", "tender_id", "ocid"],
+                                "None",
+                            );
+                            let dt_str = item
+                                .order_dt
+                                .map(|d| d.format("%Y-%m-%d").to_string())
+                                .unwrap_or_else(|| "unrecorded".to_string());
+                            build_citation(
+                                item.rec,
+                                item.idx,
+                                format!(
+                                    "PO/Award {id}: award_value=INR {} ({:.1}% of {threshold_label}) on award_date={dt_str}",
+                                    format_commas_0(item.val),
+                                    (item.val / threshold_inr) * 100.0
+                                ),
+                            )
+                        })
+                        .collect();
+
+                    let span_str = span_days
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|| "None".to_string());
+                    let min_dt_iso = min_dt
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .unwrap_or_else(|| "unrecorded".to_string());
+                    let max_dt_iso = max_dt
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .unwrap_or_else(|| "unrecorded".to_string());
+
+                    let summary = format!(
+                        "Public record anomaly in {safe_buyer} ({sample_jur}, {fy_display}) for '{safe_cat}': {} awarded purchase orders within {span_str} day(s) (award dates {min_dt_iso} to {max_dt_iso}) clustered between {min_ratio:.1}% and {max_ratio:.1}% of {threshold_label} ({rule_anchor}), aggregating INR {} in award values ({:.2}x the ceiling). Governing instrument scope: {}.",
+                        best_award_cluster.len(),
+                        format_commas_0(best_award_sum),
+                        best_award_sum / threshold_inr,
+                        cluster_sched.governing_instrument
+                    );
+
+                    let mut metrics = Map::new();
+                    metrics.insert("item_category".into(), json!(safe_cat));
+                    metrics.insert("threshold_inr".into(), json!(threshold_inr));
+                    metrics.insert("threshold_label".into(), json!(threshold_label));
+                    metrics.insert("cluster_po_count".into(), json!(best_award_cluster.len()));
+                    metrics.insert(
+                        "cluster_sum_inr".into(),
+                        json!(round_dp(best_award_sum, 2)),
+                    );
+                    metrics.insert("span_days".into(), json!(span_days));
+                    metrics.insert("date_basis".into(), json!("award_date"));
+                    metrics.insert("amount_type".into(), json!("award_value"));
+                    metrics.insert(
+                        "evidence_type".into(),
+                        json!("award_order_temporal_cluster"),
+                    );
+                    metrics.insert("splitting_claim_supported".into(), json!(true));
+                    metrics.insert("has_award_evidence".into(), json!(true));
+                    metrics.insert("min_threshold_pct".into(), json!(min_ratio));
+                    metrics.insert("max_threshold_pct".into(), json!(max_ratio));
+                    metrics.insert(
+                        "threshold_multiple".into(),
+                        json!(round_dp(best_award_sum / threshold_inr, 2)),
+                    );
+                    metrics.insert(
+                        "governing_instrument".into(),
+                        json!(cluster_sched.governing_instrument),
+                    );
+                    metrics.insert("threshold_scope".into(), json!(cluster_sched.threshold_scope));
+                    metrics.insert(
+                        "threshold_effective_date".into(),
+                        json!(cluster_sched.threshold_effective_date),
+                    );
+                    metrics.insert(
+                        "statutory_applicability_verified".into(),
+                        json!(cluster_sched.statutory_applicability_verified),
+                    );
+                    metrics.insert("fiscal_year_start".into(), json!(fy_start));
+                    metrics.insert("fiscal_year_end".into(), json!(fy_end));
+
+                    let loc_pairs: Vec<(usize, &Record)> =
+                        best_award_cluster.iter().map(|x| (x.idx, x.rec)).collect();
+                    leads.push(AuditLead {
+                        title: format!(
+                            "Procurement Red-Flag Lead: {} Awarded POs Clustering Below {threshold_label} — {safe_buyer}",
+                            best_award_cluster.len()
+                        ),
+                        summary,
+                        methodology_code: "M2".to_string(),
+                        entity_name: safe_buyer.clone(),
+                        jurisdiction: sample_jur.clone(),
+                        fiscal_year: fy_display,
+                        fiscal_year_start: fy_start,
+                        fiscal_year_end: fy_end,
+                        source_locator: Some(row_locator(&loc_pairs, 10)),
+                        amount_type: Some("award_value".to_string()),
+                        monetary_exposure_inr: clamp_nonneg_finite(round_dp(best_award_sum, 2)),
+                        severity: severity_from_exposure(
+                            best_award_sum,
+                            best_award_cluster.len() >= 4,
+                        ),
+                        anomaly_metrics: metrics,
+                        rule_triggered: format!(
+                            "{rule_anchor}; CVC Splitting Circulars (>=3 dated awarded POs in 85%-99.9% band within 60d summing > threshold)"
+                        ),
+                        citations,
+                        benign_explanations: vec![
+                            "Staggered budget allocations or phased sub-office indents can lawfully produce separate purchase orders across a 60-day period.".to_string(),
+                            "Emergent operational requirements or distinct delivery locations may necessitate independent call-offs under approved rate contracts.".to_string(),
+                            "Standardized unit pack sizes or GeM lot limits can naturally price individual orders just below administrative ceilings.".to_string(),
+                        ],
+                        suggested_authority: safe_buyer,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+
+                // Track B: Tender-estimate / undated price-band observation ONLY
+                // Exclude dated award_value rows (Track A rows cleared by spacing must never enter Track B).
+                let track_b_hugging: Vec<M2Row<'_>> = hugging
+                    .iter()
+                    .copied()
+                    .filter(|h| !(h.val_type_is_award && h.order_dt.is_some()))
+                    .collect();
+                if track_b_hugging.len() < min_cluster_count {
+                    continue;
+                }
+
+                let mut dated_tenders: Vec<M2Row<'_>> = track_b_hugging
+                    .iter()
+                    .copied()
+                    .filter(|h| h.tender_pub_dt.is_some())
+                    .collect();
+                dated_tenders.sort_by_key(|item| (item.tender_pub_dt, item.idx));
+
+                let mut obs_cluster: Vec<M2Row<'_>> = Vec::new();
+                let mut obs_sum = 0.0_f64;
+                let mut obs_date_basis = "unrecorded";
+                let mut obs_span_days: Option<i64> = None;
+
+                if dated_tenders.len() >= min_cluster_count {
+                    let mut right = 0_usize;
+                    let mut running_sum = 0.0_f64;
+                    for left in 0..dated_tenders.len() {
+                        let Some(start_dt) = dated_tenders[left].tender_pub_dt else {
+                            continue;
+                        };
+                        while right < dated_tenders.len() {
+                            let Some(r_dt) = dated_tenders[right].tender_pub_dt else {
+                                break;
+                            };
+                            if (r_dt - start_dt).num_days() <= window_days_limit {
+                                running_sum += dated_tenders[right].val;
+                                right += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let count = right.saturating_sub(left);
+                        if count >= min_cluster_count
+                            && running_sum > threshold_inr
+                            && running_sum > obs_sum
+                        {
+                            obs_sum = running_sum;
+                            obs_cluster = dated_tenders[left..right].to_vec();
+                        }
+                        running_sum -= dated_tenders[left].val;
+                    }
+                    if !obs_cluster.is_empty() {
+                        let pub_dates: Vec<NaiveDate> = obs_cluster
+                            .iter()
+                            .filter_map(|x| x.tender_pub_dt)
+                            .collect();
+                        obs_date_basis = "tender_published_date";
+                        if let (Some(&mn), Some(&mx)) = (pub_dates.iter().min(), pub_dates.iter().max())
+                        {
+                            if pub_dates.len() >= 2 {
+                                obs_span_days = Some((mx - mn).num_days());
+                            }
+                        }
+                    }
+                }
+
+                if obs_cluster.is_empty() {
+                    // R4-HIGH-39: Only genuinely UNDATED tender estimates may enter the undated fallback!
+                    let undated_tenders: Vec<M2Row<'_>> = track_b_hugging
+                        .iter()
+                        .copied()
+                        .filter(|h| h.order_dt.is_none() && h.tender_pub_dt.is_none())
+                        .collect();
+                    let u_sum: f64 = undated_tenders.iter().map(|x| x.val).sum();
+                    if undated_tenders.len() >= min_cluster_count && u_sum > threshold_inr {
+                        obs_cluster = undated_tenders;
+                        obs_sum = u_sum;
+                        obs_date_basis = "unrecorded";
+                        obs_span_days = None;
+                    }
+                }
+
+                if obs_cluster.is_empty() {
+                    continue;
+                }
+
+                for item in &obs_cluster {
+                    flagged_record_indices.insert(item.idx);
+                }
+
+                let ratios: Vec<f64> = obs_cluster
+                    .iter()
+                    .map(|x| round_dp((x.val / threshold_inr) * 100.0, 2))
+                    .collect();
+                let min_ratio = ratios.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_ratio = ratios.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let obs_amount_type = summarize_amount_type(
+                    &obs_cluster
+                        .iter()
+                        .map(|x| x.val_type.to_string())
+                        .collect::<Vec<_>>(),
+                );
+                let obs_recs: Vec<&Record> = obs_cluster.iter().map(|x| x.rec).collect();
+                let (fy_display, fy_start, fy_end, _) = extract_fiscal_year_span(&obs_recs);
+                let bid_open_dates: BTreeSet<NaiveDate> = obs_cluster
+                    .iter()
+                    .filter_map(|x| x.bid_open_dt)
+                    .collect();
+                let bid_open_span_days: Option<i64> =
+                    match (bid_open_dates.first().copied(), bid_open_dates.last().copied()) {
+                        (Some(mn), Some(mx)) if bid_open_dates.len() >= 2 => {
+                            Some((mx - mn).num_days())
+                        }
+                        _ => None,
+                    };
+
+                let safe_buyer = neutralize_external_text(&buyer);
+                let safe_cat = neutralize_external_text(&category);
+
+                let citations: Vec<Citation> = obs_cluster
+                    .iter()
+                    .take(6)
+                    .map(|item| {
+                        let id = first_nonempty_str(item.rec, &["tender_id", "ocid"], "None");
+                        let pub_s = item
+                            .tender_pub_dt
+                            .map(|d| d.format("%Y-%m-%d").to_string())
+                            .unwrap_or_else(|| "unrecorded".to_string());
+                        let bo_s = item
+                            .bid_open_dt
+                            .map(|d| d.format("%Y-%m-%d").to_string())
+                            .unwrap_or_else(|| "unrecorded".to_string());
+                        build_citation(
+                            item.rec,
+                            item.idx,
+                            format!(
+                                "Tender {id}: {}=INR {} ({:.1}% of {threshold_label}); tender_published={pub_s}; bid_opening={bo_s}; award_date=unrecorded",
+                                item.val_type,
+                                format_commas_0(item.val),
+                                (item.val / threshold_inr) * 100.0
+                            ),
+                        )
+                    })
+                    .collect();
+
+                let timing_clause = if let Some(sd) = obs_span_days {
+                    format!("published across {sd} day(s) by tender publication date")
+                } else if !bid_open_dates.is_empty() {
+                    let bo_span_s = bid_open_span_days
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|| "None".to_string());
+                    format!(
+                        "with award and tender publication dates unrecorded ({} distinct bid-opening date(s) spanning {bo_span_s} days)",
+                        bid_open_dates.len()
+                    )
+                } else {
+                    "with award and tender publication dates unrecorded".to_string()
+                };
+
+                let summary = format!(
+                    "Price-band observation (tender estimates only; no award-date evidence) in {safe_buyer} ({sample_jur}, {fy_display}) for '{safe_cat}': {} tender records {timing_clause} carry {obs_amount_type} values between {min_ratio:.1}% and {max_ratio:.1}% of the {threshold_label} reference band ({rule_anchor}), totalling INR {} in {obs_amount_type}. Because neither award dates nor award values are present in these source rows, this observation does NOT establish same-day ordering or statutory split-tendering; governing scope: {}.",
+                    obs_cluster.len(),
+                    format_commas_0(obs_sum),
+                    schedule.governing_instrument
+                );
+
+                let obs_severity = if obs_date_basis == "tender_published_date" {
+                    Severity::Medium
+                } else {
+                    Severity::Low
+                };
+
+                let mut metrics = Map::new();
+                metrics.insert("item_category".into(), json!(safe_cat));
+                metrics.insert("threshold_inr".into(), json!(threshold_inr));
+                metrics.insert("threshold_label".into(), json!(threshold_label));
+                metrics.insert("cluster_po_count".into(), json!(obs_cluster.len()));
+                metrics.insert("tender_count".into(), json!(obs_cluster.len()));
+                metrics.insert("cluster_sum_inr".into(), json!(round_dp(obs_sum, 2)));
+                metrics.insert("span_days".into(), json!(obs_span_days));
+                metrics.insert("date_basis".into(), json!(obs_date_basis));
+                metrics.insert("amount_type".into(), json!(obs_amount_type));
+                metrics.insert(
+                    "evidence_type".into(),
+                    json!("tender_estimate_price_band_observation"),
+                );
+                metrics.insert("splitting_claim_supported".into(), json!(false));
+                metrics.insert("has_award_evidence".into(), json!(false));
+                metrics.insert(
+                    "distinct_bid_opening_dates".into(),
+                    json!(bid_open_dates.len()),
+                );
+                metrics.insert("bid_opening_span_days".into(), json!(bid_open_span_days));
+                metrics.insert("min_threshold_pct".into(), json!(min_ratio));
+                metrics.insert("max_threshold_pct".into(), json!(max_ratio));
+                metrics.insert(
+                    "threshold_multiple".into(),
+                    json!(round_dp(obs_sum / threshold_inr, 2)),
+                );
+                metrics.insert(
+                    "governing_instrument".into(),
+                    json!(schedule.governing_instrument),
+                );
+                metrics.insert("threshold_scope".into(), json!(schedule.threshold_scope));
+                metrics.insert(
+                    "threshold_effective_date".into(),
+                    json!(schedule.threshold_effective_date),
+                );
+                metrics.insert(
+                    "statutory_applicability_verified".into(),
+                    json!(schedule.statutory_applicability_verified),
+                );
+                metrics.insert("fiscal_year_start".into(), json!(fy_start));
+                metrics.insert("fiscal_year_end".into(), json!(fy_end));
+
+                let loc_pairs: Vec<(usize, &Record)> =
+                    obs_cluster.iter().map(|x| (x.idx, x.rec)).collect();
+                leads.push(AuditLead {
+                    title: format!(
+                        "Price-Band Observation (Tender Estimates): {} Tenders Near {threshold_label} — {safe_buyer}",
+                        obs_cluster.len()
+                    ),
+                    summary,
+                    methodology_code: "M2".to_string(),
+                    entity_name: safe_buyer.clone(),
+                    jurisdiction: sample_jur.clone(),
+                    fiscal_year: fy_display,
+                    fiscal_year_start: fy_start,
+                    fiscal_year_end: fy_end,
+                    source_locator: Some(row_locator(&loc_pairs, 10)),
+                    amount_type: Some(obs_amount_type.clone()),
+                    monetary_exposure_inr: clamp_nonneg_finite(round_dp(obs_sum, 2)),
+                    severity: obs_severity,
+                    anomaly_metrics: metrics,
+                    rule_triggered: format!(
+                        "Price-Band Observation Only ({rule_anchor}; amount_type={obs_amount_type}; award dates unrecorded — splitting claim not established)"
+                    ),
+                    citations,
+                    benign_explanations: vec![
+                        "Source rows contain tender estimates without award dates or award values; distinct tenders may have been issued across months or fiscal years and may not have been awarded.".to_string(),
+                        "Applicable State Public Procurement Rules and Delegation of Financial Powers (DFP) monetary limits may differ materially from Central GFR 2017 ceilings.".to_string(),
+                        "Standardized departmental cost estimates, recurring district-level works, or phased budget releases can naturally fall within the same nominal price band.".to_string(),
+                    ],
+                    suggested_authority: safe_buyer,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    for (idx, val) in record_vals.iter().enumerate() {
+        if flagged_record_indices.contains(&idx) {
+            continue;
+        }
+        if *val <= 0.0 {
+            unevaluable_indices.insert(idx);
+        }
+    }
+
+    let cleared_count = records
+        .len()
+        .saturating_sub(flagged_record_indices.len())
+        .saturating_sub(unevaluable_indices.len());
+    let (top_leads, total_detected) = cap_leads_deterministically(leads, ctx, 5);
+    let omitted_leads = total_detected.saturating_sub(top_leads.len());
+    let lead_note = if total_detected > top_leads.len() {
+        format!(
+            "top {} of {} threshold/price-band lead(s)",
+            top_leads.len(),
+            total_detected
+        )
+    } else {
+        format!("{} threshold/price-band lead(s)", top_leads.len())
+    };
+    let overall_amount_type = summarize_amount_type(&all_amount_types);
+    let summary_text = format!(
+        "M2 scanned {} procurement records across {} buyer-category groups (INR {} in {overall_amount_type}): {lead_note}, {cleared_count} cleared record(s), {} unevaluable record(s).",
+        records.len(),
+        grouped.len(),
+        format_commas_0(total_audited),
+        unevaluable_indices.len()
+    );
+
+    let mut engine_meta = Map::new();
+    engine_meta.insert("summary".into(), json!(summary_text));
+    engine_meta.insert("unevaluable_count".into(), json!(unevaluable_indices.len()));
+    engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert("amount_type".into(), json!(overall_amount_type));
+
+    Ok(EngineOutput {
+        leads: top_leads,
+        cleared_count,
+        unevaluable_count: unevaluable_indices.len(),
+        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        omitted_leads,
+        amount_type: overall_amount_type,
+        engine_meta,
+    })
+}
+
+/// M3: Repeat-winner vendor HHI > 0.35, top vendor share > 40%, or narrow bid-spread clustering (<= 3%).
+pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    let hhi_threshold = to_float(ctx.get("hhi_threshold"), 0.35);
+    let share_threshold = to_float(ctx.get("share_threshold"), 0.40);
+    let min_group_tenders = to_int_opt(ctx.get("min_group_tenders")).unwrap_or(4).max(1) as usize;
+
+    let mut total_audited = 0.0_f64;
+    let mut grouped_awarded: BTreeMap<(String, String), Vec<(usize, &Record)>> = BTreeMap::new();
+    let mut grouped_excluded: HashMap<(String, String), Vec<(usize, &Record)>> = HashMap::new();
+    let mut m3_buyer_labels: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut m3_cat_labels: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut unawarded_cleared: usize = 0;
+
+    for (idx, rec) in records.iter().enumerate() {
+        let buyer_raw = first_nonempty_str(
+            rec,
+            &["buyer_name", "buyer/name", "entity_name", "department"],
+            "Unspecified Public Buyer",
+        );
+        let cat_raw = first_nonempty_str(
+            rec,
+            &[
+                "item_category",
+                "tenderclassification/description",
+                "tender/classification/description",
+                "category",
+            ],
+            "General Procurement",
+        );
+        let buyer_key = norm_key_str(&buyer_raw, "unspecified public buyer");
+        let cat_key = norm_key_str(&cat_raw, "general procurement");
+        *m3_buyer_labels
+            .entry(buyer_key.clone())
+            .or_default()
+            .entry(buyer_raw)
+            .or_insert(0) += 1;
+        *m3_cat_labels
+            .entry(cat_key.clone())
+            .or_default()
+            .entry(cat_raw)
+            .or_insert(0) += 1;
+
+        let vendor_raw = first_nonempty_str(
+            rec,
+            &[
+                "vendor_name",
+                "supplier_name",
+                "awardee",
+                "awards/0/suppliers/0/name",
+            ],
+            "",
+        );
+        let val = extract_m3_award_value(rec);
+        total_audited += val.max(0.0);
+        if vendor_raw.is_empty() || val <= 0.0 {
+            unawarded_cleared += 1;
+            grouped_excluded
+                .entry((buyer_key, cat_key))
+                .or_default()
+                .push((idx, rec));
+            continue;
+        }
+        grouped_awarded
+            .entry((buyer_key, cat_key))
+            .or_default()
+            .push((idx, rec));
+    }
+
+    let mut leads: Vec<AuditLead> = Vec::new();
+    let mut cleared_count = unawarded_cleared;
+
+    for ((buyer_key, cat_key), rows) in &grouped_awarded {
+        let buyer = m3_buyer_labels
+            .get(buyer_key)
+            .map(|c| canonical_display_label(c, "Unspecified Public Buyer"))
+            .unwrap_or_else(|| "Unspecified Public Buyer".to_string());
+        let category = m3_cat_labels
+            .get(cat_key)
+            .map(|c| canonical_display_label(c, "General Procurement"))
+            .unwrap_or_else(|| "General Procurement".to_string());
+
+        let mut vendor_totals: BTreeMap<String, f64> = BTreeMap::new();
+        let mut vendor_counts: HashMap<String, usize> = HashMap::new();
+        let mut vendor_labels: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let mut group_value = 0.0_f64;
+
+        let mut spread_values: Vec<f64> = Vec::new();
+        let mut narrow_spread_rows: Vec<(usize, &Record, f64)> = Vec::new();
+
+        for &(idx, rec) in rows {
+            let val = extract_m3_award_value(rec);
+            let vendor_raw = first_nonempty_str(
+                rec,
+                &[
+                    "vendor_name",
+                    "supplier_name",
+                    "awardee",
+                    "awards/0/suppliers/0/name",
+                ],
+                "",
+            );
+            let vendor_key = norm_key_str(&vendor_raw, "");
+            if val > 0.0 && !vendor_key.is_empty() {
+                *vendor_totals.entry(vendor_key.clone()).or_insert(0.0) += val;
+                *vendor_counts.entry(vendor_key.clone()).or_insert(0) += 1;
+                *vendor_labels
+                    .entry(vendor_key)
+                    .or_default()
+                    .entry(vendor_raw)
+                    .or_insert(0) += 1;
+                group_value += val;
+            }
+
+            // Guard l1_bid_inr: null and include exact 0.0% / L1 == L2 spreads
+            let l1_opt = to_float_opt(rec.get("l1_bid_inr"));
+            let l1 = match l1_opt {
+                Some(v) if v > 0.0 => Some(v),
+                _ if val > 0.0 => Some(val),
+                _ => None,
+            };
+            let l2 = to_float_opt(rec.get("l2_bid_inr"));
+            let raw_spread = to_float_opt(rec.get("bid_spread_pct"))
+                .or_else(|| to_float_opt(rec.get("l1_l2_spread_pct")));
+
+            if let Some(sp) = raw_spread {
+                if sp >= 0.0 {
+                    spread_values.push(sp);
+                    if sp <= 3.0 {
+                        narrow_spread_rows.push((idx, rec, sp));
+                    }
+                }
+            } else if let (Some(l1v), Some(l2v)) = (l1, l2) {
+                if l1v > 0.0 && l2v >= l1v {
+                    let spread_pct = ((l2v - l1v) / l1v) * 100.0;
+                    spread_values.push(spread_pct);
+                    if spread_pct <= 3.0 {
+                        narrow_spread_rows.push((idx, rec, spread_pct));
+                    }
+                }
+            }
+        }
+
+        if group_value <= 0.0 || vendor_totals.is_empty() {
+            cleared_count += rows.len();
+            continue;
+        }
+
+        let shares: Vec<(String, f64)> = vendor_totals
+            .iter()
+            .map(|(vk, amt)| (vk.clone(), *amt / group_value))
+            .collect();
+        let hhi: f64 = shares.iter().map(|(_, s)| s * s).sum();
+        let Some((top_vendor_key, top_share)) = shares.iter().max_by(|(ka, sa), (kb, sb)| {
+            sa.total_cmp(sb).then_with(|| ka.cmp(kb))
+        }) else {
+            cleared_count += rows.len();
+            continue;
+        };
+        let top_vendor_key = top_vendor_key.clone();
+        let top_share = *top_share;
+        let top_vendor = vendor_labels
+            .get(&top_vendor_key)
+            .map(|c| canonical_display_label(c, &top_vendor_key))
+            .unwrap_or_else(|| top_vendor_key.clone());
+
+        let narrow_ratio = if !spread_values.is_empty() {
+            (narrow_spread_rows.len() as f64) / (spread_values.len() as f64)
+        } else {
+            0.0
+        };
+
+        let hhi_triggered = rows.len() >= min_group_tenders && hhi > hhi_threshold;
+        let share_triggered = rows.len() >= min_group_tenders && top_share > share_threshold;
+        let narrow_triggered = narrow_spread_rows.len() >= 3 && narrow_ratio >= 0.60;
+
+        if !(hhi_triggered || share_triggered || narrow_triggered) {
+            cleared_count += rows.len();
+            continue;
+        }
+
+        let mut thresholds_triggered: Vec<&'static str> = Vec::new();
+        let mut rules_hit: Vec<String> = Vec::new();
+        if hhi_triggered {
+            thresholds_triggered.push("hhi");
+            rules_hit.push(format!("HHI={hhi:.3} > {hhi_threshold:.2}"));
+        }
+        if share_triggered {
+            thresholds_triggered.push("top_supplier_share");
+            rules_hit.push(format!(
+                "top_supplier_share={:.2}% > {:.0}%",
+                top_share * 100.0,
+                share_threshold * 100.0
+            ));
+        }
+        if narrow_triggered {
+            thresholds_triggered.push("narrow_bid_spread");
+            let avg_spread = narrow_spread_rows.iter().map(|x| x.2).sum::<f64>()
+                / (narrow_spread_rows.len() as f64);
+            rules_hit.push(format!(
+                "narrow_l2_l1_spread={}/{} tenders (avg {avg_spread:.2}%)",
+                narrow_spread_rows.len(),
+                spread_values.len()
+            ));
+        }
+
+        let excluded_rows = grouped_excluded
+            .get(&(buyer_key.clone(), cat_key.clone()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let total_group_rows = rows.len() + excluded_rows.len();
+        let excluded_row_share_pct = if total_group_rows > 0 {
+            round_dp((excluded_rows.len() as f64 / total_group_rows as f64) * 100.0, 2)
+        } else {
+            0.0
+        };
+        let excluded_est_value: f64 = excluded_rows
+            .iter()
+            .map(|(_, r)| extract_proc_value(r))
+            .sum();
+        let total_group_est_plus_award = group_value + excluded_est_value;
+        let excluded_value_share_pct = if total_group_est_plus_award > 0.0 {
+            round_dp((excluded_est_value / total_group_est_plus_award) * 100.0, 2)
+        } else {
+            0.0
+        };
+
+        let mut all_recs: Vec<&Record> = rows.iter().map(|(_, r)| *r).collect();
+        all_recs.extend(excluded_rows.iter().map(|(_, r)| *r));
+        let awarded_recs: Vec<&Record> = rows.iter().map(|(_, r)| *r).collect();
+        let jurisdiction = resolve_group_jurisdiction(&all_recs, "Union of India");
+        let (fy_display, fy_start, fy_end, fy_list) = extract_fiscal_year_span(&awarded_recs);
+
+        let top_vendor_total = vendor_totals
+            .get(&top_vendor_key)
+            .copied()
+            .unwrap_or(0.0);
+        let top_vendor_count = vendor_counts.get(&top_vendor_key).copied().unwrap_or(0);
+        let exposure_inr = if hhi_triggered || share_triggered {
+            top_vendor_total
+        } else {
+            group_value
+        };
+
+        let safe_buyer = neutralize_external_text(&buyer);
+        let safe_cat = neutralize_external_text(&category);
+        let safe_vendor = neutralize_external_text(&top_vendor);
+
+        let citations: Vec<Citation> = rows
+            .iter()
+            .take(5)
+            .map(|&(idx, rec)| {
+                let cid = first_nonempty_str(rec, &["tender_id", "contract_id", "ocid"], "None");
+                let vname = first_nonempty_str(
+                    rec,
+                    &[
+                        "vendor_name",
+                        "supplier_name",
+                        "awardee",
+                        "awards/0/suppliers/0/name",
+                    ],
+                    "None",
+                );
+                build_citation(
+                    rec,
+                    idx,
+                    format!(
+                        "Contract {cid}: vendor={vname}, award_value=INR {}",
+                        format_commas_0(extract_m3_award_value(rec))
+                    ),
+                )
+            })
+            .collect();
+
+        let title_signal = if hhi_triggered && share_triggered {
+            format!(
+                "HHI {hhi:.2} & Top-Supplier Share {:.1}%",
+                top_share * 100.0
+            )
+        } else if hhi_triggered {
+            format!("HHI {hhi:.2} > {hhi_threshold:.2}")
+        } else if share_triggered {
+            format!(
+                "Top-Supplier Share {:.1}% > {:.0}% (HHI {hhi:.2} below {hhi_threshold:.2})",
+                top_share * 100.0,
+                share_threshold * 100.0
+            )
+        } else {
+            "Narrow L1-L2 Bid-Spread Clustering".to_string()
+        };
+
+        let hhi_status_clause = if hhi_triggered {
+            format!("HHI {hhi:.3} exceeded {hhi_threshold:.2}")
+        } else {
+            format!("HHI {hhi:.3} remained below the {hhi_threshold:.2} threshold")
+        };
+
+        let summary = format!(
+            "Statistical divergence in vendor award concentration for {safe_buyer} — '{safe_cat}' ({jurisdiction}, {fy_display}): across {} awarded contracts with identified suppliers totaling INR {} (excluding {} unawarded/unidentified row(s), {excluded_row_share_pct:.1}% of {total_group_rows} group rows), {hhi_status_clause}, while top supplier {safe_vendor} held {:.2}% ({top_vendor_count} contracts, INR {}). Fired threshold(s): {} ({}). Concentration warrants review of market structure, specifications, and procurement context.",
+            rows.len(),
+            format_commas_0(group_value),
+            excluded_rows.len(),
+            top_share * 100.0,
+            format_commas_0(top_vendor_total),
+            thresholds_triggered.join(", "),
+            rules_hit.join("; ")
+        );
+
+        let mut metrics = Map::new();
+        metrics.insert("item_category".into(), json!(safe_cat));
+        metrics.insert("tender_count".into(), json!(rows.len()));
+        metrics.insert("total_group_rows".into(), json!(total_group_rows));
+        metrics.insert("excluded_row_count".into(), json!(excluded_rows.len()));
+        metrics.insert(
+            "excluded_row_share_pct".into(),
+            json!(excluded_row_share_pct),
+        );
+        metrics.insert(
+            "excluded_estimate_value_inr".into(),
+            json!(round_dp(excluded_est_value, 2)),
+        );
+        metrics.insert(
+            "excluded_value_share_pct".into(),
+            json!(excluded_value_share_pct),
+        );
+        metrics.insert("distinct_vendors".into(), json!(vendor_totals.len()));
+        metrics.insert("hhi".into(), json!(round_dp(hhi, 4)));
+        metrics.insert("hhi_threshold".into(), json!(hhi_threshold));
+        metrics.insert("hhi_triggered".into(), json!(hhi_triggered));
+        metrics.insert("top_vendor_name".into(), json!(safe_vendor));
+        metrics.insert(
+            "top_vendor_share_pct".into(),
+            json!(round_dp(top_share * 100.0, 2)),
+        );
+        metrics.insert(
+            "top_supplier_share_threshold_pct".into(),
+            json!(round_dp(share_threshold * 100.0, 2)),
+        );
+        metrics.insert(
+            "top_supplier_share_triggered".into(),
+            json!(share_triggered),
+        );
+        metrics.insert("narrow_spread_triggered".into(), json!(narrow_triggered));
+        metrics.insert("thresholds_triggered".into(), json!(thresholds_triggered));
+        metrics.insert(
+            "top_vendor_value_inr".into(),
+            json!(round_dp(top_vendor_total, 2)),
+        );
+        metrics.insert(
+            "narrow_spread_count".into(),
+            json!(narrow_spread_rows.len()),
+        );
+        metrics.insert(
+            "narrow_spread_ratio_pct".into(),
+            json!(round_dp(narrow_ratio * 100.0, 2)),
+        );
+        metrics.insert("group_total_value_inr".into(), json!(round_dp(group_value, 2)));
+        metrics.insert("amount_type".into(), json!("award_value"));
+        metrics.insert("fiscal_year_start".into(), json!(fy_start));
+        metrics.insert("fiscal_year_end".into(), json!(fy_end));
+        metrics.insert("fiscal_years_observed".into(), json!(fy_list));
+
+        leads.push(AuditLead {
+            title: format!("Statistical Divergence: {title_signal} in {safe_cat} — {safe_buyer}"),
+            summary,
+            methodology_code: "M3".to_string(),
+            entity_name: safe_buyer.clone(),
+            jurisdiction,
+            fiscal_year: fy_display,
+            fiscal_year_start: fy_start,
+            fiscal_year_end: fy_end,
+            source_locator: Some(row_locator(rows, 10)),
+            amount_type: Some("award_value".to_string()),
+            monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure_inr, 2)),
+            severity: severity_from_exposure(exposure_inr, hhi >= 0.50 || narrow_triggered),
+            anomaly_metrics: metrics,
+            rule_triggered: format!(
+                "CCI Bid-Rigging Indicators & OECD Concentration Metrics ({})",
+                rules_hit.join("; ")
+            ),
+            citations,
+            benign_explanations: vec![
+                "A niche technical domain or regional market may have only a small pool of qualified vendors capable of meeting statutory performance criteria.".to_string(),
+                "Repeated awards to one supplier across multiple fiscal years may reflect genuine price competitiveness or call-offs under a lawfully bid multi-year rate contract.".to_string(),
+                "Narrow L1-L2 bid spreads can also arise when bidders independently benchmark against transparent GeM catalog prices or published PWD Schedule of Rates.".to_string(),
+            ],
+            suggested_authority: safe_buyer,
+            ..Default::default()
+        });
+    }
+
+    let (top_leads, total_detected) = cap_leads_deterministically(leads, ctx, 5);
+    let omitted_leads = total_detected.saturating_sub(top_leads.len());
+    let lead_note = if total_detected > top_leads.len() {
+        format!(
+            "top {} of {} concentration/spread lead(s)",
+            top_leads.len(),
+            total_detected
+        )
+    } else {
+        format!("{} concentration/spread lead(s)", top_leads.len())
+    };
+    let summary_text = format!(
+        "M3 scanned {} contract records across {} awarded buyer-category groups (INR {} in award_value): {lead_note}, {cleared_count} cleared/excluded record(s).",
+        records.len(),
+        grouped_awarded.len(),
+        format_commas_0(total_audited)
+    );
+
+    let mut engine_meta = Map::new();
+    engine_meta.insert("summary".into(), json!(summary_text));
+    engine_meta.insert("unevaluable_count".into(), json!(0));
+    engine_meta.insert("excluded_unawarded_count".into(), json!(unawarded_cleared));
+    engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert("amount_type".into(), json!("award_value"));
+
+    Ok(EngineOutput {
+        leads: top_leads,
+        cleared_count,
+        unevaluable_count: 0,
+        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        omitted_leads,
+        amount_type: "award_value".to_string(),
+        engine_meta,
+    })
+}
+
+fn get_m4_award_val(rec: &Record, unit_price: f64, qty: f64) -> (f64, bool) {
+    if rec.get("has_award") == Some(&Value::Bool(false)) {
+        return (0.0, false);
+    }
+    for key in [
+        "awarded_value_inr",
+        "award_amount_inr",
+        "contract_value_inr",
+        "awards/0/value/amount",
+    ] {
+        if let Some(val) = to_float_opt(rec.get(key)) {
+            if val > 0.0 {
+                return (val, true);
+            }
+        }
+    }
+    if let Some(aw_val) = to_float_opt(rec.get("award_value_inr")) {
+        if aw_val > 0.0 {
+            return (aw_val, true);
+        }
+    }
+    if unit_price > 0.0 {
+        return (unit_price * qty, false);
+    }
+    (0.0, false)
+}
+
+/// M4: Unit-price outliers (>2.5 MAD or >1.75x peer median), post-award escalation, and award-vs-estimate variance.
+pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    let mad_cutoff = to_float(ctx.get("mad_cutoff"), 2.5);
+    let median_ratio_cutoff = to_float(ctx.get("median_ratio_cutoff"), 1.75);
+    let escalation_cutoff_pct = to_float(ctx.get("escalation_cutoff_pct"), 20.0);
+    let min_tender_estimate_inr = to_float(ctx.get("min_tender_estimate_inr"), 10_000.0);
+    let min_escalation_inr = to_float(ctx.get("min_escalation_inr"), 100_000.0);
+
+    let mut total_audited = 0.0_f64;
+    let mut by_sku: HashMap<(String, String), Vec<f64>> = HashMap::new();
+
+    for rec in records {
+        let unit_price = to_float(rec.get("unit_price_inr"), 0.0);
+        let qty = to_float_opt(rec.get("quantity"))
+            .filter(|&q| q > 0.0)
+            .unwrap_or(1.0);
+        let tender_est = first_num(
+            rec,
+            &[
+                "tender_estimate_inr",
+                "tender_value_inr",
+                "tender/value/amount",
+            ],
+            0.0,
+        );
+        let (awarded, _) = get_m4_award_val(rec, unit_price, qty);
+        let final_val = first_num(rec, &["final_value_inr", "revised_value_inr"], 0.0);
+        total_audited += tender_est.max(awarded).max(final_val).max(0.0);
+
+        if unit_price > 0.0 {
+            let (sku_key, _, _) = m4_sku_key(rec, unit_price);
+            by_sku.entry(sku_key).or_default().push(unit_price);
+        }
+    }
+
+    let mut sku_stats: HashMap<(String, String), (f64, f64, usize)> = HashMap::new();
+    for (key, prices) in &by_sku {
+        let med = median_f64(prices);
+        let deviations: Vec<f64> = prices.iter().map(|p| (p - med).abs()).collect();
+        let mad = median_f64(&deviations);
+        sku_stats.insert(key.clone(), (med, mad, prices.len()));
+    }
+
+    let mut leads: Vec<AuditLead> = Vec::new();
+    let mut flagged_indices: HashSet<usize> = HashSet::new();
+
+    for (idx, rec) in records.iter().enumerate() {
+        let unit_price = to_float(rec.get("unit_price_inr"), 0.0);
+        let qty = to_float_opt(rec.get("quantity"))
+            .filter(|&q| q > 0.0)
+            .unwrap_or(1.0);
+        let tender_est = first_num(
+            rec,
+            &[
+                "tender_estimate_inr",
+                "tender_value_inr",
+                "tender/value/amount",
+            ],
+            0.0,
+        );
+        let (awarded, has_explicit_award) = get_m4_award_val(rec, unit_price, qty);
+        let final_val = first_num(rec, &["final_value_inr", "revised_value_inr"], 0.0);
+        let has_final_field = !val_to_clean_str(rec.get("final_value_inr")).is_empty()
+            || !val_to_clean_str(rec.get("revised_value_inr")).is_empty();
+        let has_final_val = has_final_field && final_val > 0.0;
+
+        let est_dt = first_date(
+            rec,
+            &[
+                "tender_estimate_date",
+                "tender_published_date",
+                "tender/datePublished",
+                "tender_start_date",
+            ],
+        );
+        let aw_dt = first_date(rec, &["award_date", "awards/0/date"]);
+        let fin_dt = first_date(
+            rec,
+            &["final_cost_date", "completion_date", "disbursement_date"],
+        );
+
+        let (key, cat_display, unit_display) = m4_sku_key(rec, unit_price);
+
+        let mut price_outlier = false;
+        let mut med_price = 0.0_f64;
+        let mut mad_val = 0.0_f64;
+        let mut price_ratio = 1.0_f64;
+        let mut mad_multiple = 0.0_f64;
+        let mut excess_price_inr = 0.0_f64;
+
+        if unit_price > 0.0 {
+            let benchmark = to_float(rec.get("benchmark_unit_price_inr"), 0.0);
+            let (med_val, mad_calc, peer_n) = sku_stats.get(&key).copied().unwrap_or((0.0, 0.0, 0));
+            // R4-MED-38: Require peer_n >= 4 for peer-median outliers; never mix an external benchmark
+            // with a peer MAD computed around a different center.
+            let use_peer_group = peer_n >= 4 && med_val > 0.0;
+            let use_external_benchmark = !use_peer_group && benchmark > 0.0;
+            let ref_median = if use_peer_group {
+                med_val
+            } else if use_external_benchmark {
+                benchmark
+            } else {
+                0.0
+            };
+
+            if ref_median > 0.0 {
+                med_price = ref_median;
+                mad_val = if use_peer_group { mad_calc } else { 0.0 };
+                price_ratio = unit_price / ref_median;
+                if use_peer_group && mad_val > 0.0 {
+                    mad_multiple = (unit_price - ref_median) / mad_val;
+                }
+                if (use_peer_group
+                    && mad_val > 0.0
+                    && mad_multiple > mad_cutoff
+                    && price_ratio > 1.35)
+                    || price_ratio > median_ratio_cutoff
+                {
+                    price_outlier = true;
+                    excess_price_inr = ((unit_price - ref_median) * qty).max(0.0);
+                }
+            }
+        }
+
+        // Check 4B: Post-award cost variation (requires explicit award value!)
+        let mut escalation_flag = false;
+        let mut escalation_pct = 0.0_f64;
+        let mut escalation_inr = 0.0_f64;
+        let mut escalation_kind = "none";
+        let mut comparison_basis = "unit_price_benchmark";
+        let mut is_final_cost_overrun = false;
+        let mut lead_amount_type = "unit_price";
+
+        if has_final_val && has_explicit_award && awarded > 0.0 && final_val > awarded {
+            escalation_inr = final_val - awarded;
+            escalation_pct = (escalation_inr / awarded) * 100.0;
+            if escalation_pct > escalation_cutoff_pct {
+                escalation_flag = true;
+                escalation_kind = "post_award_escalation";
+                comparison_basis = "final_value_vs_award_value";
+                is_final_cost_overrun = true;
+                lead_amount_type = "final_vs_award_value";
+            }
+        }
+
+        // Check 4C: Award value vs published tender estimate
+        if !escalation_flag
+            && has_explicit_award
+            && tender_est > 0.0
+            && tender_est >= min_tender_estimate_inr
+            && awarded > tender_est
+        {
+            let est_excess = awarded - tender_est;
+            let est_pct = (est_excess / tender_est) * 100.0;
+            if est_pct > escalation_cutoff_pct && est_excess >= min_escalation_inr {
+                escalation_flag = true;
+                escalation_inr = est_excess;
+                escalation_pct = est_pct;
+                escalation_kind = "award_vs_estimate_escalation";
+                comparison_basis = "award_value_vs_tender_estimate";
+                is_final_cost_overrun = false;
+                lead_amount_type = "award_vs_tender_estimate";
+            }
+        }
+
+        if !(price_outlier || escalation_flag) {
+            continue;
+        }
+
+        flagged_indices.insert(idx);
+        let buyer = first_nonempty_str(
+            rec,
+            &["buyer_name", "buyer/name", "entity_name", "department"],
+            "Unspecified Public Buyer",
+        );
+        let jurisdiction = norm_str(rec.get("jurisdiction"), "Union of India");
+        let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
+        let fallback_tid = format!("BOQ-{}", idx + 1);
+        let tender_id = first_nonempty_str(
+            rec,
+            &["tender_id", "ocid", "contract_id"],
+            &fallback_tid,
+        );
+        let exposure_inr = excess_price_inr.max(escalation_inr).max(0.0);
+        let safe_buyer = neutralize_external_text(&buyer);
+        let safe_cat = neutralize_external_text(&cat_display);
+
+        let est_dt_iso = est_dt.map(|d| d.format("%Y-%m-%d").to_string());
+        let aw_dt_iso = aw_dt.map(|d| d.format("%Y-%m-%d").to_string());
+        let fin_dt_iso = fin_dt.map(|d| d.format("%Y-%m-%d").to_string());
+
+        let mut reasons: Vec<String> = Vec::new();
+        if price_outlier {
+            reasons.push(format!(
+                "unit_price=INR {} vs peer_median=INR {} ({price_ratio:.2}x median, {mad_multiple:.2} MAD)",
+                format_commas_2(unit_price),
+                format_commas_2(med_price)
+            ));
+        }
+        if escalation_flag && escalation_kind == "award_vs_estimate_escalation" {
+            reasons.push(format!(
+                "award_value=INR {} (date={}) vs tender_estimate=INR {} (date={}): +{escalation_pct:.1}%",
+                format_commas_0(awarded),
+                aw_dt_iso.as_deref().unwrap_or("unrecorded"),
+                format_commas_0(tender_est),
+                est_dt_iso.as_deref().unwrap_or("unrecorded")
+            ));
+        } else if escalation_flag {
+            reasons.push(format!(
+                "final_value=INR {} (date={}) vs award_value=INR {} (date={}): +{escalation_pct:.1}%",
+                format_commas_0(final_val),
+                fin_dt_iso.as_deref().unwrap_or("unrecorded"),
+                format_commas_0(awarded),
+                aw_dt_iso.as_deref().unwrap_or("unrecorded")
+            ));
+        }
+
+        let overrun_caveat = if escalation_kind == "award_vs_estimate_escalation" {
+            " Final contract completion cost and disbursement records are not present in this dataset, so this award-versus-estimate variance does not establish a final cost overrun."
+        } else {
+            ""
+        };
+        let summary = format!(
+            "Public record anomaly on {tender_id} ({safe_buyer}, {jurisdiction}, {fiscal_year}) for '{safe_cat}' ({unit_display}): {}. Computed difference is INR {}.{overrun_caveat}",
+            reasons.join("; "),
+            format_commas_0(exposure_inr)
+        );
+
+        let lead_label = if price_outlier && escalation_flag {
+            if escalation_kind == "award_vs_estimate_escalation" {
+                "Unit-Price Outlier & Award vs Estimate Variance"
+            } else {
+                "Unit-Price Outlier & Post-Award Cost Escalation"
+            }
+        } else if price_outlier {
+            "Unit-Price Outlier"
+        } else if escalation_kind == "award_vs_estimate_escalation" {
+            "Award vs Tender-Estimate Variance"
+        } else {
+            "Post-Award Cost Escalation"
+        };
+
+        let fy_opt = if fiscal_year != "Unspecified" {
+            Some(fiscal_year.clone())
+        } else {
+            None
+        };
+
+        let mut metrics = Map::new();
+        metrics.insert("tender_id".into(), json!(tender_id));
+        metrics.insert("item_category".into(), json!(safe_cat));
+        metrics.insert("unit".into(), json!(unit_display));
+        metrics.insert("quantity".into(), json!(qty));
+        metrics.insert(
+            "unit_price_inr".into(),
+            if unit_price > 0.0 {
+                json!(round_dp(unit_price, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "peer_median_unit_price_inr".into(),
+            if med_price > 0.0 {
+                json!(round_dp(med_price, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "peer_mad_inr".into(),
+            if med_price > 0.0 {
+                json!(round_dp(mad_val, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "median_ratio".into(),
+            if price_outlier || unit_price > 0.0 {
+                json!(round_dp(price_ratio, 3))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "mad_multiple".into(),
+            if price_outlier || unit_price > 0.0 {
+                json!(round_dp(mad_multiple, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "tender_estimate_inr".into(),
+            if tender_est > 0.0 {
+                json!(round_dp(tender_est, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "award_value_inr".into(),
+            if awarded > 0.0 {
+                json!(round_dp(awarded, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "awarded_value_inr".into(),
+            if awarded > 0.0 {
+                json!(round_dp(awarded, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "final_value_inr".into(),
+            if has_final_val {
+                json!(round_dp(final_val, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert("tender_estimate_date".into(), json!(est_dt_iso));
+        metrics.insert("award_date".into(), json!(aw_dt_iso));
+        metrics.insert("final_cost_date".into(), json!(fin_dt_iso));
+        metrics.insert("escalation_pct".into(), json!(round_dp(escalation_pct, 2)));
+        metrics.insert("escalation_kind".into(), json!(escalation_kind));
+        metrics.insert("comparison_basis".into(), json!(comparison_basis));
+        metrics.insert("is_final_cost_overrun".into(), json!(is_final_cost_overrun));
+        metrics.insert("final_cost_data_available".into(), json!(has_final_val));
+        metrics.insert("amount_type".into(), json!(lead_amount_type));
+        metrics.insert(
+            "estimated_excess_inr".into(),
+            json!(round_dp(exposure_inr, 2)),
+        );
+
+        let final_cite = if has_final_val {
+            format!("INR {}", format_commas_0(final_val))
+        } else {
+            "unrecorded".to_string()
+        };
+
+        leads.push(AuditLead {
+            title: format!("Procurement Red-Flag Lead: {lead_label} in {safe_cat} — {safe_buyer}"),
+            summary,
+            methodology_code: "M4".to_string(),
+            entity_name: safe_buyer.clone(),
+            jurisdiction,
+            fiscal_year,
+            fiscal_year_start: fy_opt.clone(),
+            fiscal_year_end: fy_opt,
+            source_locator: Some(format!("row={}", row_index_for(rec, idx))),
+            amount_type: Some(lead_amount_type.to_string()),
+            monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure_inr, 2)),
+            severity: severity_from_exposure(
+                exposure_inr,
+                price_ratio >= 2.25 || escalation_pct >= 35.0,
+            ),
+            anomaly_metrics: metrics,
+            rule_triggered: format!(
+                "GeM/CPPP BOQ Benchmark & CVC Variation Guidelines ({})",
+                reasons.join("; ")
+            ),
+            citations: vec![build_citation(
+                rec,
+                idx,
+                format!(
+                    "{tender_id} ({safe_cat}): tender_estimate=INR {} ({}), award_value=INR {} ({}), final_value={final_cite}",
+                    format_commas_0(tender_est),
+                    est_dt_iso.as_deref().unwrap_or("date N/A"),
+                    format_commas_0(awarded),
+                    aw_dt_iso.as_deref().unwrap_or("date N/A")
+                ),
+            )],
+            benign_explanations: vec![
+                "Higher unit rates or award values relative to initial tender estimates may reflect outdated Schedule-of-Rates estimates, market inflation, or revised technical specifications.".to_string(),
+                "Remote, hilly, or disaster-affected delivery locations can lawfully increase freight, raw material, and execution costs above baseline estimates.".to_string(),
+                "Comparable scope, approved variation orders, and actual disbursement records are required before drawing any conclusion regarding final contract cost.".to_string(),
+            ],
+            suggested_authority: safe_buyer,
+            ..Default::default()
+        });
+    }
+
+    let cleared_count = records.len().saturating_sub(flagged_indices.len());
+    let (top_leads, total_detected) = cap_leads_deterministically(leads, ctx, 5);
+    let omitted_leads = total_detected.saturating_sub(top_leads.len());
+    let lead_note = if total_detected > top_leads.len() {
+        format!(
+            "top {} of {} price/variance lead(s)",
+            top_leads.len(),
+            total_detected
+        )
+    } else {
+        format!("{} price/variance lead(s)", top_leads.len())
+    };
+    let summary_text = format!(
+        "M4 scanned {} BOQ/contract items across {} normalized item categories (INR {} audited): {lead_note}, {cleared_count} cleared record(s).",
+        records.len(),
+        by_sku.len(),
+        format_commas_0(total_audited)
+    );
+
+    let mut engine_meta = Map::new();
+    engine_meta.insert("summary".into(), json!(summary_text));
+    engine_meta.insert("unevaluable_count".into(), json!(0));
+    engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert("amount_type".into(), json!("award_vs_tender_estimate"));
+
+    Ok(EngineOutput {
+        leads: top_leads,
+        cleared_count,
+        unevaluable_count: 0,
+        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        omitted_leads,
+        amount_type: "award_vs_tender_estimate".to_string(),
+        engine_meta,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(val: Value) -> Record {
+        val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn m1_excludes_direct_proprietary_and_unknown_methods_from_competitive_denominator() {
+        let records = vec![
+            rec(json!({"buyer_name": "Dept A", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 500000})),
+            rec(json!({"buyer_name": "Dept A", "procurement_method": "proprietary", "bid_count": 1, "award_value_inr": 500000})),
+            rec(json!({"buyer_name": "Dept A", "procurement_method": "direct_exempt", "bid_count": 1, "award_value_inr": 500000})),
+            rec(json!({"buyer_name": "Dept A", "procurement_method": "custom_weird_method", "bid_count": 1, "award_value_inr": 500000})),
+            rec(json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 3, "award_value_inr": 500000})),
+            rec(json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 4, "award_value_inr": 500000})),
+            rec(json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 2, "award_value_inr": 500000})),
+            rec(json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 1, "award_value_inr": 500000})),
+        ];
+        let out = run_m1(&records, &Context::new()).expect("m1");
+        assert!(out.leads.is_empty(), "single-bid share is 1/4 = 25% <= 35%");
+        assert_eq!(out.unevaluable_count, 1, "unknown method row counted unevaluable");
+        assert_eq!(out.cleared_count, 7, "4 competitive + 3 exempt non-competitive cleared");
+    }
+
+    #[test]
+    fn m1_flags_concentration_and_emits_omitted_leads_when_capped() {
+        let mut records = Vec::new();
+        for b in 0..7 {
+            for i in 0..4 {
+                records.push(rec(json!({
+                    "buyer_name": format!("Buyer {b}"),
+                    "procurement_method": "open",
+                    "bid_count": if i < 3 { 1 } else { 3 },
+                    "award_value_inr": 1_000_000 * (b + 1),
+                    "fiscal_year": "FY2023-24"
+                })));
+            }
+        }
+        let mut ctx = Context::new();
+        ctx.insert("max_leads".into(), json!(3));
+        let out = run_m1(&records, &ctx).expect("m1");
+        assert_eq!(out.leads.len(), 3);
+        assert_eq!(out.omitted_leads, 4);
+        assert_eq!(out.engine_meta.get("omitted_leads"), Some(&json!(4)));
+    }
+
+    #[test]
+    fn m2_pre_and_post_july_2024_gfr_thresholds_and_track_b_undated_guard() {
+        // 1) Pre-Jul 2024: INR 2.5L ceiling (85%-99.9% = 212,500..249,750)
+        let pre_rows = vec![
+            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 240000, "award_date": "2024-05-01"})),
+            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 235000, "award_date": "2024-05-10"})),
+            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 245000, "award_date": "2024-05-20"})),
+        ];
+        let pre_out = run_m2(&pre_rows, &Context::new()).expect("m2 pre");
+        assert_eq!(pre_out.leads.len(), 1);
+        assert_eq!(
+            pre_out.leads[0].anomaly_metrics.get("threshold_scope"),
+            Some(&json!("central_union_gfr_pre_2024_07_10"))
+        );
+        assert_eq!(
+            pre_out.leads[0].anomaly_metrics.get("threshold_inr"),
+            Some(&json!(250_000.0))
+        );
+
+        // 2) Post-Jul 2024: INR 5L ceiling (85%-99.9% = 425,000..499,500)
+        let post_rows = vec![
+            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 480000, "award_date": "2024-08-01"})),
+            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 475000, "award_date": "2024-08-10"})),
+            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 490000, "award_date": "2024-08-20"})),
+        ];
+        let post_out = run_m2(&post_rows, &Context::new()).expect("m2 post");
+        assert_eq!(post_out.leads.len(), 1);
+        assert_eq!(
+            post_out.leads[0].anomaly_metrics.get("threshold_scope"),
+            Some(&json!("central_union_gfr_post_2024_07_10"))
+        );
+        assert_eq!(
+            post_out.leads[0].anomaly_metrics.get("threshold_inr"),
+            Some(&json!(500_000.0))
+        );
+
+        // 3) Track B undated fallback MUST NOT sweep spaced dated tender estimates into date_basis="unrecorded"
+        let spaced_estimates = vec![
+            rec(json!({"buyer_name": "Union Ministry", "item_category": "Furniture", "tender_estimate_inr": 480000, "tender_published_date": "2024-08-01"})),
+            rec(json!({"buyer_name": "Union Ministry", "item_category": "Furniture", "tender_estimate_inr": 475000, "tender_published_date": "2024-11-15"})),
+            rec(json!({"buyer_name": "Union Ministry", "item_category": "Furniture", "tender_estimate_inr": 490000, "tender_published_date": "2025-03-01"})),
+        ];
+        let spaced_out = run_m2(&spaced_estimates, &Context::new()).expect("m2 spaced");
+        assert!(
+            spaced_out.leads.is_empty(),
+            "spaced dated tenders (>60d apart) must NOT enter undated fallback"
+        );
+    }
+
+    #[test]
+    fn m3_narrow_spread_zero_pct_and_case_insensitive_grouping_and_null_l1() {
+        let records = vec![
+            rec(json!({"buyer_name": "PWD Assam", "item_category": "Roads", "vendor_name": "Alpha Infra", "award_amount_inr": 1000000, "l1_bid_inr": null, "l2_bid_inr": 1000000})),
+            rec(json!({"buyer_name": "pwd assam", "item_category": "roads", "vendor_name": "BETA INFRA", "awarded_value_inr": 1000000, "l1_bid_inr": 1000000, "l2_bid_inr": 1010000})),
+            rec(json!({"buyer_name": "PWD Assam", "item_category": "Roads", "vendor_name": "Gamma Infra", "contract_value_inr": 1000000, "bid_spread_pct": 0.0})),
+            rec(json!({"buyer_name": "PWD Assam", "item_category": "Roads", "vendor_name": "Delta Infra", "award_amount_inr": 1000000, "l1_bid_inr": 1000000, "l2_bid_inr": 1020000})),
+        ];
+        let out = run_m3(&records, &Context::new()).expect("m3");
+        assert_eq!(out.leads.len(), 1);
+        let metrics = &out.leads[0].anomaly_metrics;
+        assert_eq!(metrics.get("narrow_spread_triggered"), Some(&json!(true)));
+        assert_eq!(metrics.get("narrow_spread_count"), Some(&json!(4)));
+        assert_eq!(metrics.get("distinct_vendors"), Some(&json!(4)));
+    }
+
+    #[test]
+    fn m4_peer_n_4_and_zero_mad_on_external_benchmark_and_no_synthetic_escalation() {
+        // Only 3 items in peer group -> peer_n < 4 so falls back to benchmark, mad_multiple must be 0.0
+        // Also has final_value_inr without explicit award_value -> MUST NOT trigger synthetic Check 4B escalation!
+        let records = vec![
+            rec(json!({"buyer_name": "Health Dept", "item_category": "Gloves", "unit": "box", "unit_price_inr": 100.0, "quantity": 10})),
+            rec(json!({"buyer_name": "Health Dept", "item_category": "Gloves", "unit": "box", "unit_price_inr": 105.0, "quantity": 10})),
+            rec(json!({"buyer_name": "Health Dept", "item_category": "Gloves", "unit": "box", "unit_price_inr": 250.0, "quantity": 10, "benchmark_unit_price_inr": 100.0, "final_value_inr": 4000.0})),
+        ];
+        let out = run_m4(&records, &Context::new()).expect("m4");
+        assert_eq!(out.leads.len(), 1);
+        let metrics = &out.leads[0].anomaly_metrics;
+        assert_eq!(metrics.get("mad_multiple"), Some(&json!(0.0)));
+        assert_eq!(metrics.get("escalation_kind"), Some(&json!("none")));
+        assert_eq!(metrics.get("is_final_cost_overrun"), Some(&json!(false)));
+    }
+}

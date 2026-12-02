@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Propose a deterministic audit rule for `src/aiwatchdogs/engines/`.
-        **Golden Rule ([`METHODOLOGY.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/METHODOLOGY.md)):** Every numeric red-flag calculation MUST execute inside a deterministic, version-hashed pure-Python rule engine reproducible on a ₹0 CPU-only machine.
+        Propose a deterministic audit rule for `crates/aiwatchdogs-engines/`.
+        **Golden Rule ([`METHODOLOGY.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/METHODOLOGY.md)):** Every numeric red-flag calculation MUST execute inside a deterministic, version-hashed pure-Rust rule engine reproducible on a ₹0 CPU-only machine.
 
   - type: dropdown
     id: scope
