@@ -13,7 +13,7 @@ Before contributing, please read:
 
 ### Prerequisites
 * **Python 3.11+** (tested on **Python 3.14**) and **[`uv`](https://docs.astral.sh/uv/)** — *do not use `pip`.*
-* **Node.js 22+** (tested on **Node 26**) and **`npm`** — *do not use `pnpm`, `yarn`, or `bun`.*
+* **Node.js 22.12+** (tested on **Node 26**) and **`npm`** — *do not use `pnpm`, `yarn`, or `bun`.*
 * **Optional:** Docker + Docker Compose for single-container deployment verification; PostgreSQL (for testing production migrations/concurrency); an opt-in frontier cloud API key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY`) if testing optional editorial interpretation.
 
 ### Install & Run Locally

@@ -10,7 +10,7 @@
 [![Protocol: CrowdsourceCompute v1.0](https://img.shields.io/badge/Protocol-crowdsourcecompute%2F1.0%20(Rust)-D9532F.svg)](https://github.com/aiwatchdogsindia/crowdsourcecompute)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2F6B4F.svg)](./LICENSE)
 [![Rust: Native Axum + Tokio](https://img.shields.io/badge/Rust-Native%20%7C%20forbid(unsafe__code)-1B1A17.svg)](./Cargo.toml)
-[![Node 22+ + Vite](https://img.shields.io/badge/Web-React%20%2B%20TypeScript%20%2B%20Vite-2B6FD6.svg)](./web/package.json)
+[![Node 22.12+ + Vite](https://img.shields.io/badge/Web-React%20%2B%20TypeScript%20%2B%20Vite-2B6FD6.svg)](./web/package.json)
 [![Legal Charter](https://img.shields.io/badge/Compliance-BNS%20356%20%7C%20DPDP%202023%20%7C%20IT%20Act%2043-5E5B52.svg)](./LEGAL_AND_ETHICS.md)
 
 ---
@@ -78,7 +78,7 @@ cargo run --release --bin aiwatchdogs -- project export-csc police-finances --ou
 
 ## Local Development Quickstart
 
-**Toolchain:** Stable **Rust** (`cargo` + `rustc`, edition 2021, `#![forbid(unsafe_code)]` across the entire workspace), **Node 22+** with **`npm`**, and optional **`poppler-utils` (`pdftotext`)** for complex or scanned official PDFs (pure-Rust `lopdf` handles standard PDFs natively and automatically falls back to `pdftotext` when available).
+**Toolchain:** Stable **Rust** (`cargo` + `rustc`, edition 2021, `#![forbid(unsafe_code)]` across the entire workspace), **Node 22.12+** with **`npm`**, and optional **`poppler-utils` (`pdftotext`)** for complex or scanned official PDFs (pure-Rust `lopdf` handles standard PDFs natively and automatically falls back to `pdftotext` when available).
 
 ```bash
 # 0. Clone the official organization repository

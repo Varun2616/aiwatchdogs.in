@@ -132,7 +132,7 @@ test.after(() => {
    GROUP 1 & 2: vite.config.ts & package.json
    ============================================================================ */
 
-test('G1-G2: vite.config.ts scopes /.well-known proxies (never shadows security.txt), adds SEO/v1 proxies, and package.json sets Node >=22 + test script', () => {
+test('G1-G2: vite.config.ts scopes /.well-known proxies (never shadows security.txt), adds SEO/v1 proxies, and package.json sets Node >=22.12 + test script', () => {
   const viteSrc = readWeb('vite.config.ts');
   // Must NOT proxy bare '/.well-known' which shadows web/public/.well-known/security.txt
   assert.doesNotMatch(viteSrc, /'\/\.well-known'\s*:/);
@@ -143,7 +143,7 @@ test('G1-G2: vite.config.ts scopes /.well-known proxies (never shadows security.
   assert.match(viteSrc, /'\/sitemap\.xml'\s*:/);
 
   const pkg = JSON.parse(readWeb('package.json'));
-  assert.equal(pkg.engines?.node, '>=22.0.0');
+  assert.equal(pkg.engines?.node, '>=22.12.0');
   assert.equal(pkg.scripts?.test, 'node --test tests/*.test.mjs');
 });
 
