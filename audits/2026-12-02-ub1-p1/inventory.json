@@ -1,0 +1,24 @@
+{
+  "P1": {
+    "ids_sha256": "a9a4d190d6ebe64c25b710b1811f7bee9f8779a8ad23389d9facb89b5b241e97",
+    "public": 271,
+    "rulesets": {
+      "P1-2026.11-v1": 271
+    },
+    "status": {
+      "verified": 271
+    },
+    "with_corrections": 0
+  },
+  "UB1": {
+    "ids_sha256": "81e9994853fa587a67144affff9d1c19549b78e54276c46919e9d9e46f6f44c4",
+    "public": 8042,
+    "rulesets": {
+      "UB1-2026.11-v1": 8042
+    },
+    "status": {
+      "verified": 8042
+    },
+    "with_corrections": 0
+  }
+}

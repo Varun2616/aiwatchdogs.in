@@ -1,0 +1,33 @@
+finding_id,task_id,line,fiscal_year,action,published_budget_estimate_crore,published_revised_estimate_crore,published_actual_crore,published_gap_crore,published_gap_pct,v2_budget_estimate_crore,v2_revised_estimate_crore,v2_actual_crore,v2_gap_crore,v2_gap_pct,reason
+fnd-0c026369196a,prj-ub-2019-20-d059-l11-01,11.01,FY2019-20,revise_figures,390.0,324.0,224.1,165.9,42.54,380.0,323.0,224.1,155.9,41.03,
+fnd-39a7c80aa8c4,prj-ub-2019-20-d059-l63-01,63.01,FY2019-20,below_threshold,765.86,717.86,684.9,80.96,10.57,738.0,690.0,677.67,60.33,8.17,
+fnd-b85a1fbdc4da,prj-ub-2019-20-d059-l66-01,66.01,FY2019-20,revise_figures,186.81,186.81,156.41,30.4,16.27,182.46,182.46,156.41,26.05,14.28,
+fnd-5e03f3a3aab5,prj-ub-2019-20-d059-l73-01,73.01,FY2019-20,revise_figures,211.5,120.5,101.3,110.2,52.1,195.0,104.0,101.3,93.7,48.05,
+fnd-4637af9e00b4,prj-ub-2019-20-d059-s04,48.01,FY2019-20,revise_figures,7.75,7.75,0.63,7.12,91.87,7.5,7.5,0.63,6.87,91.6,
+fnd-6baa5116b77c,prj-ub-2020-21-d024-l20-01,20.01,FY2020-21,unevaluable,38750.5,27957.32,27834.57,10915.93,28.17,38750.5,27957.32,,,,"No actuals counterpart for estimates line(s) 20.04, 20.05"
+fnd-eea33c4e6ec3,prj-ub-2020-21-d025-l57-01,57.01,FY2020-21,below_threshold,201.6,173.86,173.62,27.98,13.88,187.45,172.16,172.16,15.29,8.16,
+fnd-fe33ef6bc6b7,prj-ub-2020-21-d025-l63-01,63.01,FY2020-21,revise_figures,222.2,98.75,98.75,123.45,55.56,209.2,98.75,98.75,110.45,52.8,
+fnd-88f7e52c3453,prj-ub-2020-21-d025-l67-01,67.01,FY2020-21,revise_figures,469.73,430.49,392.94,76.79,16.35,460.55,426.94,389.64,70.91,15.4,
+fnd-de8d89ef9e20,prj-ub-2020-21-d025-s03,48.01,FY2020-21,revise_figures,15.35,4.8,4.8,10.55,68.73,11.55,4.8,4.8,6.75,58.44,
+fnd-bcd2e5c17032,prj-ub-2020-21-d025-s03,49.01,FY2020-21,revise_figures,11.8,4.0,1.78,10.02,84.92,8.3,4.0,1.78,6.52,78.55,
+fnd-00e03011eab6,prj-ub-2020-21-d077-l8-01,8.01,FY2020-21,revise_figures,376.5,338.0,337.92,38.58,10.25,300.0,261.5,261.5,38.5,12.83,
+fnd-ab0bcd708761,prj-ub-2021-22-d025-l19-01,19.01,FY2021-22,unevaluable,11500.0,10233.75,10230.98,1269.02,11.03,11500.0,10233.75,,,,No actuals counterpart for estimates line(s) 19.01
+fnd-c4806cfc0bbc,prj-ub-2021-22-d026-l67-01,67.01,FY2021-22,revise_figures,469.7,460.39,416.43,53.27,11.34,463.7,454.39,415.87,47.83,10.31,
+fnd-c2ff90a7fe79,prj-ub-2021-22-d062-l21-01,21.01,FY2021-22,unevaluable,850.01,500.0,498.67,351.34,41.33,850.01,500.0,,,,No actuals counterpart for estimates line(s) 21.02
+fnd-9799dca6eb53,prj-ub-2021-22-d078-l7-01,7.01,FY2021-22,unevaluable,371.5,76.5,,295.0,79.41,295.0,0.0,,,,"no revised estimate is printed and the line is not carried into the next year, so it may have been regrouped"
+fnd-bc7c7326516d,prj-ub-2022-23-d026-l50-02,50.02,FY2022-23,unevaluable,270.0,270.0,208.84,61.16,22.65,,,,,,the listed rows contain only book entries
+fnd-ee8e9b4abac2,prj-ub-2022-23-d026-l52-01,52.01,FY2022-23,revise_figures,373.5,327.81,313.19,60.31,16.15,323.5,296.81,274.82,48.68,15.05,
+fnd-c626ab1fb8bb,prj-ub-2022-23-d026-l53-02,53.02,FY2022-23,unevaluable,177.0,37.0,34.68,142.32,80.41,,,,,,the listed rows contain only book entries
+fnd-4fbb08a60f3d,prj-ub-2022-23-d028-l8-01,8.01,FY2022-23,unevaluable,195.0,4.0,16.38,178.62,91.6,195.0,4.0,,,,No actuals counterpart for estimates line(s) 8.02
+fnd-0b4e68950b25,prj-ub-2022-23-d062-l20-01,20.01,FY2022-23,revise_figures,2800.0,2500.0,2047.98,752.02,26.86,2800.0,2500.0,2183.68,616.32,22.01,
+fnd-515aafe7d9ee,prj-ub-2023-24-d026-l44-02,44.02,FY2023-24,unevaluable,270.0,270.0,195.23,74.77,27.69,,,,,,the listed rows contain only book entries
+fnd-d64c65d8acbd,prj-ub-2023-24-d026-l60-01,60.01,FY2023-24,revise_figures,581.84,491.9,462.25,119.59,20.55,578.84,488.9,462.02,116.82,20.18,
+fnd-e38d6d612a10,prj-ub-2023-24-d026-s03,47.02,FY2023-24,unevaluable,80.6,42.0,40.54,40.06,49.7,,,,,,the listed rows contain only book entries
+fnd-d97f62bba916,prj-ub-2023-24-d046-l45,45,FY2023-24,unevaluable,6500.0,1519.87,1178.78,5321.22,81.86,6500.0,1519.87,,,,No actuals counterpart for estimates line(s) 45
+fnd-98d6040d5493,prj-ub-2023-24-d062-l19-01,19.01,FY2023-24,revise_figures,4000.0,2400.0,1922.32,2077.68,51.94,4000.0,2400.0,2396.1,1603.9,40.1,
+fnd-498181a96997,prj-ub-2024-25-d026-l38-02,38.02,FY2024-25,unevaluable,270.0,220.0,196.21,73.79,27.33,,,,,,the listed rows contain only book entries
+fnd-58fd72f1a35b,prj-ub-2024-25-d026-s03,41.02,FY2024-25,unevaluable,80.6,62.6,57.67,22.93,28.45,,,,,,the listed rows contain only book entries
+fnd-6cf0d3b49021,prj-ub-2024-25-d046-l42-01,42.01,FY2024-25,unevaluable,1274.79,579.12,442.0,832.79,65.33,1274.79,579.12,,,,"No actuals counterpart for estimates line(s) 42.01, 42.02"
+fnd-c6287d5073f9,prj-ub-2025-26-d026-l38-02,38.02,FY2025-26,unevaluable,240.0,200.0,,40.0,16.67,,,,,,the listed rows contain only book entries
+fnd-d29eff16ef12,prj-ub-2025-26-d026-s03,40.02,FY2025-26,unevaluable,72.0,60.0,,12.0,16.67,,,,,,the listed rows contain only book entries
+fnd-029b8707b87c,prj-ub-2025-26-d026-s03,44.02,FY2025-26,unevaluable,80.6,70.0,,10.6,13.15,,,,,,the listed rows contain only book entries
