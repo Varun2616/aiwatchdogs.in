@@ -41,16 +41,20 @@ RUN mkdir -p \
     && printf 'fn main() {}\n' > crates/aiwatchdogs-hub/src/main.rs \
     && printf 'fn main() {}\n' > crates/aiwatchdogs-cli/src/main.rs \
     && cargo build --release --locked --bin aiwatchdogs-hub \
-    && rm -rf \
-        crates/*/src \
-        target/release/aiwatchdogs-hub \
-        target/release/deps/aiwatchdogs* \
-        target/release/deps/libaiwatchdogs* \
-        target/release/.fingerprint/aiwatchdogs*
+    && cargo clean --release \
+        -p aiwatchdogs-core \
+        -p aiwatchdogs-connectors \
+        -p aiwatchdogs-projects \
+        -p aiwatchdogs-engines \
+        -p aiwatchdogs-hub \
+        -p aiwatchdogs-cli \
+    && rm -rf crates/*/src
 
 COPY web/src/lib/changelog.json ./web/src/lib/changelog.json
 COPY crates/ ./crates/
-RUN cargo build --release --locked --bin aiwatchdogs-hub
+RUN find crates -name '*.rs' -exec touch {} + \
+    && cargo build --release --locked --bin aiwatchdogs-hub \
+    && /app/target/release/aiwatchdogs-hub --version | grep -q "aiwatchdogs-hub"
 
 # Stage 3: Minimal zero-Python runtime listening on 0.0.0.0:$PORT (default 80 for Vercel Container Runtime)
 FROM debian:bookworm-slim AS runtime

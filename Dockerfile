@@ -40,17 +40,21 @@ RUN mkdir -p \
     && printf 'fn main() {}\n' > crates/aiwatchdogs-hub/src/main.rs \
     && printf 'fn main() {}\n' > crates/aiwatchdogs-cli/src/main.rs \
     && cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs \
-    && rm -rf \
-        crates/*/src \
-        target/release/aiwatchdogs \
-        target/release/aiwatchdogs-hub \
-        target/release/deps/aiwatchdogs* \
-        target/release/deps/libaiwatchdogs* \
-        target/release/.fingerprint/aiwatchdogs*
+    && cargo clean --release \
+        -p aiwatchdogs-core \
+        -p aiwatchdogs-connectors \
+        -p aiwatchdogs-projects \
+        -p aiwatchdogs-engines \
+        -p aiwatchdogs-hub \
+        -p aiwatchdogs-cli \
+    && rm -rf crates/*/src
 
 COPY web/src/lib/changelog.json ./web/src/lib/changelog.json
 COPY crates/ ./crates/
-RUN cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs
+RUN find crates -name '*.rs' -exec touch {} + \
+    && cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs \
+    && /app/target/release/aiwatchdogs-hub --version | grep -q "aiwatchdogs-hub" \
+    && /app/target/release/aiwatchdogs --version | grep -q "aiwatchdogs"
 
 # Stage 3: Minimal non-root, zero-Python runtime serving native Hub + built web/dist on port 8000
 FROM debian:bookworm-slim AS runtime
