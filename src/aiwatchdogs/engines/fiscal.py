@@ -210,7 +210,7 @@ def _to_float_opt(value: Any) -> float | None:
         parsed = float(value)
         return parsed if math.isfinite(parsed) else None
     text = str(value).strip().replace(",", "").replace("₹", "").replace("INR", "").strip()
-    if not text or text in {"--", "-", "NA", "N/A", "null", "None"}:
+    if not text or text.lower() in {"--", "-", "na", "n/a", "null", "none"}:
         return None
     try:
         parsed = float(text)
@@ -358,7 +358,15 @@ def _rollup_monthly_treasury(records: list[dict[str, Any]]) -> list[dict[str, An
 
         entry["actual_inr"] += amt
         entry["months_seen"].add(m_num)
-        entry["row_indices"].append(int(rec.get("source_row_index") or (idx + 1)))
+        entry["row_indices"].append(_safe_int(rec.get("source_row_index"), idx + 1) or (idx + 1))
+        if entry["be_inr"] is None:
+            be_opt = _get_inr_opt(rec, "be_inr", "be_crore")
+            if be_opt is not None and be_opt > 0:
+                entry["be_inr"] = be_opt
+        if entry["re_inr"] is None:
+            re_opt = _get_inr_opt(rec, "re_inr", "re_crore")
+            if re_opt is not None and re_opt > 0:
+                entry["re_inr"] = re_opt
         if m_num in {1, 2, 3}:
             entry["q4_spend_inr"] += amt
         if m_num == 3:
@@ -366,9 +374,17 @@ def _rollup_monthly_treasury(records: list[dict[str, Any]]) -> list[dict[str, An
 
     rolled: list[dict[str, Any]] = []
     for entry in groups.values():
-        if len(entry["months_seen"]) < 6 or entry["actual_inr"] <= 0:
+        months_seen = entry["months_seen"]
+        if not months_seen or entry["actual_inr"] <= 0:
             continue
-        entry["months_covered"] = len(entry["months_seen"])
+        quarters_seen = {
+            1 if m in {4, 5, 6} else (2 if m in {7, 8, 9} else (3 if m in {10, 11, 12} else 4))
+            for m in months_seen
+        }
+        entry["months_covered"] = len(months_seen)
+        entry["quarters_covered"] = len(quarters_seen)
+        entry["full_year_coverage"] = len(months_seen) == 12
+        entry["is_monthly_rollup"] = True
         del entry["months_seen"]
         rolled.append(entry)
     return rolled
@@ -383,8 +399,12 @@ def _obds_unit_scale(unit_raw: str) -> tuple[float | None, str]:
     unit_str = (unit_raw or "").strip().lower()
     if not unit_str:
         return None, "unrecorded"
+    if re.search(r"(?<![a-z])(?:billions?|bn)(?![a-z0-9])", unit_str):
+        return 1_000_000_000.0, "billion"
     if re.search(r"(?<![a-z])(?:crores?|crs?)(?![a-z0-9])", unit_str):
         return _INR_CRORE, "crore"
+    if re.search(r"(?<![a-z])(?:millions?|mn)(?![a-z0-9])", unit_str):
+        return 1_000_000.0, "million"
     if re.search(r"(?<![a-z])(?:lakhs?|lacs?)(?![a-z0-9])", unit_str):
         return _INR_LAKH, "lakh"
     if re.search(r"(?<![a-z])thousands?(?![a-z0-9])", unit_str):
@@ -516,20 +536,20 @@ def _rollup_obds_demands(records: list[dict[str, Any]]) -> tuple[list[dict[str, 
         be_prev = _to_float_opt(rec.get("budget_estimates_previous_financial_year"))
         re_prev = _to_float_opt(rec.get("revised_estimates_previous_financial_year"))
         act_last_audited = _to_float_opt(rec.get("actuals_last_audited_year"))
-        same_year_act = _to_float_opt(
-            rec.get("actuals_previous_financial_year") or rec.get("actuals_same_fy")
-        )
+        same_year_act = _to_float_opt(rec.get("actuals_previous_financial_year"))
+        if same_year_act is None:
+            same_year_act = _to_float_opt(rec.get("actuals_same_fy"))
 
         if be_prev is not None:
-            entry["be_inr"] = (entry["be_inr"] or 0.0) + be_prev * scale
+            entry["be_inr"] = (0.0 if entry["be_inr"] is None else entry["be_inr"]) + be_prev * scale
         if re_prev is not None:
-            entry["re_inr"] = (entry["re_inr"] or 0.0) + re_prev * scale
+            entry["re_inr"] = (0.0 if entry["re_inr"] is None else entry["re_inr"]) + re_prev * scale
         if act_last_audited is not None:
             entry["prior_audited_actuals_inr"] += act_last_audited * scale
         if same_year_act is not None:
-            entry["actual_inr"] = (entry["actual_inr"] or 0.0) + same_year_act * scale
+            entry["actual_inr"] = (0.0 if entry["actual_inr"] is None else entry["actual_inr"]) + same_year_act * scale
             entry["has_same_year_actual"] = True
-        entry["row_indices"].append(int(rec.get("source_row_index") or (idx + 1)))
+        entry["row_indices"].append(_safe_int(rec.get("source_row_index"), idx + 1) or (idx + 1))
 
     return list(groups.values()), unevaluable_rows
 
@@ -551,7 +571,7 @@ def _normalize_policystack_schemes(records: list[dict[str, Any]]) -> list[dict[s
                 "be_crore": _to_float_opt(rec.get("budget_allocated_cr")),
                 "re_crore": _to_float_opt(rec.get("budget_revised_cr")),
                 "actual_crore": _to_float_opt(rec.get("budget_spent_cr")),
-                "row_indices": [int(rec.get("source_row_index") or (idx + 1))],
+                "row_indices": [_safe_int(rec.get("source_row_index"), idx + 1) or (idx + 1)],
                 "source_url": _norm_str(rec.get("source_url"), "https://indiabudget.gov.in"),
             }
         )
@@ -568,6 +588,7 @@ def _eval_cga_monthly_accounts(
 
     leads: list[AuditLeadCandidate] = []
     cleared_count = 0
+    unevaluable_count = 0
     total_audited = 0.0
 
     for idx, rec in enumerate(records):
@@ -577,18 +598,22 @@ def _eval_cga_monthly_accounts(
         period = _norm_str(rec.get("report_period"), "Mid-Year")
         months_elapsed = max(1, min(12, int(round(_to_float(rec.get("months_elapsed_fy"), 9)))))
         be_inr = _get_inr(rec, "be_inr", "be_crore")
-        actual_inr = _get_inr(rec, "actual_inr", "actual_crore")
+        actual_opt = _get_inr_opt(rec, "actual_inr", "actual_crore")
+        actual_inr = actual_opt if actual_opt is not None else 0.0
         total_audited += max(abs(be_inr), abs(actual_inr))
 
         if be_inr <= 0:
             cleared_count += 1
             continue
 
-        actual_pct = (
-            _to_float(rec.get("actual_to_be_pct"))
-            if rec.get("actual_to_be_pct") not in (None, "")
-            else (actual_inr / be_inr) * 100.0
-        )
+        explicit_actual_pct = _to_float_opt(rec.get("actual_to_be_pct"))
+        if explicit_actual_pct is not None:
+            actual_pct = explicit_actual_pct
+        elif actual_opt is not None:
+            actual_pct = (actual_inr / be_inr) * 100.0
+        else:
+            unevaluable_count += 1
+            continue
         pro_rata_pct = (months_elapsed / 12.0) * 100.0
         implied_remaining_pct = max(0.0, 100.0 - actual_pct)
         pacing_gap_pp = actual_pct - pro_rata_pct
@@ -688,6 +713,7 @@ def _eval_cga_monthly_accounts(
         )
 
     top_leads, total_detected = _cap_leads_deterministically(leads, ctx)
+    omitted_leads = max(0, total_detected - len(top_leads))
     lead_note = (
         f"top {len(top_leads)} of {total_detected} pacing lead(s)"
         if total_detected > len(top_leads)
@@ -702,7 +728,11 @@ def _eval_cga_monthly_accounts(
         cleared_count,
         round(total_audited, 2),
         summary_text,
-        {"unevaluable_count": 0, "amount_type": "budget_provisional_actuals_vs_be"},
+        {
+            "unevaluable_count": unevaluable_count,
+            "omitted_leads": omitted_leads,
+            "amount_type": "budget_provisional_actuals_vs_be",
+        },
     )
 
 
@@ -723,7 +753,7 @@ def run_m5_march_rush(
             0,
             0.0,
             "M5 scanned 0 budget/expenditure accounts: 0 lead(s), 0 cleared record(s).",
-            {"unevaluable_count": 0, "amount_type": "budget_expenditure"},
+            {"unevaluable_count": 0, "omitted_leads": 0, "amount_type": "budget_expenditure"},
         )
 
     sample = records[0]
@@ -770,16 +800,51 @@ def run_m5_march_rush(
         has_re_pos = re_inr is not None and re_inr > 0
         has_actual_pos = actual_inr is not None and actual_inr > 0
 
-        q4_inr = _get_inr(rec, "q4_spend_inr", "q4_spend_crore")
-        march_inr = _get_inr(rec, "march_spend_inr", "march_spend_crore")
-        if q4_inr <= 0 and any(rec.get(k) is not None for k in ("jan_inr", "feb_inr", "mar_inr")):
-            q4_inr = (
-                _to_float(rec.get("jan_inr"))
-                + _to_float(rec.get("feb_inr"))
-                + _to_float(rec.get("mar_inr"))
-            )
-        if march_inr <= 0 and rec.get("mar_inr") is not None:
-            march_inr = _to_float(rec.get("mar_inr"))
+        q4_inr_opt = _get_inr_opt(rec, "q4_spend_inr", "q4_spend_crore")
+        if q4_inr_opt is None:
+            jfm_vals = [_to_float_opt(rec.get(k)) for k in ("jan_inr", "feb_inr", "mar_inr")]
+            if any(v is not None for v in jfm_vals):
+                q4_inr_opt = sum(v for v in jfm_vals if v is not None)
+        march_inr_opt = _get_inr_opt(rec, "march_spend_inr", "march_spend_crore")
+        if march_inr_opt is None:
+            march_inr_opt = _to_float_opt(rec.get("mar_inr"))
+        q4_inr = q4_inr_opt if q4_inr_opt is not None else 0.0
+        march_inr = march_inr_opt if march_inr_opt is not None else 0.0
+
+        annual_denom_opt = (
+            _get_inr_opt(rec, "annual_budget_inr", "annual_budget_crore")
+            or _get_inr_opt(rec, "annual_actual_inr", "annual_actual_crore")
+            or _get_inr_opt(rec, "annual_total_inr", "annual_total_crore")
+        )
+        has_annual_denom = annual_denom_opt is not None and annual_denom_opt > 0
+
+        months_covered_opt = _to_float_opt(rec.get("months_covered"))
+        quarters_covered_opt = _to_float_opt(rec.get("quarters_covered"))
+        months_elapsed_opt = _to_float_opt(
+            rec.get("months_elapsed") if rec.get("months_elapsed") is not None else rec.get("months_elapsed_fy")
+        )
+        full_year_flag = _to_bool_opt(
+            rec.get("full_year_coverage") if rec.get("full_year_coverage") is not None else rec.get("is_full_year")
+        )
+        has_all_four_quarters_cols = all(
+            _get_inr_opt(rec, f"q{q}_spend_inr", f"q{q}_spend_crore") is not None
+            for q in (1, 2, 3, 4)
+        )
+
+        # Require full-year coverage (all 12 months / 4 quarters) or an independent annual denominator
+        # before treating observed actuals as an annual pacing denominator (R3-105).
+        if full_year_flag is False:
+            actual_has_full_year = False
+        elif months_covered_opt is not None:
+            actual_has_full_year = months_covered_opt >= 12.0
+        elif quarters_covered_opt is not None:
+            actual_has_full_year = quarters_covered_opt >= 4.0
+        elif months_elapsed_opt is not None:
+            actual_has_full_year = months_elapsed_opt >= 12.0
+        elif full_year_flag is True or has_all_four_quarters_cols:
+            actual_has_full_year = True
+        else:
+            actual_has_full_year = False
 
         if has_re_pos:
             alloc_inr = re_inr  # type: ignore[assignment]
@@ -787,7 +852,10 @@ def run_m5_march_rush(
         elif has_be:
             alloc_inr = be_inr  # type: ignore[assignment]
             allocation_basis = "budget_estimate"
-        elif has_actual_pos:
+        elif has_annual_denom:
+            alloc_inr = annual_denom_opt  # type: ignore[assignment]
+            allocation_basis = "recorded_annual_denominator"
+        elif has_actual_pos and actual_has_full_year:
             alloc_inr = actual_inr  # type: ignore[assignment]
             allocation_basis = "observed_annual_actuals_estimates_unrecorded"
         else:
@@ -796,36 +864,24 @@ def run_m5_march_rush(
 
         total_audited += max(actual_inr or 0.0, alloc_inr, 0.0)
 
-        has_q4_data = (
-            rec.get("q4_pct") not in (None, "")
-            or q4_inr > 0
-            or any(rec.get(k) is not None for k in ("q4_spend_inr", "q4_spend_crore", "jan_inr", "feb_inr", "mar_inr"))
-        )
-        has_march_data = (
-            rec.get("march_pct") not in (None, "")
-            or march_inr > 0
-            or any(rec.get(k) is not None for k in ("march_spend_inr", "march_spend_crore", "mar_inr"))
-        )
+        explicit_q4_pct = _to_float_opt(rec.get("q4_pct"))
+        explicit_march_pct = _to_float_opt(rec.get("march_pct"))
 
         q4_pct: float | None = None
-        if has_q4_data:
-            q4_pct = (
-                _to_float(rec.get("q4_pct"))
-                if rec.get("q4_pct") is not None and str(rec.get("q4_pct")).strip() != ""
-                else (q4_inr / alloc_inr) * 100.0
-            )
-            if q4_inr <= 0 and q4_pct > 0:
+        if explicit_q4_pct is not None:
+            q4_pct = explicit_q4_pct
+            if q4_inr_opt is None and q4_pct > 0:
                 q4_inr = alloc_inr * (q4_pct / 100.0)
+        elif q4_inr_opt is not None:
+            q4_pct = (q4_inr / alloc_inr) * 100.0
 
         march_pct: float | None = None
-        if has_march_data:
-            march_pct = (
-                _to_float(rec.get("march_pct"))
-                if rec.get("march_pct") is not None and str(rec.get("march_pct")).strip() != ""
-                else (march_inr / alloc_inr) * 100.0
-            )
-            if march_inr <= 0 and march_pct > 0:
+        if explicit_march_pct is not None:
+            march_pct = explicit_march_pct
+            if march_inr_opt is None and march_pct > 0:
                 march_inr = alloc_inr * (march_pct / 100.0)
+        elif march_inr_opt is not None:
+            march_pct = (march_inr / alloc_inr) * 100.0
 
         # Compute same-year budget variances ONLY when both compared figures are observed
         # (require > 0 strictly on denominators so 0 actuals = -100% and 0 RE = -100% cut are flagged).
@@ -913,9 +969,14 @@ def run_m5_march_rush(
             mar_lbl = f"{march_pct:.1f}%" if march_pct is not None else "N/A"
             metric_badge = f"Q4 {q4_lbl} / Mar {mar_lbl}"
         else:
-            b_lbl = f"BE {be_var_pct:+.1f}%" if be_var_pct is not None else "BE unrecorded"
-            r_lbl = f"RE vs BE {be_re_shift_pct:+.1f}%" if be_re_shift_pct is not None else "RE unrecorded"
-            metric_badge = f"{b_lbl} / {r_lbl}"
+            badge_parts: list[str] = []
+            if be_var_pct is not None:
+                badge_parts.append(f"BE {be_var_pct:+.1f}%")
+            if re_var_pct is not None:
+                badge_parts.append(f"RE {re_var_pct:+.1f}%")
+            if be_re_shift_pct is not None:
+                badge_parts.append(f"RE vs BE {be_re_shift_pct:+.1f}%")
+            metric_badge = " / ".join(badge_parts) if badge_parts else "Budget Variance"
 
         if q4_pct is not None and march_pct is not None:
             pacing_clause = (
@@ -1016,6 +1077,7 @@ def run_m5_march_rush(
         )
 
     top_leads, total_detected = _cap_leads_deterministically(leads, ctx)
+    omitted_leads = max(0, total_detected - len(top_leads))
     lead_note = (
         f"top {len(top_leads)} of {total_detected} pacing/variance lead(s)"
         if total_detected > len(top_leads)
@@ -1031,7 +1093,11 @@ def run_m5_march_rush(
         cleared_count,
         round(total_audited, 2),
         summary_text,
-        {"unevaluable_count": unevaluable_count, "amount_type": "budget_expenditure"},
+        {
+            "unevaluable_count": unevaluable_count,
+            "omitted_leads": omitted_leads,
+            "amount_type": "budget_expenditure",
+        },
     )
 
 
@@ -1166,17 +1232,25 @@ _ATN_SETTLED_RE = re.compile(
     r"\b(?:settled|dropped|closed)\s+(?:the\s+)?(?:audit\s+)?(?:para(?:graph)?|observation|objection|atn)\b"
     r")"
 )
+_ATN_SETTLED_VERB_RE = re.compile(r"(?i)\b(?:settled|dropped|closed)\b")
 _ATN_NEGATED_SETTLED_RE = re.compile(
-    r"(?i)\b(?:"
+    r"(?i)(?:"
+    r"\b(?:"
     r"(?:can|could|will|would|shall|should|may|might|has|have|had|is|are|was|were|do|does|did)\s+not|"
     r"cannot|can't|couldn't|won't|wouldn't|hasn't|haven't|isn't|aren't|wasn't|weren't|"
     r"not|never|nor|yet\s+to\s+be|"
     r"neither\s+(?:[a-z]+\s+){0,3}nor"
-    r")\s+(?:(?:yet|still|so\s+far|as\s+yet|finally|fully|to\s+be|been|be|"
-    r"reconciled\s+(?:and|or)|accepted\s+(?:and|or))\s+){0,4}"
-    r"(?:settled|dropped|closed)\b"
-    r"|\b(?:no|none\s+of(?:\s+the)?)\s+(?:audit\s+)?(?:para(?:graph)?s?|observations?|objections?|atns?)\b"
-    r"[^\n.,;:]{0,40}?\b(?:settled|dropped|closed)\b"
+    r")"
+    r"(?:\s+(?:yet|still|so\s+far|as\s+yet|finally|fully|properly|formally|however|therefore|to\s+be|been|be|"
+    r"reconciled\s+(?:and|or)|accepted\s+(?:and|or))){0,4}"
+    r"(?:\s*,\s*[^.,;:\n]{1,45},)?"
+    r"(?:\s+(?:yet|still|so\s+far|as\s+yet|finally|fully|properly|formally|however|therefore|to\s+be|been|be|"
+    r"reconciled\s+(?:and|or)|accepted\s+(?:and|or))){0,4}"
+    r"\s+(?:settled|dropped|closed)\b"
+    r"|"
+    r"\b(?:no|none\s+of(?:\s+the)?)\s+(?:audit\s+)?(?:para(?:graph)?s?|observations?|objections?|atns?)\b"
+    r"[^.;:\n]{0,60}?\b(?:settled|dropped|closed)\b"
+    r")\Z"
 )
 
 
@@ -1187,26 +1261,39 @@ def _extract_dated_disposition(
 
     Never defaults ATN status to ``pending`` or fabricates ``years_pending = 2`` without dated/explicit evidence.
     """
+    # Unwrap single PDF line breaks within a paragraph so "was not\nsettled" stays intact,
+    # while keeping blank-line paragraph breaks (\n\n) as hard boundaries.
+    norm_text = re.sub(r"(?<!\n)\r?\n(?!\n)", " ", text)
+
     atn_status = "unrecorded"
-    for settled_match in _ATN_SETTLED_RE.finditer(text):
-        # Bound negation checks to the same clause as the matched settlement verb so an earlier
-        # concessive clause ("Although dues were not settled, this audit para was closed") does
-        # not falsely negate the later settlement statement, and chronological updates are found.
-        clause_sep = max(
-            text.rfind("\n", 0, settled_match.end()),
-            text.rfind(".", 0, settled_match.end()),
-            text.rfind(",", 0, settled_match.end()),
-            text.rfind(";", 0, settled_match.end()),
-            text.rfind(":", 0, settled_match.end()),
+    for settled_match in _ATN_SETTLED_RE.finditer(norm_text):
+        # Find the settlement verb inside the match and inspect the sentence prefix up to that verb,
+        # without truncating on parenthetical commas ("was not, however, settled") or single line breaks.
+        verb_matches = list(_ATN_SETTLED_VERB_RE.finditer(settled_match.group(0)))
+        verb_end = (
+            settled_match.start() + verb_matches[-1].end()
+            if verb_matches
+            else settled_match.end()
         )
-        clause_window = text[clause_sep + 1 : settled_match.end()]
+        # Bound to the enclosing sentence/paragraph (protecting Indian abbreviations like 'Rs. 2.10').
+        para_sep = norm_text.rfind("\n\n", 0, verb_end)
+        sent_start = para_sep + 2 if para_sep >= 0 else 0
+        # Walk backwards for hard sentence delimiters (';', ':', '?', '!', or non-abbreviation '. ')
+        for sep_m in re.finditer(r"[;:?!]|(?<![A-Za-z0-9])\.\s+|(?<=[a-z]{3})\.\s+", norm_text[sent_start:verb_end]):
+            # Skip abbreviations like "Rs. ", "No. ", "Para. "
+            candidate_pos = sent_start + sep_m.end()
+            before_dot = norm_text[max(sent_start, sent_start + sep_m.start() - 6) : sent_start + sep_m.end()]
+            if _ABBREV_DOT_RE.search(before_dot):
+                continue
+            sent_start = candidate_pos
+        clause_window = norm_text[sent_start:verb_end]
         if not _ATN_NEGATED_SETTLED_RE.search(clause_window):
             atn_status = "settled"
             break
     if atn_status != "settled" and re.search(
         r"(?i)\b(?:atn|action\s+taken\s+note|departmental\s+reply|reply|response)\b[^\n.]{0,60}?"
         r"\b(?:unresolved|awaited|not\s+furnished|not\s+received|pending|still\s+awaited|no\s+reply)\b",
-        text,
+        norm_text,
     ):
         atn_status = "unresolved"
 
@@ -1314,7 +1401,7 @@ def _extract_paras_from_pages(
     cursor = 0
     source_ref = "https://cag.gov.in"
     for rec in page_records:
-        pg = int(rec.get("page") or 1)
+        pg = max(1, _safe_int(rec.get("page"), 1))
         txt = str(rec.get("raw_text") or "")
         if rec.get("source_url") or rec.get("source_ref"):
             source_ref = _norm_str(rec.get("source_url") or rec.get("source_ref"), source_ref)
@@ -1340,105 +1427,125 @@ def _extract_paras_from_pages(
     if jurisdiction_hint and jurisdiction_hint.strip():
         jurisdiction = jurisdiction_hint.strip()
 
-    legacy_matches = list(_LEGACY_PARA_HEADER_RE.finditer(full_text))
-    numbered_matches = list(_NUMBERED_SECTION_RE.finditer(full_text))
+    def _is_valid_numbered_match(m: re.Match[str]) -> bool:
+        s_num = m.group(1).strip()
+        hdg = " ".join(m.group(2).split()).strip()
+        parts = s_num.split(".")
+        try:
+            first_n = int(parts[0])
+            second_n = int(parts[1])
+        except (ValueError, IndexError):
+            return False
+        if first_n <= 0 or first_n > 25 or second_n > 60:
+            return False
+        if _UNIT_FALSE_POS_RE.search(hdg):
+            return False
+        if _TOC_LINE_RE.search(hdg):
+            return False
+        if ";" in hdg and re.search(r"\d+\.\d+", hdg):
+            return False
+        lower_h = hdg.lower()
+        has_typ = any(kw in lower_h for kw, _ in _TYPOLOGY_KEYWORDS)
+        if (_BOILERPLATE_HEADING_RE.search(hdg) or _NON_FINDING_HEADING_RE.search(hdg)) and not has_typ:
+            return False
+        return True
+
+    legacy_matches = [
+        m
+        for m in _LEGACY_PARA_HEADER_RE.finditer(full_text)
+        if not _TOC_LINE_RE.search(" ".join(m.group(2).split()).strip())
+    ]
+    numbered_matches = [
+        m for m in _NUMBERED_SECTION_RE.finditer(full_text) if _is_valid_numbered_match(m)
+    ]
 
     if numbered_matches and (not legacy_matches or len(numbered_matches) >= max(3, len(legacy_matches) + 1)):
-        use_numbered = True
-        matches = numbered_matches
+        candidate_passes: list[tuple[bool, list[re.Match[str]]]] = [(True, numbered_matches)]
+        if legacy_matches:
+            candidate_passes.append((False, legacy_matches))
+    elif legacy_matches:
+        candidate_passes = [(False, legacy_matches)]
     else:
-        use_numbered = False
-        matches = legacy_matches
-    if not matches:
         return []
 
-    extracted: list[dict[str, Any]] = []
-    seen_keys: dict[tuple[str, str], int] = {}
+    def _extract_pass(use_numbered: bool, matches: list[re.Match[str]]) -> list[dict[str, Any]]:
+        extracted: list[dict[str, Any]] = []
+        seen_keys: dict[tuple[str, str], int] = {}
 
-    for i, match in enumerate(matches):
-        sec_num = match.group(1).strip()
-        heading = " ".join(match.group(2).split()).strip()
+        for i, match in enumerate(matches):
+            sec_num = match.group(1).strip()
+            heading = " ".join(match.group(2).split()).strip()
 
-        if use_numbered:
-            parts = sec_num.split(".")
-            try:
-                first_n = int(parts[0])
-                second_n = int(parts[1])
-            except (ValueError, IndexError):
+            start = match.start()
+            next_start = matches[i + 1].start() if i + 1 < len(matches) else len(full_text)
+            end = min(next_start, start + 3000)
+            snippet = full_text[start:end].strip()
+            body_only = full_text[match.end():end].strip()
+            lower_snip = snippet.lower()
+            lower_heading = heading.lower()
+
+            typology = "compliance_observation"
+            has_typology_keyword = False
+            for keyword, label in _TYPOLOGY_KEYWORDS:
+                if keyword in lower_heading or keyword in lower_snip:
+                    typology = label
+                    has_typology_keyword = True
+                    break
+
+            if use_numbered and (_BOILERPLATE_HEADING_RE.search(heading) or _NON_FINDING_HEADING_RE.search(heading)) and not has_typology_keyword:
                 continue
-            if first_n <= 0 or first_n > 25 or second_n > 60:
+
+            # Require explicit heading, sentence, or table-cell linkage tying an amount to the observation!
+            amount_inr, amount_linkage, linked_sentence = _extract_linked_cag_amount(heading, body_only)
+
+            # For real numbered CAG PDF sections, require an explicitly linked audit impact amount
+            if use_numbered and (amount_inr is None or amount_inr <= 0):
                 continue
-            if _UNIT_FALSE_POS_RE.search(heading):
-                continue
-            if _TOC_LINE_RE.search(heading):
-                continue
-            if ";" in heading and re.search(r"\d+\.\d+", heading):
-                continue
 
-        start = match.start()
-        next_start = matches[i + 1].start() if i + 1 < len(matches) else len(full_text)
-        end = min(next_start, start + 3000)
-        snippet = full_text[start:end].strip()
-        body_only = full_text[match.end():end].strip()
-        lower_snip = snippet.lower()
-        lower_heading = heading.lower()
+            # Require explicit disposition/dated follow-up evidence (never fabricate "pending 2 years"!)
+            atn_status, years_pending, disposition_date, pac_atr_filed = _extract_dated_disposition(snippet)
+            repeat_count = 2 if any(w in lower_snip for w in ("repeat", "recurring", "earlier audit", "previous audit")) else 1
+            page_num = _page_for_offset(start)
 
-        typology = "compliance_observation"
-        has_typology_keyword = False
-        for keyword, label in _TYPOLOGY_KEYWORDS:
-            if keyword in lower_heading or keyword in lower_snip:
-                typology = label
-                has_typology_keyword = True
-                break
+            para_id = f"Para {sec_num}"
+            dedup_key = (para_id, re.sub(r"[^a-z0-9]+", "", lower_heading)[:40])
+            record = {
+                "para_id": para_id,
+                "report_no": report_no,
+                "ministry_name": _neutralize_text(heading[:85]),
+                "title": _neutralize_text(heading),
+                "summary_text": _neutralize_text(" ".join(snippet.split())[:360]),
+                "typology": typology,
+                "quantified_impact_inr": amount_inr,
+                "amount_linkage": amount_linkage,
+                "linked_evidence_sentence": _neutralize_text(linked_sentence) if linked_sentence else None,
+                "atn_status": atn_status,
+                "years_pending": years_pending,
+                "disposition_evidence_date": disposition_date,
+                "pac_atr_filed": pac_atr_filed,
+                "repeat_cycle_count": repeat_count,
+                "page": page_num,
+                "source_url": source_ref,
+                "jurisdiction": jurisdiction,
+                "fiscal_year": fiscal_year,
+            }
 
-        if use_numbered and (_BOILERPLATE_HEADING_RE.search(heading) or _NON_FINDING_HEADING_RE.search(heading)) and not has_typology_keyword:
-            continue
+            if dedup_key in seen_keys:
+                existing_idx = seen_keys[dedup_key]
+                existing_amt = extracted[existing_idx].get("quantified_impact_inr") or 0.0
+                if (amount_inr or 0.0) > existing_amt:
+                    extracted[existing_idx] = record
+            else:
+                seen_keys[dedup_key] = len(extracted)
+                extracted.append(record)
 
-        # Require explicit heading, sentence, or table-cell linkage tying an amount to the observation!
-        amount_inr, amount_linkage, linked_sentence = _extract_linked_cag_amount(heading, body_only)
+        return extracted
 
-        # For real numbered CAG PDF sections, require an explicitly linked audit impact amount
-        if use_numbered and (amount_inr is None or amount_inr <= 0):
-            continue
-
-        # Require explicit disposition/dated follow-up evidence (never fabricate "pending 2 years"!)
-        atn_status, years_pending, disposition_date, pac_atr_filed = _extract_dated_disposition(snippet)
-        repeat_count = 2 if any(w in lower_snip for w in ("repeat", "recurring", "earlier audit", "previous audit")) else 1
-        page_num = _page_for_offset(start)
-
-        para_id = f"Para {sec_num}"
-        dedup_key = (para_id, re.sub(r"[^a-z0-9]+", "", lower_heading)[:40])
-        record = {
-            "para_id": para_id,
-            "report_no": report_no,
-            "ministry_name": _neutralize_text(heading[:85]),
-            "title": _neutralize_text(heading),
-            "summary_text": _neutralize_text(" ".join(snippet.split())[:360]),
-            "typology": typology,
-            "quantified_impact_inr": amount_inr,
-            "amount_linkage": amount_linkage,
-            "linked_evidence_sentence": _neutralize_text(linked_sentence) if linked_sentence else None,
-            "atn_status": atn_status,
-            "years_pending": years_pending,
-            "disposition_evidence_date": disposition_date,
-            "pac_atr_filed": pac_atr_filed,
-            "repeat_cycle_count": repeat_count,
-            "page": page_num,
-            "source_url": source_ref,
-            "jurisdiction": jurisdiction,
-            "fiscal_year": fiscal_year,
-        }
-
-        if dedup_key in seen_keys:
-            existing_idx = seen_keys[dedup_key]
-            existing_amt = extracted[existing_idx].get("quantified_impact_inr") or 0.0
-            if (amount_inr or 0.0) > existing_amt:
-                extracted[existing_idx] = record
-        else:
-            seen_keys[dedup_key] = len(extracted)
-            extracted.append(record)
-
-    return extracted
+    for use_numbered, pass_matches in candidate_passes:
+        extracted = _extract_pass(use_numbered, pass_matches)
+        if extracted:
+            return extracted
+    return []
 
 
 def _extract_paras_from_raw_text(
@@ -1546,7 +1653,7 @@ def run_m6_cag_paras(
         para_excerpt = _neutralize_text(
             _norm_str(linked_sentence or rec.get("summary_text") or rec.get("excerpt"), para_title)
         )
-        page_num = int(rec.get("page") or 1)
+        page_num = max(1, _safe_int(rec.get("page"), 1))
 
         exposure_val = impact_inr if (impact_inr is not None and impact_inr > 0) else 0.0
         severity = "medium"
@@ -1630,6 +1737,7 @@ def run_m6_cag_paras(
         )
 
     top_leads, total_detected = _cap_leads_deterministically(leads, ctx)
+    omitted_leads = max(0, total_detected - len(top_leads))
     lead_note = (
         f"top {len(top_leads)} of {total_detected} audit para lead(s)"
         if total_detected > len(top_leads)
@@ -1645,5 +1753,9 @@ def run_m6_cag_paras(
         cleared_count,
         round(total_audited, 2),
         summary_text,
-        {"unevaluable_count": unevaluable_count, "amount_type": "cag_quantified_impact"},
+        {
+            "unevaluable_count": unevaluable_count,
+            "omitted_leads": omitted_leads,
+            "amount_type": "cag_quantified_impact",
+        },
     )

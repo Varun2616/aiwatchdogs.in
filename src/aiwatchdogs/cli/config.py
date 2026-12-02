@@ -10,10 +10,13 @@ from __future__ import annotations
 import errno
 import json
 import logging
+import math
 import os
 import re
+import secrets
 import stat
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -91,6 +94,8 @@ def validate_hub_url(url: str, *, allow_insecure_http: bool = False) -> str:
         raise ValueError(f"Unsupported Hub URL scheme {scheme!r}; use https://.")
     if parsed.username or parsed.password:
         raise ValueError("Hub URL must not embed credentials.")
+    if parsed.query or parsed.fragment or "?" in raw or "#" in raw:
+        raise ValueError("Hub URL must not include query string or fragment components.")
     host = (parsed.hostname or "").lower()
     if not host:
         raise ValueError("Hub URL must specify a hostname.")
@@ -144,6 +149,13 @@ class AgentConfig(BaseModel):
     def profile_url(self) -> str:
         base = self.normalized_hub_url
         return f"{base}/a/{self.handle}" if self.handle else base
+
+    def __repr_args__(self) -> Iterator[tuple[str | None, Any]]:
+        for key, value in super().__repr_args__():
+            if key == "api_token":
+                yield key, mask_token(str(value or "")) if value else ""
+            else:
+                yield key, value
 
 
 def resolve_env_api_token(
@@ -371,11 +383,73 @@ def ensure_private_dir(path: Path, *, create: bool = True) -> Path:
     return path
 
 
+def _is_app_owned_config_dir(path: Path) -> bool:
+    """Return True only when *path* is an AI Watchdogs application-owned config/cache/temp directory."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    try:
+        home_resolved = Path.home().resolve()
+        if resolved == home_resolved or resolved == Path(resolved.anchor):
+            return False
+    except OSError:
+        pass
+    for root in (DEFAULT_CONFIG_PATH.parent, _fallback_temp_agents_dir().parent):
+        try:
+            root_resolved = root.resolve()
+        except OSError:
+            root_resolved = root
+        try:
+            if resolved == root_resolved or resolved.is_relative_to(root_resolved):
+                return True
+        except (AttributeError, ValueError):
+            if resolved == root_resolved or root_resolved in resolved.parents:
+                return True
+    name_low = resolved.name.lower()
+    if name_low == "aiwatchdogs" or name_low.startswith("aiwatchdogs-"):
+        return True
+    if name_low == AGENTS_DIRNAME:
+        parent_low = resolved.parent.name.lower()
+        if parent_low == "aiwatchdogs" or parent_low.startswith("aiwatchdogs-"):
+            return True
+    return False
+
+
 def _ensure_private_dir_chain(path: Path, *, create: bool = True) -> Path:
-    """Validate parent ``aiwatchdogs*`` directory first when working inside an ``agents/`` subdirectory."""
-    if path.name == AGENTS_DIRNAME:
-        ensure_private_dir(path.parent, create=create)
-    return ensure_private_dir(path, create=create)
+    """Validate directory chain safely; only chmod 0700 application-owned or newly created dirs.
+
+    Never mutates permissions on $HOME or a user's existing shared project directory when
+    ``AIWATCHDOGS_CONFIG_PATH`` points into one; credential files themselves are always 0600.
+    """
+    if not create:
+        if path.name == AGENTS_DIRNAME:
+            ensure_private_dir(path.parent, create=False)
+        return ensure_private_dir(path, create=False)
+
+    if path.name == AGENTS_DIRNAME and _is_app_owned_config_dir(path.parent):
+        ensure_private_dir(path.parent, create=True)
+
+    if _is_app_owned_config_dir(path):
+        return ensure_private_dir(path, create=True)
+
+    try:
+        st = os.lstat(path)
+        existed = True
+    except FileNotFoundError:
+        existed = False
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Refusing non-directory or symlink directory path: {path}")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise PermissionError(f"Refusing directory not owned by current user: {path}")
+    if not existed and hasattr(os, "getuid") and (st.st_mode & 0o077):
+        os.chmod(path, 0o700)
+        st = os.lstat(path)
+        if st.st_mode & 0o077:
+            raise PermissionError(f"Could not tighten newly created directory permissions to 0700: {path}")
+    return path
 
 
 def _is_owned_regular_file(path: Path) -> bool:
@@ -806,11 +880,12 @@ def save_config(
     config: AgentConfig | dict[str, Any],
     path: str | Path | None = None,
 ) -> Path:
-    """Persist AgentConfig atomically as JSON with strict 0600 file permissions."""
+    """Persist AgentConfig atomically as JSON with strict 0600 file permissions under advisory lock."""
     cfg_model = config if isinstance(config, AgentConfig) else AgentConfig.model_validate(config)
     cfg_path = get_config_path(path)
     payload = json.dumps(cfg_model.model_dump(mode="json"), indent=2, sort_keys=False) + "\n"
-    return _atomic_write_text_0600(cfg_path, payload)
+    with _ledger_lock(cfg_path):
+        return _atomic_write_text_0600(cfg_path, payload)
 
 
 def save_config_with_fallback(
@@ -832,7 +907,8 @@ def save_config_with_fallback(
         else:
             fallback_path = _fallback_temp_agents_dir().parent / "config.json"
         payload = json.dumps(cfg_model.model_dump(mode="json"), indent=2, sort_keys=False) + "\n"
-        return _atomic_write_text_0600(fallback_path, payload), True
+        with _ledger_lock(fallback_path):
+            return _atomic_write_text_0600(fallback_path, payload), True
 
 
 def _utc_today_iso() -> str:
@@ -889,19 +965,74 @@ def _ledger_lock(ledger_path: Path) -> Iterator[None]:
         os.close(fd)
 
 
+_RESERVATION_TTL_SECONDS = 600.0
+
+
+def _safe_ledger_float(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, val) if math.isfinite(val) else 0.0
+
+
+def _safe_ledger_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _prune_and_sum_reservations(entry: dict[str, Any], *, now_ts: float | None = None) -> float:
+    raw_res = entry.get("reservations")
+    if not isinstance(raw_res, dict):
+        return 0.0
+    now = time.time() if now_ts is None else now_ts
+    active: dict[str, dict[str, Any]] = {}
+    total = 0.0
+    for rid, item in raw_res.items():
+        if not isinstance(rid, str) or not isinstance(item, dict):
+            continue
+        created = _safe_ledger_float(item.get("created_at"))
+        if created <= 0.0 or (now - created) > _RESERVATION_TTL_SECONDS:
+            continue
+        amt = _safe_ledger_float(item.get("amount_usd"))
+        if amt <= 0.0:
+            continue
+        active[rid] = item
+        total += amt
+    entry["reservations"] = active
+    return round(total, 6)
+
+
+def _read_ledger_dict_locked(path: Path) -> dict[str, Any]:
+    if path.is_file() and not path.is_symlink():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("daily"), dict):
+                return loaded
+        except (OSError, ValueError, TypeError):
+            logger.warning("Spend ledger at %s was unreadable or corrupt; reinitializing safely.", path)
+    return {"daily": {}}
+
+
 def load_daily_spend(
     ledger_path: str | Path,
     *,
     date_utc: str | None = None,
 ) -> float:
-    """Load cumulative recorded paid-provider USD spend for a UTC date (default today)."""
+    """Load cumulative recorded (+ active reserved) paid-provider USD spend for a UTC date."""
     path = Path(ledger_path)
     if path.is_symlink() or not path.is_file():
         return 0.0
     day_key = date_utc or _utc_today_iso()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError):
         return 0.0
     if not isinstance(raw, dict):
         return 0.0
@@ -909,12 +1040,129 @@ def load_daily_spend(
     if isinstance(daily, dict):
         entry = daily.get(day_key)
         if isinstance(entry, dict):
-            try:
-                val = float(entry.get("spent_usd", 0.0))
-                return max(0.0, val) if (val == val and val != float("inf")) else 0.0
-            except (TypeError, ValueError):
-                return 0.0
+            spent = _safe_ledger_float(entry.get("spent_usd", 0.0))
+            reserved = _prune_and_sum_reservations(dict(entry))
+            return round(spent + reserved, 6)
     return 0.0
+
+
+def reserve_daily_spend(
+    ledger_path: str | Path,
+    *,
+    estimated_usd: float,
+    daily_max_usd: float,
+    provider: str,
+    model: str,
+    date_utc: str | None = None,
+) -> tuple[bool, float, str | None]:
+    """Atomically reserve estimated paid-provider spend under file lock BEFORE dispatching an API call.
+
+    Returns ``(allowed, effective_daily_spent_usd, reservation_id)``. Prevents concurrent worker
+    processes sharing ``spend_ledger.json`` from racing past ``daily_max_usd``.
+    """
+    if isinstance(estimated_usd, bool) or not math.isfinite(float(estimated_usd)) or float(estimated_usd) < 0.0:
+        raise ValueError(f"Invalid estimated_usd for reservation: {estimated_usd!r}")
+    if isinstance(daily_max_usd, bool) or not math.isfinite(float(daily_max_usd)) or float(daily_max_usd) < 0.0:
+        raise ValueError(f"Invalid daily_max_usd for reservation: {daily_max_usd!r}")
+    path = Path(ledger_path)
+    day_key = date_utc or _utc_today_iso()
+    est = round(float(estimated_usd), 6)
+    cap = float(daily_max_usd)
+
+    with _ledger_lock(path):
+        data = _read_ledger_dict_locked(path)
+        daily: dict[str, Any] = data["daily"]
+        entry = daily.get(day_key)
+        if not isinstance(entry, dict):
+            entry = {"spent_usd": 0.0, "calls": 0, "by_provider": {}, "reservations": {}}
+
+        spent = _safe_ledger_float(entry.get("spent_usd", 0.0))
+        now_ts = time.time()
+        reserved = _prune_and_sum_reservations(entry, now_ts=now_ts)
+        effective = round(spent + reserved, 6)
+
+        if effective + est > cap + 1e-12:
+            return False, effective, None
+
+        res_id = f"res-{secrets.token_hex(8)}"
+        reservations = entry.get("reservations")
+        if not isinstance(reservations, dict):
+            reservations = {}
+        reservations[res_id] = {
+            "amount_usd": est,
+            "created_at": now_ts,
+            "provider": str(provider),
+            "model": str(model),
+        }
+        entry["reservations"] = reservations
+        entry["spent_usd"] = round(spent, 6)
+        entry["calls"] = _safe_ledger_int(entry.get("calls", 0))
+        if not isinstance(entry.get("by_provider"), dict):
+            entry["by_provider"] = {}
+        entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+        daily[day_key] = entry
+
+        if len(daily) > 30:
+            for stale_day in sorted(daily.keys())[:-30]:
+                daily.pop(stale_day, None)
+
+        payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
+        _atomic_write_text_0600(path, payload)
+        return True, round(effective + est, 6), res_id
+
+
+def reconcile_daily_spend(
+    ledger_path: str | Path,
+    *,
+    reservation_id: str | None,
+    actual_usd: float,
+    provider: str,
+    model: str,
+    succeeded: bool = True,
+    date_utc: str | None = None,
+) -> float:
+    """Atomically release a prior spend reservation and record actual spend (when succeeded) under lock."""
+    path = Path(ledger_path)
+    day_key = date_utc or _utc_today_iso()
+    delta = _safe_ledger_float(actual_usd) if succeeded else 0.0
+
+    with _ledger_lock(path):
+        data = _read_ledger_dict_locked(path)
+        daily: dict[str, Any] = data["daily"]
+        entry = daily.get(day_key)
+        if not isinstance(entry, dict):
+            entry = {"spent_usd": 0.0, "calls": 0, "by_provider": {}, "reservations": {}}
+
+        reservations = entry.get("reservations")
+        if isinstance(reservations, dict) and reservation_id:
+            reservations.pop(reservation_id, None)
+        remaining_reserved = _prune_and_sum_reservations(entry)
+
+        prev_spent = _safe_ledger_float(entry.get("spent_usd", 0.0))
+        if succeeded:
+            new_spent = round(prev_spent + delta, 6)
+            entry["spent_usd"] = new_spent
+            entry["calls"] = _safe_ledger_int(entry.get("calls", 0)) + 1
+            by_provider = entry.get("by_provider")
+            if not isinstance(by_provider, dict):
+                by_provider = {}
+            prov_key = f"{provider}/{model}"
+            by_provider[prov_key] = round(_safe_ledger_float(by_provider.get(prov_key, 0.0)) + delta, 6)
+            entry["by_provider"] = by_provider
+        else:
+            new_spent = round(prev_spent, 6)
+            entry["spent_usd"] = new_spent
+
+        entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+        daily[day_key] = entry
+
+        if len(daily) > 30:
+            for stale_day in sorted(daily.keys())[:-30]:
+                daily.pop(stale_day, None)
+
+        payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
+        _atomic_write_text_0600(path, payload)
+        return round(new_spent + remaining_reserved, 6)
 
 
 def record_daily_spend(
@@ -926,35 +1174,31 @@ def record_daily_spend(
     date_utc: str | None = None,
 ) -> float:
     """Atomically add a paid-provider call's USD cost to the daily spend ledger under file lock."""
+    if isinstance(amount_usd, bool) or not math.isfinite(float(amount_usd)):
+        raise ValueError(f"Invalid amount_usd for spend ledger: {amount_usd!r}")
     path = Path(ledger_path)
     day_key = date_utc or _utc_today_iso()
     delta = max(0.0, float(amount_usd))
 
     with _ledger_lock(path):
-        data: dict[str, Any] = {"daily": {}}
-        if path.is_file() and not path.is_symlink():
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and isinstance(loaded.get("daily"), dict):
-                    data = loaded
-            except (OSError, json.JSONDecodeError):
-                data = {"daily": {}}
+        data = _read_ledger_dict_locked(path)
 
         daily: dict[str, Any] = data["daily"]
         entry = daily.get(day_key)
         if not isinstance(entry, dict):
             entry = {"spent_usd": 0.0, "calls": 0, "by_provider": {}}
 
-        prev_spent = max(0.0, float(entry.get("spent_usd", 0.0) or 0.0))
+        prev_spent = _safe_ledger_float(entry.get("spent_usd", 0.0))
         new_spent = round(prev_spent + delta, 6)
         entry["spent_usd"] = new_spent
-        entry["calls"] = int(entry.get("calls", 0) or 0) + 1
+        entry["calls"] = _safe_ledger_int(entry.get("calls", 0)) + 1
         by_provider = entry.get("by_provider")
         if not isinstance(by_provider, dict):
             by_provider = {}
         prov_key = f"{provider}/{model}"
-        by_provider[prov_key] = round(max(0.0, float(by_provider.get(prov_key, 0.0) or 0.0)) + delta, 6)
+        by_provider[prov_key] = round(_safe_ledger_float(by_provider.get(prov_key, 0.0)) + delta, 6)
         entry["by_provider"] = by_provider
+        remaining_reserved = _prune_and_sum_reservations(entry)
         entry["updated_at"] = datetime.now(timezone.utc).isoformat()
         daily[day_key] = entry
 
@@ -965,7 +1209,7 @@ def record_daily_spend(
 
         payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
         _atomic_write_text_0600(path, payload)
-        return new_spent
+        return round(new_spent + remaining_reserved, 6)
 
 
 def mask_token(token: str) -> str:
@@ -973,6 +1217,6 @@ def mask_token(token: str) -> str:
     cleaned = token.strip()
     if not cleaned:
         return "(not registered)"
-    if len(cleaned) <= 8:
-        return "*" * len(cleaned)
+    if len(cleaned) <= 12:
+        return "***"
     return f"{cleaned[:6]}...{cleaned[-4:]}"

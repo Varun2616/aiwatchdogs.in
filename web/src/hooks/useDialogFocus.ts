@@ -9,12 +9,26 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-// Tracks currently open dialogs in stacking order so only the topmost dialog handles Escape/Tab.
+// Tracks currently open dialogs in stacking order so only the topmost dialog handles Escape/Tab
+// and lower dialogs never steal focus away from a newer dialog still on top.
 const dialogStack: symbol[] = [];
+const dialogPanels = new Map<symbol, RefObject<HTMLElement | null>>();
 
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
+function isElementVisibleForFocus(el: HTMLElement): boolean {
+  if (el.hasAttribute('disabled') || el.getAttribute('aria-hidden') === 'true') return false;
+  if (el.offsetParent !== null) return true;
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    // `position: fixed` elements have `offsetParent === null` in browsers even when visible.
+    if (style.position === 'fixed') return true;
+  }
+  return false;
+}
+
+export function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true' && el.offsetParent !== null,
+    isElementVisibleForFocus,
   );
 }
 
@@ -24,7 +38,7 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
  * - Moves initial focus inside the dialog panel
  * - Traps Tab / Shift+Tab within the dialog
  * - Closes only the topmost open dialog on Escape
- * - Restores focus to the invoking trigger element on close
+ * - Restores focus to the invoking trigger element on close without stealing focus from another open dialog
  */
 export function useDialogFocus(
   open: boolean,
@@ -40,6 +54,7 @@ export function useDialogFocus(
 
     const dialogId = Symbol('dialog');
     dialogStack.push(dialogId);
+    dialogPanels.set(dialogId, panelRef);
 
     const active = document.activeElement;
     previousFocusRef.current = active instanceof HTMLElement ? active : null;
@@ -100,14 +115,24 @@ export function useDialogFocus(
     document.addEventListener('keydown', handleKeyDown, true);
 
     return () => {
-      const idx = dialogStack.lastIndexOf(dialogId);
+      const idx = dialogStack.indexOf(dialogId);
+      const wasTopmost = idx === dialogStack.length - 1;
       if (idx !== -1) dialogStack.splice(idx, 1);
+      dialogPanels.delete(dialogId);
       window.cancelAnimationFrame(rafId);
       document.removeEventListener('keydown', handleKeyDown, true);
       const prev = previousFocusRef.current;
       previousFocusRef.current = null;
       if (prev && prev.isConnected) {
         window.requestAnimationFrame(() => {
+          const topRemaining = dialogStack[dialogStack.length - 1];
+          // Never steal focus away from another dialog that is still open on top of us.
+          if (topRemaining) {
+            const topPanel = dialogPanels.get(topRemaining)?.current;
+            if (!wasTopmost || (topPanel && !topPanel.contains(prev))) {
+              return;
+            }
+          }
           try {
             prev.focus();
           } catch {

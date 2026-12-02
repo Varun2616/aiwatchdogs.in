@@ -337,6 +337,44 @@ def _lookup_path(rec: dict[str, Any], key: str) -> Any:
     return None
 
 
+_PAGE_RECORD_META_KEYS: frozenset[str] = frozenset(
+    {
+        "page",
+        "raw_text",
+        "text",
+        "document",
+        "secondary_sha256",
+        "secondary_format",
+        "secondary_url",
+        "source_ref",
+        "source_url",
+        "source_row_index",
+        "source_format",
+        "jurisdiction",
+        "archive_member",
+        "sha256",
+        "observed_sha256",
+    }
+)
+
+_SKIP_FLATTEN_KEYS: frozenset[str] = frozenset(
+    {
+        "document",
+        "secondary_sha256",
+        "secondary_format",
+        "secondary_url",
+        "source_ref",
+        "source_url",
+        "source_row_index",
+        "source_format",
+        "jurisdiction",
+        "archive_member",
+        "sha256",
+        "observed_sha256",
+    }
+)
+
+
 def _flatten_record_text(rec: Any, *, depth: int = 0) -> str:
     """Recursively flatten a structured JSON/CSV/PDF/HTML record into deterministic searchable text."""
     if depth > 12 or rec is None:
@@ -351,23 +389,14 @@ def _flatten_record_text(rec: Any, *, depth: int = 0) -> str:
         parts = [_flatten_record_text(item, depth=depth + 1) for item in rec[:500]]
         return " ".join(p for p in parts if p)
     if isinstance(rec, dict):
-        if isinstance(rec.get("raw_text"), str) and rec["raw_text"].strip():
-            return rec["raw_text"]
-        if isinstance(rec.get("text"), str) and rec["text"].strip():
-            return rec["text"]
-        skip_keys = {
-            "document",
-            "secondary_sha256",
-            "secondary_format",
-            "source_ref",
-            "source_url",
-            "source_row_index",
-            "source_format",
-            "jurisdiction",
-        }
+        if depth == 0 and _is_page_text_record(rec):
+            if isinstance(rec.get("raw_text"), str) and rec["raw_text"].strip():
+                return rec["raw_text"]
+            if isinstance(rec.get("text"), str) and rec["text"].strip():
+                return rec["text"]
         parts: list[str] = []
         for k, v in rec.items():
-            if k in skip_keys or v is None or v == "":
+            if k in _SKIP_FLATTEN_KEYS or v is None or v == "":
                 continue
             val_txt = _flatten_record_text(v, depth=depth + 1)
             if val_txt:
@@ -377,7 +406,94 @@ def _flatten_record_text(rec: Any, *, depth: int = 0) -> str:
 
 
 def _is_page_text_record(rec: dict[str, Any]) -> bool:
-    return "page" in rec and ("raw_text" in rec or "text" in rec)
+    if not isinstance(rec, dict):
+        return False
+    if "page" not in rec or ("raw_text" not in rec and "text" not in rec):
+        return False
+    return not (set(rec.keys()) - _PAGE_RECORD_META_KEYS)
+
+
+def _pool_has_field(pool: list[dict[str, Any]], field: str) -> bool:
+    for row in pool:
+        if _is_page_text_record(row):
+            continue
+        if _lookup_path(row, field) not in (None, ""):
+            return True
+    return False
+
+
+_NEGATED_DISRUPTION_RE = re.compile(
+    r"\b(?:not|no|without|never)\s+(?:been\s+)?(?:cancelled|canceled|withdrawn|postponed|deferred|rescheduled|delayed|disrupted)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_CANCEL_OR_WITHDRAW_RE = re.compile(
+    r"\b(?:"
+    r"stands?\s+(?:withdrawn|cancelled|canceled)"
+    r"|hereby\s+(?:withdrawn|cancelled|canceled)"
+    r"|(?:is|was|been|be)\s+(?:withdrawn|cancelled|canceled)(?:\s+(?:with\s+immediate\s+effect|ab\s+initio|forthwith|prior|before|and\s+conducted\s+afresh))?"
+    r"|(?:recruitment|advertisement|notification|examination|exam|vacancy|vacancies|selection\s+process)\s+(?:is\s+|was\s+|has\s+been\s+|stands?\s+|hereby\s+)?(?:withdrawn|cancelled|canceled)"
+    r"|withdrawn\s+(?:with\s+immediate\s+effect|ab\s+initio|forthwith|prior|before)"
+    r"|(?:cancelled|canceled)\s+(?:before\s+conduct|prior\s+to\s+conduct|ab\s+initio)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_POSTPONE_DELAY_RESCHEDULE_RE = re.compile(
+    r"\b(?:postponed|postponement|deferred|deferment|rescheduled|re-scheduled|rescheduling|"
+    r"revised\s+(?:date|schedule)|new\s+(?:exam|examination)?\s*date|delayed|delay\s+in\s+(?:conduct|result|examination))\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_ANY_DISRUPTION_RE = re.compile(
+    r"\b(?:stands?\s+(?:withdrawn|cancelled|canceled)|hereby\s+(?:withdrawn|cancelled|canceled)|"
+    r"examination\s+(?:is|was|be|stands?)\s+(?:cancelled|canceled|withdrawn|postponed|deferred|rescheduled)|"
+    r"exam\s+(?:is|was|be|stands?)\s+(?:cancelled|canceled|withdrawn|postponed|deferred|rescheduled)|"
+    r"re-examination|re-exam|postponed|rescheduled|cancelled\s+and\s+conducted\s+afresh)\b",
+    re.IGNORECASE,
+)
+
+
+def _crosscheck_disruption_against_evidence(
+    disruption_type: str,
+    students_took_exam_before_cancellation: bool,
+    evidence_text: str | None,
+) -> tuple[str, bool, str | None]:
+    """Cross-check declared ``disruption_type`` against verified outcome evidence text (R3-008).
+
+    Returns ``(resolved_disruption_type, conflict_detected, conflict_reason)``.
+    When ``disruption_type == 'flawless_conduct'`` conflicts with explicit disruption evidence,
+    returns ``('__conflict_flawless__', True, reason)`` so the caller fails closed.
+    """
+    if not evidence_text or not evidence_text.strip():
+        return disruption_type, False, None
+
+    cleaned = _NEGATED_DISRUPTION_RE.sub(" ", _norm_search(evidence_text))
+    has_cancel_withdraw = bool(_EXPLICIT_CANCEL_OR_WITHDRAW_RE.search(cleaned))
+    has_postpone_delay = bool(_EXPLICIT_POSTPONE_DELAY_RESCHEDULE_RE.search(cleaned))
+
+    if disruption_type == "flawless_conduct":
+        if has_cancel_withdraw or _EXPLICIT_ANY_DISRUPTION_RE.search(cleaned):
+            return (
+                "__conflict_flawless__",
+                True,
+                "flawless_conduct_conflicts_with_disruption_evidence",
+            )
+        return disruption_type, False, None
+
+    if (
+        disruption_type in {"delayed", "postponed", "rescheduled"}
+        and not students_took_exam_before_cancellation
+        and has_cancel_withdraw
+        and not has_postpone_delay
+    ):
+        return (
+            "cancelled_before_conduct",
+            True,
+            f"declared_{disruption_type}_reclassified_to_cancelled_before_conduct",
+        )
+
+    return disruption_type, False, None
 
 
 def _split_primary_and_secondary(
@@ -567,20 +683,31 @@ def evaluate_exam_disruption_rule(
     delay_days: int | None,
     affected_candidates_count: int | None,
     is_anchor_case: bool,
+    evidence_text: str | None = None,
 ) -> tuple[bool, str, str, list[str], str]:
     """Deterministically evaluate P9 disruption type, rule codes, signal category, and severity.
 
     Returns ``(flagged, rule_triggered, signal_category, triggered_rules, severity)``.
     """
-    if disruption_type == "flawless_conduct" or disruption_reason_category == "none_flawless":
+    resolved_type, conflict_detected, _ = _crosscheck_disruption_against_evidence(
+        disruption_type,
+        students_took_exam_before_cancellation,
+        evidence_text,
+    )
+    if resolved_type == "__conflict_flawless__":
+        return False, "", "", ["P9-LABEL-EVIDENCE-CONFLICT"], "low"
+
+    if resolved_type == "flawless_conduct" or disruption_reason_category == "none_flawless":
         return False, "", "", [], "low"
 
-    rule_triggered = DISRUPTION_TYPE_RULES.get(disruption_type, "")
+    rule_triggered = DISRUPTION_TYPE_RULES.get(resolved_type, "")
     if not rule_triggered:
         return False, "", "", [], "low"
 
-    signal_category = disruption_type
+    signal_category = resolved_type
     triggered_rules = [rule_triggered]
+    if conflict_detected:
+        triggered_rules.append("P9-LABEL-EVIDENCE-CONFLICT")
 
     if students_took_exam_before_cancellation:
         triggered_rules.append("P9-POST-CONDUCT-CANCELLATION")
@@ -596,13 +723,13 @@ def evaluate_exam_disruption_rule(
         triggered_rules.append("P9-ANCHOR-CASE")
 
     if (
-        disruption_type == "cancelled_after_conduct"
+        resolved_type == "cancelled_after_conduct"
         or (is_anchor_case and disruption_reason_category == "paper_integrity_compromise")
         or (affected_candidates_count is not None and affected_candidates_count >= CRITICAL_CANDIDATE_COHORT)
     ):
         severity = "critical"
     elif (
-        disruption_type in {"cancelled_before_conduct", "partial_reexam_or_glitch"}
+        resolved_type in {"cancelled_before_conduct", "partial_reexam_or_glitch"}
         or disruption_reason_category == "paper_integrity_compromise"
         or (delay_days is not None and delay_days >= HIGH_DELAY_DAYS)
         or (affected_candidates_count is not None and affected_candidates_count >= HIGH_CANDIDATE_COHORT)
@@ -792,6 +919,27 @@ def run_p9_auditing_government_exams(
             f"P9 unevaluable ({case_key}): valid YYYY-MM-DD scheduled_date and actual_or_event_date are required.",
             meta,
         )
+    if not (P9_AUDIT_WINDOW_START <= sched_dt <= P9_AUDIT_WINDOW_END) or not (
+        P9_EVENT_WINDOW_START <= event_dt <= P9_EVENT_WINDOW_END
+    ):
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "exam_dates_outside_audit_window",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            (
+                f"P9 unevaluable ({case_key}): scheduled_date ({sched_dt.isoformat()}) or "
+                f"actual_or_event_date ({event_dt.isoformat()}) falls outside the P9 audit window."
+            ),
+            meta,
+        )
     if disruption_type == "cancelled_after_conduct" and event_dt < sched_dt:
         meta.update(
             {
@@ -812,16 +960,37 @@ def run_p9_auditing_government_exams(
             meta,
         )
 
-    schedule_tokens = [
-        str(t).strip()
-        for t in (spec.get("schedule_evidence_tokens") or [])
-        if isinstance(t, str) and str(t).strip()
-    ]
-    outcome_tokens = [
-        str(t).strip()
-        for t in (spec.get("outcome_evidence_tokens") or [])
-        if isinstance(t, str) and str(t).strip()
-    ]
+    raw_delay_early = spec.get("delay_days")
+    delay_days_early = _parse_optional_nonneg_int(raw_delay_early, max_val=MAX_DELAY_DAYS)
+    if disruption_type == "flawless_conduct" and delay_days_early is not None and delay_days_early != 0:
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "flawless_conduct_nonzero_delay",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P9 unevaluable ({case_key}): flawless_conduct conflicts with non-zero delay_days ({delay_days_early}).",
+            meta,
+        )
+
+    raw_schedule_tokens = spec.get("schedule_evidence_tokens")
+    raw_outcome_tokens = spec.get("outcome_evidence_tokens")
+    schedule_tokens = (
+        [str(t).strip() for t in raw_schedule_tokens if isinstance(t, str) and str(t).strip()]
+        if isinstance(raw_schedule_tokens, list)
+        else []
+    )
+    outcome_tokens = (
+        [str(t).strip() for t in raw_outcome_tokens if isinstance(t, str) and str(t).strip()]
+        if isinstance(raw_outcome_tokens, list)
+        else []
+    )
     if len(schedule_tokens) < MIN_EVIDENCE_TOKENS or len(outcome_tokens) < MIN_EVIDENCE_TOKENS:
         meta.update(
             {
@@ -844,11 +1013,40 @@ def run_p9_auditing_government_exams(
 
     primary_records, secondary_records, sec_sha_from_recs = _split_primary_and_secondary(records)
 
+    # R4-HIGH-38: Verify both primary and secondary record-level & context-level observed SHA-256 digests.
+    if expected_sha:
+        for rec in primary_records:
+            rec_sha = str(rec.get("observed_sha256") or rec.get("sha256") or "").strip().lower()
+            if rec_sha and rec_sha != expected_sha:
+                meta.update(
+                    {
+                        "verdict": "unevaluable",
+                        "unevaluable_count": 1,
+                        "reason": "primary_sha256_mismatch",
+                        "case_key": case_key,
+                    }
+                )
+                return (
+                    [],
+                    0,
+                    0.0,
+                    f"P9 unevaluable ({case_key}): primary document SHA-256 mismatch.",
+                    meta,
+                )
+
     expected_sec_sha = str(ctx.get("secondary_expected_sha256") or "").strip().lower() or None
-    observed_sec_sha = (
-        str(ctx.get("secondary_sha256") or "").strip().lower() or sec_sha_from_recs or None
-    )
-    if expected_sec_sha and observed_sec_sha and expected_sec_sha != observed_sec_sha:
+    observed_sec_candidates: list[str] = []
+    for k in ("secondary_observed_sha256", "observed_secondary_sha256", "secondary_sha256"):
+        v = str(ctx.get(k) or "").strip().lower()
+        if v:
+            observed_sec_candidates.append(v)
+    for rec in secondary_records:
+        for k in ("secondary_sha256", "observed_sha256", "sha256"):
+            v = str(rec.get(k) or "").strip().lower()
+            if v:
+                observed_sec_candidates.append(v)
+    observed_sec_sha = observed_sec_candidates[0] if observed_sec_candidates else sec_sha_from_recs
+    if expected_sec_sha and any(obs != expected_sec_sha for obs in observed_sec_candidates):
         meta.update(
             {
                 "verdict": "unevaluable",
@@ -865,21 +1063,59 @@ def run_p9_auditing_government_exams(
             meta,
         )
 
-    selector = spec.get("record_selector") if isinstance(spec.get("record_selector"), dict) else {}
+    raw_selector = spec.get("record_selector")
+    if raw_selector is not None and not isinstance(raw_selector, dict):
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "invalid_record_selector",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P9 unevaluable ({case_key}): record_selector must be an object when provided.",
+            meta,
+        )
+    selector = raw_selector if isinstance(raw_selector, dict) else {}
     secondary_role = str(spec.get("secondary_role") or "").strip().lower()
     if secondary_role not in VALID_SECONDARY_ROLES:
         secondary_role = "outcome_document" if secondary_records else ""
 
-    # Apply structured record selector when match_field + match_value are specified.
-    if selector.get("match_field") and selector.get("match_value"):
-        filtered_pri, pri_failed = _apply_record_selector(primary_records, selector)
-        if not pri_failed:
-            primary_records = filtered_pri
-        elif secondary_records:
-            filtered_sec, sec_failed = _apply_record_selector(secondary_records, selector)
-            if not sec_failed:
-                secondary_records = filtered_sec
-            else:
+    # Apply structured record selector when match_field / match_value are specified (R4-MED-40).
+    mf_raw = selector.get("match_field")
+    mv_raw = selector.get("match_value")
+    mf_clean = str(mf_raw).strip() if isinstance(mf_raw, str) else ""
+    mv_clean = str(mv_raw).strip() if isinstance(mv_raw, str) else ""
+    if bool(mf_raw not in (None, "")) != bool(mv_raw not in (None, "")) or (
+        (mf_raw not in (None, "") or mv_raw not in (None, "")) and (not mf_clean or not mv_clean)
+    ):
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "invalid_record_selector",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P9 unevaluable ({case_key}): record_selector must provide non-empty match_field and match_value together.",
+            meta,
+        )
+
+    if mf_clean and mv_clean:
+        pri_has_field = _pool_has_field(primary_records, mf_clean)
+        sec_has_field = _pool_has_field(secondary_records, mf_clean)
+        matched_any = False
+        if pri_has_field:
+            filtered_pri, pri_failed = _apply_record_selector(primary_records, selector)
+            if pri_failed:
                 meta.update(
                     {
                         "verdict": "unevaluable",
@@ -892,10 +1128,32 @@ def run_p9_auditing_government_exams(
                     [],
                     0,
                     0.0,
-                    f"P9 unevaluable ({case_key}): record_selector matched 0 rows in verified document bytes.",
+                    f"P9 unevaluable ({case_key}): record_selector matched 0 rows in primary document bytes.",
                     meta,
                 )
-        else:
+            primary_records = filtered_pri
+            matched_any = True
+        if sec_has_field:
+            filtered_sec, sec_failed = _apply_record_selector(secondary_records, selector)
+            if sec_failed:
+                meta.update(
+                    {
+                        "verdict": "unevaluable",
+                        "unevaluable_count": 1,
+                        "reason": "record_selector_no_match",
+                        "case_key": case_key,
+                    }
+                )
+                return (
+                    [],
+                    0,
+                    0.0,
+                    f"P9 unevaluable ({case_key}): record_selector matched 0 rows in secondary document bytes.",
+                    meta,
+                )
+            secondary_records = filtered_sec
+            matched_any = True
+        if not matched_any:
             meta.update(
                 {
                     "verdict": "unevaluable",
@@ -919,8 +1177,14 @@ def run_p9_auditing_government_exams(
     secondary_url = str(ctx.get("secondary_url") or ctx.get("secondary_dataset_url") or "").strip()
     has_secondary = bool(secondary_records) or (bool(secondary_url) and secondary_url != retrieval_url)
 
-    schedule_page_hint = selector.get("schedule_page") if isinstance(selector.get("schedule_page"), int) else None
-    outcome_page_hint = selector.get("outcome_page") if isinstance(selector.get("outcome_page"), int) else None
+    raw_s_page = selector.get("schedule_page")
+    raw_o_page = selector.get("outcome_page")
+    schedule_page_hint = (
+        raw_s_page if isinstance(raw_s_page, int) and not isinstance(raw_s_page, bool) and raw_s_page > 0 else None
+    )
+    outcome_page_hint = (
+        raw_o_page if isinstance(raw_o_page, int) and not isinstance(raw_o_page, bool) and raw_o_page > 0 else None
+    )
 
     # Assign primary/secondary verified corpora to schedule vs outcome checks (fail closed if secondary is empty).
     if has_secondary and secondary_role == "schedule_document":
@@ -1083,16 +1347,50 @@ def run_p9_auditing_government_exams(
     statutory_anchor = clean_exam_text(spec.get("statutory_anchor"), max_len=200) or (
         "Public Examinations (Prevention of Unfair Means) Act, 2024"
     )
-    is_anchor_case = bool(spec.get("is_anchor_case"))
+    is_anchor_case = spec.get("is_anchor_case") is True
+
+    # R3-008: Cross-check declared disruption_type against verified outcome evidence text.
+    verified_outcome_text = "\n".join(s.raw_text for s in outcome_segments)
+    declared_disruption_type = disruption_type
+    resolved_disruption_type, label_conflict, label_conflict_reason = _crosscheck_disruption_against_evidence(
+        declared_disruption_type,
+        students_sat,
+        verified_outcome_text,
+    )
+    if resolved_disruption_type == "__conflict_flawless__":
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "disruption_label_evidence_conflict",
+                "case_key": case_key,
+                "declared_disruption_type": declared_disruption_type,
+                "label_conflict_detected": True,
+                "label_conflict_reason": label_conflict_reason,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            (
+                f"P9 unevaluable ({case_key}): declared disruption_type='flawless_conduct' conflicts with "
+                "explicit disruption/cancellation evidence in verified official document bytes."
+            ),
+            meta,
+        )
 
     flagged, rule_triggered, signal_category, triggered_rules, severity = evaluate_exam_disruption_rule(
-        disruption_type=disruption_type,
+        disruption_type=declared_disruption_type,
         disruption_reason_category=reason_category,
         students_took_exam_before_cancellation=students_sat,
         delay_days=delay_days,
         affected_candidates_count=affected_candidates_count,
         is_anchor_case=is_anchor_case,
+        evidence_text=verified_outcome_text,
     )
+    if flagged and signal_category:
+        disruption_type = signal_category
 
     safe_schedule_tokens = [clean_exam_text(t, max_len=120) for t in schedule_ver.matched_tokens]
     safe_outcome_tokens = [clean_exam_text(t, max_len=120) for t in outcome_ver.matched_tokens]
@@ -1118,8 +1416,17 @@ def run_p9_auditing_government_exams(
         )
         return [], 1, 0.0, cleared_summary, meta
 
+    raw_record_url = str(selector.get("record_url") or "").strip()
+    safe_record_url = ""
+    if raw_record_url:
+        try:
+            validate_safe_http_url(raw_record_url, require_https=False, allow_private=False)
+            safe_record_url = raw_record_url
+        except ValueError:
+            safe_record_url = ""
+
     landing_url = str(
-        selector.get("record_url") or ctx.get("source_landing_page") or ctx.get("source_url") or retrieval_url
+        safe_record_url or ctx.get("source_landing_page") or ctx.get("source_url") or retrieval_url
     ).strip()
     pri_sha_resolved = expected_sha or observed_sha
     sec_sha_resolved = expected_sec_sha or observed_sec_sha
@@ -1254,6 +1561,9 @@ def run_p9_auditing_government_exams(
             "actual_or_event_date": actual_or_event_date_iso,
             "delay_days": delay_days,
             "disruption_type": disruption_type,
+            "declared_disruption_type": declared_disruption_type,
+            "label_conflict_detected": label_conflict,
+            "label_conflict_reason": label_conflict_reason,
             "disruption_reason_category": reason_category,
             "students_took_exam_before_cancellation": students_sat,
             "schedule_summary": schedule_summary,
@@ -1294,6 +1604,8 @@ def run_p9_auditing_government_exams(
             "case_key": case_key,
             "exam_slug": exam_slug,
             "disruption_type": disruption_type,
+            "declared_disruption_type": declared_disruption_type,
+            "label_conflict_detected": label_conflict,
             "unevaluable_count": 0,
         }
     )
@@ -1497,8 +1809,12 @@ def validate_context(ctx: Any, where: str) -> list[str]:
         else:
             mf = selector.get("match_field")
             mv = selector.get("match_value")
-            if bool(mf) != bool(mv):
-                errors.append(f"{prefix}.record_selector must provide match_field and match_value together.")
+            mf_present = isinstance(mf, str) and bool(mf.strip())
+            mv_present = isinstance(mv, str) and bool(mv.strip())
+            if (mf not in (None, "") or mv not in (None, "")) and not (mf_present and mv_present):
+                errors.append(
+                    f"{prefix}.record_selector must provide non-empty string match_field and match_value together."
+                )
             if mf not in (None, "") and (not isinstance(mf, str) or len(mf) > 80):
                 errors.append(f"{prefix}.record_selector.match_field must be <= 80 chars.")
             if mv not in (None, "") and (not isinstance(mv, str) or len(mv) > 160):

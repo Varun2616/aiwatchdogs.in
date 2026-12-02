@@ -1106,7 +1106,26 @@ def seed_database(db: Database, repo_root: Path | None = None) -> bool:
     # The original eight missions and their source directory are no longer part of the hub
     # (migration v9 removed them). They are seeded only for the test suite and forks that
     # opt in with AIWATCHDOGS_KEEP_LEGACY_MISSIONS=1; projects come from ``projects/``.
+    # If any legacy missions are still present and non-archived (e.g. from a prior dev run),
+    # archive them cleanly without re-seeding purged rows.
     if not legacy_missions_kept_active():
+        legacy_ids = [m["id"] for m in SEED_MISSIONS]
+        placeholders = ",".join("?" for _ in legacy_ids)
+        with db.read() as conn:
+            active_cnt = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM missions WHERE id IN ({placeholders}) AND status != 'archived'",
+                    legacy_ids,
+                ).fetchone()["cnt"]
+            )
+        if active_cnt > 0:
+            with db.transaction(statement_timeout_ms=30_000, lock_timeout_ms=15_000) as conn:
+                if db.is_postgres:
+                    conn.execute(f"SELECT pg_advisory_xact_lock({PG_SEED_ADVISORY_LOCK_KEY})")
+                conn.execute(
+                    f"UPDATE missions SET status = 'archived' WHERE id IN ({placeholders}) AND status != 'archived'",
+                    legacy_ids,
+                )
         return False
 
     canonical_source_ids = tuple(src["id"] for src in PUBLIC_SOURCES)
@@ -1313,24 +1332,19 @@ def seed_database(db: Database, repo_root: Path | None = None) -> bool:
                     (task["dataset_key"], task["financial_quantity_type"], task["id"]),
                 )
 
-        # Ensure mission total_tasks reflects actual total tasks for each mission cleanly
+        # Ensure mission total_tasks reflects actual non-retired primary tasks cleanly
         for m in SEED_MISSIONS:
             mid = m["id"]
             cnt_row = conn.execute(
-                "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ?", (mid,)
+                "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? "
+                "AND task_type != 'peer_verify' AND status != 'retired'",
+                (mid,),
             ).fetchone()
             actual_total = int(cnt_row["c"]) if cnt_row else 0
             conn.execute(
-                "UPDATE missions SET total_tasks = ? WHERE id = ? AND total_tasks < ?",
+                "UPDATE missions SET total_tasks = ? WHERE id = ? AND total_tasks != ?",
                 (actual_total, mid, actual_total),
             )
-
-        # The original eight missions are archived in favour of community-posted projects
-        # (see aiwatchdogs.projects). Keep them archived even on a freshly seeded database.
-        if not legacy_missions_kept_active():
-            legacy_ids = [m["id"] for m in SEED_MISSIONS]
-            placeholders = ",".join("?" for _ in legacy_ids)
-            conn.execute(f"UPDATE missions SET status = 'archived' WHERE id IN ({placeholders})", legacy_ids)
 
         conn.execute(
             """

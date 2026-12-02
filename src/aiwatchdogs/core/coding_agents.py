@@ -9,39 +9,50 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 
-from aiwatchdogs.core.safety import scrub_pii
+from aiwatchdogs.core.safety import scrub_pii, truncate_preserving_redaction_tokens
 
 _CANONICAL: dict[str, str] = {
     "claude code": "Claude Code",
-    "claude-code": "Claude Code",
     "claudecode": "Claude Code",
     "codex": "Codex",
     "codex cli": "Codex",
     "openai codex": "Codex",
     "gemini cli": "Gemini CLI",
-    "gemini-cli": "Gemini CLI",
+    "gemini": "Gemini CLI",
+    "google gemini": "Gemini CLI",
+    "google gemini cli": "Gemini CLI",
     "antigravity": "Antigravity",
     "antigravity cli": "Antigravity",
     "google antigravity": "Antigravity",
+    "agy": "Antigravity",
     "cursor": "Cursor",
     "cursor agent": "Cursor",
+    "cursor cli": "Cursor",
     "github copilot": "GitHub Copilot",
+    "github copilot cli": "GitHub Copilot",
     "copilot": "GitHub Copilot",
     "windsurf": "Windsurf",
+    "windsurf ide": "Windsurf",
     "aider": "Aider",
     "cline": "Cline",
     "opencode": "OpenCode",
+    "open code": "OpenCode",
     "roo code": "Roo Code",
+    "roocode": "Roo Code",
     "amp": "Amp",
+    "amp cli": "Amp",
     "kiro": "Kiro",
+    "kiro agent": "Kiro",
     "hermes agent": "Hermes Agent",
-    "hermes-agent": "Hermes Agent",
     "hermes": "Hermes Agent",
-    "agy": "Antigravity",
     "chatgpt": "ChatGPT",
 }
 _SAFE = re.compile(r"[^\w .+()/-]")
+_REDACTION_TOKEN_RE = re.compile(r"\[REDACTED_[A-Z_]+\]")
+_SEP_COLLAPSE_RE = re.compile(r"[-_\s]+")
+_EDGE_PUNCT = " <>[]{}!?,.;:'\"`~@#$%^&*"
 _PLACEHOLDER_AGENTS: frozenset[str] = frozenset(
     {
         "your product name",
@@ -84,39 +95,82 @@ _PLACEHOLDER_MODELS: frozenset[str] = frozenset(
 )
 
 
-def _strip_placeholder_brackets(raw: str) -> str:
-    return raw.strip().strip("<>[]{}").strip()
+def _canonical_key(raw: str) -> str:
+    """NFKC + casefold, strip outer brackets/punctuation, and collapse separator runs to single spaces."""
+    norm = unicodedata.normalize("NFKC", raw).casefold().strip(_EDGE_PUNCT)
+    return _SEP_COLLAPSE_RE.sub(" ", norm).strip(" -_")
+
+
+_PLACEHOLDER_AGENTS_NORM: frozenset[str] = frozenset(_canonical_key(p) for p in _PLACEHOLDER_AGENTS)
+_PLACEHOLDER_MODELS_NORM: frozenset[str] = frozenset(_canonical_key(p) for p in _PLACEHOLDER_MODELS)
+
+
+def _clean_preserving_redactions(text: str, *, underscores_to_hyphens: bool = False) -> str:
+    """Apply _SAFE stripping (and optional underscore->hyphen normalization) outside [REDACTED_...] tokens."""
+    parts = _REDACTION_TOKEN_RE.split(text)
+    tokens = _REDACTION_TOKEN_RE.findall(text)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        cleaned = _SAFE.sub("", part)
+        if underscores_to_hyphens:
+            cleaned = re.sub(r"[-_]+", "-", cleaned)
+        out.append(cleaned)
+        if idx < len(tokens):
+            out.append(tokens[idx])
+    joined = re.sub(r"\s+", " ", "".join(out)).strip()
+    return joined
 
 
 def normalize_coding_agent(value: object) -> str:
-    """Map common spellings to a canonical product name; keep other names, cleaned and short."""
-    raw = str(value or "").strip()[:256]
+    """Map common spellings to a canonical product name; keep other names, PII-scrubbed, idempotent, and short."""
+    raw = unicodedata.normalize("NFKC", str(value or "")).strip()[:256]
     if not raw:
         return ""
-    unwrapped = _strip_placeholder_brackets(raw)
-    key = re.sub(r"\s+", " ", unwrapped.lower())
-    if not key or key in _PLACEHOLDER_AGENTS or (raw.startswith("<") and raw.endswith(">")):
+    if raw.startswith("<") and raw.endswith(">"):
+        return ""
+    key = _canonical_key(raw)
+    if not key or key in _PLACEHOLDER_AGENTS_NORM:
         return ""
     if key in _CANONICAL:
         return _CANONICAL[key]
-    cleaned, _ = scrub_pii(_SAFE.sub("", raw))
-    out = cleaned.strip()[:40]
-    if re.sub(r"\s+", " ", out.lower()) in _PLACEHOLDER_AGENTS:
+    scrubbed, _ = scrub_pii(raw)
+    cleaned = _clean_preserving_redactions(scrubbed)
+    if not _REDACTION_TOKEN_RE.search(cleaned):
+        cleaned = cleaned.strip(" -_.")
+    else:
+        cleaned = cleaned.strip()
+    out = truncate_preserving_redaction_tokens(cleaned, 40)
+    if not _REDACTION_TOKEN_RE.search(out):
+        out = out.strip(" -_.")
+    post_key = _canonical_key(out)
+    if not post_key or post_key in _PLACEHOLDER_AGENTS_NORM:
         return ""
+    if post_key in _CANONICAL:
+        return _CANONICAL[post_key]
     return out
 
 
 def normalize_coding_agent_model(value: object) -> str:
-    raw = str(value or "").strip()[:256]
+    """Canonicalize model IDs (separator/punctuation invariant, PII-scrubbed, idempotent, and short)."""
+    raw = unicodedata.normalize("NFKC", str(value or "")).strip()[:256]
     if not raw:
         return ""
-    unwrapped = _strip_placeholder_brackets(raw)
-    key = re.sub(r"\s+", " ", unwrapped.lower())
-    if not key or key in _PLACEHOLDER_MODELS or (raw.startswith("<") and raw.endswith(">")):
+    if raw.startswith("<") and raw.endswith(">"):
         return ""
-    cleaned, _ = scrub_pii(_SAFE.sub("", raw))
-    out = cleaned.strip()[:60]
-    if re.sub(r"\s+", " ", out.lower()) in _PLACEHOLDER_MODELS:
+    key = _canonical_key(raw)
+    if not key or key in _PLACEHOLDER_MODELS_NORM:
+        return ""
+    scrubbed, _ = scrub_pii(raw)
+    cleaned = _clean_preserving_redactions(scrubbed, underscores_to_hyphens=True)
+    if not _REDACTION_TOKEN_RE.search(cleaned):
+        cleaned = cleaned.strip(" -.")
+    else:
+        cleaned = cleaned.strip()
+    out = truncate_preserving_redaction_tokens(cleaned, 60)
+    if not _REDACTION_TOKEN_RE.search(out):
+        out = out.strip(" -.")
+    post_key = _canonical_key(out)
+    if not post_key or post_key in _PLACEHOLDER_MODELS_NORM:
         return ""
     return out
 

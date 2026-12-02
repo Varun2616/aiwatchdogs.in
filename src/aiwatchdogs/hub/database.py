@@ -19,12 +19,14 @@ import os
 import queue
 import re
 import sqlite3
+import stat
+import tempfile
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +37,24 @@ except ImportError:  # pragma: no cover - psycopg[binary] is a core dependency
     psycopg = None  # type: ignore[assignment]
     dict_row = None  # type: ignore[assignment]
 
-DEFAULT_DB_REL_PATH = Path("data/aiwatchdogs.db")
-VERCEL_DB_PATH = Path("/tmp/aiwatchdogs-hub/aiwatchdogs.db")
+
+def _default_local_db_path() -> Path:
+    """Return an absolute user-private default SQLite path (never CWD-relative)."""
+    xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
+    return base / "aiwatchdogs" / "aiwatchdogs.db"
+
+
+def _private_temp_hub_dir() -> Path:
+    """Return a per-UID private temp directory for ephemeral Vercel/temp SQLite."""
+    base = Path(tempfile.gettempdir())
+    uid = os.getuid() if hasattr(os, "getuid") else "user"
+    return base / f"aiwatchdogs-hub-{uid}"
+
+
+DEFAULT_DB_REL_PATH = _default_local_db_path()
+VERCEL_DB_PATH = _private_temp_hub_dir() / "aiwatchdogs.db"
+_SQLITE_UMASK_LOCK = threading.Lock()
 
 HUB_TABLES: frozenset[str] = frozenset(
     {
@@ -69,8 +87,9 @@ HUB_TABLES: frozenset[str] = frozenset(
 )
 
 _SAFE_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
-_LOOPBACK_PG_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
-_WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
+_LOOPBACK_PG_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_STRONG_SSLMODES = frozenset({"require", "verify-ca", "verify-full"})
+_WEAK_SSLMODES = frozenset({"", "disable", "allow", "prefer"})
 
 PG_SCHEMA_ADVISORY_LOCK_KEY = 84729104
 PG_SEED_ADVISORY_LOCK_KEY = 84729105
@@ -147,7 +166,10 @@ CREATE TABLE IF NOT EXISTS release_items (
     first_seen_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'new',
     task_id TEXT,
-    queued_at TEXT
+    queued_at TEXT,
+    discord_notified_at TEXT,
+    telegram_notified_at TEXT,
+    alert_delivery_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_release_items_seen ON release_items(first_seen_at);
 CREATE INDEX IF NOT EXISTS idx_release_items_category_seen ON release_items(category, first_seen_at);
@@ -550,11 +572,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_api_token_hash ON agents(api_token_h
 CREATE INDEX IF NOT EXISTS idx_agents_score ON agents(compute_score DESC);
 CREATE INDEX IF NOT EXISTS idx_ledger_date ON treasury_ledger(entry_date DESC);
 CREATE INDEX IF NOT EXISTS idx_rate_limit_updated ON rate_limit_buckets(updated_at);
+CREATE INDEX IF NOT EXISTS idx_rate_limit_window_start ON rate_limit_buckets(window_start);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_status_type ON tasks(mission_id, status, task_type);
 CREATE INDEX IF NOT EXISTS idx_tasks_claim_queue ON tasks(status, task_type, available_at, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug_status ON tasks(mission_slug, status, task_type);
 CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_claimed_agent_status ON tasks(claimed_by_agent_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_claimed_handle_status ON tasks(claimed_by_handle, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_completed_amt ON tasks(mission_id, status, monetary_audited_inr);
 CREATE INDEX IF NOT EXISTS idx_findings_mission_status_quar ON findings(mission_id, status, quarantined);
 """ + RESEARCH_BATCHES_SQL + SUMMARY_CACHE_SQL + GITHUB_VERIFICATION_CHALLENGES_SQL + SITE_COUNTERS_SQL + FINDING_VOTES_SQL + RELEASE_WATCH_SQL
@@ -756,38 +780,254 @@ def is_transient_db_lock_error(exc: BaseException) -> bool:
     return False
 
 
+_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>]+")
+_LIBPQ_SECRET_KV_RE = re.compile(
+    r"(?i)\b(password|passwd|pgpassword)\s*=\s*(?:'[^']*'|\"[^\"]*\"|[^\s,;)]+)"
+)
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:password|passwd|pwd|secret|token|api[-_]?key)=)([^&#\s'\"<>)]*)"
+)
+_BARE_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
+_PG_SCHEME_PREFIX_RE = re.compile(r"^postgres(?:ql)?://", re.IGNORECASE)
+_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+_SQL_IDENT_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_SQL_VALUE_INTRO_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "SELECT",
+        "WHERE",
+        "AND",
+        "OR",
+        "NOT",
+        "IN",
+        "LIKE",
+        "ILIKE",
+        "SIMILAR",
+        "TO",
+        "BETWEEN",
+        "IS",
+        "LIMIT",
+        "OFFSET",
+        "VALUES",
+        "SET",
+        "CASE",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "HAVING",
+        "ON",
+        "USING",
+        "BY",
+        "INTO",
+        "RETURN",
+        "RETURNING",
+        "ESCAPE",
+        "GLOB",
+        "MATCH",
+        "REGEXP",
+        "COLLATE",
+        "AS",
+        "FROM",
+        "JOIN",
+        "DEFAULT",
+        "CHECK",
+        "FILTER",
+        "DISTINCT",
+        "ALL",
+        "ANY",
+        "SOME",
+        "EXISTS",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+        "OVER",
+        "PARTITION",
+        "ORDER",
+        "GROUP",
+        "WINDOW",
+        "FETCH",
+        "NEXT",
+        "FIRST",
+        "ONLY",
+        "ROWS",
+        "RANGE",
+        "GROUPS",
+        "PRECEDING",
+        "FOLLOWING",
+        "WITH",
+        "DO",
+        "UPDATE",
+        "DELETE",
+        "INSERT",
+        "CREATE",
+        "ALTER",
+        "DROP",
+    }
+)
+_SQL_CLAUSE_FOLLOW_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "AND",
+        "OR",
+        "FROM",
+        "WHERE",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "RETURNING",
+        "SET",
+        "ON",
+        "USING",
+        "INTO",
+        "VALUES",
+        "THEN",
+        "ELSE",
+        "END",
+        "WHEN",
+        "AS",
+        "ASC",
+        "DESC",
+        "NULLS",
+        "FOR",
+        "FETCH",
+        "WINDOW",
+    }
+)
+
+
+def _redact_url_token(token: str) -> str:
+    """Redact credentials from a single URL token while keeping scheme/host/path readable."""
+    scheme_sep = token.find("://")
+    if scheme_sep < 0:
+        return token
+    scheme_prefix = token[: scheme_sep + 3]
+    rest = token[scheme_sep + 3 :]
+    # Split authority from path/query/fragment
+    auth_end = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if 0 <= idx < auth_end:
+            auth_end = idx
+    authority = rest[:auth_end]
+    tail = rest[auth_end:]
+    if "@" in authority:
+        userinfo, hostpart = authority.rsplit("@", 1)
+        if ":" in userinfo:
+            user = userinfo.split(":", 1)[0]
+            authority = f"{user}:***@{hostpart}"
+        else:
+            authority = f"***@{hostpart}"
+    if tail:
+        tail = _QUERY_SECRET_RE.sub(r"\1***", tail)
+    return f"{scheme_prefix}{authority}{tail}"
+
+
 def redact_database_url(dsn: str | None) -> str | None:
-    """Mask password credentials in a PostgreSQL DSN before logging, repr, or inspection."""
+    """Mask password credentials in a PostgreSQL DSN or free-text error message before logging/repr."""
     if not dsn:
         return None
-    try:
-        parsed = urlsplit(dsn)
-        if not parsed.hostname:
-            return "***"
-        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-        port_part = f":{parsed.port}" if parsed.port else ""
-        user_part = f"{parsed.username}:***@" if parsed.username else ""
-        return urlunsplit((parsed.scheme, f"{user_part}{host}{port_part}", parsed.path, "", ""))
-    except Exception:
-        return "***"
+    stripped = dsn.strip()
+    # Bare URL (single token starting with scheme://) -> keep compact normalized redacted form.
+    if _BARE_URL_SCHEME_RE.fullmatch(stripped):
+        try:
+            parsed = urlsplit(stripped)
+            if parsed.hostname:
+                host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+                port_part = f":{parsed.port}" if parsed.port else ""
+                if parsed.username or parsed.password is not None:
+                    user_part = f"{parsed.username or ''}:***@"
+                else:
+                    user_part = ""
+                return urlunsplit((parsed.scheme, f"{user_part}{host}{port_part}", parsed.path, "", ""))
+            # Bare URL without parsed hostname (e.g. postgresql:///mydb?host=...&password=...)
+            redacted = _redact_url_token(stripped)
+            return redacted.split("?", 1)[0]
+        except Exception:
+            return _redact_url_token(stripped).split("?", 1)[0]
+
+    # Free-text error message or libpq conninfo: redact embedded URLs & password= tokens in place
+    # instead of blanking the entire diagnostic message to "***".
+    out = _EMBEDDED_URL_RE.sub(lambda m: _redact_url_token(m.group(0)), dsn)
+    out = _LIBPQ_SECRET_KV_RE.sub(r"\1=***", out)
+    return out
+
+
+def _is_loopback_pg_host(host: str) -> bool:
+    cleaned = host.strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("/"):
+        return True
+    lowered = cleaned.lower().strip("[]")
+    return lowered in _LOOPBACK_PG_HOSTS or lowered.endswith(".localhost")
+
+
+def _extract_pg_effective_hosts(parsed: Any, query_items: list[tuple[str, str]]) -> list[str]:
+    """Extract all effective PostgreSQL target hosts from netloc, query host/hostaddr, and PGHOST env."""
+    hosts: list[str] = []
+    # 1. Netloc host(s) — supports libpq multi-host syntax (host1:5432,host2:5432) and %2F socket paths
+    netloc = str(parsed.netloc or "")
+    hostport_list = netloc.rsplit("@", 1)[-1]
+    if hostport_list:
+        for entry in hostport_list.split(","):
+            raw = entry.strip()
+            if not raw:
+                continue
+            if raw.startswith("["):
+                bracket_end = raw.find("]")
+                h = raw[1:bracket_end] if bracket_end > 0 else raw.strip("[]")
+            else:
+                # Strip optional :port
+                h = raw.rsplit(":", 1)[0] if ":" in raw else raw
+            decoded = unquote(h).strip()
+            if decoded:
+                hosts.append(decoded)
+    # 2. Query parameters host=... and hostaddr=... (libpq allows comma-separated multi-host values)
+    for k, v in query_items:
+        if k.lower() in {"host", "hostaddr"}:
+            for piece in v.split(","):
+                cleaned = piece.strip()
+                if cleaned:
+                    hosts.append(cleaned)
+    # 3. Fallback to libpq environment defaults when neither netloc nor query specifies a host
+    if not hosts:
+        for env_key in ("PGHOST", "PGHOSTADDR"):
+            raw_env = (os.environ.get(env_key) or "").strip()
+            if raw_env:
+                for piece in raw_env.split(","):
+                    cleaned = piece.strip()
+                    if cleaned:
+                        hosts.append(cleaned)
+    return hosts
 
 
 def enforce_pg_sslmode(dsn: str) -> str:
     """Enforce PostgreSQL TLS (sslmode >= require) on non-loopback hosts."""
-    normalized = "postgresql://" + dsn[len("postgres://") :] if dsn.startswith("postgres://") else dsn
+    raw = dsn.strip()
+    if _PG_SCHEME_PREFIX_RE.match(raw):
+        normalized = _PG_SCHEME_PREFIX_RE.sub("postgresql://", raw, count=1)
+    else:
+        normalized = raw
     parsed = urlsplit(normalized)
-    host = (parsed.hostname or "").strip().lower()
-    is_loopback = host in _LOOPBACK_PG_HOSTS or host.endswith(".localhost")
+    query_items = parse_qsl(parsed.query, keep_blank_values=True)
+    effective_hosts = _extract_pg_effective_hosts(parsed, query_items)
+    # Treat as loopback ONLY when all effective hosts are loopback or Unix socket paths (starting with '/').
+    # If effective_hosts is empty (e.g. postgresql:///mydb with no PGHOST), libpq uses local Unix socket.
+    is_loopback = (not effective_hosts) or all(_is_loopback_pg_host(h) for h in effective_hosts)
     allow_insecure = os.environ.get("AIWATCHDOGS_ALLOW_INSECURE_PG", "").strip().lower() in {"1", "true", "yes"}
     if is_loopback or allow_insecure:
         return normalized
 
-    query_items = parse_qsl(parsed.query, keep_blank_values=True)
     sslmode_vals = [v.strip().lower() for k, v in query_items if k.lower() == "sslmode"]
+    host_label = effective_hosts[0] if effective_hosts else (parsed.hostname or "<remote>")
     if sslmode_vals:
-        if any(mode in _WEAK_SSLMODES for mode in sslmode_vals):
+        if any(mode not in _STRONG_SSLMODES for mode in sslmode_vals):
+            bad_mode = next((m for m in sslmode_vals if m not in _STRONG_SSLMODES), sslmode_vals[-1])
             raise RuntimeError(
-                f"Refusing insecure PostgreSQL sslmode ({sslmode_vals[-1]!r}) for non-loopback host {host!r}. "
+                f"Refusing insecure PostgreSQL sslmode ({bad_mode!r}) for non-loopback host {host_label!r}. "
                 "Use sslmode=require or verify-full."
             )
         return normalized
@@ -802,6 +1042,31 @@ def is_postgres_url(value: str | Path | None) -> bool:
         return False
     lowered = value.strip().lower()
     return lowered.startswith("postgres://") or lowered.startswith("postgresql://")
+
+
+def validate_postgres_url(url: str | None) -> str:
+    """Strictly validate an explicit PostgreSQL URL, raising ``ValueError`` instead of falling back to SQLite."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Invalid PostgreSQL URL: expected a non-empty postgres:// or postgresql:// URL.")
+    cleaned = url.strip()
+    if not is_postgres_url(cleaned):
+        raise ValueError(
+            "Invalid PostgreSQL URL: must start with 'postgres://' or 'postgresql://'."
+        )
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("Invalid PostgreSQL URL: URL must not contain whitespace.")
+    parsed = urlsplit(cleaned)
+    # Validate port range/syntax if present (urlsplit raises ValueError on invalid port)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid PostgreSQL URL: malformed port number.") from exc
+    query_items = parse_qsl(parsed.query, keep_blank_values=True)
+    has_query_host = any(k.lower() in {"host", "hostaddr"} and v.strip() for k, v in query_items)
+    has_db_path = bool((parsed.path or "").strip("/"))
+    if not parsed.hostname and not has_query_host and not has_db_path:
+        raise ValueError("Invalid PostgreSQL URL: missing host or database name.")
+    return cleaned
 
 
 def is_postgres_required() -> bool:
@@ -825,8 +1090,38 @@ def resolve_database_url(database_url: str | None = None) -> str | None:
     return None
 
 
-def resolve_db_path(db_path: str | Path | None = None) -> Path:
-    """Resolve SQLite DB path from argument, AIWATCHDOGS_DB_PATH, Vercel /tmp, or local default."""
+def _verify_private_temp_dir(parent: Path, *, create_dir: bool) -> None:
+    """Ensure a temp hub directory is a real, current-UID-owned, 0700 directory (CWE-377 defense)."""
+    if parent.exists() or parent.is_symlink():
+        st = os.lstat(parent)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"Refusing non-directory or symlink SQLite directory: {parent}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise PermissionError(
+                f"Refusing SQLite temp directory owned by another UID ({st.st_uid}): {parent}"
+            )
+        if create_dir:
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+    elif create_dir:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st = os.lstat(parent)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"Refusing non-directory or symlink SQLite directory: {parent}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise PermissionError(
+                f"Refusing SQLite temp directory owned by another UID ({st.st_uid}): {parent}"
+            )
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+
+
+def resolve_db_path(db_path: str | Path | None = None, *, create_dir: bool = True) -> Path:
+    """Resolve SQLite DB path from argument, AIWATCHDOGS_DB_PATH, Vercel private temp dir, or local default."""
     if db_path is not None:
         resolved = Path(db_path)
     else:
@@ -838,12 +1133,15 @@ def resolve_db_path(db_path: str | Path | None = None) -> Path:
         else:
             resolved = DEFAULT_DB_REL_PATH
     if str(resolved) != ":memory:":
-        resolved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if resolved == VERCEL_DB_PATH or str(resolved.parent).startswith("/tmp/aiwatchdogs"):
-            try:
-                os.chmod(resolved.parent, 0o700)
-            except OSError:
-                pass
+        is_private_temp = (
+            resolved == VERCEL_DB_PATH
+            or resolved.parent.name.startswith("aiwatchdogs-hub")
+            or str(resolved.parent).startswith("/tmp/aiwatchdogs")
+        )
+        if is_private_temp:
+            _verify_private_temp_dir(resolved.parent, create_dir=create_dir)
+        elif create_dir:
+            resolved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     return resolved
 
 
@@ -852,9 +1150,11 @@ def split_sql_statements(script_sql: str) -> list[str]:
     statements: list[str] = []
     buf: list[str] = []
     in_single = False
+    in_escape_single = False
     in_double = False
     in_line_comment = False
     in_block_comment = False
+    dollar_tag: str | None = None
     i = 0
     n = len(script_sql)
     while i < n:
@@ -873,6 +1173,30 @@ def split_sql_statements(script_sql: str) -> list[str]:
                 in_block_comment = False
                 i += 2
                 continue
+            i += 1
+            continue
+        if dollar_tag is not None:
+            if script_sql.startswith(dollar_tag, i):
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if in_escape_single:
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(nxt)
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_escape_single = False
             i += 1
             continue
         if in_single:
@@ -908,6 +1232,19 @@ def split_sql_statements(script_sql: str) -> list[str]:
             in_block_comment = True
             i += 2
             continue
+        if ch in ("E", "e") and nxt == "'" and (i == 0 or not (script_sql[i - 1].isalnum() or script_sql[i - 1] in "_$")):
+            in_escape_single = True
+            buf.append(ch)
+            buf.append(nxt)
+            i += 2
+            continue
+        if ch == "$":
+            m_tag = _DOLLAR_TAG_RE.match(script_sql, i)
+            if m_tag is not None:
+                dollar_tag = m_tag.group(0)
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                continue
         if ch == "'":
             in_single = True
             buf.append(ch)
@@ -935,47 +1272,200 @@ def split_sql_statements(script_sql: str) -> list[str]:
     return statements
 
 
+def _strip_leading_sql_comments(sql: str) -> tuple[str, str]:
+    """Split leading whitespace and SQL comments (``-- ...`` / ``/* ... */``) from statement body."""
+    i = 0
+    n = len(sql)
+    while i < n:
+        if sql[i].isspace():
+            i += 1
+            continue
+        if sql.startswith("--", i):
+            nl = sql.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        break
+    return sql[:i], sql[i:]
+
+
+def _skip_ws_and_comments(sql: str, pos: int) -> int:
+    """Advance ``pos`` past whitespace and SQL comments."""
+    i = pos
+    n = len(sql)
+    while i < n:
+        if sql[i].isspace():
+            i += 1
+            continue
+        if sql.startswith("--", i):
+            nl = sql.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        break
+    return i
+
+
+def _find_top_level_sql_keyword(sql: str, pattern: re.Pattern[str], *, find_last: bool = False) -> int:
+    """Return start index of top-level (paren-depth 0, outside quotes/comments) regex match, or -1."""
+    i = 0
+    n = len(sql)
+    depth = 0
+    found = -1
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if ch == "-" and nxt == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and nxt == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch in ("E", "e") and nxt == "'" and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] in "_$")):
+            i += 2
+            while i < n:
+                if sql[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if sql[i] == "'" and i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                if sql[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'" and i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                if sql[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if sql[i] == '"' and i + 1 < n and sql[i + 1] == '"':
+                    i += 2
+                    continue
+                if sql[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "$":
+            m_tag = _DOLLAR_TAG_RE.match(sql, i)
+            if m_tag is not None:
+                tag = m_tag.group(0)
+                end_tag = sql.find(tag, i + len(tag))
+                i = n if end_tag < 0 else end_tag + len(tag)
+                continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
+            m = pattern.match(sql, i)
+            if m is not None:
+                found = i
+                if not find_last:
+                    return found
+                i = m.end()
+                continue
+        i += 1
+    return found
+
+
+_ON_CONFLICT_KW_RE = re.compile(r"ON\s+CONFLICT\b", re.IGNORECASE)
+_RETURNING_KW_RE = re.compile(r"RETURNING\b", re.IGNORECASE)
+
+
+def _is_jsonb_question_operator(sql: str, q_pos: int, prev_token_kind: str) -> bool:
+    """Return True when ``?`` at ``q_pos`` is PostgreSQL's binary JSONB ``?`` key-exists operator."""
+    if prev_token_kind != "expr":
+        return False
+    nxt_pos = _skip_ws_and_comments(sql, q_pos + 1)
+    if nxt_pos >= len(sql):
+        return False
+    ch = sql[nxt_pos]
+    if ch in ("'", '"', "(", "?", "$"):
+        return True
+    m_word = _SQL_IDENT_WORD_RE.match(sql, nxt_pos)
+    if m_word is not None:
+        return m_word.group(0).upper() not in _SQL_CLAUSE_FOLLOW_KEYWORDS
+    return False
+
+
 def translate_sql_for_postgres(sql: str, *, parameterized: bool = False) -> str | None:
     """Translate SQLite-style SQL into PostgreSQL-compatible SQL.
 
     Returns ``None`` for SQLite-only statements (such as ``PRAGMA``) that should be skipped.
-    Replaces ``?`` placeholders with ``%s`` only outside quotes and comments.
+    Replaces ``?`` placeholders with ``%s`` only outside quotes, comments, PostgreSQL
+    ``E'...'`` / ``$$...$$`` literals, and PostgreSQL JSONB ``?`` / ``??`` / ``?|`` / ``?&`` operators.
     """
     stripped = sql.strip()
     if not stripped:
         return None
-    if stripped.upper().startswith("PRAGMA"):
+    leading_comments, body = _strip_leading_sql_comments(stripped)
+    if not body:
+        return None
+    if body.upper().startswith("PRAGMA"):
         return None
 
-    # Handle SQLite DDL dialects
-    if _DDL_REAL_RE.match(stripped):
-        stripped = _AUTOINC_RE.sub("BIGSERIAL PRIMARY KEY", stripped)
-        stripped = _REAL_TYPE_RE.sub("DOUBLE PRECISION", stripped)
+    # Handle SQLite DDL dialects (even when preceded by SQL comments)
+    if _DDL_REAL_RE.match(body):
+        body = _AUTOINC_RE.sub("BIGSERIAL PRIMARY KEY", body)
+        body = _REAL_TYPE_RE.sub("DOUBLE PRECISION", body)
 
-    # Handle INSERT OR IGNORE INTO ... -> INSERT INTO ... ON CONFLICT DO NOTHING
-    if _INSERT_OR_IGNORE_RE.match(stripped):
-        has_semicolon = stripped.endswith(";")
-        core = stripped[:-1].rstrip() if has_semicolon else stripped
+    # Handle INSERT OR IGNORE INTO ... -> INSERT INTO ... ON CONFLICT DO NOTHING [RETURNING ...]
+    if _INSERT_OR_IGNORE_RE.match(body):
+        has_semicolon = body.endswith(";")
+        core = body[:-1].rstrip() if has_semicolon else body
         core = _INSERT_OR_IGNORE_RE.sub("INSERT INTO", core, count=1)
-        if "ON CONFLICT" not in core.upper():
-            core = f"{core} ON CONFLICT DO NOTHING"
-        stripped = f"{core};" if has_semicolon else core
+        if _find_top_level_sql_keyword(core, _ON_CONFLICT_KW_RE) < 0:
+            ret_idx = _find_top_level_sql_keyword(core, _RETURNING_KW_RE, find_last=True)
+            if ret_idx >= 0:
+                before_ret = core[:ret_idx].rstrip()
+                ret_clause = core[ret_idx:]
+                core = f"{before_ret} ON CONFLICT DO NOTHING {ret_clause}"
+            else:
+                core = f"{core} ON CONFLICT DO NOTHING"
+        body = f"{core};" if has_semicolon else core
 
+    translated_stmt = f"{leading_comments}{body}"
     if not parameterized:
-        return stripped
+        return translated_stmt
 
-    # Scan character-by-character so literal '?' inside quotes/comments stays untouched,
-    # while every literal '%' is escaped as '%%' for psycopg3 pyformat safety.
+    # Scan character-by-character so literal '?' inside quotes, comments, E'...', $$...$$,
+    # and JSONB operators stays untouched, while every literal '%' is escaped as '%%' for psycopg3.
     out: list[str] = []
     in_single = False
+    in_escape_single = False
     in_double = False
     in_line_comment = False
     in_block_comment = False
+    prev_token_kind = "start"
     i = 0
-    n = len(stripped)
+    n = len(translated_stmt)
     while i < n:
-        ch = stripped[i]
-        nxt = stripped[i + 1] if i + 1 < n else ""
+        ch = translated_stmt[i]
+        nxt = translated_stmt[i + 1] if i + 1 < n else ""
         if in_line_comment:
             out.append("%%" if ch == "%" else ch)
             if ch == "\n":
@@ -991,6 +1481,22 @@ def translate_sql_for_postgres(sql: str, *, parameterized: bool = False) -> str 
                 continue
             i += 1
             continue
+        if in_escape_single:
+            if ch == "\\" and i + 1 < n:
+                out.append("\\")
+                out.append("%%" if nxt == "%" else nxt)
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                out.append("''")
+                i += 2
+                continue
+            out.append("%%" if ch == "%" else ch)
+            if ch == "'":
+                in_escape_single = False
+                prev_token_kind = "expr"
+            i += 1
+            continue
         if in_single:
             if ch == "'" and nxt == "'":
                 out.append("''")
@@ -999,6 +1505,7 @@ def translate_sql_for_postgres(sql: str, *, parameterized: bool = False) -> str 
             out.append("%%" if ch == "%" else ch)
             if ch == "'":
                 in_single = False
+                prev_token_kind = "expr"
             i += 1
             continue
         if in_double:
@@ -1009,6 +1516,7 @@ def translate_sql_for_postgres(sql: str, *, parameterized: bool = False) -> str 
             out.append("%%" if ch == "%" else ch)
             if ch == '"':
                 in_double = False
+                prev_token_kind = "expr"
             i += 1
             continue
 
@@ -1022,6 +1530,30 @@ def translate_sql_for_postgres(sql: str, *, parameterized: bool = False) -> str 
             in_block_comment = True
             i += 2
             continue
+        if (
+            ch in ("E", "e")
+            and nxt == "'"
+            and (i == 0 or not (translated_stmt[i - 1].isalnum() or translated_stmt[i - 1] in "_$"))
+        ):
+            in_escape_single = True
+            out.append(ch)
+            out.append("'")
+            i += 2
+            continue
+        if ch == "$":
+            m_tag = _DOLLAR_TAG_RE.match(translated_stmt, i)
+            if m_tag is not None:
+                tag = m_tag.group(0)
+                end_tag = translated_stmt.find(tag, i + len(tag))
+                literal = (
+                    translated_stmt[i : end_tag + len(tag)]
+                    if end_tag >= 0
+                    else translated_stmt[i:]
+                )
+                out.append(literal.replace("%", "%%"))
+                i = (end_tag + len(tag)) if end_tag >= 0 else n
+                prev_token_kind = "expr"
+                continue
         if ch == "'":
             in_single = True
             out.append(ch)
@@ -1034,14 +1566,53 @@ def translate_sql_for_postgres(sql: str, *, parameterized: bool = False) -> str 
             continue
         if ch == "%":
             out.append("%%")
+            prev_token_kind = "op"
             i += 1
             continue
         if ch == "?":
+            if nxt in ("|", "&", "?"):
+                out.append(ch)
+                out.append(nxt)
+                prev_token_kind = "op"
+                i += 2
+                continue
+            if _is_jsonb_question_operator(translated_stmt, i, prev_token_kind):
+                out.append("?")
+                prev_token_kind = "op"
+                i += 1
+                continue
             out.append("%s")
+            prev_token_kind = "expr"
+            i += 1
+            continue
+        if ch.isspace():
+            out.append(ch)
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            m_word = _SQL_IDENT_WORD_RE.match(translated_stmt, i)
+            assert m_word is not None
+            word = m_word.group(0)
+            out.append(word)
+            prev_token_kind = "keyword" if word.upper() in _SQL_VALUE_INTRO_KEYWORDS else "expr"
+            i = m_word.end()
+            continue
+        if ch.isdigit():
+            j = i
+            while j < n and (translated_stmt[j].isdigit() or translated_stmt[j] == "."):
+                j += 1
+            out.append(translated_stmt[i:j])
+            prev_token_kind = "expr"
+            i = j
+            continue
+        if ch in (")", "]"):
+            out.append(ch)
+            prev_token_kind = "expr"
             i += 1
             continue
 
         out.append(ch)
+        prev_token_kind = "op"
         i += 1
 
     return "".join(out)
@@ -2111,14 +2682,31 @@ def _reconcile_pairwise_quorum_backfill(
     - Recomputes ``missions.verified_findings_count`` and ``agents.findings_verified`` and clears
       ``summary_cache``.
     """
-    from aiwatchdogs.hub.quorum import DEFAULT_REQUIRED_QUORUM, coerce_bool_flag, evaluate_pairwise_quorum
+    from aiwatchdogs.hub.quorum import (
+        DEFAULT_REQUIRED_QUORUM,
+        coerce_bool_flag,
+        evaluate_pairwise_quorum,
+        meets_consensus_threshold,
+    )
 
     if is_postgres and set_column_default:
         conn.execute(f"ALTER TABLE findings ALTER COLUMN required_quorum SET DEFAULT {DEFAULT_REQUIRED_QUORUM}")
 
     # Check whether migration v16 identity columns exist on agents (handles both pre-v16 upgrades and v16+ re-runs).
     agent_cols = _get_table_columns(conn, "agents", is_postgres=is_postgres)
+    finding_cols = _get_table_columns(conn, "findings", is_postgres=is_postgres)
     has_identity_cols = {"github_verified", "github_user_id", "registered_ip_hash"}.issubset(agent_cols)
+    has_editorial_col = "editorial_status" in finding_cols
+    editorial_guard_f = (
+        " AND COALESCE(f.editorial_status, 'none') NOT IN ('restored', 'corrected', 'retracted', 'quarantined')"
+        if has_editorial_col
+        else ""
+    )
+    editorial_guard_bare = (
+        " AND COALESCE(editorial_status, 'none') NOT IN ('restored', 'corrected', 'retracted', 'quarantined')"
+        if has_editorial_col
+        else ""
+    )
     require_gh_verified = has_identity_cols and (
         os.environ.get("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "").strip().lower() in {"1", "true", "yes"}
     )
@@ -2128,7 +2716,7 @@ def _reconcile_pairwise_quorum_backfill(
     # SQLite versions (including 3.45/3.46, which reject outer columns in subquery ORDER BY) and Postgres.
     if has_identity_cols:
         findings = conn.execute(
-            """
+            f"""
             SELECT f.id, f.mission_id, f.mission_slug, f.methodology_code, f.title,
                    f.submitted_by, f.submitted_coding_agent, f.submitted_coding_agent_model,
                    f.status, f.confirm_count, f.dispute_count, f.required_quorum,
@@ -2154,19 +2742,19 @@ def _reconcile_pairwise_quorum_backfill(
                   )
               )
             WHERE f.status IN ('verified', 'peer_review', 'raw_lead')
-              AND COALESCE(f.quarantined, 0) = 0
+              AND COALESCE(f.quarantined, 0) = 0{editorial_guard_f}
             """
         ).fetchall()
     else:
         findings = conn.execute(
-            """
+            f"""
             SELECT id, mission_id, mission_slug, methodology_code, title,
                    submitted_by, submitted_coding_agent, submitted_coding_agent_model,
                    status, confirm_count, dispute_count, required_quorum, verification_score, verified_at,
                    0 AS author_github_verified, NULL AS author_github_user_id, '' AS author_ip_hash
             FROM findings
             WHERE status IN ('verified', 'peer_review', 'raw_lead')
-              AND COALESCE(quarantined, 0) = 0
+              AND COALESCE(quarantined, 0) = 0{editorial_guard_bare}
             """
         ).fetchall()
     if not findings:
@@ -2294,11 +2882,11 @@ def _reconcile_pairwise_quorum_backfill(
         consensus = float(qres["consensus"])
         voter_handles: set[str] = set(qres["voter_handles"])
 
+        # Do NOT demote solely on an unconfirmed peer PII/legal flag (H20: only server-confirmed
+        # violations quarantine); the vote already counts in dispute_count against exact 3/4 consensus.
         passes_quorum = (
-            not qres["has_pii_or_legal_flag"]
-            and valid_confirms >= DEFAULT_REQUIRED_QUORUM
-            and consensus >= 0.75
-            and (dispute_count == 0 or valid_confirms >= DEFAULT_REQUIRED_QUORUM)
+            valid_confirms >= DEFAULT_REQUIRED_QUORUM
+            and meets_consensus_threshold(valid_confirms, dispute_count)
         )
 
         open_pv = open_pv_count_by_fid.get(fid, 0)
@@ -2970,6 +3558,19 @@ def _migrate_v29_dedup_peer_verify_and_idempotent_reg_recovery(conn: Any, *, is_
     """
     cache: dict[str, set[str]] = {}
     _ensure_column(conn, "agents", "registration_token_sealed", "TEXT", is_postgres=is_postgres, column_cache=cache)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_claimed_handle_status ON tasks(claimed_by_handle, status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_window_start ON rate_limit_buckets(window_start)")
+    if _get_table_columns(conn, "release_items", is_postgres=is_postgres):
+        _ensure_column(conn, "release_items", "discord_notified_at", "TEXT", is_postgres=is_postgres, column_cache=cache)
+        _ensure_column(conn, "release_items", "telegram_notified_at", "TEXT", is_postgres=is_postgres, column_cache=cache)
+        _ensure_column(
+            conn,
+            "release_items",
+            "alert_delivery_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+            is_postgres=is_postgres,
+            column_cache=cache,
+        )
     _reconcile_pairwise_quorum_backfill(
         conn, is_postgres=is_postgres, set_column_default=False, prune_excess_queued=True
     )
@@ -3045,13 +3646,18 @@ class Database:
         database_url: str | None = None,
         require_postgres: bool = False,
         read_only: bool = False,
+        migrate: bool = True,
+        create_if_missing: bool | None = None,
     ) -> None:
-        self.read_only = read_only
+        self.read_only = bool(read_only)
+        self.migrate = bool(migrate)
+        self._create_if_missing = create_if_missing
         self.supports_pg_input_is_valid: bool = False
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._read_depth = 0
         self._tx_bump_generation = False
+        self._savepoint_seq = 0
         # Bumped after every committed write; in-process read caches key on it.
         self._write_generation = 0
         self._write_generation_lock = threading.Lock()
@@ -3066,11 +3672,12 @@ class Database:
         self._local = threading.local()
 
         # Explicit local db_path always selects SQLite (so pytest tmp_path never hits Neon),
-        # unless db_path itself is a postgres:// URL.
+        # unless db_path itself is a postgres:// URL. Explicit database_url is strictly validated
+        # and NEVER silently falls back to SQLite.
         if db_path is not None and is_postgres_url(db_path):
-            pg_url: str | None = str(db_path).strip()
+            pg_url: str | None = validate_postgres_url(str(db_path))
         elif database_url is not None:
-            pg_url = resolve_database_url(database_url)
+            pg_url = validate_postgres_url(database_url)
         elif db_path is None:
             pg_url = resolve_database_url(None)
         else:
@@ -3103,13 +3710,14 @@ class Database:
             self.backend = "sqlite"
             self.is_postgres = False
             self._database_url = None
-            self.db_path = resolve_db_path(db_path)
+            create_dir = not self.read_only and self._create_if_missing is not False
+            self.db_path = resolve_db_path(db_path, create_dir=create_dir)
             self._conn = self._open_sqlite_connection()
 
         try:
-            if not self.read_only:
+            if not self.read_only and self.migrate:
                 self.init_schema()
-            elif self._conn is not None:
+            elif self.read_only and self._conn is not None:
                 self._conn.execute("PRAGMA query_only = ON")
         except BaseException:
             self.close()
@@ -3126,6 +3734,77 @@ class Database:
 
     def _open_sqlite_connection(self) -> sqlite3.Connection:
         assert self.db_path is not None
+        is_memory = str(self.db_path) == ":memory:"
+        if self.read_only:
+            if not is_memory and not self.db_path.exists():
+                if self._create_if_missing is False:
+                    raise FileNotFoundError(f"SQLite database does not exist: {self.db_path}")
+                # Do not create a file on disk for a read-only open of an absent path.
+                conn = sqlite3.connect(
+                    ":memory:",
+                    check_same_thread=False,
+                    timeout=30.0,
+                    isolation_level=None,
+                )
+            elif not is_memory:
+                ro_uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+                conn = sqlite3.connect(
+                    ro_uri,
+                    uri=True,
+                    check_same_thread=False,
+                    timeout=30.0,
+                    isolation_level=None,
+                )
+            else:
+                conn = sqlite3.connect(
+                    ":memory:",
+                    check_same_thread=False,
+                    timeout=30.0,
+                    isolation_level=None,
+                )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 30000;")
+            conn.execute("PRAGMA query_only = ON;")
+            return conn
+
+        if not is_memory and self._create_if_missing is False and not self.db_path.exists():
+            raise FileNotFoundError(f"SQLite database does not exist: {self.db_path}")
+
+        # Eliminate 0644 TOCTOU: pre-create DB with O_CREAT|O_EXCL at mode 0600 and guard
+        # SQLite WAL/SHM creation under a restrictive 0077 umask lock.
+        if not is_memory:
+            flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(str(self.db_path), flags, 0o600)
+                os.close(fd)
+            except FileExistsError:
+                pass
+            with _SQLITE_UMASK_LOCK:
+                old_umask = os.umask(0o077)
+                try:
+                    conn = sqlite3.connect(
+                        str(self.db_path),
+                        check_same_thread=False,
+                        timeout=30.0,
+                        isolation_level=None,
+                    )
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA journal_mode = WAL;")
+                    conn.execute("PRAGMA foreign_keys = ON;")
+                    conn.execute("PRAGMA synchronous = NORMAL;")
+                    conn.execute("PRAGMA busy_timeout = 30000;")
+                finally:
+                    os.umask(old_umask)
+            for suffix in ("", "-wal", "-shm"):
+                candidate = Path(f"{self.db_path}{suffix}")
+                if candidate.exists():
+                    try:
+                        os.chmod(candidate, 0o600)
+                    except OSError:
+                        pass
+            return conn
+
         conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
@@ -3137,14 +3816,6 @@ class Database:
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA busy_timeout = 30000;")
-        if str(self.db_path) != ":memory:":
-            for suffix in ("", "-wal", "-shm"):
-                candidate = Path(f"{self.db_path}{suffix}")
-                if candidate.exists():
-                    try:
-                        os.chmod(candidate, 0o600)
-                    except OSError:
-                        pass
         return conn
 
     def _open_pg_connection(self) -> Any:
@@ -3353,6 +4024,11 @@ class Database:
         with self._write_generation_lock:
             self._write_generation += 1
 
+    def _next_savepoint_name(self) -> str:
+        with self._write_generation_lock:
+            self._savepoint_seq += 1
+            return f"awd_sp_{self._savepoint_seq}"
+
     @contextmanager
     def transaction(
         self,
@@ -3361,7 +4037,12 @@ class Database:
         lock_timeout_ms: int = 5_000,
         bump_generation: bool = True,
     ) -> Iterator[Any]:
-        """Yield a transactional database connection (pooled on Postgres; locked on SQLite)."""
+        """Yield a transactional database connection (pooled on Postgres; locked on SQLite).
+
+        Nested ``transaction()`` blocks use SQL ``SAVEPOINT`` / ``RELEASE SAVEPOINT`` /
+        ``ROLLBACK TO SAVEPOINT`` so caught inner failures roll back cleanly without
+        corrupting the enclosing transaction.
+        """
         if self.read_only:
             raise ReadOnlyDatabaseError("This deployment is read-only.")
         if self.is_postgres:
@@ -3372,11 +4053,23 @@ class Database:
             if cur_depth > 0 and cur_mode == "read":
                 raise RuntimeError("Cannot open a write transaction() inside a read() context.")
             if cur_depth > 0 and cur_adapter is not None and cur_mode == "write":
-                if bump_generation:
-                    state.pg_bump_generation = True
+                sp_name = self._next_savepoint_name()
+                prev_bump = bool(getattr(state, "pg_bump_generation", False))
+                cur_adapter.execute(f"SAVEPOINT {sp_name}")
                 state.pg_depth = cur_depth + 1
                 try:
                     yield cur_adapter
+                    cur_adapter.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    if bump_generation:
+                        state.pg_bump_generation = True
+                except BaseException:
+                    try:
+                        cur_adapter.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        cur_adapter.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    except BaseException:
+                        pass
+                    state.pg_bump_generation = prev_bump
+                    raise
                 finally:
                     state.pg_depth = cur_depth
                 return
@@ -3425,29 +4118,45 @@ class Database:
             is_outer = self._tx_depth == 0
             if is_outer:
                 self._tx_bump_generation = bool(bump_generation)
-            elif bump_generation:
-                self._tx_bump_generation = True
-            self._tx_depth += 1
-            try:
-                if is_outer:
+                self._tx_depth += 1
+                try:
                     self._conn.execute("BEGIN IMMEDIATE")
-                yield self._conn
-                if is_outer:
+                    yield self._conn
                     self._conn.execute("COMMIT")
                     if self._tx_bump_generation:
                         self._bump_write_generation()
-            except BaseException:
-                if is_outer:
+                except BaseException:
                     try:
                         if self._conn.in_transaction:
                             self._conn.execute("ROLLBACK")
                     except BaseException:
                         pass
-                raise
-            finally:
-                self._tx_depth -= 1
-                if self._tx_depth == 0:
-                    self._tx_bump_generation = False
+                    raise
+                finally:
+                    self._tx_depth -= 1
+                    if self._tx_depth == 0:
+                        self._tx_bump_generation = False
+            else:
+                sp_name = self._next_savepoint_name()
+                prev_bump = self._tx_bump_generation
+                self._conn.execute(f"SAVEPOINT {sp_name}")
+                self._tx_depth += 1
+                try:
+                    yield self._conn
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    if bump_generation:
+                        self._tx_bump_generation = True
+                except BaseException:
+                    try:
+                        if self._conn.in_transaction:
+                            self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                            self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    except BaseException:
+                        pass
+                    self._tx_bump_generation = prev_bump
+                    raise
+                finally:
+                    self._tx_depth -= 1
 
     @contextmanager
     def read(self, *, statement_timeout_ms: int = 10_000) -> Iterator[Any]:
@@ -3503,21 +4212,37 @@ class Database:
                         pass
 
     def health_check(self) -> bool:
-        """Verify database connectivity cleanly on SQLite or Neon Postgres."""
-        try:
-            with self.read() as conn:
-                row = conn.execute("SELECT 1 AS ok").fetchone()
-                return bool(row and row["ok"] == 1)
-        except Exception:
-            if self.is_postgres:
+        """Verify database connectivity cleanly on SQLite or Neon Postgres without churning the pool."""
+        if not self.is_postgres or int(getattr(self._local, "pg_depth", 0)) > 0:
+            try:
+                with self.read() as conn:
+                    row = conn.execute("SELECT 1 AS ok").fetchone()
+                    return bool(row and row["ok"] == 1)
+            except Exception:
+                return False
+
+        # Borrow an existing pooled connection (under _pg_pool_sem) instead of calling
+        # _reconnect_pg() and tearing down every healthy idle connection in the pool.
+        for attempt in range(2):
+            raw_conn: Any = None
+            discard = False
+            try:
+                raw_conn = self._checkout_pg_connection()
+                row = raw_conn.execute("SELECT 1 AS ok").fetchone()
                 try:
-                    self._reconnect_pg()
-                    with self.read() as conn:
-                        row = conn.execute("SELECT 1 AS ok").fetchone()
-                        return bool(row and row["ok"] == 1)
+                    raw_conn.rollback()
                 except Exception:
-                    return False
-            return False
+                    discard = True
+                return bool(row and row["ok"] == 1)
+            except Exception:
+                discard = True
+                if attempt == 0:
+                    continue
+                return False
+            finally:
+                if raw_conn is not None:
+                    self._checkin_pg_connection(raw_conn, discard=discard)
+        return False
 
     def close(self) -> None:
         """Close all database connections in the pool."""

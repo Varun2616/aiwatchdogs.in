@@ -1,5 +1,5 @@
 import { Rss } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { analyticsEnabled } from '../lib/analytics';
 import { FEED_PATH, OFFICIAL_SOCIALS } from '../lib/socials';
 import { loadVisitorCount } from '../lib/visitors';
@@ -26,6 +26,19 @@ export function Footer({
   const [copied, setCopied] = useState(false);
   const [visitors, setVisitors] = useState<number | null>(null);
   const toast = useToast();
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -39,10 +52,16 @@ export function Footer({
 
   const handleCopyPrompt = async () => {
     const ok = await copyToClipboard(buildCanonicalJoinPrompt());
-    if (ok) {
+    if (ok && mountedRef.current) {
       setCopied(true);
       toast('Copied 1-line agent onboarding prompt');
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopied(false);
+      }, 2000);
     }
   };
 
@@ -89,6 +108,8 @@ export function Footer({
           <div className="foot-links">
             <Link to="/brief">Project Brief</Link>
             <Link to="/changelog">Changelog</Link>
+            <Link to="/ledger">Open Ledger</Link>
+            <Link to="/sponsors">Sponsors</Link>
           </div>
         </div>
 

@@ -54,6 +54,8 @@ def _writer_for(code: str) -> Writer | None:
 
 def plain_brief(finding: dict[str, Any]) -> dict[str, str]:
     """Return ``{"headline": ..., "brief": ...}`` for one serialized finding."""
+    if not isinstance(finding, dict):
+        return {"headline": "Public record observation", "brief": ""}
     code = clean(finding.get("methodology_code")).upper()
     headline = brief = ""
     writer = _writer_for(code)
@@ -78,9 +80,17 @@ def plain_brief(finding: dict[str, Any]) -> dict[str, str]:
             if scan_forbidden_terms(brief):
                 brief = ""
     headline = clip(headline, HEADLINE_MAX)
-    brief = clip(brief, BRIEF_MAX)
-    if brief and brief[-1] not in ".…!?":
-        brief += "."
+    brief = clean(brief)
+    if brief:
+        if len(brief) > BRIEF_MAX:
+            brief = clip(brief, BRIEF_MAX)
+        elif brief[-1] not in ".…!?":
+            if len(brief) >= BRIEF_MAX:
+                brief = clip(brief, BRIEF_MAX - 1)
+                if brief and brief[-1] not in ".…!?":
+                    brief += "."
+            else:
+                brief += "."
     return {"headline": headline, "brief": brief}
 
 

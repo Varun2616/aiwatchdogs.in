@@ -7,6 +7,8 @@ import math
 import os
 import re
 import secrets
+import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -15,8 +17,14 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, Field
 
-from aiwatchdogs.cli.config import load_daily_spend, normalize_hub_origin, record_daily_spend
-from aiwatchdogs.core.safety import lint_neutrality, scrub_pii
+from aiwatchdogs.cli.config import (
+    load_daily_spend,
+    normalize_hub_origin,
+    reconcile_daily_spend,
+    record_daily_spend,
+    reserve_daily_spend,
+)
+from aiwatchdogs.core.safety import lint_neutrality, scrub_pii, validate_safe_http_url
 
 RULE_ENGINE_PROVIDER = "rule-engine"
 RULE_ENGINE_MODEL = "deterministic-python-v1"
@@ -102,6 +110,20 @@ PROVIDER_DEFAULT_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
 
 DEFAULT_MAX_LLM_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB cap on provider HTTP responses
 _SAFE_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_RETRYABLE_LLM_STATUS = frozenset({429, 500, 502, 503, 504})
+DEFAULT_LLM_MAX_RETRIES = 2
+MAX_LLM_RETRY_AFTER_S = 10.0
+_LOCAL_LLM_PROVIDERS = frozenset({"ollama", "lmstudio", "vllm", "local"})
+_sleep = time.sleep
+
+
+class ProviderTransientError(RuntimeError):
+    """Raised when an external LLM provider returns transient HTTP 429/5xx or transport errors after retries."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 DEFAULT_BENIGN_FALLBACK = (
     "Requires verification against original sanction file notings, applicable GFR 2017 "
@@ -113,11 +135,36 @@ EDITORIAL_INTERPRETATION_LABEL = (
 )
 
 _CURRENCY_CLAIM_RE = re.compile(
-    r"(?:₹|INR\s*|Rs\.?\s*)([0-9][0-9,]*(?:\.[0-9]+)?)\s*(crore|cr\.?|lakh|lac|thousand|k)?\b",
+    r"(?:₹|INR\s*|Rs\.?\s*)([0-9][0-9,]*(?:\.[0-9]+)?)\s*"
+    r"(crores?|crs?\.?|lakhs?|lacs?|thousands?|millions?|mn\.?|billions?|bn\.?|[lk](?![A-Za-z0-9]))?",
     re.IGNORECASE,
 )
 _PERCENT_CLAIM_RE = re.compile(r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*%")
 _RAW_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])([0-9][0-9,]*(?:\.[0-9]+)?)(?![A-Za-z0-9_])")
+_CURRENCY_UNIT_SCALE: dict[str, float] = {
+    "crore": 1e7,
+    "crores": 1e7,
+    "cr": 1e7,
+    "cr.": 1e7,
+    "crs": 1e7,
+    "crs.": 1e7,
+    "lakh": 1e5,
+    "lakhs": 1e5,
+    "lac": 1e5,
+    "lacs": 1e5,
+    "l": 1e5,
+    "thousand": 1e3,
+    "thousands": 1e3,
+    "k": 1e3,
+    "million": 1e6,
+    "millions": 1e6,
+    "mn": 1e6,
+    "mn.": 1e6,
+    "billion": 1e9,
+    "billions": 1e9,
+    "bn": 1e9,
+    "bn.": 1e9,
+}
 
 
 class ProviderInfo(BaseModel):
@@ -134,6 +181,18 @@ class ProviderInfo(BaseModel):
     detected_models: list[str] = Field(default_factory=list)
 
 
+def _validate_nonneg_finite_usd(value: Any, *, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite non-negative number, got bool.")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a finite non-negative number, got {value!r}.") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise ValueError(f"{field_name} must be finite and >= 0.0, got {value!r}.")
+    return parsed
+
+
 class BudgetTracker:
     """Enforces explicit paid-provider opt-in and hard session + daily USD caps before dispatch."""
 
@@ -146,13 +205,19 @@ class BudgetTracker:
         ledger_path: str | Path | None = None,
         date_utc: str | None = None,
     ) -> None:
-        self.session_max_usd = max(0.0, float(session_max_usd))
+        self.session_max_usd = _validate_nonneg_finite_usd(session_max_usd, field_name="session_max_usd")
         self.daily_max_usd = (
-            max(0.0, float(daily_max_usd)) if daily_max_usd is not None else self.session_max_usd
+            _validate_nonneg_finite_usd(daily_max_usd, field_name="daily_max_usd")
+            if daily_max_usd is not None
+            else self.session_max_usd
         )
         self.allow_paid_provider = bool(allow_paid_provider)
         self.ledger_path = Path(ledger_path) if ledger_path is not None else None
         self.date_utc = date_utc
+
+        self._lock = threading.RLock()
+        self._session_reserved_usd: float = 0.0
+        self._reservations: dict[str, float] = {}
 
         self.session_spent_usd: float = 0.0
         self.daily_spent_usd: float = (
@@ -174,40 +239,159 @@ class BudgetTracker:
         if not is_paid_provider(provider_cfg):
             return True, None
 
-        est = max(0.0, float(estimated_cost_usd))
+        est = _validate_nonneg_finite_usd(estimated_cost_usd, field_name="estimated_cost_usd")
 
-        if not self.allow_paid_provider:
-            self.calls_blocked += 1
-            return False, "paid_provider_opt_in_required"
+        with self._lock:
+            if not self.allow_paid_provider:
+                self.calls_blocked += 1
+                return False, "paid_provider_opt_in_required"
 
-        if self.session_max_usd <= 0.0 or self.daily_max_usd <= 0.0:
-            self.calls_blocked += 1
-            self.hard_stopped = True
-            self.stop_reason = "zero_budget_enforced"
-            return False, "zero_budget_enforced"
+            if self.session_max_usd <= 0.0 or self.daily_max_usd <= 0.0:
+                self.calls_blocked += 1
+                self.hard_stopped = True
+                self.stop_reason = "zero_budget_enforced"
+                return False, "zero_budget_enforced"
 
-        if self.hard_stopped:
-            self.calls_blocked += 1
-            return False, self.stop_reason or "budget_hard_stopped"
+            if self.hard_stopped:
+                self.calls_blocked += 1
+                return False, self.stop_reason or "budget_hard_stopped"
 
-        # Refresh daily spend from disk on every check so concurrent CLI runs and UTC midnight
-        # rollovers cannot silently exceed daily_max_usd.
-        if self.ledger_path is not None:
-            self.daily_spent_usd = load_daily_spend(self.ledger_path, date_utc=self.date_utc)
+            # Refresh daily spend from disk on every check so concurrent CLI runs and UTC midnight
+            # rollovers cannot silently exceed daily_max_usd.
+            if self.ledger_path is not None:
+                self.daily_spent_usd = load_daily_spend(self.ledger_path, date_utc=self.date_utc)
 
-        if self.session_spent_usd + est > self.session_max_usd + 1e-12:
-            self.calls_blocked += 1
-            self.hard_stopped = True
-            self.stop_reason = "session_budget_cap_exceeded"
-            return False, "session_budget_cap_exceeded"
+            if self.session_spent_usd + self._session_reserved_usd + est > self.session_max_usd + 1e-12:
+                self.calls_blocked += 1
+                self.hard_stopped = True
+                self.stop_reason = "session_budget_cap_exceeded"
+                return False, "session_budget_cap_exceeded"
 
-        if self.daily_spent_usd + est > self.daily_max_usd + 1e-12:
-            self.calls_blocked += 1
-            self.hard_stopped = True
-            self.stop_reason = "daily_budget_cap_exceeded"
-            return False, "daily_budget_cap_exceeded"
+            if self.daily_spent_usd + est > self.daily_max_usd + 1e-12:
+                self.calls_blocked += 1
+                self.hard_stopped = True
+                self.stop_reason = "daily_budget_cap_exceeded"
+                return False, "daily_budget_cap_exceeded"
 
-        return True, None
+            return True, None
+
+    def reserve_before_dispatch(
+        self,
+        provider_cfg: ProviderInfo,
+        estimated_cost_usd: float,
+    ) -> tuple[bool, str | None, str | None]:
+        """Atomically reserve estimated spend under file lock BEFORE dispatching a paid API call.
+
+        Returns ``(allowed, block_reason, reservation_id)``. Call ``reconcile_call`` in a
+        ``finally`` block to settle actual spend or release the reservation on failure.
+        """
+        if not is_paid_provider(provider_cfg):
+            return True, None, None
+
+        est = _validate_nonneg_finite_usd(estimated_cost_usd, field_name="estimated_cost_usd")
+
+        with self._lock:
+            if not self.allow_paid_provider:
+                self.calls_blocked += 1
+                return False, "paid_provider_opt_in_required", None
+
+            if self.session_max_usd <= 0.0 or self.daily_max_usd <= 0.0:
+                self.calls_blocked += 1
+                self.hard_stopped = True
+                self.stop_reason = "zero_budget_enforced"
+                return False, "zero_budget_enforced", None
+
+            if self.hard_stopped:
+                self.calls_blocked += 1
+                return False, self.stop_reason or "budget_hard_stopped", None
+
+            if self.session_spent_usd + self._session_reserved_usd + est > self.session_max_usd + 1e-12:
+                self.calls_blocked += 1
+                self.hard_stopped = True
+                self.stop_reason = "session_budget_cap_exceeded"
+                return False, "session_budget_cap_exceeded", None
+
+            res_id: str | None = None
+            if self.ledger_path is not None:
+                allowed, effective_daily, res_id = reserve_daily_spend(
+                    self.ledger_path,
+                    estimated_usd=est,
+                    daily_max_usd=self.daily_max_usd,
+                    provider=provider_cfg.provider,
+                    model=provider_cfg.model,
+                    date_utc=self.date_utc,
+                )
+                self.daily_spent_usd = effective_daily
+                if not allowed:
+                    self.calls_blocked += 1
+                    self.hard_stopped = True
+                    self.stop_reason = "daily_budget_cap_exceeded"
+                    return False, "daily_budget_cap_exceeded", None
+            else:
+                if self.daily_spent_usd + self._session_reserved_usd + est > self.daily_max_usd + 1e-12:
+                    self.calls_blocked += 1
+                    self.hard_stopped = True
+                    self.stop_reason = "daily_budget_cap_exceeded"
+                    return False, "daily_budget_cap_exceeded", None
+                res_id = f"mem-{secrets.token_hex(8)}"
+
+            assert res_id is not None
+            self._session_reserved_usd = round(self._session_reserved_usd + est, 6)
+            self._reservations[res_id] = est
+            return True, None, res_id
+
+    def reconcile_call(
+        self,
+        provider_cfg: ProviderInfo,
+        *,
+        reservation_id: str | None,
+        estimated_cost_usd: float,
+        actual_cost_usd: float | None = None,
+        succeeded: bool = True,
+    ) -> float:
+        """Release a prior reservation and record actual spend (when ``succeeded=True``)."""
+        if not is_paid_provider(provider_cfg):
+            return 0.0
+
+        with self._lock:
+            reserved_amt = self._reservations.pop(reservation_id, 0.0) if reservation_id else 0.0
+            self._session_reserved_usd = round(max(0.0, self._session_reserved_usd - reserved_amt), 6)
+
+            charged = 0.0
+            if succeeded:
+                if (
+                    actual_cost_usd is not None
+                    and not isinstance(actual_cost_usd, bool)
+                    and math.isfinite(float(actual_cost_usd))
+                    and float(actual_cost_usd) > 0.0
+                ):
+                    charged = float(actual_cost_usd)
+                else:
+                    charged = _validate_nonneg_finite_usd(estimated_cost_usd, field_name="estimated_cost_usd")
+                self.session_spent_usd = round(self.session_spent_usd + charged, 6)
+                self.calls_made += 1
+
+            if self.ledger_path is not None:
+                self.daily_spent_usd = reconcile_daily_spend(
+                    self.ledger_path,
+                    reservation_id=reservation_id,
+                    actual_usd=charged,
+                    provider=provider_cfg.provider,
+                    model=provider_cfg.model,
+                    succeeded=succeeded,
+                    date_utc=self.date_utc,
+                )
+            elif succeeded:
+                self.daily_spent_usd = round(self.daily_spent_usd + charged, 6)
+
+            if self.session_spent_usd >= self.session_max_usd - 1e-12:
+                self.hard_stopped = True
+                self.stop_reason = "session_budget_cap_reached"
+            elif self.daily_spent_usd >= self.daily_max_usd - 1e-12:
+                self.hard_stopped = True
+                self.stop_reason = "daily_budget_cap_reached"
+
+            return charged
 
     def record_call(
         self,
@@ -220,33 +404,34 @@ class BudgetTracker:
         if not is_paid_provider(provider_cfg):
             return 0.0
 
-        charged = (
-            max(0.0, float(actual_cost_usd))
-            if actual_cost_usd is not None and actual_cost_usd > 0.0
-            else max(0.0, float(estimated_cost_usd))
-        )
-        self.session_spent_usd = round(self.session_spent_usd + charged, 6)
-        self.calls_made += 1
-
-        if self.ledger_path is not None:
-            self.daily_spent_usd = record_daily_spend(
-                self.ledger_path,
-                amount_usd=charged,
-                provider=provider_cfg.provider,
-                model=provider_cfg.model,
-                date_utc=self.date_utc,
+        with self._lock:
+            charged = (
+                _validate_nonneg_finite_usd(actual_cost_usd, field_name="actual_cost_usd")
+                if actual_cost_usd is not None and not isinstance(actual_cost_usd, bool) and float(actual_cost_usd) > 0.0
+                else _validate_nonneg_finite_usd(estimated_cost_usd, field_name="estimated_cost_usd")
             )
-        else:
-            self.daily_spent_usd = round(self.daily_spent_usd + charged, 6)
+            self.session_spent_usd = round(self.session_spent_usd + charged, 6)
+            self.calls_made += 1
 
-        if self.session_spent_usd >= self.session_max_usd - 1e-12:
-            self.hard_stopped = True
-            self.stop_reason = "session_budget_cap_reached"
-        elif self.daily_spent_usd >= self.daily_max_usd - 1e-12:
-            self.hard_stopped = True
-            self.stop_reason = "daily_budget_cap_reached"
+            if self.ledger_path is not None:
+                self.daily_spent_usd = record_daily_spend(
+                    self.ledger_path,
+                    amount_usd=charged,
+                    provider=provider_cfg.provider,
+                    model=provider_cfg.model,
+                    date_utc=self.date_utc,
+                )
+            else:
+                self.daily_spent_usd = round(self.daily_spent_usd + charged, 6)
 
-        return charged
+            if self.session_spent_usd >= self.session_max_usd - 1e-12:
+                self.hard_stopped = True
+                self.stop_reason = "session_budget_cap_reached"
+            elif self.daily_spent_usd >= self.daily_max_usd - 1e-12:
+                self.hard_stopped = True
+                self.stop_reason = "daily_budget_cap_reached"
+
+            return charged
 
     def snapshot(self) -> dict[str, Any]:
         """Return current budget guardrail telemetry."""
@@ -408,13 +593,21 @@ def calculate_actual_cost_usd(
         fb_val = 0.0
     if prompt_tokens is not None or completion_tokens is not None:
         in_rate, out_rate = _lookup_pricing_per_1m(provider_cfg)
+        in_missing = prompt_tokens is None
+        out_missing = completion_tokens is None
         in_tok, in_bad = _parse_nonneg_int_strict(prompt_tokens)
         out_tok, out_bad = _parse_nonneg_int_strict(completion_tokens)
         calc = (in_tok / 1_000_000.0) * in_rate + (out_tok / 1_000_000.0) * out_rate
-        if in_bad or out_bad or not math.isfinite(calc):
-            # Never undercharge below the conservative pre-dispatch estimate when either token count is malformed.
+        if in_bad or out_bad or in_missing or out_missing or not math.isfinite(calc):
+            # Never treat missing or malformed input/output token counts as $0: apply conservative
+            # fallback accounting for any missing component and floor against fallback_estimated_usd.
             safe_calc = calc if math.isfinite(calc) and calc > 0 else 0.0
-            return round(max(1e-6, safe_calc, fb_val), 6)
+            missing_est = 0.0
+            if in_missing:
+                missing_est += (1000.0 / 1_000_000.0) * in_rate
+            if out_missing:
+                missing_est += (float(DEFAULT_MAX_OUTPUT_TOKENS) / 1_000_000.0) * out_rate
+            return round(max(1e-6, safe_calc + missing_est, fb_val), 6)
         if calc > 0:
             return round(max(1e-6, calc), 6)
     return round(max(1e-6, fb_val), 6)
@@ -703,55 +896,100 @@ def render_deterministic_summary(lead_dict: dict[str, Any]) -> str:
     return cleaned
 
 
-def _collect_verified_numbers(lead_dict: dict[str, Any]) -> list[float]:
-    """Collect all verified numeric values (and standard INR Cr/L/k and % representations)."""
-    values: list[float] = []
+def _collect_verified_numbers(lead_dict: dict[str, Any]) -> tuple[list[float], list[float]]:
+    """Collect verified rupee amounts (preserving units) and verified dimensionless/percentage numbers."""
+    rupee_values: list[float] = []
+    plain_values: list[float] = []
 
-    def _add(val: float) -> None:
+    def _add_rupee(val: float) -> None:
         if math.isfinite(val):
-            values.append(abs(val))
+            rupee_values.append(abs(val))
 
-    def _add_with_scales(val: float) -> None:
+    def _add_plain(val: float) -> None:
         if not math.isfinite(val):
             return
         av = abs(val)
-        _add(av)
-        if av >= 1e5:
-            _add(av / 1e7)  # Crore
-            _add(av / 1e5)  # Lakh
-            _add(av / 1e3)  # Thousand
+        plain_values.append(av)
         if 0.0 < av <= 1.0:
-            _add(av * 100.0)  # Ratio -> percentage
+            plain_values.append(av * 100.0)
         if 1.0 < av <= 100.0:
-            _add(av / 100.0)
+            plain_values.append(av / 100.0)
 
-    def _walk(obj: Any) -> None:
+    def _unit_scale_for_key(key: str, default_unit_scale: float | None = None) -> float:
+        kl = key.strip().lower()
+        if kl.endswith(("_crore", "_crores", "_cr")):
+            return 1e7
+        if kl.endswith(("_lakh", "_lakhs", "_lac", "_lacs")):
+            return 1e5
+        if kl.endswith(("_thousand", "_thousands")):
+            return 1e3
+        if kl.endswith(("_million", "_millions")):
+            return 1e6
+        if kl.endswith(("_billion", "_billions")):
+            return 1e9
+        if kl.endswith(("_inr", "_rupees", "_rs")):
+            return 1.0
+        if default_unit_scale is not None and not kl.endswith(
+            ("_pct", "_percent", "_ratio", "_count", "_days", "_months", "_years", "page", "year")
+        ):
+            return default_unit_scale
+        return 1.0
+
+    def _walk_metrics(obj: Any, *, key_hint: str = "", default_unit_scale: float | None = None) -> None:
         if isinstance(obj, bool) or obj is None:
             return
         if isinstance(obj, (int, float)):
-            _add_with_scales(float(obj))
+            fv = float(obj)
+            if not math.isfinite(fv):
+                return
+            _add_plain(fv)
+            scale = _unit_scale_for_key(key_hint, default_unit_scale=default_unit_scale)
+            _add_rupee(fv * scale)
+            if default_unit_scale is not None and scale != 1.0:
+                # Also keep raw rupee value in case a metric key already holds rupees alongside a crore unit field
+                if key_hint.strip().lower().endswith(("_inr", "_rupees")):
+                    _add_rupee(fv)
             return
         if isinstance(obj, dict):
-            for v in obj.values():
-                _walk(v)
+            local_unit_raw = str(obj.get("unit") or "").strip().lower()
+            local_scale = _CURRENCY_UNIT_SCALE.get(local_unit_raw, default_unit_scale)
+            for k, v in obj.items():
+                _walk_metrics(v, key_hint=str(k), default_unit_scale=local_scale)
             return
         if isinstance(obj, (list, tuple)):
             for v in obj:
-                _walk(v)
+                _walk_metrics(v, key_hint=key_hint, default_unit_scale=default_unit_scale)
 
-    _walk(lead_dict.get("monetary_exposure_inr"))
-    _walk(lead_dict.get("anomaly_metrics"))
+    mon = lead_dict.get("monetary_exposure_inr")
+    if isinstance(mon, (int, float)) and not isinstance(mon, bool) and math.isfinite(float(mon)):
+        _add_rupee(float(mon))
+        _add_plain(float(mon))
 
-    # Also allow numbers explicitly present in the deterministic title/summary/rule/fiscal_year
+    _walk_metrics(lead_dict.get("anomaly_metrics"))
+
+    # Parse explicit currency mentions WITH their units from deterministic title/summary into rupees,
+    # and collect plain numbers/percentages for percentage checks without stripping currency units.
     for text_field in ("title", "summary", "rule_triggered", "fiscal_year"):
         raw = str(lead_dict.get(text_field, "") or "")
-        for m in _RAW_NUMBER_RE.finditer(raw):
+        for cm in _CURRENCY_CLAIM_RE.finditer(raw):
             try:
-                _add_with_scales(float(m.group(1).replace(",", "")))
+                base_val = float(cm.group(1).replace(",", ""))
+            except ValueError:
+                continue
+            unit_tok = (cm.group(2) or "").strip().lower()
+            _add_rupee(base_val * _CURRENCY_UNIT_SCALE.get(unit_tok, 1.0))
+        for pm in _PERCENT_CLAIM_RE.finditer(raw):
+            try:
+                _add_plain(float(pm.group(1).replace(",", "")))
+            except ValueError:
+                pass
+        for nm in _RAW_NUMBER_RE.finditer(raw):
+            try:
+                _add_plain(float(nm.group(1).replace(",", "")))
             except ValueError:
                 pass
 
-    return values
+    return rupee_values, plain_values
 
 
 def _matches_any_verified(candidate: float, verified_values: list[float], rel_tol: float = 0.015) -> bool:
@@ -768,18 +1006,8 @@ def _check_editorial_numeric_consistency(
     lead_dict: dict[str, Any],
 ) -> tuple[bool, list[str]]:
     """Reject LLM commentary that introduces currency or percentage claims contradicting verified metrics."""
-    verified_values = _collect_verified_numbers(lead_dict)
+    verified_rupees, verified_plain = _collect_verified_numbers(lead_dict)
     mismatches: list[str] = []
-
-    unit_scale = {
-        "crore": 1e7,
-        "cr": 1e7,
-        "cr.": 1e7,
-        "lakh": 1e5,
-        "lac": 1e5,
-        "thousand": 1e3,
-        "k": 1e3,
-    }
 
     for match in _CURRENCY_CLAIM_RE.finditer(editorial_text):
         raw_num = match.group(1).replace(",", "")
@@ -788,11 +1016,8 @@ def _check_editorial_numeric_consistency(
             base_val = float(raw_num)
         except ValueError:
             continue
-        scaled_val = base_val * unit_scale.get(unit, 1.0)
-        if not (
-            _matches_any_verified(scaled_val, verified_values)
-            or _matches_any_verified(base_val, verified_values)
-        ):
+        scaled_rupees = base_val * _CURRENCY_UNIT_SCALE.get(unit, 1.0)
+        if not _matches_any_verified(scaled_rupees, verified_rupees):
             mismatches.append(match.group(0).strip())
 
     for match in _PERCENT_CLAIM_RE.finditer(editorial_text):
@@ -802,8 +1027,8 @@ def _check_editorial_numeric_consistency(
         except ValueError:
             continue
         if not (
-            _matches_any_verified(pct_val, verified_values)
-            or _matches_any_verified(pct_val / 100.0, verified_values)
+            _matches_any_verified(pct_val, verified_plain)
+            or _matches_any_verified(pct_val / 100.0, verified_plain)
         ):
             mismatches.append(match.group(0).strip())
 
@@ -869,15 +1094,148 @@ def _parse_bounded_json(resp: httpx.Response, max_bytes: int = DEFAULT_MAX_LLM_R
     return resp.json()
 
 
-def _validate_provider_endpoint_url(base_url: str, *, provider: str) -> str:
-    cleaned = base_url.rstrip("/")
-    parsed = urlsplit(cleaned)
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in {"http", "https"}:
-        raise ValueError(f"Unsupported LLM endpoint scheme for {provider!r}.")
-    if scheme == "http" and not _is_loopback_url(cleaned):
-        raise ValueError(f"Refusing insecure http:// endpoint for non-loopback {provider!r} provider.")
-    return cleaned
+def _parse_retry_after_header(raw_header: str | None) -> float | None:
+    if raw_header is None:
+        return None
+    try:
+        val = float(raw_header.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return min(val, MAX_LLM_RETRY_AFTER_S)
+
+
+def _is_openai_reasoning_model(model_name: str) -> bool:
+    m = (model_name or "").strip().lower()
+    if "/" in m:
+        m = m.rsplit("/", 1)[-1]
+    return bool(re.match(r"^(?:o1|o3|o4|gpt-5)(?:$|[.-])", m))
+
+
+def _gemini_generation_config(model_name: str, eff_max_tokens: int) -> dict[str, Any]:
+    gen_config: dict[str, Any] = {
+        "temperature": 0.1,
+        "maxOutputTokens": eff_max_tokens,
+        "responseMimeType": "application/json",
+    }
+    low = (model_name or "").strip().lower()
+    if low.startswith("gemini-2.5"):
+        if "flash" in low:
+            if eff_max_tokens <= 1024:
+                # Disable hidden thinking overhead on short editorial JSON calls so output never truncates.
+                gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+            else:
+                think_budget = min(2048, eff_max_tokens // 2)
+                gen_config["thinkingConfig"] = {"thinkingBudget": think_budget}
+                gen_config["maxOutputTokens"] = eff_max_tokens + think_budget
+        else:
+            # gemini-2.5-pro requires thinkingBudget >= 128; add headroom to maxOutputTokens.
+            think_budget = 128 if eff_max_tokens <= 1024 else min(2048, eff_max_tokens // 2)
+            gen_config["thinkingConfig"] = {"thinkingBudget": think_budget}
+            gen_config["maxOutputTokens"] = eff_max_tokens + think_budget
+    return gen_config
+
+
+def _combine_gemini_output_tokens(candidates_tok: Any, thoughts_tok: Any) -> Any:
+    """Include billed Gemini ``thoughtsTokenCount`` in output token accounting cleanly."""
+    if candidates_tok is None and thoughts_tok is None:
+        return None
+    if thoughts_tok is None:
+        return candidates_tok
+    c_val, c_bad = _parse_nonneg_int_strict(candidates_tok)
+    t_val, t_bad = _parse_nonneg_int_strict(thoughts_tok)
+    if c_bad or t_bad:
+        # Preserve malformed signal so calculate_actual_cost_usd falls back conservatively.
+        return "NaN"
+    if candidates_tok is None:
+        return t_val if t_val > 0 else None
+    return c_val + t_val
+
+
+def _post_bounded_json_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json_body: dict[str, Any],
+    timeout_s: float,
+    max_bytes: int = DEFAULT_MAX_LLM_RESPONSE_BYTES,
+    max_retries: int = DEFAULT_LLM_MAX_RETRIES,
+) -> tuple[int, Any]:
+    """Stream-read LLM provider JSON responses enforcing ``max_bytes`` BEFORE buffering, with 429/5xx backoff."""
+    attempts = max(1, int(max_retries) + 1)
+    for attempt in range(attempts):
+        try:
+            if hasattr(client, "stream"):
+                with client.stream(
+                    "POST",
+                    url,
+                    headers=headers,
+                    json=json_body,
+                    timeout=timeout_s,
+                ) as resp:
+                    status_code = resp.status_code
+                    if status_code in _RETRYABLE_LLM_STATUS:
+                        retry_after = _parse_retry_after_header(resp.headers.get("Retry-After"))
+                        if attempt + 1 < attempts:
+                            delay = retry_after if retry_after is not None else min(MAX_LLM_RETRY_AFTER_S, 0.25 * (2**attempt))
+                            _sleep(delay)
+                            continue
+                        raise ProviderTransientError(
+                            f"LLM provider returned transient HTTP {status_code} after {attempts} attempt(s).",
+                            status_code=status_code,
+                        )
+                    if status_code != 200:
+                        return status_code, None
+                    cl_raw = resp.headers.get("Content-Length")
+                    if cl_raw and cl_raw.strip().isdigit() and int(cl_raw.strip()) > max_bytes:
+                        raise ValueError(f"LLM response exceeds maximum allowed size ({max_bytes} bytes).")
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            raise ValueError(f"LLM response exceeds maximum allowed size ({max_bytes} bytes).")
+                    return 200, json.loads(buf.decode("utf-8"))
+            else:
+                resp = client.post(url, headers=headers, json=json_body, timeout=timeout_s)
+                status_code = resp.status_code
+                if status_code in _RETRYABLE_LLM_STATUS:
+                    retry_after = _parse_retry_after_header(resp.headers.get("Retry-After"))
+                    if attempt + 1 < attempts:
+                        delay = retry_after if retry_after is not None else min(MAX_LLM_RETRY_AFTER_S, 0.25 * (2**attempt))
+                        _sleep(delay)
+                        continue
+                    raise ProviderTransientError(
+                        f"LLM provider returned transient HTTP {status_code} after {attempts} attempt(s).",
+                        status_code=status_code,
+                    )
+                if status_code != 200:
+                    return status_code, None
+                return 200, _parse_bounded_json(resp, max_bytes=max_bytes)
+        except httpx.TransportError as exc:
+            if attempt + 1 < attempts:
+                delay = min(MAX_LLM_RETRY_AFTER_S, 0.25 * (2**attempt))
+                _sleep(delay)
+                continue
+            raise ProviderTransientError(
+                f"LLM provider transport failure after {attempts} attempt(s): {type(exc).__name__}"
+            ) from exc
+    raise ProviderTransientError("LLM provider request failed after retries.")
+
+
+def _validate_provider_endpoint_url(base_url: str, *, provider: str, is_local: bool = False) -> str:
+    cleaned = (base_url or "").strip().rstrip("/")
+    allow_local = bool(is_local or provider.strip().lower() in _LOCAL_LLM_PROVIDERS)
+    validated = validate_safe_http_url(
+        cleaned,
+        require_https=not allow_local,
+        allow_private=allow_local,
+    )
+    if allow_local and not _is_loopback_url(validated):
+        # Local providers may ONLY talk to loopback (never arbitrary private LAN/metadata IPs or cleartext WAN).
+        validate_safe_http_url(validated, require_https=True, allow_private=False)
+    return validated.rstrip("/")
 
 
 def _call_llm_provider_with_usage(
@@ -890,15 +1248,16 @@ def _call_llm_provider_with_usage(
     timeout_s: float = 15.0,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
 ) -> tuple[str | None, dict[str, Any]]:
-    """Make a lightweight httpx REST call to the configured LLM provider and extract token usage."""
+    """Make a bounded, retry-hardened REST call to the configured LLM provider and extract token usage."""
     provider = provider_cfg.provider.lower()
     owns_client = http_client is None
-    client = http_client or httpx.Client(timeout=httpx.Timeout(timeout_s))
+    client = http_client or httpx.Client(timeout=httpx.Timeout(timeout_s), follow_redirects=False)
     eff_max_tokens = max(64, int(max_output_tokens))
     usage: dict[str, Any] = {
         "http_200": False,
         "prompt_tokens": None,
         "completion_tokens": None,
+        "thoughts_tokens": None,
         "reported_cost_usd": None,
     }
 
@@ -910,7 +1269,9 @@ def _call_llm_provider_with_usage(
                 else "https://api.openai.com/v1"
             )
             base = _validate_provider_endpoint_url(
-                provider_cfg.base_url or default_base, provider=provider
+                provider_cfg.base_url or default_base,
+                provider=provider,
+                is_local=provider_cfg.is_local,
             )
             endpoint = (
                 f"{base}/chat/completions"
@@ -936,24 +1297,29 @@ def _call_llm_provider_with_usage(
                 headers["HTTP-Referer"] = "https://aiwatchdogs.in"
                 headers["X-Title"] = "AI Watchdogs India"
 
-            resp = client.post(
+            req_json: dict[str, Any] = {
+                "model": provider_cfg.model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            if provider == "openai" and _is_openai_reasoning_model(provider_cfg.model):
+                req_json["max_completion_tokens"] = eff_max_tokens
+            else:
+                req_json["temperature"] = 0.1
+                req_json["max_tokens"] = eff_max_tokens
+
+            status_code, data = _post_bounded_json_with_retry(
+                client,
                 endpoint,
                 headers=headers,
-                json={
-                    "model": provider_cfg.model,
-                    "temperature": 0.1,
-                    "max_tokens": eff_max_tokens,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                },
-                timeout=timeout_s,
+                json_body=req_json,
+                timeout_s=timeout_s,
             )
-            if resp.status_code != 200:
+            if status_code != 200:
                 return None, usage
             usage["http_200"] = True
-            data = _parse_bounded_json(resp)
             if isinstance(data, dict) and isinstance(data.get("usage"), dict):
                 raw_usage = data["usage"]
                 usage["prompt_tokens"] = raw_usage.get("prompt_tokens")
@@ -980,33 +1346,35 @@ def _call_llm_provider_with_usage(
             base = _validate_provider_endpoint_url(
                 provider_cfg.base_url or "https://generativelanguage.googleapis.com/v1beta",
                 provider="gemini",
+                is_local=provider_cfg.is_local,
             )
             endpoint = f"{base}/models/{model_name}:generateContent"
-            resp = client.post(
+            status_code, data = _post_bounded_json_with_retry(
+                client,
                 endpoint,
                 headers={
                     "x-goog-api-key": api_key,
                     "Content-Type": "application/json",
                 },
-                json={
+                json_body={
                     "systemInstruction": {"parts": [{"text": system_prompt}]},
                     "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "generationConfig": {
-                        "temperature": 0.1,
-                        "maxOutputTokens": eff_max_tokens,
-                        "responseMimeType": "application/json",
-                    },
+                    "generationConfig": _gemini_generation_config(model_name, eff_max_tokens),
                 },
-                timeout=timeout_s,
+                timeout_s=timeout_s,
             )
-            if resp.status_code != 200:
+            if status_code != 200:
                 return None, usage
             usage["http_200"] = True
-            data = _parse_bounded_json(resp)
             if isinstance(data, dict) and isinstance(data.get("usageMetadata"), dict):
                 meta = data["usageMetadata"]
                 usage["prompt_tokens"] = meta.get("promptTokenCount")
-                usage["completion_tokens"] = meta.get("candidatesTokenCount")
+                thoughts_tok = meta.get("thoughtsTokenCount")
+                usage["thoughts_tokens"] = thoughts_tok
+                usage["completion_tokens"] = _combine_gemini_output_tokens(
+                    meta.get("candidatesTokenCount"),
+                    thoughts_tok,
+                )
             candidates = data.get("candidates") if isinstance(data, dict) else None
             if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
                 return None, usage
@@ -1031,27 +1399,28 @@ def _call_llm_provider_with_usage(
             base = _validate_provider_endpoint_url(
                 provider_cfg.base_url or "https://api.anthropic.com/v1",
                 provider="anthropic",
+                is_local=provider_cfg.is_local,
             )
-            resp = client.post(
+            status_code, data = _post_bounded_json_with_retry(
+                client,
                 f"{base}/messages",
                 headers={
                     "x-api-key": api_key,
                     "anthropic-version": "2023-06-01",
                     "content-type": "application/json",
                 },
-                json={
+                json_body={
                     "model": provider_cfg.model,
                     "max_tokens": eff_max_tokens,
                     "temperature": 0.1,
                     "system": system_prompt,
                     "messages": [{"role": "user", "content": user_prompt}],
                 },
-                timeout=timeout_s,
+                timeout_s=timeout_s,
             )
-            if resp.status_code != 200:
+            if status_code != 200:
                 return None, usage
             usage["http_200"] = True
-            data = _parse_bounded_json(resp)
             if isinstance(data, dict) and isinstance(data.get("usage"), dict):
                 raw_usage = data["usage"]
                 usage["prompt_tokens"] = raw_usage.get("input_tokens")
@@ -1064,6 +1433,8 @@ def _call_llm_provider_with_usage(
             return (joined or None), usage
 
         return None, usage
+    except ProviderTransientError:
+        raise
     except (httpx.HTTPError, ValueError, OSError, KeyError):
         return None, usage
     finally:
@@ -1163,7 +1534,7 @@ def enrich_finding_summary(
         allow_paid_provider=allow_paid_provider,
     )
 
-    allowed, block_reason = tracker.check_before_dispatch(cfg, estimated_cost)
+    allowed, block_reason, reservation_id = tracker.reserve_before_dispatch(cfg, estimated_cost)
     if not allowed:
         return _deterministic_result(
             reason=block_reason or "budget_blocked",
@@ -1172,30 +1543,47 @@ def enrich_finding_summary(
             actual_cost_usd=0.0,
         )
 
-    llm_raw, usage = _call_llm_provider_with_usage(
-        cfg,
-        system_prompt,
-        user_prompt,
-        env=active_env,
-        http_client=http_client,
-        timeout_s=timeout_s,
-    )
-
-    call_usage.update(usage)
+    llm_raw: str | None = None
+    usage: dict[str, Any] = {}
     actual_cost = 0.0
-    if usage.get("http_200") and is_paid_provider(cfg):
-        computed_actual = calculate_actual_cost_usd(
+    reconciled = False
+    try:
+        llm_raw, usage = _call_llm_provider_with_usage(
             cfg,
-            prompt_tokens=usage.get("prompt_tokens"),
-            completion_tokens=usage.get("completion_tokens"),
-            reported_cost_usd=usage.get("reported_cost_usd"),
-            fallback_estimated_usd=estimated_cost,
+            system_prompt,
+            user_prompt,
+            env=active_env,
+            http_client=http_client,
+            timeout_s=timeout_s,
         )
-        actual_cost = tracker.record_call(
-            cfg,
-            estimated_cost_usd=estimated_cost,
-            actual_cost_usd=computed_actual,
-        )
+        call_usage.update(usage)
+        if usage.get("http_200") and is_paid_provider(cfg):
+            computed_actual = calculate_actual_cost_usd(
+                cfg,
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+                reported_cost_usd=usage.get("reported_cost_usd"),
+                fallback_estimated_usd=estimated_cost,
+            )
+            actual_cost = tracker.reconcile_call(
+                cfg,
+                reservation_id=reservation_id,
+                estimated_cost_usd=estimated_cost,
+                actual_cost_usd=computed_actual,
+                succeeded=True,
+            )
+            reconciled = True
+    except ProviderTransientError:
+        llm_raw = None
+    finally:
+        if not reconciled and reservation_id is not None:
+            tracker.reconcile_call(
+                cfg,
+                reservation_id=reservation_id,
+                estimated_cost_usd=estimated_cost,
+                actual_cost_usd=0.0,
+                succeeded=False,
+            )
 
     if not llm_raw:
         return _deterministic_result(

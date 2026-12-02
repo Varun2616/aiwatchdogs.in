@@ -21,6 +21,7 @@ import itertools
 import json
 import math
 import os
+import posixpath
 import re
 import socket
 import stat
@@ -32,6 +33,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -40,8 +42,15 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from pypdf import PdfReader
 
+try:
+    from defusedxml import ElementTree as _DEFUSED_ET
+except ImportError:  # pragma: no cover - optional dependency; strict Expat DTD guard always runs first
+    _DEFUSED_ET = None  # type: ignore[assignment]
+
 from aiwatchdogs.core.models import LoadedDataset
 from aiwatchdogs.core.safety import (
+    _is_non_pii_numeric_key,
+    _scrub_pii_int,
     compute_sha256,
     is_public_ip_address,
     scrub_pii,
@@ -67,8 +76,10 @@ _SHA256_PIN_RE = re.compile(r"[0-9a-fA-F]{64}")
 _PINNED_MEM_CACHE_MAX_ENTRIES = 16
 _PINNED_MEM_CACHE_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB bounded in-process cache for SHA-256-pinned artifacts
 _PINNED_MEM_CACHE_LOCK = threading.Lock()
-_PINNED_MEM_CACHE: OrderedDict[tuple[str, str], tuple[bytes, str, str]] = OrderedDict()
+_PINNED_MEM_CACHE: OrderedDict[tuple[str, str], tuple[Any, ...]] = OrderedDict()
 _PINNED_MEM_CACHE_BYTES = 0
+_RAW_DISK_CACHE_LOCK = threading.Lock()
+_RAW_PII_SCAN_MAX_BYTES = 16 * 1024 * 1024  # 16 MiB bounded full-payload PII scan cap for raw cache persistence
 _RETRYABLE_SOURCE_STATUS = frozenset({429, 500, 502, 503, 504})
 _MAX_SOURCE_RETRIES = 2
 
@@ -82,8 +93,73 @@ _CAPTCHA_MARKERS: tuple[str, ...] = (
     "verify you are human",
     "enter captcha",
     "captcha image",
-    "access denied",
 )
+_ACCESS_DENIED_TITLE_H1_RE = re.compile(
+    r"<(?:title|h1)\b[^>]*>[^<]{0,120}\baccess\s+denied\b[^<]{0,120}</(?:title|h1)>",
+    re.IGNORECASE,
+)
+_ACCESS_DENIED_WAF_CUES: tuple[str, ...] = (
+    "you don't have permission",
+    "you do not have permission",
+    "reference #",
+    "akamai",
+    "cloudflare",
+    "incapsula",
+    "imperva",
+    "request blocked",
+    "error 403",
+    "403 forbidden",
+)
+
+
+@dataclass
+class _DecompressionBudget:
+    """Shared cumulative decompression byte and ratio budget across nested archive layers."""
+
+    compressed_origin_bytes: int
+    max_total_bytes: int
+    max_ratio: float
+    used_bytes: int = 0
+
+    @property
+    def remaining_bytes(self) -> int:
+        return max(0, self.max_total_bytes - self.used_bytes)
+
+    def check_declared(self, declared_size: int, label: str) -> None:
+        if declared_size > self.remaining_bytes:
+            raise ValueError(
+                f"Archive member '{label}' declared size {declared_size} exceeds remaining limit {self.remaining_bytes}."
+            )
+
+    def consume(self, n: int, label: str, *, min_ratio_check_bytes: int = 65_536) -> None:
+        if n <= 0:
+            return
+        self.used_bytes += n
+        if self.used_bytes > self.max_total_bytes:
+            raise ValueError(
+                f"Decompressed output for '{label}' exceeds maximum allowed limit of {self.max_total_bytes} bytes."
+            )
+        denom = float(max(self.compressed_origin_bytes, 1))
+        if self.used_bytes >= min_ratio_check_bytes and (self.used_bytes / denom) > self.max_ratio:
+            raise ValueError(
+                f"Decompressed output for '{label}' cumulative compression ratio "
+                f"{self.used_bytes / denom:.1f}x exceeds maximum allowed ratio {self.max_ratio:.1f}x."
+            )
+
+
+def _is_access_denied_block_page(raw_bytes: bytes, snippet: str) -> bool:
+    """Narrow heuristic for HTTP/WAF 'Access Denied' block pages that avoids false positives on court/RTI prose."""
+    if "access denied" not in snippet:
+        return False
+    if _ACCESS_DENIED_TITLE_H1_RE.search(snippet):
+        return True
+    if len(raw_bytes) <= 4096:
+        if any(cue in snippet for cue in _ACCESS_DENIED_WAF_CUES):
+            return True
+        visible = _extract_html_visible_text(raw_bytes, max_chars=2048)
+        if len(visible) <= 400 and "access denied" in visible.lower():
+            return True
+    return False
 
 _XLSX_MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _XLSX_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -405,6 +481,45 @@ def _extract_bid_opening_date_from_row(row: dict[str, Any]) -> str:
     return ""
 
 
+def _to_float_opt_strict(value: Any) -> float | None:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    text = str(value).strip().replace(",", "").replace("₹", "").replace("INR", "").replace(" ", "")
+    if not text or text.upper() in {"--", "-", "NA", "N/A", "NULL", "NONE"}:
+        return None
+    try:
+        parsed = float(text)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _normalize_currency(raw: Any) -> str:
+    text = str(raw or "").strip().upper()
+    if not text:
+        return ""
+    if text in {"RS", "RS.", "RUPEES", "INDIAN RUPEES", "₹"}:
+        return "INR"
+    return text
+
+
+def _unwrap_list_of_dicts(raw: Any) -> list[dict[str, Any]]:
+    """Normalize OCDS array fields that may be wrapped in an extra 1-element list or single dict."""
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        return [raw]
+    cur = raw
+    while isinstance(cur, list) and len(cur) == 1 and isinstance(cur[0], list):
+        cur = cur[0]
+    if not isinstance(cur, list):
+        return []
+    return [item for item in cur if isinstance(item, dict)]
+
+
 def _flatten_ocds_release(
     release: dict[str, Any],
     package_meta: dict[str, Any],
@@ -417,18 +532,75 @@ def _flatten_ocds_release(
     - ``tender_published_date`` / ``tender_start_date``
     - ``bid_opening_date``
     - ``award_date`` (ONLY genuine award/contract dates — never release.date!)
-    - ``tender_estimate_inr`` (alias ``tender_value_inr``) vs ``award_value_inr`` (ONLY real awards!)
+    - ``tender_estimate_inr`` (alias ``tender_value_inr``) vs ``award_value_inr`` (ONLY real INR awards!)
+    - Preserves all awards & supplier relationships on multi-award / multi-supplier tenders
+      while keeping each tender as one record, and preserves non-INR currencies without
+      misreporting foreign currency figures as INR.
     """
     tender = _unwrap_dict(release.get("tender"))
     buyer = _unwrap_dict(release.get("buyer"))
     procuring_entity = _unwrap_dict(tender.get("procuringEntity"))
 
-    raw_awards = release.get("awards") or []
-    first_award = _unwrap_dict(raw_awards)
-    raw_suppliers = first_award.get("suppliers") or []
-    first_supplier = _unwrap_dict(raw_suppliers)
-    award_val_obj = _unwrap_dict(first_award.get("value"))
-    contract_period = _unwrap_dict(first_award.get("contractPeriod"))
+    raw_awards_list = _unwrap_list_of_dicts(release.get("awards"))
+    first_award = raw_awards_list[0] if raw_awards_list else {}
+
+    parsed_awards: list[dict[str, Any]] = []
+    all_supplier_dicts: list[dict[str, str]] = []
+    seen_supplier_keys: set[tuple[str, str]] = set()
+    all_supplier_names: list[str] = []
+    seen_supplier_names: set[str] = set()
+    inr_award_values: list[float] = []
+
+    for aw in raw_awards_list:
+        aw_id = str(aw.get("id") or "").strip()
+        aw_val_obj = _unwrap_dict(aw.get("value"))
+        aw_cur_raw = _normalize_currency(aw_val_obj.get("currency"))
+        aw_amt_opt = _to_float_opt_strict(aw_val_obj.get("amount"))
+        aw_is_inr = aw_cur_raw == "" or aw_cur_raw == "INR"
+        aw_effective_cur = aw_cur_raw or ("INR" if aw_amt_opt is not None else "")
+        aw_val_inr: float | None = (
+            aw_amt_opt if (aw_amt_opt is not None and aw_amt_opt > 0 and aw_is_inr) else None
+        )
+        if aw_val_inr is not None:
+            inr_award_values.append(aw_val_inr)
+        aw_cp = _unwrap_dict(aw.get("contractPeriod"))
+        aw_date = str(aw.get("date") or aw_cp.get("startDate") or "").strip()
+
+        aw_suppliers: list[dict[str, str]] = []
+        for sup in _unwrap_list_of_dicts(aw.get("suppliers")):
+            sname = str(sup.get("name") or "").strip()
+            sid = str(sup.get("id") or "").strip()
+            if not sname and not sid:
+                continue
+            s_entry = {"id": sid, "name": sname}
+            aw_suppliers.append(s_entry)
+            skey = (sid.lower(), sname.lower())
+            if skey not in seen_supplier_keys:
+                seen_supplier_keys.add(skey)
+                all_supplier_dicts.append(s_entry)
+            display_name = sname or sid
+            if display_name.lower() not in seen_supplier_names:
+                seen_supplier_names.add(display_name.lower())
+                all_supplier_names.append(display_name)
+
+        parsed_awards.append(
+            {
+                "id": aw_id,
+                "date": aw_date,
+                "value": aw_amt_opt,
+                "currency": aw_effective_cur,
+                "value_inr": aw_val_inr,
+                "suppliers": aw_suppliers,
+            }
+        )
+
+    first_award_parsed = parsed_awards[0] if parsed_awards else None
+    first_supplier: dict[str, str] = (
+        first_award_parsed["suppliers"][0]
+        if (first_award_parsed and first_award_parsed["suppliers"])
+        else (all_supplier_dicts[0] if all_supplier_dicts else {})
+    )
+    total_award_value_inr: float | None = float(sum(inr_award_values)) if inr_award_values else None
 
     bids_obj = _unwrap_dict(release.get("bids"))
     bids_details = bids_obj.get("details") or []
@@ -456,11 +628,26 @@ def _flatten_ocds_release(
 
     tender_val_obj = _unwrap_dict(tender.get("value"))
     tender_amount_raw = tender_val_obj.get("amount")
-    tender_value_inr = _to_float_safe(tender_amount_raw, 0.0)
+    tender_amount_opt = _to_float_opt_strict(tender_amount_raw)
+    est_cur_raw = _normalize_currency(tender_val_obj.get("currency"))
+    est_is_inr = est_cur_raw == "" or est_cur_raw == "INR"
+    estimate_currency = est_cur_raw or ("INR" if tender_amount_opt is not None else "")
+    tender_estimate_original: float | None = tender_amount_opt
+    tender_value_inr: float | None = (
+        (tender_amount_opt if tender_amount_opt is not None else 0.0) if est_is_inr else None
+    )
 
-    award_amount_raw = award_val_obj.get("amount")
-    has_award = bool(first_award and award_amount_raw not in (None, "") and _to_float_safe(award_amount_raw, 0.0) > 0)
-    award_amount_inr: float | None = _to_float_safe(award_amount_raw, 0.0) if has_award else None
+    award_currency = first_award_parsed["currency"] if first_award_parsed else ""
+    award_value_original: float | None = (
+        first_award_parsed["value"]
+        if (first_award_parsed and first_award_parsed["value"] is not None and first_award_parsed["value"] > 0)
+        else None
+    )
+    award_amount_inr: float | None = first_award_parsed["value_inr"] if first_award_parsed else None
+    has_award = bool(
+        parsed_awards and any(a["value"] is not None and a["value"] > 0 for a in parsed_awards)
+    )
+    currency = award_currency or estimate_currency
 
     items = tender.get("items") or []
     item_category = ""
@@ -490,11 +677,10 @@ def _flatten_ocds_release(
         release.get("jurisdiction") or package_meta.get("jurisdiction"),
     )
     # Strictly preserve real award/contract dates ONLY; never map release.date or datePublished into award_date.
-    award_date = str(
-        first_award.get("date")
-        or contract_period.get("startDate")
-        or ""
-    ).strip()
+    award_date = (
+        (first_award_parsed["date"] if first_award_parsed else "")
+        or next((a["date"] for a in parsed_awards if a["date"]), "")
+    )
 
     # Infer FY from real procurement event dates, never from OCDS export release_date.
     fiscal_year = _normalize_fy(
@@ -502,33 +688,71 @@ def _flatten_ocds_release(
         fallback_date=award_date or tender_published_date or start_date or bid_opening_date,
     )
 
-    amount_type = (
-        "award_value"
-        if has_award
-        else ("tender_estimate" if tender_value_inr > 0 else "unrecorded")
-    )
+    if award_amount_inr is not None or total_award_value_inr is not None:
+        amount_type = "award_value"
+    elif tender_value_inr is not None and tender_value_inr > 0:
+        amount_type = "tender_estimate"
+    else:
+        amount_type = "unrecorded"
 
-    qualified_bid_count = _to_int_opt(
-        tender.get("numberOfQualifiedTenderers") or tender.get("qualifiedTenderers")
+    raw_explicit_qual = (
+        tender.get("numberOfQualifiedTenderers")
+        if tender.get("numberOfQualifiedTenderers") is not None
+        else tender.get("qualifiedTenderers")
     )
+    qualified_bid_count = _to_int_opt(raw_explicit_qual)
     if qualified_bid_count is None and bids_details:
-        # Distinguish technical-stage rejection ("Rejected-Technical", "Not Admitted-*") from
-        # financially evaluated bids ("Accepted-*", "Rejected-AOC", "Rejected-Finance", "valid").
-        tech_eval_present = False
-        tech_passed = 0
-        for b in bids_details:
-            if not isinstance(b, dict):
-                continue
-            bstatus = str(b.get("status") or b.get("bidStatus") or b.get("tendererStatus") or "").strip().lower()
-            if not bstatus:
-                continue
-            if bstatus.startswith(("rejected-technical", "rejected_technical", "not admitted", "not-admitted", "not_admitted", "rejected-prequal", "rejected-eligib")) or bstatus in {"disqualified", "invalid", "withdrawn"}:
-                tech_eval_present = True
-            elif bstatus.startswith(("accepted", "rejected-aoc", "rejected_aoc", "rejected-finance", "rejected_finance", "rejected-financial")) or bstatus in {"valid", "qualified", "responsive"}:
-                tech_eval_present = True
-                tech_passed += 1
-        if tech_eval_present and tech_passed > 0:
-            qualified_bid_count = tech_passed
+        # Derive qualified_bid_count ONLY when every recorded bidder has a recognized
+        # qualification/validity status (and bids_details accounts for all recorded tenderers).
+        if bid_count is None or len(bids_details) >= bid_count:
+            all_have_known_status = True
+            tech_passed = 0
+            for b in bids_details:
+                if not isinstance(b, dict):
+                    all_have_known_status = False
+                    break
+                bstatus = str(
+                    b.get("status") or b.get("bidStatus") or b.get("tendererStatus") or ""
+                ).strip().lower()
+                if not bstatus:
+                    all_have_known_status = False
+                    break
+                if bstatus.startswith(
+                    (
+                        "rejected-technical",
+                        "rejected_technical",
+                        "not admitted",
+                        "not-admitted",
+                        "not_admitted",
+                        "rejected-prequal",
+                        "rejected-eligib",
+                    )
+                ) or bstatus in {
+                    "disqualified",
+                    "invalid",
+                    "withdrawn",
+                    "rejected",
+                    "unqualified",
+                    "non-responsive",
+                    "non_responsive",
+                }:
+                    continue
+                if bstatus.startswith(
+                    (
+                        "accepted",
+                        "rejected-aoc",
+                        "rejected_aoc",
+                        "rejected-finance",
+                        "rejected_finance",
+                        "rejected-financial",
+                    )
+                ) or bstatus in {"valid", "qualified", "responsive"}:
+                    tech_passed += 1
+                    continue
+                all_have_known_status = False
+                break
+            if all_have_known_status:
+                qualified_bid_count = tech_passed
 
     procurement_method_details = str(tender.get("procurementMethodDetails") or "").strip()
     exemption_reason = str(
@@ -537,6 +761,7 @@ def _flatten_ocds_release(
         or ""
     ).strip()
 
+    first_winner_name = first_supplier.get("name") or ""
     return {
         "ocid": release.get("ocid") or "",
         "tender_id": tender.get("id") or release.get("ocid") or release.get("id") or "",
@@ -554,15 +779,26 @@ def _flatten_ocds_release(
         "tender_end_date": end_date,
         "bid_opening_date": bid_opening_date,
         "bid_window_days": bid_window_days,
-        "award_id": first_award.get("id") or "",
+        "award_id": first_award_parsed["id"] if first_award_parsed else "",
         "award_date": award_date,
         "has_award": has_award,
+        "currency": currency,
+        "estimate_currency": estimate_currency,
+        "award_currency": award_currency,
         "tender_estimate_inr": tender_value_inr,
         "tender_value_inr": tender_value_inr,
+        "tender_estimate_original": tender_estimate_original,
         "award_value_inr": award_amount_inr,
         "award_amount_inr": award_amount_inr,
+        "award_value_original": award_value_original,
+        "total_award_value_inr": total_award_value_inr,
+        "awards": parsed_awards,
+        "award_count": len(parsed_awards),
+        "suppliers": all_supplier_dicts,
+        "all_suppliers": all_supplier_names,
         "amount_type": amount_type,
-        "vendor_name": first_supplier.get("name") or "",
+        "vendor_name": first_winner_name,
+        "winner_name": first_winner_name,
         "vendor_id": first_supplier.get("id") or "",
         "item_category": str(item_category).strip() or "Public Procurement",
         "jurisdiction": jurisdiction,
@@ -584,6 +820,10 @@ def _is_ocds_flat_row(headers: set[str]) -> bool:
     return len(headers & ocds_markers) >= 2
 
 
+_FLAT_AWARD_IDX_RE = re.compile(r"^awards/(\d+)/")
+_FLAT_SUPPLIER_IDX_RE = re.compile(r"^awards/(\d+)/suppliers/(\d+)/")
+
+
 def _normalize_ocds_flat_row(
     row: dict[str, Any],
     source_ref: str,
@@ -592,7 +832,8 @@ def _normalize_ocds_flat_row(
     """Normalize CivicDataLab flat OCDS CSV/XLSX slash-headers into canonical engine keys.
 
     Strictly keeps ``release_date``, ``tender_published_date``, ``bid_opening_date``,
-    ``award_date``, ``tender_estimate_inr``, and ``award_value_inr`` distinct.
+    ``award_date``, ``tender_estimate_inr``, and ``award_value_inr`` distinct, preserves
+    multi-award/multi-supplier relationships, and never coerces non-INR amounts into INR fields.
     """
     out = dict(row)
 
@@ -607,11 +848,97 @@ def _normalize_ocds_flat_row(
     buyer_id = str(row.get("buyer/id") or row.get("tender/procuringEntity/id") or "").strip()
 
     tender_val_raw = row.get("tender/value/amount")
-    tender_value_inr = _to_float_safe(tender_val_raw, 0.0)
+    tender_val_opt = _to_float_opt_strict(tender_val_raw)
+    est_cur_raw = _normalize_currency(row.get("tender/value/currency"))
+    est_is_inr = est_cur_raw == "" or est_cur_raw == "INR"
+    estimate_currency = est_cur_raw or ("INR" if tender_val_opt is not None else "")
+    tender_estimate_original: float | None = tender_val_opt
+    tender_value_inr: float | None = (
+        (tender_val_opt if tender_val_opt is not None else 0.0) if est_is_inr else None
+    )
 
-    award_val_raw = row.get("awards/0/value/amount")
-    has_award = award_val_raw not in (None, "") and _to_float_safe(award_val_raw, 0.0) > 0
-    award_amount_inr: float | None = _to_float_safe(award_val_raw, 0.0) if has_award else None
+    # Collect all flat award indices awards/<N>/... and suppliers awards/<N>/suppliers/<M>/...
+    award_indices: set[int] = set()
+    suppliers_by_award: dict[int, set[int]] = {}
+    for k, v in row.items():
+        if not isinstance(k, str) or v in (None, ""):
+            continue
+        ms = _FLAT_SUPPLIER_IDX_RE.match(k)
+        if ms:
+            aidx, sidx = int(ms.group(1)), int(ms.group(2))
+            award_indices.add(aidx)
+            suppliers_by_award.setdefault(aidx, set()).add(sidx)
+            continue
+        ma = _FLAT_AWARD_IDX_RE.match(k)
+        if ma:
+            award_indices.add(int(ma.group(1)))
+
+    parsed_awards: list[dict[str, Any]] = []
+    all_supplier_dicts: list[dict[str, str]] = []
+    seen_supplier_keys: set[tuple[str, str]] = set()
+    all_supplier_names: list[str] = []
+    seen_supplier_names: set[str] = set()
+    inr_award_values: list[float] = []
+
+    for aidx in sorted(award_indices):
+        prefix = f"awards/{aidx}"
+        aw_id = str(row.get(f"{prefix}/id") or "").strip()
+        aw_amt_opt = _to_float_opt_strict(row.get(f"{prefix}/value/amount"))
+        aw_cur_raw = _normalize_currency(row.get(f"{prefix}/value/currency"))
+        aw_is_inr = aw_cur_raw == "" or aw_cur_raw == "INR"
+        aw_effective_cur = aw_cur_raw or ("INR" if aw_amt_opt is not None else "")
+        aw_val_inr: float | None = (
+            aw_amt_opt if (aw_amt_opt is not None and aw_amt_opt > 0 and aw_is_inr) else None
+        )
+        if aw_val_inr is not None:
+            inr_award_values.append(aw_val_inr)
+        aw_date_item = str(
+            row.get(f"{prefix}/date")
+            or row.get(f"{prefix}/contractPeriod/startDate")
+            or (row.get("award/date") if aidx == 0 else "")
+            or ""
+        ).strip()
+        aw_suppliers: list[dict[str, str]] = []
+        for sidx in sorted(suppliers_by_award.get(aidx, set())):
+            sname = str(row.get(f"{prefix}/suppliers/{sidx}/name") or "").strip()
+            sid = str(row.get(f"{prefix}/suppliers/{sidx}/id") or "").strip()
+            if not sname and not sid:
+                continue
+            s_entry = {"id": sid, "name": sname}
+            aw_suppliers.append(s_entry)
+            skey = (sid.lower(), sname.lower())
+            if skey not in seen_supplier_keys:
+                seen_supplier_keys.add(skey)
+                all_supplier_dicts.append(s_entry)
+            display_name = sname or sid
+            if display_name.lower() not in seen_supplier_names:
+                seen_supplier_names.add(display_name.lower())
+                all_supplier_names.append(display_name)
+        if aw_id or aw_amt_opt is not None or aw_suppliers or aw_date_item:
+            parsed_awards.append(
+                {
+                    "id": aw_id,
+                    "date": aw_date_item,
+                    "value": aw_amt_opt,
+                    "currency": aw_effective_cur,
+                    "value_inr": aw_val_inr,
+                    "suppliers": aw_suppliers,
+                }
+            )
+
+    first_award_parsed = parsed_awards[0] if parsed_awards else None
+    award_currency = first_award_parsed["currency"] if first_award_parsed else ""
+    award_value_original: float | None = (
+        first_award_parsed["value"]
+        if (first_award_parsed and first_award_parsed["value"] is not None and first_award_parsed["value"] > 0)
+        else None
+    )
+    award_amount_inr: float | None = first_award_parsed["value_inr"] if first_award_parsed else None
+    total_award_value_inr: float | None = float(sum(inr_award_values)) if inr_award_values else None
+    has_award = bool(
+        parsed_awards and any(a["value"] is not None and a["value"] > 0 for a in parsed_awards)
+    )
+    currency = award_currency or estimate_currency
 
     release_date = str(row.get("date") or row.get("release/date") or "").strip()
     tender_published_date = str(row.get("tender/datePublished") or "").strip()
@@ -642,14 +969,20 @@ def _normalize_ocds_flat_row(
     else:
         item_category = cls_desc
 
-    vendor_name = str(row.get("awards/0/suppliers/0/name") or "").strip()
-    vendor_id = str(row.get("awards/0/suppliers/0/id") or "").strip()
-    award_id = str(row.get("awards/0/id") or "").strip()
+    first_sup = (
+        first_award_parsed["suppliers"][0]
+        if (first_award_parsed and first_award_parsed["suppliers"])
+        else (all_supplier_dicts[0] if all_supplier_dicts else {})
+    )
+    vendor_name = str(row.get("awards/0/suppliers/0/name") or first_sup.get("name") or "").strip()
+    vendor_id = str(row.get("awards/0/suppliers/0/id") or first_sup.get("id") or "").strip()
+    award_id = str(row.get("awards/0/id") or (first_award_parsed["id"] if first_award_parsed else "") or "").strip()
     # Strictly genuine award/contract dates ONLY; NEVER fall back to release.date or tender/datePublished.
     award_date = str(
         row.get("award/date")
         or row.get("awards/0/date")
         or row.get("awards/0/contractPeriod/startDate")
+        or (first_award_parsed["date"] if first_award_parsed else "")
         or ""
     ).strip()
     source_url = source_ref if _is_url(source_ref) else str(row.get("source_url") or "https://eprocure.gov.in")
@@ -669,9 +1002,12 @@ def _normalize_ocds_flat_row(
     if "bid_count" not in out or out["bid_count"] is None:
         out["bid_count"] = bid_count
     if "qualified_bid_count" not in out or out["qualified_bid_count"] is None:
-        out["qualified_bid_count"] = _to_int_opt(
-            row.get("tender/numberOfQualifiedTenderers") or row.get("qualified_bid_count")
+        raw_q = (
+            row.get("tender/numberOfQualifiedTenderers")
+            if row.get("tender/numberOfQualifiedTenderers") is not None
+            else row.get("qualified_bid_count")
         )
+        out["qualified_bid_count"] = _to_int_opt(raw_q)
     out["release_date"] = out.get("release_date") or release_date
     out["tender_published_date"] = out.get("tender_published_date") or tender_published_date
     out["tender_start_date"] = out.get("tender_start_date") or start_date
@@ -682,17 +1018,29 @@ def _normalize_ocds_flat_row(
     out["award_id"] = out.get("award_id") or award_id
     out["award_date"] = out.get("award_date") or award_date
     out["has_award"] = has_award
+    out["currency"] = currency
+    out["estimate_currency"] = estimate_currency
+    out["award_currency"] = award_currency
     out["tender_estimate_inr"] = tender_value_inr
     out["tender_value_inr"] = tender_value_inr
-    # Never treat tender estimates as award values.
+    out["tender_estimate_original"] = tender_estimate_original
+    # Never treat tender estimates or non-INR awards as INR award values.
     out["award_amount_inr"] = award_amount_inr
-    out["award_value_inr"] = award_amount_inr if has_award else None
-    out["amount_type"] = (
-        "award_value"
-        if has_award
-        else ("tender_estimate" if tender_value_inr > 0 else "unrecorded")
-    )
+    out["award_value_inr"] = award_amount_inr
+    out["award_value_original"] = award_value_original
+    out["total_award_value_inr"] = total_award_value_inr
+    out["awards"] = parsed_awards
+    out["award_count"] = len(parsed_awards)
+    out["suppliers"] = all_supplier_dicts
+    out["all_suppliers"] = all_supplier_names
+    if award_amount_inr is not None or total_award_value_inr is not None:
+        out["amount_type"] = "award_value"
+    elif tender_value_inr is not None and tender_value_inr > 0:
+        out["amount_type"] = "tender_estimate"
+    else:
+        out["amount_type"] = "unrecorded"
     out["vendor_name"] = out.get("vendor_name") or vendor_name
+    out["winner_name"] = out.get("winner_name") or out["vendor_name"]
     out["vendor_id"] = out.get("vendor_id") or vendor_id
     out["item_category"] = out.get("item_category") or item_category
     out["jurisdiction"] = out.get("jurisdiction") or _infer_jurisdiction(source_ref)
@@ -705,25 +1053,20 @@ def _normalize_ocds_flat_row(
     return out
 
 
-def _infer_format(source_ref: str, fmt: str | None, content_type: str = "", raw_bytes: bytes = b"") -> str:
-    if fmt:
-        return fmt.lower().strip().lstrip(".")
-    ct = content_type.lower()
-    if "application/pdf" in ct or raw_bytes[:5] == b"%PDF-":
-        return "pdf"
-
-    parsed_url = urlparse(source_ref) if _is_url(source_ref) else None
-    parsed_path = parsed_url.path if parsed_url is not None else source_ref
+def _infer_format_from_ref(ref: str) -> str | None:
+    if not ref:
+        return None
+    parsed_url = urlparse(ref) if _is_url(ref) else None
+    parsed_path = parsed_url.path if parsed_url is not None else ref
     lower_path = parsed_path.lower()
     lower_query = (parsed_url.query or "").lower() if parsed_url is not None else ""
     if (
         lower_path.endswith((".tar", ".tar.gz", ".tgz"))
         or ".tar.gz" in lower_query
         or ".tgz" in lower_query
-        or (len(raw_bytes) > 262 and raw_bytes[257:262] == b"ustar")
     ):
         return "tar"
-    if lower_path.endswith(".gz") or ".gz" in lower_query or raw_bytes[:2] == b"\x1f\x8b":
+    if lower_path.endswith(".gz") or ".gz" in lower_query:
         return "gzip"
     if lower_path.endswith(".xlsx"):
         return "xlsx"
@@ -739,14 +1082,108 @@ def _infer_format(source_ref: str, fmt: str | None, content_type: str = "", raw_
         return "pdf"
     if lower_path.endswith((".html", ".htm", ".aspx")):
         return "html"
+    if lower_path.endswith(".xml"):
+        return "xml"
     if lower_path.endswith(".txt"):
         return "txt"
+    return None
 
+
+def _is_xlsx_zip_bytes(raw_bytes: bytes) -> bool:
+    """Distinguish OOXML .xlsx workbooks from ordinary .zip archives by inspecting zip entries."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            names = set(zf.namelist())
+            return "xl/workbook.xml" in names or (
+                "[Content_Types].xml" in names and any(n.startswith("xl/") for n in names)
+            )
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return False
+
+
+def _looks_like_csv_bytes(raw_bytes: bytes) -> bool:
+    """Heuristically detect CSV/semicolon-delimited tabular data in extensionless files."""
+    if not raw_bytes or b"\x00" in raw_bytes[:4096]:
+        return False
+    sample = raw_bytes[:16_384].decode("utf-8-sig", errors="replace")
+    lines = [ln for ln in sample.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    # Skip leading prose comment lines (# ...) when sniffing
+    idx = 0
+    while idx < len(lines) and _is_csv_comment_line(lines[idx], lines[idx + 1] if idx + 1 < len(lines) else None):
+        idx += 1
+    if idx >= len(lines):
+        return False
+    first_non_empty = lines[idx].lstrip()
+    if first_non_empty.startswith(("{", "[", "<")):
+        return False
+    tail_sample = "\n".join(lines[idx : idx + 12])
+    delim = _sniff_csv_delimiter_from_sample(tail_sample)
+    try:
+        rows = list(itertools.islice(csv.reader(io.StringIO(tail_sample), delimiter=delim), 5))
+    except csv.Error:
+        return False
+    non_empty_rows = [r for r in rows if any(c.strip() for c in r)]
+    if not non_empty_rows:
+        return False
+    col_count = len(non_empty_rows[0])
+    if col_count < 2:
+        return False
+    if len(non_empty_rows) >= 2:
+        matching = sum(1 for r in non_empty_rows[1:] if len(r) == col_count)
+        return matching >= 1
+    # Single header-only row: require at least 2 clean header cells with alphabetic text
+    return all(len(c.strip()) <= 80 for c in non_empty_rows[0]) and sum(
+        1 for c in non_empty_rows[0] if re.search(r"[A-Za-z]", c)
+    ) >= 1
+
+
+def _infer_format(
+    source_ref: str,
+    fmt: str | None,
+    content_type: str = "",
+    raw_bytes: bytes = b"",
+    *,
+    source_url_hint: str = "",
+) -> str:
+    if fmt:
+        return fmt.lower().strip().lstrip(".")
+    ct = (content_type or "").lower()
+
+    # 1. Binary magic bytes are ground truth (cannot be spoofed or broken by missing extensions).
+    if raw_bytes[:5] == b"%PDF-":
+        return "pdf"
+    if len(raw_bytes) > 262 and raw_bytes[257:262] == b"ustar":
+        return "tar"
+    ref_fmt = _infer_format_from_ref(source_ref)
+    hint_fmt = _infer_format_from_ref(source_url_hint) if (not ref_fmt and source_url_hint) else None
+    effective_ext_fmt = ref_fmt or hint_fmt
+    if raw_bytes[:2] == b"\x1f\x8b":
+        if effective_ext_fmt == "tar":
+            return "tar"
+        return "gzip"
+    if raw_bytes[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        if _is_xlsx_zip_bytes(raw_bytes):
+            return "xlsx"
+        return "zip"
+
+    # 2. Do NOT let URL file extension override Content-Type: text/html soft-404 responses.
+    if "text/html" in ct or "application/xhtml+xml" in ct:
+        return "html"
+    if "application/pdf" in ct:
+        return "pdf"
+
+    # 3. URL / filename extension (falling back to canonical source_url_hint for staged files).
+    if effective_ext_fmt is not None:
+        return effective_ext_fmt
+
+    # 4. Content-Type header inspection.
     if "spreadsheetml" in ct:
         return "xlsx"
     if "application/gzip" in ct or "application/x-gzip" in ct:
         return "gzip"
-    if "application/zip" in ct or raw_bytes[:4] == b"PK\x03\x04":
+    if "application/zip" in ct:
         return "zip"
     if "application/x-ndjson" in ct or "application/jsonl" in ct:
         return "jsonl"
@@ -754,13 +1191,38 @@ def _infer_format(source_ref: str, fmt: str | None, content_type: str = "", raw_
         return "json"
     if "text/csv" in ct:
         return "csv"
-    if "text/html" in ct:
-        return "html"
+    if "application/xml" in ct or "text/xml" in ct:
+        return "xml"
     if "text/plain" in ct:
         return "txt"
-    head_sniff = raw_bytes[:512].lstrip().lower()
-    if head_sniff.startswith((b"<!doctype html", b"<html", b"<?xml")):
-        return "html"
+
+    # 5. Content sniffing for extensionless staged files (e.g. $CSC_INPUTS_DIR/primary-source).
+    if raw_bytes:
+        head_sniff = raw_bytes[:1024].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+        if head_sniff.startswith((b"<!doctype html", b"<html")):
+            return "html"
+        if head_sniff.startswith(b"<?xml"):
+            if b"<html" in head_sniff:
+                return "html"
+            return "xml"
+        if head_sniff.startswith((b"{", b"[")):
+            sample_txt = raw_bytes[:16_384].decode("utf-8-sig", errors="replace")
+            non_empty = [ln.strip() for ln in sample_txt.splitlines() if ln.strip()]
+            if (
+                len(non_empty) >= 2
+                and all(ln.startswith("{") and ln.endswith("}") for ln in non_empty[:3])
+            ):
+                try:
+                    json.loads(non_empty[0])
+                    json.loads(non_empty[1])
+                    return "jsonl"
+                except ValueError:
+                    pass
+            return "json"
+        if _looks_like_csv_bytes(raw_bytes):
+            return "csv"
+        if b"\x00" not in raw_bytes[:4096]:
+            return "txt"
     return "json"
 
 
@@ -840,61 +1302,128 @@ def _read_regular_file_bounded(
                 pass
 
 
+def _stat_regular_file_size(path: Path) -> int | None:
+    """Return regular-file size via O_NOFOLLOW fstat without following symlinks, or None."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(str(path), flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return int(st.st_size)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _atomic_write_private(target: Path, payload: bytes, *, prefix: str, cdir: Path) -> None:
+    """Atomically write a private 0o600 file, guaranteeing no OS FD leak on fchmod/fdopen error."""
+    fd, tmp_path = tempfile.mkstemp(prefix=prefix, dir=str(cdir))
+    fd_open = True
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd_open = False
+            fh.write(payload)
+        os.replace(tmp_path, target)
+    finally:
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def _read_validated_cache(
     url: str,
     expected_sha256: str | None,
     max_download_bytes: int,
-) -> tuple[bytes, str, str] | None:
-    """Return ``(bytes, content_type, fetched_at)`` only if cache dir/files & digest/TTL revalidate cleanly."""
+) -> tuple[bytes, str, str, str] | None:
+    """Return ``(bytes, content_type, fetched_at, final_url)`` only if cache dir/files & digest/TTL revalidate cleanly.
+
+    Raises ``ValueError`` without deleting a valid shared cache file when the cached artifact
+    merely exceeds this caller's ``max_download_bytes``.
+    """
     url_hash = compute_sha256(url)
     cdir = _cache_dir()
-    if not _ensure_private_cache_dir(cdir, create=False):
-        return None
-    data_cache = cdir / f"{url_hash}.bin"
-    meta_cache = cdir / f"{url_hash}.meta.json"
-    if not (data_cache.exists() and meta_cache.exists()):
-        return None
-    try:
-        meta_raw = _read_regular_file_bounded(meta_cache, 65_536)
-        if meta_raw is None:
+    with _RAW_DISK_CACHE_LOCK:
+        if not _ensure_private_cache_dir(cdir, create=False):
             return None
-        meta = json.loads(meta_raw.decode("utf-8"))
-        if meta.get("url") != url:
+        data_cache = cdir / f"{url_hash}.bin"
+        meta_cache = cdir / f"{url_hash}.meta.json"
+        if not (data_cache.exists() and meta_cache.exists()):
             return None
-        ttl = int(os.environ.get("AIWATCHDOGS_CACHE_TTL_SECONDS", str(DEFAULT_CACHE_TTL_SECONDS)))
-        fetched_at = str(meta.get("fetched_at") or "")
-        # A SHA-256-pinned entry cannot go stale: its bytes are re-verified against the pin below,
-        # so age-based expiry would only force re-downloading identical official files.
-        pinned = bool(expected_sha256 and _SHA256_PIN_RE.fullmatch(expected_sha256.strip()))
-        if ttl > 0 and fetched_at and not pinned:
-            try:
-                ft = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
-                age = (datetime.now(timezone.utc) - ft).total_seconds()
-                if age > ttl:
-                    _unlink_quiet(data_cache)
-                    _unlink_quiet(meta_cache)
-                    return None
-            except ValueError:
-                pass
-        cached_bytes = _read_regular_file_bounded(data_cache, max_download_bytes)
-        if not cached_bytes:
-            _unlink_quiet(data_cache)
-            _unlink_quiet(meta_cache)
+        try:
+            meta_raw = _read_regular_file_bounded(meta_cache, 65_536)
+            if meta_raw is None:
+                return None
+            meta = json.loads(meta_raw.decode("utf-8"))
+            if meta.get("url") != url:
+                return None
+            ttl = int(os.environ.get("AIWATCHDOGS_CACHE_TTL_SECONDS", str(DEFAULT_CACHE_TTL_SECONDS)))
+            fetched_at = str(meta.get("fetched_at") or "")
+            # A SHA-256-pinned entry cannot go stale: its bytes are re-verified against the pin below,
+            # so age-based expiry would only force re-downloading identical official files.
+            pinned = bool(expected_sha256 and _SHA256_PIN_RE.fullmatch(expected_sha256.strip()))
+            if ttl > 0 and fetched_at and not pinned:
+                try:
+                    ft = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+                    age = (datetime.now(timezone.utc) - ft).total_seconds()
+                    if age > ttl:
+                        _unlink_quiet(data_cache)
+                        _unlink_quiet(meta_cache)
+                        return None
+                except ValueError:
+                    pass
+            recorded_sha = str(meta.get("sha256") or "").lower()
+            if expected_sha256 and recorded_sha and recorded_sha != expected_sha256.lower():
+                # Stale or mismatched cache entry: invalidate and force fresh network fetch.
+                _unlink_quiet(data_cache)
+                _unlink_quiet(meta_cache)
+                return None
+            file_size = _stat_regular_file_size(data_cache)
+            if file_size is None or file_size <= 0:
+                _unlink_quiet(data_cache)
+                _unlink_quiet(meta_cache)
+                return None
+            if file_size > max_download_bytes:
+                # Valid cached file exceeds THIS caller's byte cap: raise WITHOUT deleting shared cache!
+                raise ValueError(
+                    f"Cached artifact {url} size {file_size} bytes exceeds limit of {max_download_bytes} bytes."
+                )
+            cached_bytes = _read_regular_file_bounded(data_cache, max_download_bytes)
+            if not cached_bytes:
+                _unlink_quiet(data_cache)
+                _unlink_quiet(meta_cache)
+                return None
+            observed_sha = compute_sha256(cached_bytes)
+            if observed_sha != recorded_sha:
+                _unlink_quiet(data_cache)
+                _unlink_quiet(meta_cache)
+                return None
+            if expected_sha256 and observed_sha != expected_sha256.lower():
+                _unlink_quiet(data_cache)
+                _unlink_quiet(meta_cache)
+                return None
+            cached_final_url = str(meta.get("final_url") or url)
+            return cached_bytes, str(meta.get("content_type") or ""), fetched_at or _utc_now_iso(), cached_final_url
+        except ValueError as exc:
+            if "exceeds limit of" in str(exc):
+                raise
             return None
-        observed_sha = compute_sha256(cached_bytes)
-        recorded_sha = str(meta.get("sha256") or "").lower()
-        if observed_sha != recorded_sha:
-            _unlink_quiet(data_cache)
-            _unlink_quiet(meta_cache)
+        except OSError:
             return None
-        if expected_sha256 and observed_sha != expected_sha256.lower():
-            # Stale or mismatched cache entry: invalidate and force fresh network fetch.
-            _unlink_quiet(data_cache)
-            _unlink_quiet(meta_cache)
-            return None
-        return cached_bytes, str(meta.get("content_type") or ""), fetched_at or _utc_now_iso()
-    except (OSError, ValueError):
-        return None
 
 
 def _persist_raw_cache_if_clean(
@@ -905,59 +1434,61 @@ def _persist_raw_cache_if_clean(
     fetched_at: str,
     *,
     has_pii: bool,
+    final_url: str = "",
 ) -> None:
     """Persist opt-in cache with strict 0o700/0o600 permissions ONLY when zero raw PII was detected."""
     url_hash = compute_sha256(url)
     cdir = _cache_dir()
     data_cache = cdir / f"{url_hash}.bin"
     meta_cache = cdir / f"{url_hash}.meta.json"
-    if has_pii:
-        # Never leave unscrubbed raw PII on disk; also purge any pre-existing entry.
-        _unlink_quiet(data_cache)
-        _unlink_quiet(meta_cache)
-        return
-    if not raw_bytes:
-        return
-    if not _ensure_private_cache_dir(cdir, create=True):
-        return
-    try:
-        fd, tmp_path = tempfile.mkstemp(prefix=f"{url_hash}_", dir=str(cdir))
+    with _RAW_DISK_CACHE_LOCK:
+        if has_pii:
+            # Never leave unscrubbed raw PII on disk; also purge any pre-existing entry.
+            _unlink_quiet(data_cache)
+            _unlink_quiet(meta_cache)
+            return
+        if not raw_bytes:
+            return
+        if not _ensure_private_cache_dir(cdir, create=True):
+            return
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(raw_bytes)
-            os.replace(tmp_path, data_cache)
-        finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+            _atomic_write_private(data_cache, raw_bytes, prefix=f"{url_hash}_", cdir=cdir)
+            meta_payload = json.dumps(
+                {
+                    "url": url,
+                    "final_url": final_url or url,
+                    "content_type": content_type,
+                    "sha256": sha256,
+                    "byte_size": len(raw_bytes),
+                    "fetched_at": fetched_at,
+                }
+            ).encode("utf-8")
+            _atomic_write_private(meta_cache, meta_payload, prefix=f"{url_hash}_meta_", cdir=cdir)
+        except OSError:
+            pass
 
-        meta_payload = json.dumps(
-            {
-                "url": url,
-                "content_type": content_type,
-                "sha256": sha256,
-                "byte_size": len(raw_bytes),
-                "fetched_at": fetched_at,
-            }
-        )
-        fd_m, tmp_meta = tempfile.mkstemp(prefix=f"{url_hash}_meta_", dir=str(cdir))
-        try:
-            os.fchmod(fd_m, 0o600)
-            with os.fdopen(fd_m, "w", encoding="utf-8") as fh:
-                fh.write(meta_payload)
-            os.replace(tmp_meta, meta_cache)
-        finally:
-            if os.path.exists(tmp_meta):
-                os.unlink(tmp_meta)
-    except OSError:
-        pass
+
+def _evict_pinned_mem_cache(url: str, expected_sha256: str | None = None) -> None:
+    """Evict cached in-process raw bytes for ``url`` (all digests, or a specific digest when given)."""
+    global _PINNED_MEM_CACHE_BYTES
+    target_sha = expected_sha256.lower() if expected_sha256 else None
+    with _PINNED_MEM_CACHE_LOCK:
+        keys_to_remove = [
+            k
+            for k in _PINNED_MEM_CACHE
+            if k[0] == url and (target_sha is None or k[1] == target_sha)
+        ]
+        for k in keys_to_remove:
+            removed = _PINNED_MEM_CACHE.pop(k, None)
+            if removed is not None:
+                _PINNED_MEM_CACHE_BYTES = max(0, _PINNED_MEM_CACHE_BYTES - len(removed[0]))
 
 
 def _read_pinned_mem_cache(
     url: str,
     expected_sha256: str | None,
     max_download_bytes: int,
-) -> tuple[bytes, str, str] | None:
+) -> tuple[bytes, str, str, str] | None:
     global _PINNED_MEM_CACHE_BYTES
     if not expected_sha256:
         return None
@@ -966,14 +1497,24 @@ def _read_pinned_mem_cache(
         entry = _PINNED_MEM_CACHE.get(key)
         if entry is None:
             return None
-        raw_bytes, content_type, fetched_at = entry
-        if len(raw_bytes) > max_download_bytes or compute_sha256(raw_bytes).lower() != key[1]:
+        if len(entry) >= 4:
+            raw_bytes, content_type, fetched_at, final_url = entry[0], entry[1], entry[2], entry[3]
+        else:
+            raw_bytes, content_type, fetched_at = entry[0], entry[1], entry[2]
+            final_url = url
+        # Verify digest first: evict corrupted/mismatched entries, but do NOT evict a valid
+        # shared entry merely because this caller specified a smaller max_download_bytes.
+        if compute_sha256(raw_bytes).lower() != key[1]:
             removed = _PINNED_MEM_CACHE.pop(key, None)
             if removed is not None:
                 _PINNED_MEM_CACHE_BYTES = max(0, _PINNED_MEM_CACHE_BYTES - len(removed[0]))
             return None
+        if len(raw_bytes) > max_download_bytes:
+            raise ValueError(
+                f"Cached artifact {url} size {len(raw_bytes)} bytes exceeds limit of {max_download_bytes} bytes."
+            )
         _PINNED_MEM_CACHE.move_to_end(key)
-        return raw_bytes, content_type, fetched_at
+        return raw_bytes, content_type, fetched_at, final_url
 
 
 def _store_pinned_mem_cache(
@@ -984,9 +1525,13 @@ def _store_pinned_mem_cache(
     fetched_at: str,
     *,
     has_pii: bool,
+    final_url: str = "",
 ) -> None:
     global _PINNED_MEM_CACHE_BYTES
-    if has_pii or not expected_sha256 or not raw_bytes:
+    if has_pii:
+        _evict_pinned_mem_cache(url)
+        return
+    if not expected_sha256 or not raw_bytes:
         return
     if len(raw_bytes) > _PINNED_MEM_CACHE_MAX_BYTES // 2:
         return
@@ -1003,7 +1548,7 @@ def _store_pinned_mem_cache(
         ):
             _, evicted = _PINNED_MEM_CACHE.popitem(last=False)
             _PINNED_MEM_CACHE_BYTES = max(0, _PINNED_MEM_CACHE_BYTES - len(evicted[0]))
-        _PINNED_MEM_CACHE[key] = (raw_bytes, content_type, fetched_at)
+        _PINNED_MEM_CACHE[key] = (raw_bytes, content_type, fetched_at, final_url or url)
         _PINNED_MEM_CACHE_BYTES += len(raw_bytes)
 
 
@@ -1046,6 +1591,7 @@ def _fetch_remote_bytes(
     *,
     url_validator: Callable[[str], None] | None = None,
     return_final_url: bool = False,
+    total_timeout: float | None = None,
 ) -> tuple[bytes, str, str, bool] | tuple[bytes, str, str, bool, str]:
     """Fetch remote public HTTPS bytes with IP-pinned DNS validation, per-hop redirect checks, and size bounds.
 
@@ -1061,18 +1607,29 @@ def _fetch_remote_bytes(
     if cache_enabled:
         mem_hit = _read_pinned_mem_cache(url, expected_sha256, max_download_bytes)
         if mem_hit is not None:
+            cached_final_url = mem_hit[3] or url
+            if _is_url(cached_final_url):
+                _validate_public_https_url(cached_final_url, resolve_dns=False)
+            if url_validator is not None:
+                url_validator(cached_final_url)
             if return_final_url:
-                return mem_hit[0], mem_hit[1], mem_hit[2], True, url
+                return mem_hit[0], mem_hit[1], mem_hit[2], True, cached_final_url
             return mem_hit[0], mem_hit[1], mem_hit[2], True
         hit = _read_validated_cache(url, expected_sha256, max_download_bytes)
         if hit is not None:
+            cached_final_url = hit[3] or url
+            if _is_url(cached_final_url):
+                _validate_public_https_url(cached_final_url, resolve_dns=False)
+            if url_validator is not None:
+                url_validator(cached_final_url)
             if return_final_url:
-                return hit[0], hit[1], hit[2], True, url
+                return hit[0], hit[1], hit[2], True, cached_final_url
             return hit[0], hit[1], hit[2], True
 
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json, text/csv, application/pdf, application/zip, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, text/html;q=0.9, text/plain;q=0.8, */*;q=0.5",
+        "Accept-Encoding": "identity",
     }
     fetched_at = _utc_now_iso()
     raw_bytes = b""
@@ -1080,6 +1637,12 @@ def _fetch_remote_bytes(
     final_url = url
     live_transport = httpx.Client.get is _ORIGINAL_HTTPX_GET and httpx.Client.stream is _ORIGINAL_HTTPX_STREAM
     max_attempts = (1 + _MAX_SOURCE_RETRIES) if live_transport else 1
+    effective_total_timeout = (
+        max(0.01, float(total_timeout))
+        if total_timeout is not None
+        else max(0.01, float(timeout))
+    )
+    download_deadline = time.monotonic() + effective_total_timeout
 
     # Never enable automatic redirect following: validate every redirect hop BEFORE connecting,
     # and pin live connections to the DNS-validated IP to prevent DNS-rebinding TOCTOU.
@@ -1088,10 +1651,18 @@ def _fetch_remote_bytes(
         client_kwargs["trust_env"] = False
     with httpx.Client(**client_kwargs) as client:
         for attempt in range(max_attempts):
+            if time.monotonic() > download_deadline:
+                raise TimeoutError(
+                    f"Remote download {url} exceeded total wall-clock deadline ({effective_total_timeout:.2f}s)."
+                )
             current_url = url
             pinned_ip = initial_pinned_ip if attempt == 0 else _resolve_and_validate_public_https_url(url, resolve_dns=True)
             try:
                 for _hop in range(DEFAULT_MAX_REDIRECTS + 1):
+                    if time.monotonic() > download_deadline:
+                        raise TimeoutError(
+                            f"Remote download {current_url} exceeded total wall-clock deadline ({effective_total_timeout:.2f}s)."
+                        )
                     if pinned_ip is None and live_transport:
                         pinned_ip = _resolve_and_validate_public_https_url(current_url, resolve_dns=True)
                     if url_validator is not None:
@@ -1140,6 +1711,10 @@ def _fetch_remote_bytes(
                                 )
                             buf = bytearray()
                             for chunk in response.iter_bytes():
+                                if time.monotonic() > download_deadline:
+                                    raise TimeoutError(
+                                        f"Remote download {current_url} exceeded total wall-clock deadline ({effective_total_timeout:.2f}s)."
+                                    )
                                 buf.extend(chunk)
                                 if len(buf) > max_download_bytes:
                                     raise ValueError(
@@ -1149,6 +1724,10 @@ def _fetch_remote_bytes(
                             break
                     else:
                         response = client.get(current_url)
+                        if time.monotonic() > download_deadline:
+                            raise TimeoutError(
+                                f"Remote download {current_url} exceeded total wall-clock deadline ({effective_total_timeout:.2f}s)."
+                            )
                         if response.status_code in {301, 302, 303, 307, 308}:
                             location = str(
                                 response.headers.get("location") or response.headers.get("Location") or ""
@@ -1189,13 +1768,18 @@ def _fetch_remote_bytes(
                     attempt + 1 < max_attempts
                     and exc.response is not None
                     and exc.response.status_code in _RETRYABLE_SOURCE_STATUS
+                    and time.monotonic() < download_deadline
                 ):
-                    time.sleep(1.5 * (2**attempt))
+                    backoff = min(1.5 * (2**attempt), max(0.0, download_deadline - time.monotonic()))
+                    if backoff > 0:
+                        time.sleep(backoff)
                     continue
                 raise
             except httpx.TransportError:
-                if attempt + 1 < max_attempts:
-                    time.sleep(1.5 * (2**attempt))
+                if attempt + 1 < max_attempts and time.monotonic() < download_deadline:
+                    backoff = min(1.5 * (2**attempt), max(0.0, download_deadline - time.monotonic()))
+                    if backoff > 0:
+                        time.sleep(backoff)
                     continue
                 raise
 
@@ -1208,6 +1792,11 @@ def _fetch_remote_bytes(
                         f"Remote source {url} is gated by a CAPTCHA/anti-bot check ('{marker}'). "
                         "Per IT Act Sec 43 policy, please download the official file manually and audit locally."
                     )
+            if _is_access_denied_block_page(raw_bytes, snippet):
+                raise PermissionError(
+                    f"Remote source {url} is gated by a CAPTCHA/anti-bot check ('access denied'). "
+                    "Per IT Act Sec 43 policy, please download the official file manually and audit locally."
+                )
 
     if return_final_url:
         return raw_bytes, content_type, fetched_at, False, final_url
@@ -1223,6 +1812,63 @@ def _sniff_csv_delimiter(header_line: str) -> str:
     return ","
 
 
+def _sniff_csv_delimiter_from_sample(sample: str) -> str:
+    """Detect ';' vs ',' delimiter across the first logical CSV record, ignoring quoted fields."""
+    in_quotes = False
+    comma = 0
+    semi = 0
+    i = 0
+    n = len(sample)
+    while i < n:
+        ch = sample[i]
+        if ch == '"':
+            if in_quotes and i + 1 < n and sample[i + 1] == '"':
+                i += 2
+                continue
+            in_quotes = not in_quotes
+        elif not in_quotes:
+            if ch in ("\r", "\n"):
+                break
+            if ch == ",":
+                comma += 1
+            elif ch == ";":
+                semi += 1
+        i += 1
+    if semi >= 2 and semi > comma:
+        return ";"
+    return ","
+
+
+def _is_csv_comment_line(line: str, next_line: str | None = None) -> bool:
+    """Return True for leading '#' metadata comments, but False for real CSV headers starting with '#' (e.g. '#,Name,Amount', '#ID,Name,Amount')."""
+    stripped = line.lstrip()
+    if not stripped.startswith("#"):
+        return False
+    # Header patterns like "#,Name,Amount", "#;Name;Amount", "#ID,Name,Amount", "#SlNo;Name"
+    after_hash = stripped[1:]
+    if after_hash.startswith((",", ";", "\t")):
+        return False
+    delim = _sniff_csv_delimiter_from_sample(stripped)
+    first_sep = stripped.find(delim)
+    if first_sep == -1:
+        return True
+    first_cell = stripped[:first_sep]
+    # Compact header token like "#ID" or "#Sr_No" with no spaces -> real header row.
+    if not any(ch.isspace() for ch in first_cell) and len(first_cell) <= 40:
+        return False
+    # If next line has the exact same column count (>= 2) and first cell is a short header label (e.g. "# ID"),
+    # treat as a real header rather than a prose comment like "# Exported Jan 1, 2026".
+    if next_line is not None and len(first_cell.strip()) <= 32 and ":" not in first_cell:
+        try:
+            cur_cols = next(csv.reader([stripped], delimiter=delim), [])
+            nxt_cols = next(csv.reader([next_line.lstrip()], delimiter=delim), [])
+            if len(cur_cols) >= 2 and len(cur_cols) == len(nxt_cols):
+                return False
+        except csv.Error:
+            pass
+    return True
+
+
 def _parse_csv_bytes(
     raw_bytes: bytes,
     source_ref: str,
@@ -1231,19 +1877,37 @@ def _parse_csv_bytes(
 ) -> tuple[list[dict[str, Any]], str]:
     preview = raw_bytes[:16_384].decode("utf-8-sig", errors="replace")[:8192]
     records: list[dict[str, Any]] = []
+
+    # Inspect leading lines without breaking multiline quoted headers or real '#'-prefixed headers.
+    sample_text = raw_bytes[:65_536].decode("utf-8-sig", errors="replace")
+    sample_lines = sample_text.splitlines(keepends=True)
+    skip_lines = 0
+    while skip_lines < len(sample_lines):
+        cur = sample_lines[skip_lines]
+        if not cur.strip():
+            skip_lines += 1
+            continue
+        nxt_non_empty = next(
+            (sample_lines[j] for j in range(skip_lines + 1, len(sample_lines)) if sample_lines[j].strip()),
+            None,
+        )
+        if _is_csv_comment_line(cur, nxt_non_empty):
+            skip_lines += 1
+            continue
+        break
+    if skip_lines >= len(sample_lines):
+        return [], preview
+
+    remaining_sample = "".join(sample_lines[skip_lines:])
+    delimiter = _sniff_csv_delimiter_from_sample(remaining_sample)
+
     with io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8-sig", errors="replace", newline="") as stream:
-        header_line = ""
-        for raw_line in stream:
-            stripped = raw_line.lstrip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            header_line = raw_line
-            break
-        if not header_line:
-            return [], preview
-        delimiter = _sniff_csv_delimiter(header_line)
-        reader = csv.DictReader(itertools.chain([header_line], stream), delimiter=delimiter)
+        for _ in range(skip_lines):
+            stream.readline()
+        reader = csv.DictReader(stream, delimiter=delimiter)
         fieldnames = {str(h).strip() for h in (reader.fieldnames or []) if h is not None and str(h).strip()}
+        if not fieldnames:
+            return [], preview
         is_ocds = _is_ocds_flat_row(fieldnames)
 
         for row_idx, row in enumerate(reader, start=1):
@@ -1273,16 +1937,25 @@ def _check_xml_safe(xml_bytes: bytes, member_name: str) -> None:
     import xml.parsers.expat as expat
 
     upper = xml_bytes.upper()
-    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+    if (
+        b"<!DOCTYPE" in upper
+        or b"<!ENTITY" in upper
+        or b"<\x00!\x00D\x00O\x00C\x00T\x00Y\x00P\x00E\x00" in upper
+        or b"\x00<\x00!\x00D\x00O\x00C\x00T\x00Y\x00P\x00E" in upper
+        or b"<\x00!\x00E\x00N\x00T\x00I\x00T\x00Y\x00" in upper
+        or b"\x00<\x00!\x00E\x00N\x00T\x00I\x00T\x00Y" in upper
+    ):
         raise ValueError(f"Refused unsafe XML DTD/ENTITY declaration in archive member '{member_name}'.")
 
     def _forbid_dtd(*_args: Any, **_kwargs: Any) -> None:
         raise ValueError(f"Refused unsafe XML DTD/ENTITY declaration in archive member '{member_name}'.")
 
     parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
     parser.StartDoctypeDeclHandler = _forbid_dtd
     parser.EntityDeclHandler = _forbid_dtd
     parser.UnparsedEntityDeclHandler = _forbid_dtd
+    parser.NotationDeclHandler = _forbid_dtd
     parser.ExternalEntityRefHandler = lambda *_args: (_forbid_dtd() or 0)
     try:
         parser.Parse(xml_bytes, True)
@@ -1292,21 +1965,71 @@ def _check_xml_safe(xml_bytes: bytes, member_name: str) -> None:
         raise ValueError(f"Malformed XML in archive member '{member_name}': {exc}") from exc
 
 
+def _safe_xml_fromstring(xml_bytes: bytes, member_name: str) -> ET.Element:
+    """Parse XML bytes after strict DTD/ENTITY rejection, preferring defusedxml when installed."""
+    _check_xml_safe(xml_bytes, member_name)
+    if _DEFUSED_ET is not None:
+        return _DEFUSED_ET.fromstring(
+            xml_bytes,
+            forbid_dtd=True,
+            forbid_entities=True,
+            forbid_external=True,
+        )
+    return ET.fromstring(xml_bytes)
+
+
+def _safe_xml_iterparse(
+    xml_bytes: bytes,
+    member_name: str,
+    *,
+    events: tuple[str, ...] = ("end",),
+) -> Any:
+    """Iteratively parse XML bytes after strict DTD/ENTITY rejection, preferring defusedxml when installed."""
+    _check_xml_safe(xml_bytes, member_name)
+    if _DEFUSED_ET is not None:
+        return _DEFUSED_ET.iterparse(
+            io.BytesIO(xml_bytes),
+            events=events,
+            forbid_dtd=True,
+            forbid_entities=True,
+            forbid_external=True,
+        )
+    return ET.iterparse(io.BytesIO(xml_bytes), events=events)
+
+
+def _col_letters_to_index(col: str) -> int:
+    idx = 0
+    for ch in col.upper():
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def _index_to_col_letters(idx: int) -> str:
+    n = idx + 1
+    chars: list[str] = []
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
 def _read_zip_member_bounded(
     zf: zipfile.ZipFile,
     info: zipfile.ZipInfo,
     *,
     remaining_bytes: int,
     max_ratio: float,
+    budget: _DecompressionBudget | None = None,
 ) -> bytes:
     """Safely read a single zip member enforcing incremental decompressed byte and ratio limits."""
     name = info.filename
     norm_name = name.replace("\\", "/")
     if norm_name.startswith("/") or ".." in Path(norm_name).parts:
         raise ValueError(f"Refused unsafe archive member path: {name!r}")
-    if info.file_size > remaining_bytes:
+    effective_remaining = min(remaining_bytes, budget.remaining_bytes) if budget is not None else remaining_bytes
+    if info.file_size > effective_remaining:
         raise ValueError(
-            f"Archive member '{name}' declared size {info.file_size} exceeds remaining limit {remaining_bytes}."
+            f"Archive member '{name}' declared size {info.file_size} exceeds remaining limit {effective_remaining}."
         )
     denom = float(max(info.compress_size, 1))
     buf = bytearray()
@@ -1316,7 +2039,9 @@ def _read_zip_member_bounded(
             if not chunk:
                 break
             buf.extend(chunk)
-            if len(buf) > remaining_bytes:
+            if budget is not None:
+                budget.consume(len(chunk), name)
+            if len(buf) > effective_remaining:
                 raise ValueError(
                     f"Archive member '{name}' decompressed size exceeds maximum allowed limit."
                 )
@@ -1336,13 +2061,13 @@ def _read_xlsx_sheet(
     remaining_bytes: int,
     max_ratio: float,
     max_parse_rows: int,
+    budget: _DecompressionBudget | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Parse a single OOXML worksheet XML with bounded decompression, DTD guard, and row cap."""
     info = zf.getinfo(sheet_path)
     xml_bytes = _read_zip_member_bounded(
-        zf, info, remaining_bytes=remaining_bytes, max_ratio=max_ratio
+        zf, info, remaining_bytes=remaining_bytes, max_ratio=max_ratio, budget=budget
     )
-    _check_xml_safe(xml_bytes, sheet_path)
 
     row_tag = f"{{{_XLSX_MAIN_NS}}}row"
     c_tag = f"{{{_XLSX_MAIN_NS}}}c"
@@ -1353,16 +2078,20 @@ def _read_xlsx_sheet(
     headers_by_col: dict[str, str] = {}
     records: list[dict[str, Any]] = []
 
-    for _, elem in ET.iterparse(io.BytesIO(xml_bytes), events=("end",)):
+    for _, elem in _safe_xml_iterparse(xml_bytes, sheet_path, events=("end",)):
         if elem.tag != row_tag:
             continue
         excel_row_num = _to_int_opt(elem.attrib.get("r"))
         row_vals: dict[str, str] = {}
+        next_col_idx = 0
         for cell in elem.findall(c_tag):
             ref = cell.attrib.get("r", "")
-            col = "".join(ch for ch in ref if ch.isalpha())
-            if not col:
-                continue
+            col = "".join(ch for ch in ref if ch.isalpha()).upper()
+            if col:
+                next_col_idx = _col_letters_to_index(col) + 1
+            else:
+                col = _index_to_col_letters(next_col_idx)
+                next_col_idx += 1
             ctype = cell.attrib.get("t", "")
             v_el = cell.find(v_tag)
             is_el = cell.find(is_tag)
@@ -1399,6 +2128,20 @@ def _read_xlsx_sheet(
     return records, len(xml_bytes)
 
 
+def _resolve_xlsx_rel_target(target: str) -> str | None:
+    """Resolve an OOXML workbook relationship Target (including relative '../') safely inside the zip."""
+    raw = (target or "").replace("\\", "/").strip()
+    if not raw:
+        return None
+    if raw.startswith("/"):
+        norm = posixpath.normpath(raw.lstrip("/"))
+    else:
+        norm = posixpath.normpath(posixpath.join("xl", raw))
+    if not norm or norm == "." or norm == ".." or norm.startswith("../") or norm.startswith("/"):
+        return None
+    return norm
+
+
 def _parse_xlsx_bytes(
     raw_bytes: bytes,
     source_ref: str,
@@ -1407,6 +2150,7 @@ def _parse_xlsx_bytes(
     max_compression_ratio: float = DEFAULT_MAX_COMPRESSION_RATIO,
     max_zip_members: int = DEFAULT_MAX_ZIP_MEMBERS,
     max_parse_rows: int = DEFAULT_MAX_PARSE_ROWS,
+    budget: _DecompressionBudget | None = None,
 ) -> tuple[list[dict[str, Any]], str, str, str]:
     """Pure-stdlib .xlsx reader with bounded decompression, DTD safety, and OCDS tenders+awards auto-join."""
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
@@ -1414,7 +2158,7 @@ def _parse_xlsx_bytes(
         if len(infos) > max_zip_members:
             raise ValueError(f"XLSX archive has {len(infos)} members, exceeding cap of {max_zip_members}.")
         names = set(zf.namelist())
-        remaining = max_decompressed_bytes
+        remaining = budget.remaining_bytes if budget is not None else max_decompressed_bytes
 
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in names:
@@ -1423,13 +2167,14 @@ def _parse_xlsx_bytes(
                 zf.getinfo("xl/sharedStrings.xml"),
                 remaining_bytes=remaining,
                 max_ratio=max_compression_ratio,
+                budget=budget,
             )
             remaining -= len(sst_bytes)
-            _check_xml_safe(sst_bytes, "xl/sharedStrings.xml")
             si_tag = f"{{{_XLSX_MAIN_NS}}}si"
             t_tag = f"{{{_XLSX_MAIN_NS}}}t"
-            for _, elem in ET.iterparse(
-                io.BytesIO(sst_bytes),
+            for _, elem in _safe_xml_iterparse(
+                sst_bytes,
+                "xl/sharedStrings.xml",
                 events=("end",),
             ):
                 if elem.tag == si_tag:
@@ -1445,30 +2190,29 @@ def _parse_xlsx_bytes(
             zf.getinfo("xl/workbook.xml"),
             remaining_bytes=remaining,
             max_ratio=max_compression_ratio,
+            budget=budget,
         )
         remaining -= len(wb_bytes)
-        _check_xml_safe(wb_bytes, "xl/workbook.xml")
-        wb_root = ET.fromstring(wb_bytes)
+        wb_root = _safe_xml_fromstring(wb_bytes, "xl/workbook.xml")
 
         rels_bytes = _read_zip_member_bounded(
             zf,
             zf.getinfo("xl/_rels/workbook.xml.rels"),
             remaining_bytes=remaining,
             max_ratio=max_compression_ratio,
+            budget=budget,
         )
         remaining -= len(rels_bytes)
-        _check_xml_safe(rels_bytes, "xl/_rels/workbook.xml.rels")
-        rels_root = ET.fromstring(rels_bytes)
+        rels_root = _safe_xml_fromstring(rels_bytes, "xl/_rels/workbook.xml.rels")
 
         rid_to_target: dict[str, str] = {}
         for rel in rels_root:
             rid = rel.attrib.get("Id")
             target = rel.attrib.get("Target", "")
             if rid and target:
-                norm_target = target.lstrip("/")
-                if not norm_target.startswith("xl/"):
-                    norm_target = "xl/" + norm_target
-                rid_to_target[rid] = norm_target
+                norm_target = _resolve_xlsx_rel_target(target)
+                if norm_target:
+                    rid_to_target[rid] = norm_target
 
         sheets: list[tuple[str, str]] = []
         sheet_tag = f"{{{_XLSX_MAIN_NS}}}sheet"
@@ -1491,6 +2235,7 @@ def _parse_xlsx_bytes(
                 remaining_bytes=remaining,
                 max_ratio=max_compression_ratio,
                 max_parse_rows=max_parse_rows,
+                budget=budget,
             )
             remaining -= used_t
             awards, _ = _read_xlsx_sheet(
@@ -1500,6 +2245,7 @@ def _parse_xlsx_bytes(
                 remaining_bytes=remaining,
                 max_ratio=max_compression_ratio,
                 max_parse_rows=max_parse_rows,
+                budget=budget,
             )
 
             tenders_by_ocid: dict[str, dict[str, Any]] = {}
@@ -1543,6 +2289,7 @@ def _parse_xlsx_bytes(
                 remaining_bytes=remaining,
                 max_ratio=max_compression_ratio,
                 max_parse_rows=max_parse_rows,
+                budget=budget,
             )
             remaining -= used_s
             if rows:
@@ -1586,6 +2333,7 @@ def _decompress_gzip_bounded(
     *,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
     max_compression_ratio: float = DEFAULT_MAX_COMPRESSION_RATIO,
+    budget: _DecompressionBudget | None = None,
 ) -> bytes:
     """Decompress a gzip payload with strict byte-size and compression-ratio bomb guards."""
     compressed_size = max(1, len(raw_bytes))
@@ -1597,11 +2345,13 @@ def _decompress_gzip_bounded(
             if not chunk:
                 break
             total += len(chunk)
+            if budget is not None:
+                budget.consume(len(chunk), source_ref)
             if total > max_decompressed_bytes:
                 raise ValueError(
                     f"Gzip source {source_ref} decompressed size exceeds limit of {max_decompressed_bytes} bytes."
                 )
-            if total > 1_048_576 and (total / compressed_size) > max_compression_ratio:
+            if total >= 65_536 and (total / compressed_size) > max_compression_ratio:
                 raise ValueError(
                     f"Gzip source {source_ref} exceeds maximum allowed compression ratio ({max_compression_ratio}x)."
                 )
@@ -2258,8 +3008,14 @@ def _parse_tar_bytes(
     max_parse_rows: int = DEFAULT_MAX_PARSE_ROWS,
     max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES,
     max_pdf_chars: int = DEFAULT_MAX_PDF_CHARS,
+    budget: _DecompressionBudget | None = None,
 ) -> tuple[list[dict[str, Any]], str, Any, str, str]:
     """Pure-stdlib .tar / .tar.gz reader with decompression bomb, symlink, and traversal guards."""
+    active_budget = budget or _DecompressionBudget(
+        compressed_origin_bytes=max(1, len(raw_bytes)),
+        max_total_bytes=max_decompressed_bytes,
+        max_ratio=max_compression_ratio,
+    )
     tar_bytes = raw_bytes
     if raw_bytes[:2] == b"\x1f\x8b":
         tar_bytes = _decompress_gzip_bounded(
@@ -2267,6 +3023,7 @@ def _parse_tar_bytes(
             source_ref,
             max_decompressed_bytes=max_decompressed_bytes,
             max_compression_ratio=max_compression_ratio,
+            budget=active_budget,
         )
 
     # Strictly disallow auto-detected bz2/xz/lzma streams (`mode="r:*"`) that would bypass
@@ -2313,21 +3070,23 @@ def _parse_tar_bytes(
             return [], "", None, "tar", "tar=empty"
 
         tinfo = regular_infos[chosen]
-        if tinfo.size > max_decompressed_bytes:
+        member_limit = min(max_decompressed_bytes, active_budget.max_total_bytes)
+        if tinfo.size > member_limit:
             raise ValueError(
-                f"TAR member '{chosen}' size {tinfo.size} exceeds remaining limit {max_decompressed_bytes}."
+                f"TAR member '{chosen}' size {tinfo.size} exceeds remaining limit {member_limit}."
             )
         fh = tf.extractfile(tinfo)
         if fh is None:
             return [], "", None, "tar", f"tar_member={chosen}"
-        buf = bytearray()
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if len(buf) > max_decompressed_bytes:
-                raise ValueError(f"TAR member '{chosen}' exceeded maximum allowed decompressed size.")
+        with fh:
+            buf = bytearray()
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > member_limit:
+                    raise ValueError(f"TAR member '{chosen}' exceeded maximum allowed decompressed size.")
         inner = bytes(buf)
         recs, preview, payload, fmt = _parse_archive_member_bytes(
             inner,
@@ -2353,8 +3112,14 @@ def _parse_zip_bytes(
     max_parse_rows: int = DEFAULT_MAX_PARSE_ROWS,
     max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES,
     max_pdf_chars: int = DEFAULT_MAX_PDF_CHARS,
+    budget: _DecompressionBudget | None = None,
 ) -> tuple[list[dict[str, Any]], str, Any, str, str]:
     """Pure-stdlib .json.zip / .zip reader with decompression bomb and traversal guards."""
+    active_budget = budget or _DecompressionBudget(
+        compressed_origin_bytes=max(1, len(raw_bytes)),
+        max_total_bytes=max_decompressed_bytes,
+        max_ratio=max_compression_ratio,
+    )
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
         infos = zf.infolist()
         if len(infos) > max_zip_members:
@@ -2374,6 +3139,7 @@ def _parse_zip_bytes(
                 max_compression_ratio=max_compression_ratio,
                 max_zip_members=max_zip_members,
                 max_parse_rows=max_parse_rows,
+                budget=active_budget,
             )
             return recs, preview, None, fmt, locator
 
@@ -2384,8 +3150,9 @@ def _parse_zip_bytes(
             inner = _read_zip_member_bounded(
                 zf,
                 zf.getinfo(chosen),
-                remaining_bytes=max_decompressed_bytes,
+                remaining_bytes=active_budget.remaining_bytes,
                 max_ratio=max_compression_ratio,
+                budget=active_budget,
             )
             recs, preview, payload, fmt = _parse_archive_member_bytes(
                 inner,
@@ -2403,8 +3170,9 @@ def _parse_zip_bytes(
             inner = _read_zip_member_bounded(
                 zf,
                 zf.getinfo(json_members[0]),
-                remaining_bytes=max_decompressed_bytes,
+                remaining_bytes=active_budget.remaining_bytes,
                 max_ratio=max_compression_ratio,
+                budget=active_budget,
             )
             recs, preview, payload, fmt = _parse_json_bytes(
                 inner, source_ref=source_ref, max_parse_rows=max_parse_rows
@@ -2416,8 +3184,9 @@ def _parse_zip_bytes(
             inner = _read_zip_member_bounded(
                 zf,
                 zf.getinfo(jsonl_members[0]),
-                remaining_bytes=max_decompressed_bytes,
+                remaining_bytes=active_budget.remaining_bytes,
                 max_ratio=max_compression_ratio,
+                budget=active_budget,
             )
             recs, preview, fmt = _parse_jsonl_bytes(
                 inner, source_ref=source_ref, max_parse_rows=max_parse_rows
@@ -2429,8 +3198,9 @@ def _parse_zip_bytes(
             inner = _read_zip_member_bounded(
                 zf,
                 zf.getinfo(csv_members[0]),
-                remaining_bytes=max_decompressed_bytes,
+                remaining_bytes=active_budget.remaining_bytes,
                 max_ratio=max_compression_ratio,
+                budget=active_budget,
             )
             recs, preview = _parse_csv_bytes(inner, source_ref=source_ref, max_parse_rows=max_parse_rows)
             return recs, preview, None, "csv", f"zip_member={csv_members[0]}"
@@ -2441,8 +3211,9 @@ def _parse_zip_bytes(
                 inner = _read_zip_member_bounded(
                     zf,
                     zf.getinfo(doc_members[0]),
-                    remaining_bytes=max_decompressed_bytes,
+                    remaining_bytes=active_budget.remaining_bytes,
                     max_ratio=max_compression_ratio,
+                    budget=active_budget,
                 )
                 recs, preview, payload, fmt = _parse_archive_member_bytes(
                     inner,
@@ -3211,50 +3982,380 @@ def _resolve_provenance(
     }
 
 
+def _fast_scrub_value(
+    value: Any,
+    redactions: list[str],
+    *,
+    max_depth: int = 32,
+) -> Any:
+    """Recursively scrub strings, sensitive ints/floats, sets, lists, tuples, and dict keys/values."""
+
+    def _add_tags(tags: list[str]) -> None:
+        for tag in tags:
+            if tag not in redactions:
+                redactions.append(tag)
+
+    def _walk(
+        item: Any,
+        depth: int,
+        *,
+        parent_key: str | None = None,
+        allow_raw_int: bool = False,
+    ) -> Any:
+        if depth > max_depth:
+            return "[TRUNCATED_DEPTH]"
+        if isinstance(item, str):
+            if parent_key is not None:
+                matched, redacted_v = scrub_sensitive_field_value(parent_key, item, redactions)
+                if matched:
+                    return redacted_v
+            if len(item) >= 5 and ("@" in item or any(ch.isdigit() for ch in item)):
+                cleaned, tags = scrub_pii(item)
+                _add_tags(tags)
+                return cleaned
+            return item
+        if isinstance(item, int) and not isinstance(item, bool):
+            if parent_key is not None:
+                matched, redacted_v = scrub_sensitive_field_value(parent_key, item, redactions)
+                if matched:
+                    return redacted_v
+            if not allow_raw_int:
+                matched, redacted_int = _scrub_pii_int(item, redactions)
+                if matched:
+                    return redacted_int
+            return item
+        if isinstance(item, float):
+            if math.isfinite(item) and item.is_integer():
+                as_int = int(item)
+                if parent_key is not None:
+                    matched, redacted_v = scrub_sensitive_field_value(parent_key, as_int, redactions)
+                    if matched:
+                        return redacted_v
+                if not allow_raw_int:
+                    matched, redacted_int = _scrub_pii_int(as_int, redactions)
+                    if matched:
+                        return redacted_int
+            return item
+        if isinstance(item, list):
+            return [
+                _walk(v, depth + 1, parent_key=parent_key, allow_raw_int=allow_raw_int)
+                for v in item
+            ]
+        if isinstance(item, tuple):
+            return tuple(
+                _walk(v, depth + 1, parent_key=parent_key, allow_raw_int=allow_raw_int)
+                for v in item
+            )
+        if isinstance(item, set):
+            return {
+                _walk(v, depth + 1, parent_key=parent_key, allow_raw_int=allow_raw_int)
+                for v in item
+            }
+        if isinstance(item, dict):
+            out: dict[Any, Any] = {}
+            for k, v in item.items():
+                clean_k = k
+                child_parent_key: str | None = None
+                child_allow_int = False
+                if isinstance(k, str):
+                    if len(k) >= 5 and ("@" in k or any(ch.isdigit() for ch in k)):
+                        ck, ktags = scrub_pii(k)
+                        if ktags:
+                            _add_tags(ktags)
+                            clean_k = ck
+                    if not isinstance(v, (dict, list, tuple, set)):
+                        matched, redacted_v = scrub_sensitive_field_value(clean_k, v, redactions)
+                        if matched:
+                            out[clean_k] = redacted_v
+                            continue
+                    child_parent_key = clean_k
+                    child_allow_int = _is_non_pii_numeric_key(clean_k)
+                out[clean_k] = _walk(
+                    v,
+                    depth + 1,
+                    parent_key=child_parent_key,
+                    allow_raw_int=child_allow_int,
+                )
+            return out
+        return item
+
+    return _walk(value, 0)
+
+
 def _fast_scrub_records(
     records: list[dict[str, Any]],
     *,
     max_depth: int = 32,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Recursively scrub all string values, PII keys, and sensitive structured fields with depth bound."""
+    """Recursively scrub all string values, numeric PII, sets, PII keys, and sensitive structured fields."""
     redactions: list[str] = []
+    scrubbed = [_fast_scrub_value(r, redactions, max_depth=max_depth) for r in records]
+    return scrubbed, redactions
 
-    def _walk(item: Any, depth: int) -> Any:
-        if depth > max_depth:
-            return "[TRUNCATED_DEPTH]"
-        if isinstance(item, str):
-            if len(item) >= 6 and ("@" in item or any(ch.isdigit() for ch in item)):
-                cleaned, tags = scrub_pii(item)
-                for tag in tags:
-                    if tag not in redactions:
-                        redactions.append(tag)
-                return cleaned
-            return item
-        if isinstance(item, list):
-            return [_walk(v, depth + 1) for v in item]
-        if isinstance(item, tuple):
-            return tuple(_walk(v, depth + 1) for v in item)
-        if isinstance(item, dict):
-            out: dict[Any, Any] = {}
-            for k, v in item.items():
-                clean_k = k
-                if isinstance(k, str):
-                    if len(k) >= 6 and ("@" in k or any(ch.isdigit() for ch in k)):
-                        ck, ktags = scrub_pii(k)
-                        if ktags:
-                            for tag in ktags:
-                                if tag not in redactions:
-                                    redactions.append(tag)
-                            clean_k = ck
-                    matched, redacted_v = scrub_sensitive_field_value(k, v, redactions)
-                    if matched:
-                        out[clean_k] = redacted_v
+
+def _text_has_pii(text: str) -> bool:
+    if not text:
+        return False
+    _, tags = scrub_pii(text)
+    return bool(tags)
+
+
+def _scan_text_bytes_for_pii(payload_bytes: bytes, *, is_html_or_xml: bool = False) -> tuple[bool, bool]:
+    """Return ``(has_pii, scan_complete)`` for raw text/HTML/XML bytes within safe scan cap."""
+    if len(payload_bytes) > _RAW_PII_SCAN_MAX_BYTES:
+        return False, False
+    text = payload_bytes.decode("utf-8-sig", errors="replace")
+    if _text_has_pii(text):
+        return True, True
+    if is_html_or_xml:
+        unescaped = html.unescape(text)
+        if unescaped != text and _text_has_pii(unescaped):
+            return True, True
+    return False, True
+
+
+def _inspect_raw_payload_for_pii(
+    payload_bytes: bytes,
+    initial_fmt: str,
+    *,
+    parsed_json: Any = None,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    max_compression_ratio: float = DEFAULT_MAX_COMPRESSION_RATIO,
+    max_zip_members: int = DEFAULT_MAX_ZIP_MEMBERS,
+    max_parse_rows: int = DEFAULT_MAX_PARSE_ROWS,
+    max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES,
+    max_pdf_chars: int = DEFAULT_MAX_PDF_CHARS,
+) -> tuple[bool, bool]:
+    """Scan unscanned portions of raw artifacts (extra JSON metadata, non-table HTML, all ZIP/TAR members,
+    all XLSX sheets) before permitting raw cache persistence.
+
+    Returns ``(has_pii, scan_complete)``. Raw bytes may ONLY be cached when ``not has_pii and scan_complete``.
+    """
+    scan_limit = min(max_decompressed_bytes, _RAW_PII_SCAN_MAX_BYTES)
+    try:
+        if parsed_json is not None:
+            meta_redactions: list[str] = []
+            _fast_scrub_value(parsed_json, meta_redactions)
+            if meta_redactions:
+                return True, True
+
+        if initial_fmt == "pdf":
+            try:
+                reader = PdfReader(io.BytesIO(payload_bytes))
+            except Exception:
+                reader = PdfReader(io.BytesIO(payload_bytes), strict=False)
+            meta = getattr(reader, "metadata", None)
+            if meta:
+                for val in dict(meta).values():
+                    if _text_has_pii(str(val or "")):
+                        return True, True
+            return False, True
+
+        if initial_fmt in {"json", "jsonl", "csv", "txt"}:
+            if initial_fmt == "json" and parsed_json is not None and len(payload_bytes) > scan_limit:
+                # Full parsed JSON tree was already scrubbed above.
+                return False, True
+            return _scan_text_bytes_for_pii(payload_bytes, is_html_or_xml=False)
+
+        if initial_fmt in {"html", "xml"}:
+            return _scan_text_bytes_for_pii(payload_bytes, is_html_or_xml=True)
+
+        if initial_fmt in {"xlsx", "zip"}:
+            scan_budget = _DecompressionBudget(
+                compressed_origin_bytes=max(1, len(payload_bytes)),
+                max_total_bytes=scan_limit,
+                max_ratio=max_compression_ratio,
+            )
+            with zipfile.ZipFile(io.BytesIO(payload_bytes)) as zf:
+                infos = zf.infolist()
+                if len(infos) > max_zip_members:
+                    return False, False
+                names = set(zf.namelist())
+                is_xlsx = initial_fmt == "xlsx" or "xl/workbook.xml" in names
+                if is_xlsx:
+                    # Scan every member XML/text in the XLSX package AND parse all sheets for key-aware PII.
+                    shared_strings: list[str] = []
+                    for info in infos:
+                        if info.is_dir():
+                            continue
+                        if info.file_size > scan_budget.remaining_bytes:
+                            return False, False
+                        data = _read_zip_member_bounded(
+                            zf,
+                            info,
+                            remaining_bytes=scan_budget.remaining_bytes,
+                            max_ratio=max_compression_ratio,
+                            budget=scan_budget,
+                        )
+                        low = info.filename.lower()
+                        if low.endswith((".xml", ".rels", ".txt", ".csv", ".json")):
+                            has_pii, ok = _scan_text_bytes_for_pii(data, is_html_or_xml=low.endswith((".xml", ".rels")))
+                            if has_pii:
+                                return True, True
+                            if not ok:
+                                return False, False
+                            if info.filename == "xl/sharedStrings.xml":
+                                si_tag = f"{{{_XLSX_MAIN_NS}}}si"
+                                t_tag = f"{{{_XLSX_MAIN_NS}}}t"
+                                for _, elem in _safe_xml_iterparse(data, info.filename, events=("end",)):
+                                    if elem.tag == si_tag and len(shared_strings) < DEFAULT_MAX_SHARED_STRINGS:
+                                        shared_strings.append("".join(t.text or "" for t in elem.iter(t_tag)))
+                                        elem.clear()
+                        else:
+                            # Unknown binary member inside XLSX -> treat as unscanned.
+                            return False, False
+                    # Key-aware scan across every worksheet in the workbook.
+                    for info in infos:
+                        low = info.filename.lower()
+                        if low.startswith("xl/worksheets/") and low.endswith(".xml"):
+                            sheet_budget = _DecompressionBudget(
+                                compressed_origin_bytes=max(1, len(payload_bytes)),
+                                max_total_bytes=scan_limit,
+                                max_ratio=max_compression_ratio,
+                            )
+                            rows, _ = _read_xlsx_sheet(
+                                zf,
+                                info.filename,
+                                shared_strings,
+                                remaining_bytes=scan_limit,
+                                max_ratio=max_compression_ratio,
+                                max_parse_rows=max_parse_rows,
+                                budget=sheet_budget,
+                            )
+                            _, s_tags = _fast_scrub_records(rows)
+                            if s_tags:
+                                return True, True
+                    return False, True
+
+                # Regular ZIP archive: scan ALL regular members!
+                for info in infos:
+                    if info.is_dir():
                         continue
-                out[clean_k] = _walk(v, depth + 1)
-            return out
-        return item
+                    norm_m = info.filename.replace("\\", "/")
+                    if norm_m.startswith("__MACOSX/") or Path(norm_m).name.startswith("._"):
+                        continue
+                    if info.file_size > scan_budget.remaining_bytes:
+                        return False, False
+                    inner = _read_zip_member_bounded(
+                        zf,
+                        info,
+                        remaining_bytes=scan_budget.remaining_bytes,
+                        max_ratio=max_compression_ratio,
+                        budget=scan_budget,
+                    )
+                    m_has_pii, m_complete = _inspect_archive_member_for_pii(
+                        inner,
+                        info.filename,
+                        max_parse_rows=max_parse_rows,
+                        max_pdf_pages=max_pdf_pages,
+                        max_pdf_chars=max_pdf_chars,
+                    )
+                    if m_has_pii:
+                        return True, True
+                    if not m_complete:
+                        return False, False
+                return False, True
 
-    return [_walk(r, 0) for r in records], redactions
+        if initial_fmt == "tar":
+            tar_bytes = payload_bytes
+            if payload_bytes[:2] == b"\x1f\x8b":
+                tar_bytes = _decompress_gzip_bounded(
+                    payload_bytes,
+                    "tar-cache-scan",
+                    max_decompressed_bytes=scan_limit,
+                    max_compression_ratio=max_compression_ratio,
+                )
+            if len(tar_bytes) > scan_limit:
+                return False, False
+            total_scanned = 0
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+                infos = tf.getmembers()
+                if len(infos) > max_zip_members:
+                    return False, False
+                for info in infos:
+                    norm_m = info.name.replace("\\", "/")
+                    if not info.isfile() or info.issym() or info.islnk():
+                        continue
+                    if norm_m.startswith("__MACOSX/") or Path(norm_m).name.startswith("._"):
+                        continue
+                    if total_scanned + info.size > scan_limit:
+                        return False, False
+                    fh = tf.extractfile(info)
+                    if fh is None:
+                        continue
+                    with fh:
+                        inner = fh.read(scan_limit - total_scanned + 1)
+                    total_scanned += len(inner)
+                    if total_scanned > scan_limit:
+                        return False, False
+                    m_has_pii, m_complete = _inspect_archive_member_for_pii(
+                        inner,
+                        info.name,
+                        max_parse_rows=max_parse_rows,
+                        max_pdf_pages=max_pdf_pages,
+                        max_pdf_chars=max_pdf_chars,
+                    )
+                    if m_has_pii:
+                        return True, True
+                    if not m_complete:
+                        return False, False
+            return False, True
+    except Exception:
+        return False, False
+    return False, False
+
+
+def _inspect_archive_member_for_pii(
+    inner: bytes,
+    member_name: str,
+    *,
+    max_parse_rows: int,
+    max_pdf_pages: int,
+    max_pdf_chars: int,
+) -> tuple[bool, bool]:
+    """Scan one extracted archive member for PII; returns ``(has_pii, scan_complete)``."""
+    low = member_name.lower()
+    if low.endswith((".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".xlsx")):
+        # Nested archives are treated as unscanned -> refuse raw caching.
+        return False, False
+    if low.endswith(".pdf") or inner[:5] == b"%PDF-":
+        recs, _, _ = _parse_pdf_bytes(
+            inner,
+            member_name,
+            max_pdf_pages=max_pdf_pages,
+            max_pdf_chars=max_pdf_chars,
+        )
+        _, tags = _fast_scrub_records(recs)
+        if tags:
+            return True, True
+        return _inspect_raw_payload_for_pii(inner, "pdf")
+    if b"\x00" in inner[:4096]:
+        # Unscannable binary member inside archive.
+        return False, False
+    has_pii, ok = _scan_text_bytes_for_pii(inner, is_html_or_xml=low.endswith((".html", ".htm", ".xml")))
+    if has_pii or not ok:
+        return has_pii, ok
+    if low.endswith(".json"):
+        recs, _, payload, _ = _parse_json_bytes(inner, source_ref=member_name, max_parse_rows=max_parse_rows)
+        _, tags = _fast_scrub_records(recs)
+        if tags:
+            return True, True
+        if payload is not None:
+            ptags: list[str] = []
+            _fast_scrub_value(payload, ptags)
+            if ptags:
+                return True, True
+    elif low.endswith((".jsonl", ".ndjson")):
+        recs, _, _ = _parse_jsonl_bytes(inner, source_ref=member_name, max_parse_rows=max_parse_rows)
+        _, tags = _fast_scrub_records(recs)
+        if tags:
+            return True, True
+    elif low.endswith(".csv"):
+        recs, _ = _parse_csv_bytes(inner, source_ref=member_name, max_parse_rows=max_parse_rows)
+        _, tags = _fast_scrub_records(recs)
+        if tags:
+            return True, True
+    return False, True
 
 
 def _apply_context_filters(
@@ -3322,6 +4423,7 @@ def _dispatch_parsed_bytes(
     max_parse_rows: int,
     max_pdf_pages: int,
     max_pdf_chars: int,
+    budget: _DecompressionBudget | None = None,
 ) -> tuple[list[dict[str, Any]], str, Any, str, str | None]:
     """Dispatch non-gzip payload bytes by format consistently across direct and gzip-wrapped inputs."""
     parsed_json: Any = None
@@ -3339,6 +4441,7 @@ def _dispatch_parsed_bytes(
             max_parse_rows=max_parse_rows,
             max_pdf_pages=max_pdf_pages,
             max_pdf_chars=max_pdf_chars,
+            budget=budget,
         )
     elif resolved_fmt == "csv":
         records, raw_text = _parse_csv_bytes(payload_bytes, ref, max_parse_rows=max_parse_rows)
@@ -3356,6 +4459,7 @@ def _dispatch_parsed_bytes(
             max_compression_ratio=max_compression_ratio,
             max_zip_members=max_zip_members,
             max_parse_rows=max_parse_rows,
+            budget=budget,
         )
     elif resolved_fmt == "zip":
         records, raw_text, parsed_json, resolved_fmt, source_locator = _parse_zip_bytes(
@@ -3369,6 +4473,7 @@ def _dispatch_parsed_bytes(
             max_parse_rows=max_parse_rows,
             max_pdf_pages=max_pdf_pages,
             max_pdf_chars=max_pdf_chars,
+            budget=budget,
         )
     elif resolved_fmt == "json":
         records, raw_text, parsed_json, resolved_fmt = _parse_json_bytes(
@@ -3395,6 +4500,11 @@ def _dispatch_parsed_bytes(
             source_locator = "html_body"
         else:
             source_locator = f"table_rows=1-{len(records)}" if records else "table_rows=0"
+    elif resolved_fmt == "xml":
+        _check_xml_safe(payload_bytes, ref)
+        raw_text = payload_bytes.decode("utf-8-sig", errors="replace")
+        records = [{"raw_text": raw_text, "page": 1, "source_ref": ref, "source_format": "xml"}]
+        source_locator = "xml"
     elif resolved_fmt == "pdf":
         records, raw_text, source_locator = _parse_pdf_bytes(
             payload_bytes, ref, max_pdf_pages=max_pdf_pages, max_pdf_chars=max_pdf_chars
@@ -3468,13 +4578,22 @@ def load_dataset(
 
     is_remote = _is_url(source_ref)
     from_cache = False
+    final_url = source_ref
     if is_remote:
-        raw_bytes, content_type, fetched_at, from_cache = _fetch_remote_bytes(
+        fetch_res = _fetch_remote_bytes(
             source_ref,
             use_cache=resolved_use_cache,
             expected_sha256=resolved_expected_sha,
             max_download_bytes=max_download_bytes,
+            return_final_url=True,
         )
+        raw_bytes, content_type, fetched_at, from_cache = (
+            fetch_res[0],
+            fetch_res[1],
+            fetch_res[2],
+            fetch_res[3],
+        )
+        final_url = fetch_res[4] if len(fetch_res) >= 5 else source_ref
     else:
         if not allow_local_files:
             raise PermissionError(
@@ -3513,7 +4632,32 @@ def load_dataset(
             )
         digest_verified = True
 
-    resolved_fmt = _infer_format(source_ref, fmt, content_type, raw_bytes)
+    # Preserve canonical source URL for staged extensionless local paths (e.g. $CSC_INPUTS_DIR/primary-source)
+    # so both format inference and OCDS state jurisdiction inference work accurately.
+    canonical_url_hint = ""
+    if is_remote:
+        canonical_url_hint = final_url if (final_url and final_url != source_ref) else ""
+    else:
+        for hint_key in ("retrieval_url", "source_url", "dataset_url", "source_landing_page"):
+            cand = str(ctx.get(hint_key) or "").strip()
+            if cand and _is_url(cand):
+                canonical_url_hint = cand
+                break
+
+    parse_source_ref = source_ref
+    if not is_remote and canonical_url_hint:
+        # Prefer canonical URL when local path has no state jurisdiction hint or is staged extensionless.
+        if _infer_jurisdiction(source_ref) == "Union of India" or _infer_format_from_ref(source_ref) is None:
+            parse_source_ref = canonical_url_hint
+
+    initial_fmt = _infer_format(
+        source_ref,
+        fmt,
+        content_type,
+        raw_bytes,
+        source_url_hint=canonical_url_hint,
+    )
+    resolved_fmt = initial_fmt
 
     p10_spec = ctx.get("innocent_but_locked_up") if isinstance(ctx.get("innocent_but_locked_up"), dict) else None
     p10_selector = p10_spec.get("record_selector") if isinstance(p10_spec, dict) and isinstance(p10_spec.get("record_selector"), dict) else {}
@@ -3525,20 +4669,32 @@ def load_dataset(
         or ctx.get("_extract_html_text")
     )
 
+    decompressed_payload: bytes = raw_bytes
+    effective_scan_fmt: str = initial_fmt
     if resolved_fmt == "gzip":
+        # Track a single cumulative byte & ratio budget across gzip + nested zip/tar/xlsx decompression!
+        shared_budget = _DecompressionBudget(
+            compressed_origin_bytes=max(1, len(raw_bytes)),
+            max_total_bytes=max_decompressed_bytes,
+            max_ratio=max_compression_ratio,
+        )
         decompressed = _decompress_gzip_bounded(
             raw_bytes,
-            source_ref,
+            parse_source_ref,
             max_decompressed_bytes=max_decompressed_bytes,
             max_compression_ratio=max_compression_ratio,
+            budget=shared_budget,
         )
         if decompressed[:2] == b"\x1f\x8b":
             raise ValueError(f"Nested gzip streams are not supported for {source_ref}.")
-        inner_ref = re.sub(r"\.gz(?=$|[?&#])", "", source_ref, flags=re.IGNORECASE)
-        inner_fmt = _infer_format(inner_ref, None, "", decompressed)
+        inner_ref = re.sub(r"\.gz(?=$|[?&#])", "", parse_source_ref, flags=re.IGNORECASE)
+        inner_hint = re.sub(r"\.gz(?=$|[?&#])", "", canonical_url_hint, flags=re.IGNORECASE)
+        inner_fmt = _infer_format(inner_ref, None, "", decompressed, source_url_hint=inner_hint)
         if inner_fmt == "gzip":
             head_strip = decompressed[:2048].decode("utf-8-sig", errors="replace").lstrip()
             inner_fmt = "json" if (head_strip.startswith("{") or head_strip.startswith("[")) else "csv"
+        decompressed_payload = decompressed
+        effective_scan_fmt = inner_fmt
         records, raw_text, parsed_json, resolved_fmt, source_locator = _dispatch_parsed_bytes(
             decompressed,
             inner_ref,
@@ -3551,11 +4707,17 @@ def load_dataset(
             max_parse_rows=max_parse_rows,
             max_pdf_pages=max_pdf_pages,
             max_pdf_chars=max_pdf_chars,
+            budget=shared_budget,
         )
     else:
+        shared_budget = _DecompressionBudget(
+            compressed_origin_bytes=max(1, len(raw_bytes)),
+            max_total_bytes=max_decompressed_bytes,
+            max_ratio=max_compression_ratio,
+        )
         records, raw_text, parsed_json, resolved_fmt, source_locator = _dispatch_parsed_bytes(
             raw_bytes,
-            source_ref,
+            parse_source_ref,
             resolved_fmt,
             requested_archive_member=requested_archive_member,
             wants_html_visible_text=wants_html_visible_text,
@@ -3565,11 +4727,71 @@ def load_dataset(
             max_parse_rows=max_parse_rows,
             max_pdf_pages=max_pdf_pages,
             max_pdf_chars=max_pdf_chars,
+            budget=shared_budget,
         )
+
+    # Mandatory pre-filter, pre-cache PII scrubbing on ALL primary records & raw_text so PII in
+    # filtered-out rows (`filter_buyer`, `max_rows`) is ALWAYS caught and prevents raw caching.
+    scrubbed_primary_records, primary_rec_redactions = _fast_scrub_records(records)
+    scrubbed_raw_text, text_redactions = scrub_pii(raw_text)
+    primary_redactions: list[str] = []
+    for tag in primary_rec_redactions + text_redactions:
+        if tag not in primary_redactions:
+            primary_redactions.append(tag)
+
+    # Check raw payload (including unscanned archive members, extra XLSX sheets, non-table HTML,
+    # and extra JSON metadata) before persisting or keeping any cached raw bytes (even on cache hits!).
+    if is_remote and resolved_use_cache and os.environ.get("AIWATCHDOGS_DISABLE_CACHE") != "1":
+        raw_has_pii = bool(primary_redactions)
+        scan_complete = True
+        if not raw_has_pii:
+            raw_has_pii, scan_complete = _inspect_raw_payload_for_pii(
+                decompressed_payload,
+                effective_scan_fmt,
+                parsed_json=parsed_json,
+                max_decompressed_bytes=max_decompressed_bytes,
+                max_compression_ratio=max_compression_ratio,
+                max_zip_members=max_zip_members,
+                max_parse_rows=max_parse_rows,
+                max_pdf_pages=max_pdf_pages,
+                max_pdf_chars=max_pdf_chars,
+            )
+        if raw_has_pii or not scan_complete:
+            # Purge any existing cached raw bytes (including on cache hits!) and refuse persistence.
+            _evict_pinned_mem_cache(source_ref)
+            _persist_raw_cache_if_clean(
+                source_ref,
+                raw_bytes,
+                content_type,
+                sha256,
+                fetched_at,
+                has_pii=True,
+                final_url=final_url,
+            )
+        elif not from_cache:
+            _store_pinned_mem_cache(
+                source_ref,
+                resolved_expected_sha,
+                raw_bytes,
+                content_type,
+                fetched_at,
+                has_pii=False,
+                final_url=final_url,
+            )
+            _persist_raw_cache_if_clean(
+                source_ref,
+                raw_bytes,
+                content_type,
+                sha256,
+                fetched_at,
+                has_pii=False,
+                final_url=final_url,
+            )
 
     # Optional secondary dataset join (fail closed on secondary digest mismatch!).
     # In unattended mode (allow_local_files=False), ignore secondary_path so untrusted context
     # cannot inject an untracked secondary dataset bypassing runner secondary digest verification.
+    records = scrubbed_primary_records
     secondary_ref = str(
         ctx.get("secondary_url")
         or ctx.get("secondary_dataset_url")
@@ -3579,6 +4801,7 @@ def load_dataset(
     secondary_sha256: str | None = None
     secondary_digest_verified: bool | None = None
     secondary_provenance: dict[str, Any] | None = None
+    secondary_redactions: list[str] = []
     if secondary_ref and secondary_ref == source_ref:
         if resolved_sec_expected_sha is not None and sha256.lower() != resolved_sec_expected_sha:
             raise DigestMismatchError(
@@ -3616,6 +4839,7 @@ def load_dataset(
         secondary_sha256 = sec_ds.sha256
         secondary_digest_verified = sec_ds.digest_verified
         secondary_provenance = sec_ds.provenance
+        secondary_redactions = list(sec_ds.pii_redactions or [])
         if ctx.get("secondary_document") == "pages" and resolved_fmt == "pdf" and sec_ds.format == "pdf":
             # A check that reads two official documents side by side (UB1): keep both sets of pages,
             # each marked with the document it came from. Page numbers restart in the second one.
@@ -3652,39 +4876,17 @@ def load_dataset(
         else:
             records = _join_secondary_records(records, sec_ds.records, secondary_ref, sec_ds.sha256)
 
-    records = _apply_context_filters(records, ctx)
+    scrubbed_records = _apply_context_filters(records, ctx)
     is_demo = _detect_demo_sample(source_ref, raw_text, parsed_json)
 
-    # Mandatory pre-storage PII scrubbing per DPDP Act 2023 & Aadhaar Act 2016
-    scrubbed_records, rec_redactions = _fast_scrub_records(records)
-    scrubbed_raw_text, text_redactions = scrub_pii(raw_text)
-
     combined_redactions: list[str] = []
-    for tag in rec_redactions + text_redactions:
+    for tag in primary_redactions + secondary_redactions:
         if tag not in combined_redactions:
             combined_redactions.append(tag)
 
-    # Persist opt-in / pinned-SHA-256 cache ONLY after verifying zero PII was present in the payload.
-    if is_remote and resolved_use_cache and not from_cache and os.environ.get("AIWATCHDOGS_DISABLE_CACHE") != "1":
-        _store_pinned_mem_cache(
-            source_ref,
-            resolved_expected_sha,
-            raw_bytes,
-            content_type,
-            fetched_at,
-            has_pii=bool(combined_redactions),
-        )
-        _persist_raw_cache_if_clean(
-            source_ref,
-            raw_bytes,
-            content_type,
-            sha256,
-            fetched_at,
-            has_pii=bool(combined_redactions),
-        )
-
+    prov_ref = parse_source_ref if (not is_remote and canonical_url_hint) else source_ref
     prov = _resolve_provenance(
-        source_ref,
+        prov_ref,
         ctx,
         sha256=sha256,
         expected_sha256=resolved_expected_sha,

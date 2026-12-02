@@ -32,9 +32,7 @@ import multiprocessing
 import re
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -42,7 +40,13 @@ from pathlib import Path
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO / "src"))
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _safe_http import ResponseTooLargeError, SafeHttpStatusError, safe_fetch_bytes, safe_get_text  # noqa: E402
 
 from aiwatchdogs.connectors.loader import DEFAULT_MAX_DOWNLOAD_BYTES, load_dataset  # noqa: E402
 from aiwatchdogs.core.safety import sanitize_csv_cell  # noqa: E402
@@ -120,18 +124,14 @@ class BlockItem:
 
 
 def _http_get_text(url: str, timeout: int = 25) -> str:
-    for attempt in range(4):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                raise
-            time.sleep(1.0 * (attempt + 1))
-        except OSError:
-            time.sleep(1.0 * (attempt + 1))
-    raise RuntimeError(f"Failed to fetch {url}")
+    return safe_get_text(
+        url,
+        headers={"User-Agent": USER_AGENT},
+        timeout=float(timeout),
+        max_bytes=20 * 1024 * 1024,
+        retries=4,
+        retry_backoff=1.0,
+    )
 
 
 def _percent_encode_url(url: str) -> str:
@@ -200,8 +200,8 @@ def discover_union_reports(cache_dir: Path) -> tuple[list[ReportDoc], list[dict[
             url = CAG_LIST_URL.format(year=yrf, page=page)
             try:
                 listing_html = _http_get_text(url)
-            except urllib.error.HTTPError as exc:
-                if exc.code == 404:
+            except SafeHttpStatusError as exc:
+                if exc.status_code == 404:
                     break
                 raise
             items = re.findall(r"href=[\x27\"]/en/audit-report/details/(\d+)[\x27\"][^>]*>([^<]+)<", listing_html)
@@ -304,37 +304,30 @@ def discover_union_reports(cache_dir: Path) -> tuple[list[ReportDoc], list[dict[
 
 
 def _download_pdf(url: str, dest: Path) -> tuple[bool, str]:
-    for attempt in range(4):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                clen = resp.headers.get("Content-Length")
-                if clen and int(clen) > DEFAULT_MAX_DOWNLOAD_BYTES:
-                    return False, f"exceeds_{DEFAULT_MAX_DOWNLOAD_BYTES}_bytes"
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > DEFAULT_MAX_DOWNLOAD_BYTES:
-                        return False, f"exceeds_{DEFAULT_MAX_DOWNLOAD_BYTES}_bytes"
-                    chunks.append(chunk)
-                data = b"".join(chunks)
-            if not data.startswith(b"%PDF-"):
-                return False, "not_a_pdf"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-            return True, ""
-        except urllib.error.HTTPError as exc:
-            if exc.code in (403, 404, 410):
-                return False, f"http_{exc.code}"
-        except OSError as exc:
-            if attempt == 3:
-                return False, f"download_error:{type(exc).__name__}"
-        time.sleep(1.2 * (attempt + 1))
-    return False, "download_failed"
+    try:
+        resp = safe_fetch_bytes(
+            url,
+            headers={"User-Agent": USER_AGENT},
+            timeout=90.0,
+            max_bytes=DEFAULT_MAX_DOWNLOAD_BYTES,
+            retries=4,
+            retry_backoff=1.2,
+        )
+    except ResponseTooLargeError:
+        return False, f"exceeds_{DEFAULT_MAX_DOWNLOAD_BYTES}_bytes"
+    except SafeHttpStatusError as exc:
+        if exc.status_code in (403, 404, 410):
+            return False, f"http_{exc.status_code}"
+        return False, f"http_{exc.status_code}"
+    except Exception as exc:
+        return False, f"download_error:{type(exc).__name__}"
+
+    data = resp.content
+    if not data.startswith(b"%PDF-"):
+        return False, "not_a_pdf"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    return True, ""
 
 
 def ensure_downloads(docs: list[ReportDoc], download: bool) -> None:

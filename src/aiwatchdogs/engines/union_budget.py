@@ -98,11 +98,19 @@ _PART_LABELS = frozenset({"revenue", "capital", "loans", "loans and advances"})
 _FURNITURE_RES = (
     re.compile(r"Notes on Demands for Grants,\s*\d{4}\s*-\s*\d{4}"),
     re.compile(r"^No\.\s*\d{1,3}\s*(?:\(APPROPRIATION\))?\s*/"),
-    re.compile(r"^\(In\s+.{0,3}\s*crores?(?:\s+of\s+Rupees)?\s*\)$", re.IGNORECASE),
+    re.compile(
+        r"^\(\s*(?:in\s+.{0,12}\s*crores?|.{0,12}\s*in\s+crores?)(?:\s+of\s+Rupees)?\s*\)$",
+        re.IGNORECASE,
+    ),
     re.compile(r"^(?:Major|Head|Major\s+Head)$"),
     re.compile(r"^Actual\s+\d{4}-\d{4}\W*\s+Budget\s+\d{4}-\d{4}"),
     re.compile(r"^(?:Plan\s+Non-Plan\s+Total|Revenue\s+Capital\s+Total)\b"),
     re.compile(r"^\d{1,4}$"),  # a bare page number
+)
+_UNIT_OR_SECTION_HEADER_RE = re.compile(
+    r"^(?:\(\s*(?:in\s+.{0,15}\s*(?:crores?|lakhs?|thousands?)|.{0,15}\s*in\s+(?:crores?|lakhs?|thousands?))"
+    r"(?:\s+of\s+Rupees)?\s*\)|A\.\s*The\s+Budget\s+allocations\b|Gross\b)",
+    re.IGNORECASE,
 )
 
 
@@ -206,8 +214,48 @@ def split_segments(line: str) -> list[tuple[list[str], list[str] | None]]:
     segments: list[tuple[list[str], list[str] | None]] = []
     label: list[str] = []
     run: list[str] = []
-    for token in line.split():
+    tokens = line.split()
+    n = len(tokens)
+    for i, token in enumerate(tokens):
         if _is_value(token):
+            # Once a full row of VALUES_PER_ROW figures has been collected, a dotted SBE sub-line
+            # number (e.g. '12.03') starting a second row on the same extracted text line must
+            # close the current row instead of being absorbed as a 13th value and shifting columns left.
+            if (
+                len(run) >= VALUES_PER_ROW
+                and _SUB_NUMBER_RE.match(token)
+                and not token.endswith(".00")
+            ):
+                next_tok = tokens[i + 1] if i + 1 < n else ""
+                next_is_summary = bool(
+                    next_tok
+                    and (
+                        _GRAND_TOTAL_RE.match(next_tok)
+                        or (
+                            next_tok.lower() in {"total", "net", "gross", "grand"}
+                            and (
+                                i + 2 >= n
+                                or _is_value(tokens[i + 2])
+                                or tokens[i + 2].lower() == "total"
+                            )
+                        )
+                    )
+                )
+                next_is_label = bool(
+                    next_tok
+                    and not _is_value(next_tok)
+                    and not _TOP_NUMBER_RE.match(next_tok)
+                    and not next_is_summary
+                )
+                next_is_full_row = (
+                    i + VALUES_PER_ROW < n
+                    and all(_is_value(tokens[j]) for j in range(i + 1, i + 1 + VALUES_PER_ROW))
+                )
+                if next_is_label or next_is_full_row:
+                    segments.append((label + run[:-VALUES_PER_ROW], run[-VALUES_PER_ROW:]))
+                    label = [token]
+                    run = []
+                    continue
             run.append(token)
             continue
         if len(run) >= VALUES_PER_ROW:
@@ -279,7 +327,16 @@ def parse_statement(pages: dict[int, str]) -> SbeDocument:
                     previous_text_line = line
                     continue
             if await_department:
-                doc.department = " ".join(line.split())
+                candidate_dept = " ".join(line.split())
+                if (
+                    candidate_dept
+                    and not _is_page_furniture(candidate_dept)
+                    and not _UNIT_OR_SECTION_HEADER_RE.match(candidate_dept)
+                    and not _PERIOD_RE.search(candidate_dept)
+                    and tuple(candidate_dept.split()[:3]) not in (SUBCOLUMNS_OLD, SUBCOLUMNS_NEW)
+                    and not any(val_toks is not None for _, val_toks in split_segments(candidate_dept))
+                ):
+                    doc.department = candidate_dept
                 await_department = False
             if doc.periods is None:
                 period = _PERIOD_RE.search(line)
@@ -599,10 +656,17 @@ def _document_matches(doc: SbeDocument, spec: Any) -> bool:
         return True
     budget = spec.get("budget")
     demand = spec.get("demand_no")
-    if budget not in (None, "") and str(budget) != doc.budget:
+    if budget not in (None, "") and str(budget).strip() != doc.budget:
         return False
-    if demand not in (None, "") and (isinstance(demand, bool) or demand != doc.demand_no):
-        return False
+    if demand not in (None, ""):
+        if isinstance(demand, bool):
+            return False
+        try:
+            demand_int = int(str(demand).strip())
+        except (TypeError, ValueError):
+            return False
+        if demand_int != doc.demand_no:
+            return False
     return True
 
 
@@ -868,7 +932,7 @@ def run_ub1_union_budget_lines(
             pct = unspent / budget_estimate * 100.0
             reading.update(actual=actual, unspent=unspent, unspent_pct=round(pct, 2))
             readings.append(reading)
-            if unspent < threshold_crore or pct < threshold_pct:
+            if unspent < threshold_crore or pct <= threshold_pct:
                 cleared += 1
                 continue
             cites.extend(_citations(actuals_url, actuals_sha, act_rows, "actuals", actuals_doc.budget))
@@ -949,7 +1013,7 @@ def run_ub1_union_budget_lines(
         pct = cut / budget_estimate * 100.0
         reading.update(revised_cut=cut, revised_cut_pct=round(pct, 2))
         readings.append(reading)
-        if cut < threshold_crore or pct < threshold_pct:
+        if cut < threshold_crore or pct <= threshold_pct:
             cleared += 1
             continue
         if revised_printed is not None:
@@ -1000,7 +1064,7 @@ def run_ub1_union_budget_lines(
     read_count = sum(1 for r in readings if r["status"] == "read")
     summary = (
         f"UB1 read {read_count} of {len(line_specs)} budget lines for {year} ({where}): {len(leads)} below the budget "
-        f"estimate by {threshold_pct:.0f}% or more, {cleared} within it, {unevaluable} unevaluable."
+        f"estimate by more than {threshold_pct:.0f}%, {cleared} within it, {unevaluable} unevaluable."
     )
     meta = {
         "unevaluable_count": unevaluable,

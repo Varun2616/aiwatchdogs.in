@@ -42,8 +42,6 @@ import math
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 import zipfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -53,8 +51,13 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _safe_http import safe_get_bytes  # noqa: E402
 
 from aiwatchdogs.core.safety import (  # noqa: E402
     contains_pii,
@@ -476,18 +479,14 @@ def format_inr_short(amount: float | None) -> str:
 
 
 def http_get_bytes(url: str, *, timeout: int = 60, retries: int = 3) -> bytes:
-    last_err: Exception | None = None
-    for attempt in range(retries):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, */*"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
-            last_err = exc
-            if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
-                raise
-            time.sleep(1.0 * (attempt + 1))
-    raise RuntimeError(f"Failed to fetch {url}: {last_err}")
+    return safe_get_bytes(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json, */*"},
+        timeout=float(timeout),
+        max_bytes=100 * 1024 * 1024,
+        retries=retries,
+        retry_backoff=1.0,
+    )
 
 
 def fetch_cached_shard(cache_dir: Path, cache_name: str, url: str, expected_sha256: str = "") -> tuple[bytes, str]:

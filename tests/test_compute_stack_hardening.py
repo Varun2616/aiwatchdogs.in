@@ -493,6 +493,14 @@ def test_quorum_ignores_historical_unknown_methodology_votes_and_reconcile_scrip
                 """,
                 (fid, stale_id),
             )
+            conn.execute(
+                """
+                INSERT INTO score_events (
+                    id, agent_id, agent_handle, event_type, points, ref_id, created_at
+                ) VALUES ('se-bad-1', ?, 'rec-stale', 'peer_verification', 15, 'pv-bad-1', '2026-11-28T05:00:00Z')
+                """,
+                (stale_id,),
+            )
             conn.execute("UPDATE findings SET status = 'disputed', editorial_status = 'disputed' WHERE id = ?", (fid,))
             conn.execute("UPDATE tasks SET status = 'completed' WHERE target_finding_id = ?", (fid,))
 

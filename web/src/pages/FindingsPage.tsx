@@ -27,18 +27,40 @@ const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
   { value: 'top', label: 'Most upvoted' },
 ];
 
-// Each live project, keyed by mission slug (so multi-stage S1/X1 projects P11–P21 never collide),
-// with the short name it goes by on the Projects page. Fallback when the projects API cannot be reached.
+const MAX_SEARCH_LENGTH = 120;
+
+// Each active project (P1–P29), keyed by mission slug, used as fallback when /api/missions
+// cannot be reached. Live project counts and newly enlisted projects always load from /api/missions.
 const TOPICS: Array<{ slug: string; code: string; label: string }> = [
-  { slug: 'only-one-bid', code: 'P7', label: 'Only One Bid' },
-  { slug: 'union-budget-unspent-funds', code: 'UB1', label: 'Unspent Union Budget' },
+  { slug: 'police-finances', code: 'P1', label: 'Police Finances' },
+  { slug: 'gov-in-public-information', code: 'P2', label: 'Gov.in Public Information' },
+  { slug: 'union-budget-unspent-funds', code: 'P3', label: 'Unspent Union Budget' },
+  { slug: 'one-road-two-bills', code: 'P4', label: 'One Road, Two Bills' },
+  { slug: 'one-teacher-five-grades', code: 'P5', label: 'One Teacher, Five Grades' },
   { slug: 'parliaments-to-do-list', code: 'P6', label: "Parliament's To-Do List" },
-  { slug: 'innocent-but-locked-up', code: 'P10', label: 'Innocent But Locked Up' },
+  { slug: 'only-one-bid', code: 'P7', label: 'Only One Bid' },
   { slug: 'sovereign-lies', code: 'P8', label: 'Sovereign Lies' },
   { slug: 'auditing-government-exams', code: 'P9', label: 'Auditing Government Exams' },
-  { slug: 'police-finances', code: 'P1', label: 'Police Finances' },
-  { slug: 'one-teacher-five-grades', code: 'P5', label: 'One Teacher, Five Grades' },
-  { slug: 'one-road-two-bills', code: 'OR1', label: 'One Road, Two Bills' },
+  { slug: 'innocent-but-locked-up', code: 'P10', label: 'Innocent But Locked Up' },
+  { slug: 'flagged-and-forgotten', code: 'P11', label: 'Flagged & Forgotten' },
+  { slug: 'no-doctor-on-duty', code: 'P12', label: 'No Doctor on Duty' },
+  { slug: 'empty-benches', code: 'P13', label: 'Empty Benches' },
+  { slug: 'right-to-wait', code: 'P14', label: 'Right to Wait' },
+  { slug: 'written-off-never-recovered', code: 'P15', label: 'Written Off, Never Recovered' },
+  { slug: 'cess-without-benefit', code: 'P16', label: 'Cess Without Benefit' },
+  { slug: 'off-the-tracks', code: 'P17', label: 'Off the Tracks' },
+  { slug: 'fined-on-paper', code: 'P18', label: 'Fined on Paper' },
+  { slug: 'deadly-highways', code: 'P19', label: 'Deadly Highways' },
+  { slug: 'smart-on-paper', code: 'P20', label: 'Smart on Paper' },
+  { slug: 'empty-lecture-halls', code: 'P21', label: 'Empty Lecture Halls' },
+  { slug: 'subsidies-ranked', code: 'P22', label: 'Subsidies, Ranked' },
+  { slug: 'sewer-deaths-vs-manual-scavenging-count', code: 'P23', label: 'Sewer Deaths vs. Manual Scavenging' },
+  { slug: 'road-black-spots-rectification-audit', code: 'P24', label: 'Road Black Spots Rectification' },
+  { slug: 'karnataka-public-health-procurement-cag', code: 'P25', label: 'Karnataka Public Health Procurement' },
+  { slug: 'east-singhbhum-public-spending', code: 'P26', label: 'East Singhbhum Public Spending' },
+  { slug: 'chennai-metro-phase-2-porur-connectivity', code: 'P27', label: 'Chennai Metro Phase II (Porur)' },
+  { slug: 'just-released', code: 'P28', label: 'Just Released' },
+  { slug: 'ap-liquor-procurement', code: 'P29', label: 'AP Liquor Procurement' },
 ];
 
 const TOPIC_LABELS: Record<string, string> = Object.fromEntries(TOPICS.map((t) => [t.slug, t.label]));
@@ -162,8 +184,14 @@ function PulseItem({
 }
 
 export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps) {
-  const [status, setStatus] = useState('');
-  const [topic, setTopic] = useState('');
+  const { pathname, search: urlSearch, hash, navigate } = useRouter();
+  const [status, setStatus] = useState(() => {
+    const raw = (new URLSearchParams(urlSearch).get('status') || '').trim().toLowerCase();
+    return raw === 'peer_review' ? 'in_review' : raw;
+  });
+  const [topic, setTopic] = useState(
+    () => (new URLSearchParams(urlSearch).get('mission') || '').trim(),
+  );
   const [sort, setSort] = useState<SortKey>('latest');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(0);
@@ -174,7 +202,6 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
   const [error, setError] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectTrend[]>([]);
   const [featured, setFeatured] = useState<FindingItem[]>([]);
-  const { pathname, search: urlSearch, hash, navigate } = useRouter();
   // A chosen day (YYYY-MM-DD, India Standard Time) lives in the URL (?date=) so a day can be shared.
   const [day, setDay] = useState<string>(() => parseValidDateParam(urlSearch));
   const [calendarOpen, setCalendarOpen] = useState(() => Boolean(day));
@@ -307,9 +334,23 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
               type="search"
               placeholder="Search a ministry, state, exam…"
               aria-label="Search findings"
+              maxLength={MAX_SEARCH_LENGTH}
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => setSearch(e.target.value.slice(0, MAX_SEARCH_LENGTH))}
             />
+            {search.length >= MAX_SEARCH_LENGTH - 25 && (
+              <span
+                className="font-mono tabular"
+                aria-live="polite"
+                style={{
+                  fontSize: 11,
+                  color: search.length >= MAX_SEARCH_LENGTH ? 'var(--ep-disputed-fg)' : 'var(--ink-3)',
+                  flexShrink: 0,
+                }}
+              >
+                {search.length}/{MAX_SEARCH_LENGTH}
+              </span>
+            )}
           </label>
           <select
             className="select-field pulse-status-filter"
@@ -411,40 +452,38 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
       )}
 
       {!error && findings.length > 0 && (
-        <>
-          {/* Laid out row by row in the chosen order. */}
-          <ul className={loading ? 'pulse-list is-loading' : 'pulse-list'}>
-            {findings.map((f) => (
-              <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />
-            ))}
-          </ul>
+        /* Laid out row by row in the chosen order. */
+        <ul className={loading ? 'pulse-list is-loading' : 'pulse-list'}>
+          {findings.map((f) => (
+            <PulseItem key={f.id} finding={f} onSelect={onSelectFinding} />
+          ))}
+        </ul>
+      )}
 
-          {(total > PAGE_SIZE || page > 0 || hasMore) && (
-            <nav className="pagination-bar" aria-label="Findings pagination">
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={page <= 0}
-                onClick={() => goToPage(Math.max(0, page - 1))}
-              >
-                <ChevronLeft size={14} aria-hidden="true" />
-                <span>Previous</span>
-              </button>
-              <span className="tabular" style={{ fontSize: 13, color: 'var(--ink-3)' }}>
-                Page {page + 1} of {totalPages.toLocaleString('en-IN')}
-              </span>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={!hasMore && page + 1 >= totalPages}
-                onClick={() => goToPage(page + 1)}
-              >
-                <span>Next</span>
-                <ChevronRight size={14} aria-hidden="true" />
-              </button>
-            </nav>
-          )}
-        </>
+      {!error && (total > PAGE_SIZE || page > 0 || hasMore) && (
+        <nav className="pagination-bar" aria-label="Findings pagination">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={page <= 0}
+            onClick={() => goToPage(Math.max(0, page - 1))}
+          >
+            <ChevronLeft size={14} aria-hidden="true" />
+            <span>Previous</span>
+          </button>
+          <span className="tabular" style={{ fontSize: 13, color: 'var(--ink-3)' }}>
+            Page {page + 1} of {totalPages.toLocaleString('en-IN')}
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={findings.length === 0 || (!hasMore && page + 1 >= totalPages)}
+            onClick={() => goToPage(page + 1)}
+          >
+            <span>Next</span>
+            <ChevronRight size={14} aria-hidden="true" />
+          </button>
+        </nav>
       )}
     </div>
   );

@@ -84,6 +84,19 @@ export function LiveAgentStrip({
 
   const pillWrapRef = useRef<HTMLDivElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
   const dragRef = useRef<{ down: boolean; startX: number; scrollLeft: number; moved: boolean }>({
     down: false,
     startX: 0,
@@ -148,11 +161,17 @@ export function LiveAgentStrip({
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(promptText);
-    if (ok) {
+    if (ok && mountedRef.current) {
       setCopied(true);
       onCopy?.(promptText);
       toast('Copied 1-line prompt — paste into Claude Code, Cursor, Codex, Antigravity, or Gemini CLI');
-      window.setTimeout(() => setCopied(false), 2200);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopied(false);
+      }, 2200);
     }
   };
 

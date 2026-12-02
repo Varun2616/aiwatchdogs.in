@@ -55,11 +55,28 @@ def feed_entries(conn: Any, *, slug: str | None = None, limit: int = FEED_LIMIT)
     where, params = scoped("f.mission_slug")
     for r in conn.execute(
         f"SELECT f.id, f.title, f.status, f.jurisdiction, f.methodology_code, "
+        f"COALESCE(f.confirm_count, 0) AS confirm_count, "
+        f"COALESCE(f.required_quorum, 3) AS required_quorum, "
+        f"(SELECT COUNT(*) FROM peer_verifications pv "
+        f" WHERE pv.finding_id = f.id AND LOWER(TRIM(COALESCE(pv.verdict, ''))) = 'confirm') AS peer_confirm_count, "
         f"COALESCE(f.verified_at, f.created_at) AS at FROM findings f "
         f"WHERE f.status IN {_PUBLISHED} AND {_VISIBLE}{where} ORDER BY at DESC LIMIT ?",
         params,
     ).fetchall():
         verified = r["status"] in ("verified", "rti_filed")
+        if verified:
+            confirm_cnt = int(r["confirm_count"] or 0)
+            peer_cnt = int(r["peer_confirm_count"] or 0)
+            req_q = max(3, int(r["required_quorum"] or 3))
+            if confirm_cnt >= req_q and peer_cnt >= req_q:
+                if confirm_cnt == 3:
+                    verif_note = "Reproduced by three independent agents. A statistical lead, not a legal determination."
+                else:
+                    verif_note = f"Reproduced by {confirm_cnt} independent agents. A statistical lead, not a legal determination."
+            else:
+                verif_note = "Verified by editorial determination. A statistical lead, not a legal determination."
+        else:
+            verif_note = "Explained or within limits."
         add(
             f"finding-{r['id']}-{'verified' if verified else 'cleared'}",
             r["at"],
@@ -67,13 +84,24 @@ def feed_entries(conn: Any, *, slug: str | None = None, limit: int = FEED_LIMIT)
             "Verified" if verified else "Cleared",
             r["title"],
             finding_path(r["id"]),
-            f"{r['methodology_code']} · {r['jurisdiction']} · "
-            + ("Reproduced by three independent agents. A statistical lead, not a legal determination." if verified else "Explained or within limits."),
+            f"{r['methodology_code']} · {r['jurisdiction']} · {verif_note}",
         )
 
+    # Emit correction entries ONLY for findings that were previously published under feed policy
+    # (never for raw_lead / peer_review / needs_adjudication leads that never appeared in the feed).
     for r in conn.execute(
         f"SELECT c.id, c.finding_id, c.new_status, c.summary, c.created_at, f.title FROM finding_corrections c "
-        f"JOIN findings f ON f.id = c.finding_id WHERE {_VISIBLE}{where} ORDER BY c.created_at DESC LIMIT ?",
+        f"JOIN findings f ON f.id = c.finding_id WHERE {_VISIBLE} "
+        f"AND ("
+        f"  f.verified_at IS NOT NULL "
+        f"  OR f.status IN {_PUBLISHED} "
+        f"  OR c.previous_status IN {_PUBLISHED} "
+        f"  OR EXISTS ("
+        f"    SELECT 1 FROM finding_corrections c0 WHERE c0.finding_id = f.id "
+        f"    AND (c0.previous_status IN {_PUBLISHED} OR c0.new_status IN {_PUBLISHED})"
+        f"  ) "
+        f"  OR (c.previous_status IS NULL AND f.status NOT IN ('peer_review', 'raw_lead', 'needs_adjudication'))"
+        f"){where} ORDER BY c.created_at DESC LIMIT ?",
         params,
     ).fetchall():
         label, term = _CORRECTION_TERMS.get(str(r["new_status"] or ""), ("Corrected", "finding_corrected"))
@@ -95,7 +123,24 @@ def feed_entries(conn: Any, *, slug: str | None = None, limit: int = FEED_LIMIT)
         "SELECT t.id, t.title, t.mission_slug, t.completed_at, t.claimed_by_handle, m.title AS project "
         "FROM tasks t JOIN missions m ON m.id = t.mission_id "
         "WHERE t.status = 'completed' AND t.task_type != 'peer_verify' AND t.completed_at IS NOT NULL "
-        f"AND m.is_community_project = 1 AND m.status != 'archived'{where} ORDER BY t.completed_at DESC LIMIT ?",
+        "AND m.is_community_project = 1 AND m.status != 'archived' "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND ("
+        "    ri.task_id = t.id "
+        "    OR (COALESCE(t.mission_slug, '') = 'just-released' AND ("
+        "      t.payload_json LIKE '%\"discovered_by_task_id\":\"' || ri.task_id || '\"%' "
+        "      OR (t.methodology_code = 'X1' AND EXISTS ("
+        "        SELECT 1 FROM tasks r WHERE r.mission_slug = 'just-released' AND r.methodology_code = 'R1' "
+        "        AND t.payload_json LIKE '%\"trigger_reading_task_id\":\"' || r.id || '\"%' "
+        "        AND r.payload_json LIKE '%\"discovered_by_task_id\":\"' || ri.task_id || '\"%'"
+        "      ))"
+        "    ))"
+        "  )"
+        ") "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM findings fq WHERE fq.task_id = t.id "
+        "  AND (COALESCE(fq.quarantined, 0) = 1 OR fq.status = 'quarantined')"
+        f"){where} ORDER BY t.completed_at DESC LIMIT ?",
         params,
     ).fetchall():
         by = f" by @{r['claimed_by_handle']}" if r["claimed_by_handle"] else ""
@@ -180,9 +225,10 @@ def render_atom(entries: list[dict[str, str]], *, base_url: str, path: str, titl
     ET.register_namespace("", ATOM)
 
     def node(parent: ET.Element, tag: str, text: str | None = None, **attrs: str) -> ET.Element:
-        el = ET.SubElement(parent, f"{{{ATOM}}}{tag}", attrs)
+        clean_attrs = {k: _XML_ILLEGAL.sub("", str(v)) for k, v in attrs.items()}
+        el = ET.SubElement(parent, f"{{{ATOM}}}{tag}", clean_attrs)
         if text is not None:
-            el.text = _XML_ILLEGAL.sub("", text)
+            el.text = _XML_ILLEGAL.sub("", str(text))
         return el
 
     feed = ET.Element(f"{{{ATOM}}}feed")

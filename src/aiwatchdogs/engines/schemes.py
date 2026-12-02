@@ -36,7 +36,7 @@ def _to_float_opt(value: Any) -> float | None:
         parsed = float(value)
         return parsed if math.isfinite(parsed) else None
     text = str(value).strip().replace(",", "").replace("₹", "").replace("INR", "").strip()
-    if not text or text in {"--", "-", "NA", "N/A", "null", "None"}:
+    if not text or text.lower() in {"--", "-", "na", "n/a", "null", "none"}:
         return None
     try:
         parsed = float(text)
@@ -45,12 +45,17 @@ def _to_float_opt(value: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
-def _first_num(rec: dict[str, Any], *keys: str, default: float = 0.0) -> float:
+def _first_num_opt(rec: dict[str, Any], *keys: str) -> float | None:
     for key in keys:
         val = _to_float_opt(rec.get(key))
         if val is not None:
             return val
-    return default
+    return None
+
+
+def _first_num(rec: dict[str, Any], *keys: str, default: float = 0.0) -> float:
+    val = _first_num_opt(rec, *keys)
+    return val if val is not None else default
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -65,16 +70,23 @@ def _safe_int(value: Any, default: int = 0) -> int:
 
 
 def _to_bool(value: Any, default: bool = True) -> bool:
+    opt = _to_bool_opt(value)
+    return opt if opt is not None else default
+
+
+def _to_bool_opt(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
-    if value is None or str(value).strip() == "":
-        return default
+    if value is None:
+        return None
     text = str(value).strip().lower()
+    if not text or text in {"na", "n/a", "null", "none", "unrecorded", "unknown", "--", "-"}:
+        return None
     if text in {"1", "true", "yes", "y"}:
         return True
     if text in {"0", "false", "no", "n"}:
         return False
-    return default
+    return None
 
 
 def _norm_str(value: Any, fallback: str = "") -> str:
@@ -108,7 +120,7 @@ def _parse_date(value: Any) -> date | None:
 
 
 def _detect_scheme(rec: dict[str, Any]) -> str:
-    explicit = _norm_str(rec.get("scheme")).upper()
+    explicit = _norm_str(rec.get("scheme") or rec.get("scheme_type")).upper()
     if explicit in {"PMGSY", "MPLADS", "MGNREGA"}:
         return explicit
     if any(
@@ -171,31 +183,25 @@ def _eval_pmgsy(idx: int, rec: dict[str, Any]) -> tuple[AuditLeadCandidate | Non
     dpr_cost = _first_num(rec, "dpr_cost_inr", default=sanctioned_cost)
     awarded_cost = _first_num(rec, "awarded_cost_inr", default=sanctioned_cost)
 
-    sanctioned_km = _to_float_opt(
-        rec.get("sanctioned_km")
-        if rec.get("sanctioned_km") not in (None, "")
-        else rec.get("LENGTH_OF_ROAD_WORK_SANCTIONED")
-    )
+    sanctioned_km = _first_num_opt(rec, "sanctioned_km", "LENGTH_OF_ROAD_WORK_SANCTIONED")
     # Strictly preserve missing completed_km as None — NEVER default missing physical progress to 0!
-    completed_km = _to_float_opt(
-        rec.get("completed_km")
-        if rec.get("completed_km") not in (None, "")
-        else rec.get("LENGTH_OF_ROAD_WORK_COMPLETED")
-    )
+    completed_km = _first_num_opt(rec, "completed_km", "LENGTH_OF_ROAD_WORK_COMPLETED")
     delay_months = _to_float(rec.get("delay_months", 0))
     dlp_unsat = _to_bool(rec.get("dlp_quality_unsatisfactory"), False)
 
     audited = max(sanctioned_cost, expenditure, dpr_cost, 0.0)
 
-    fin_pct: float | None = (
-        _to_float_opt(rec.get("financial_progress_pct"))
-        if rec.get("financial_progress_pct") not in (None, "")
-        else ((expenditure / sanctioned_cost) * 100.0 if sanctioned_cost > 0 else None)
-    )
+    explicit_fin_pct = _to_float_opt(rec.get("financial_progress_pct"))
+    if explicit_fin_pct is not None:
+        fin_pct: float | None = explicit_fin_pct
+    elif sanctioned_cost > 0 and expenditure >= 0:
+        fin_pct = (expenditure / sanctioned_cost) * 100.0
+    else:
+        fin_pct = None
     explicit_phys_pct = _to_float_opt(rec.get("physical_progress_pct"))
     if explicit_phys_pct is not None:
         phys_pct: float | None = explicit_phys_pct
-    elif sanctioned_km is not None and sanctioned_km > 0 and completed_km is not None:
+    elif sanctioned_km is not None and sanctioned_km > 0 and completed_km is not None and completed_km >= 0:
         phys_pct = (completed_km / sanctioned_km) * 100.0
     else:
         phys_pct = None
@@ -254,7 +260,7 @@ def _eval_pmgsy(idx: int, rec: dict[str, Any]) -> tuple[AuditLeadCandidate | Non
         if (fin_pct is not None and phys_pct is not None)
         else 0.0
     )
-    exposure = max(expenditure * gap_fraction, expenditure * 0.25 if dlp_unsat else 0.0)
+    exposure = max(0.0, expenditure * gap_fraction, expenditure * 0.25 if dlp_unsat else 0.0)
     severity = "critical" if (fin_pct is not None and phys_pct is not None and fin_pct >= 95.0 and phys_pct < 50.0) else (
         "high" if len(triggers) >= 2 or exposure >= 10_000_000 else "medium"
     )
@@ -358,24 +364,33 @@ def _eval_mplads(
     as_of_override: date | None = None,
 ) -> tuple[AuditLeadCandidate | None, float, bool]:
     """Evaluate an MPLADS work deterministically — NEVER calls date.today()."""
-    sanctioned = _first_num(rec, "sanctioned_inr", "sanctioned_cost_inr", "ALLOCATION AMOUNT")
-    has_release_col = any(
-        rec.get(k) not in (None, "") for k in ("released_inr", "expenditure_inr", "funds_released_pct")
-    )
-    released = _first_num(rec, "released_inr", "expenditure_inr")
+    sanctioned_opt = _first_num_opt(rec, "sanctioned_inr", "sanctioned_cost_inr", "ALLOCATION AMOUNT")
+    released_opt = _first_num_opt(rec, "released_inr", "expenditure_inr")
+    explicit_rel_pct = _to_float_opt(rec.get("funds_released_pct"))
+
+    sanctioned = sanctioned_opt if sanctioned_opt is not None else 0.0
+    released = released_opt if released_opt is not None else 0.0
+    has_release_col = (released_opt is not None) or (explicit_rel_pct is not None)
     audited = max(sanctioned, released, 0.0)
 
-    released_pct = (
-        _to_float(rec.get("funds_released_pct"))
-        if rec.get("funds_released_pct") not in (None, "")
-        else ((released / sanctioned) * 100.0 if (sanctioned > 0 and has_release_col) else 0.0)
-    )
-    status = _norm_str(rec.get("work_status") or rec.get("status") or rec.get("STATUS"), "in_progress").lower()
-    has_geotag_col = rec.get("has_geotag_photo") not in (None, "")
-    has_geotag = _to_bool(rec.get("has_geotag_photo"), True)
+    released_pct: float | None
+    if explicit_rel_pct is not None:
+        released_pct = explicit_rel_pct
+    elif released_opt is not None and sanctioned_opt is not None and sanctioned_opt > 0 and released_opt >= 0:
+        released_pct = (released_opt / sanctioned_opt) * 100.0
+    else:
+        released_pct = None
 
-    if status in {"unsanctioned", "rejected", "cancelled", ""}:
+    status_raw = _norm_str(rec.get("work_status") or rec.get("status") or rec.get("STATUS"), "in_progress").lower()
+    status_norm = re.sub(r"[\s\-]+", "_", status_raw).strip("_")
+    geotag_opt = _to_bool_opt(rec.get("has_geotag_photo"))
+    has_geotag_col = geotag_opt is not None
+
+    if status_norm in {"unsanctioned", "rejected", "cancelled", "canceled", ""}:
         return None, audited, False
+
+    is_completed_status = status_norm in {"completed", "complete", "finished"}
+    is_ongoing_status = status_norm in {"ongoing", "sanctioned", "in_progress", "under_execution", "work_in_progress"}
 
     explicit_elapsed = _to_float_opt(rec.get("months_elapsed"))
     s_dt = _parse_date(rec.get("sanction_date") or rec.get("RECOMMENDED DATE"))
@@ -385,31 +400,36 @@ def _eval_mplads(
     months_elapsed: float | None
     if explicit_elapsed is not None and explicit_elapsed >= 0:
         months_elapsed = explicit_elapsed
-    elif s_dt is not None and effective_as_of is not None:
-        months_elapsed = max(0.0, (effective_as_of - s_dt).days / 30.44)
+    elif s_dt is not None and effective_as_of is not None and effective_as_of >= s_dt:
+        months_elapsed = (effective_as_of - s_dt).days / 30.44
     else:
         months_elapsed = None
 
     triggers: list[str] = []
     if has_release_col:
-        if status != "completed" and months_elapsed is not None and months_elapsed > 12.0 and released_pct >= 80.0:
+        if (
+            not is_completed_status
+            and months_elapsed is not None
+            and months_elapsed > 12.0
+            and released_pct is not None
+            and released_pct >= 80.0
+        ):
             triggers.append(
                 f"incomplete_after_{months_elapsed:.1f}m (>12m)_with_{released_pct:.1f}%_released (>=80%)"
             )
-        if has_geotag_col and released_pct >= 80.0 and not has_geotag:
+        if geotag_opt is False and released_pct is not None and released_pct >= 80.0:
             triggers.append(f"missing_geotag_photo_with_{released_pct:.1f}%_released")
     else:
-        if status in {"ongoing", "sanctioned", "in_progress"} and months_elapsed is not None and months_elapsed > 12.0 and sanctioned > 0:
+        if is_ongoing_status and months_elapsed is not None and months_elapsed > 12.0 and sanctioned > 0:
             triggers.append(
-                f"status={status}_exceeding_12m_guideline ({months_elapsed:.1f}m since recommendation as of {effective_as_of.isoformat() if effective_as_of else 'recorded'})"
+                f"status={status_raw}_exceeding_12m_guideline ({months_elapsed:.1f}m since recommendation as of {effective_as_of.isoformat() if effective_as_of else 'recorded'})"
             )
 
     if not triggers:
-        # If age check could not run because as_of_date was omitted on an ongoing work, mark unevaluable!
+        # Undated or missing-as_of_date ongoing/incomplete works are unevaluable for duration rules, NEVER cleared!
         unevaluable = (
             months_elapsed is None
-            and status in {"ongoing", "sanctioned", "in_progress"}
-            and s_dt is not None
+            and (is_ongoing_status or (has_release_col and not is_completed_status))
         )
         return None, audited, unevaluable
 
@@ -431,26 +451,55 @@ def _eval_mplads(
     )
     jurisdiction = _fmt_jurisdiction(rec.get("jurisdiction") or rec.get("state") or rec.get("STATE"))
     fiscal_year = _norm_str(rec.get("fiscal_year"), "MPLADS Registry")
-    exposure = released if (has_release_col and released > 0) else sanctioned
+    exposure = max(
+        0.0,
+        released_opt if (released_opt is not None and released_opt > 0) else (sanctioned_opt if sanctioned_opt is not None else 0.0),
+    )
 
     severity = "high" if (len(triggers) >= 2 or (months_elapsed or 0.0) >= 24.0 or exposure >= 5_000_000.0) else "medium"
     as_of_iso = effective_as_of.isoformat() if effective_as_of else None
     elapsed_str = f"{months_elapsed:.1f} months" if months_elapsed is not None else "elapsed duration unrecorded"
+    geotag_str = (
+        f"geotagged verification={geotag_opt}"
+        if has_geotag_col
+        else "geotagged verification status unrecorded"
+    )
 
     if has_release_col:
+        if released_pct is not None and released_opt is not None and sanctioned_opt is not None:
+            funds_clause = (
+                f"{released_pct:.1f}% of sanctioned funds (INR {released_opt:,.0f} of INR {sanctioned_opt:,.0f}) "
+                f"have been released"
+            )
+        elif released_pct is not None and sanctioned_opt is not None:
+            funds_clause = (
+                f"{released_pct:.1f}% of sanctioned funds (sanctioned INR {sanctioned_opt:,.0f}; "
+                f"released amount unrecorded) have been released"
+            )
+        elif released_pct is not None:
+            funds_clause = (
+                f"{released_pct:.1f}% of sanctioned funds (sanctioned and released amounts unrecorded) "
+                f"have been released"
+            )
+        elif released_opt is not None:
+            funds_clause = (
+                f"INR {released_opt:,.0f} has been released (sanctioned amount and release share unrecorded)"
+            )
+        else:
+            funds_clause = "release figures partially unrecorded"
         detail_clause = (
-            f"{released_pct:.1f}% of sanctioned funds (INR {released:,.0f} of INR {sanctioned:,.0f}) "
-            f"have been released; status is '{status}' ({elapsed_str}, as_of_date={as_of_iso or 'unrecorded'}) "
-            f"with geotagged verification={has_geotag}."
+            f"{funds_clause}; status is '{status_raw}' ({elapsed_str}, as_of_date={as_of_iso or 'unrecorded'}) "
+            f"with {geotag_str}."
         )
     else:
         detail_clause = (
-            f"allocated outlay INR {sanctioned:,.0f} remains in '{status}' status after "
+            f"allocated outlay INR {sanctioned:,.0f} remains in '{status_raw}' status after "
             f"{elapsed_str} since recommendation (as_of_date={as_of_iso or 'unrecorded'}; "
             f"portal extract omits disbursement/geotag fields)."
         )
 
     row_num = _safe_int(rec.get("source_row_index"), idx + 1) or (idx + 1)
+    allocated_excerpt = f"INR {sanctioned_opt:,.0f}" if sanctioned_opt is not None else "unrecorded"
 
     return (
         AuditLeadCandidate(
@@ -478,13 +527,13 @@ def _eval_mplads(
                 "work_id": work_id,
                 "is_fallback_identifier": not bool(explicit_wid),
                 "identifier_source": "explicit_source_id" if explicit_wid else "synthetic_fallback_row_index",
-                "sanctioned_inr": round(sanctioned, 2),
-                "released_inr": round(released, 2) if has_release_col else None,
-                "funds_released_pct": round(released_pct, 2) if has_release_col else None,
+                "sanctioned_inr": round(sanctioned_opt, 2) if sanctioned_opt is not None else None,
+                "released_inr": round(released_opt, 2) if released_opt is not None else None,
+                "funds_released_pct": round(released_pct, 2) if released_pct is not None else None,
                 "months_elapsed": round(months_elapsed, 1) if months_elapsed is not None else None,
                 "as_of_date": as_of_iso,
-                "work_status": status,
-                "has_geotag_photo": has_geotag if has_geotag_col else None,
+                "work_status": status_raw,
+                "has_geotag_photo": geotag_opt,
                 "amount_type": "scheme_allocated_or_released_outlay",
             },
             rule_triggered="MPLADS e-SAKSHI Guidelines (>12m completion limit & asset verification: " + "; ".join(triggers) + ")",
@@ -495,9 +544,9 @@ def _eval_mplads(
                     "row_id": row_num,
                     "source_url": _norm_str(rec.get("source_url"), "https://mplads.mospi.gov.in"),
                     "excerpt": (
-                        f"MPLADS {work_id} ({entity}): status={status}, "
+                        f"MPLADS {work_id} ({entity}): status={status_raw}, "
                         f"elapsed={f'{months_elapsed:.1f}m' if months_elapsed is not None else 'N/A'} "
-                        f"(as_of={as_of_iso or 'N/A'}), allocated=INR {sanctioned:,.0f}"
+                        f"(as_of={as_of_iso or 'N/A'}), allocated={allocated_excerpt}"
                     ),
                 }
             ],
@@ -515,39 +564,97 @@ def _eval_mplads(
 
 def _eval_mgnrega(idx: int, rec: dict[str, Any]) -> tuple[AuditLeadCandidate | None, float, bool]:
     used_lakh_unit = False
-    if rec.get("wage_spend_inr") not in (None, ""):
-        wage_inr = _to_float(rec.get("wage_spend_inr", 0))
-    else:
-        wage_inr = _to_float(rec.get("Wages(Rs. In Lakhs)", 0)) * _INR_LAKH
-        used_lakh_unit = rec.get("Wages(Rs. In Lakhs)") not in (None, "")
-
-    if rec.get("material_spend_inr") not in (None, ""):
-        material_inr = _to_float(rec.get("material_spend_inr", 0))
-    else:
-        material_inr = _to_float(rec.get("Material and skilled Wages(Rs. In Lakhs)", 0)) * _INR_LAKH
-        if rec.get("Material and skilled Wages(Rs. In Lakhs)") not in (None, ""):
+    wage_opt = _to_float_opt(rec.get("wage_spend_inr"))
+    if wage_opt is None:
+        w_lakh = _to_float_opt(rec.get("Wages(Rs. In Lakhs)"))
+        if w_lakh is not None:
+            wage_opt = w_lakh * _INR_LAKH
             used_lakh_unit = True
 
-    total_exp_lakh_inr = _to_float(rec.get("Total Exp(Rs. in Lakhs.)", 0)) * _INR_LAKH
-    sa_flagged = _to_float(rec.get("social_audit_flagged_inr", 0))
-    sa_recovered = _to_float(rec.get("social_audit_recovered_inr", 0))
+    material_opt = _to_float_opt(rec.get("material_spend_inr"))
+    if material_opt is None:
+        m_lakh = _to_float_opt(rec.get("Material and skilled Wages(Rs. In Lakhs)"))
+        if m_lakh is not None:
+            material_opt = m_lakh * _INR_LAKH
+            used_lakh_unit = True
 
-    total_wm = wage_inr + material_inr
-    audited = max(total_wm, total_exp_lakh_inr, sa_flagged, 0.0)
-    material_share_pct = (material_inr / total_wm * 100.0) if total_wm > 0 else 0.0
-    unrecovered = max(0.0, sa_flagged - sa_recovered)
-    unrecovered_pct = (unrecovered / sa_flagged * 100.0) if sa_flagged > 0 else 0.0
+    total_exp_lakh_opt = _to_float_opt(rec.get("Total Exp(Rs. in Lakhs.)"))
+    total_exp_lakh_inr = (total_exp_lakh_opt * _INR_LAKH) if total_exp_lakh_opt is not None else 0.0
+    sa_flagged_opt = _to_float_opt(rec.get("social_audit_flagged_inr"))
+    sa_recovered_opt = _to_float_opt(rec.get("social_audit_recovered_inr"))
+
+    # Require BOTH inputs for each pair and reject negative spends/amounts (R3-106, R4-HIGH-39).
+    wm_negative = (wage_opt is not None and wage_opt < 0) or (material_opt is not None and material_opt < 0)
+    wm_partial = (wage_opt is not None) != (material_opt is not None)
+    can_eval_ratio = (
+        wage_opt is not None
+        and material_opt is not None
+        and not wm_negative
+        and (wage_opt + material_opt) > 0
+    )
+
+    sa_negative = (sa_flagged_opt is not None and sa_flagged_opt < 0) or (
+        sa_recovered_opt is not None and sa_recovered_opt < 0
+    )
+    sa_partial = (sa_flagged_opt is not None) != (sa_recovered_opt is not None)
+    can_eval_sa = (
+        sa_flagged_opt is not None
+        and sa_recovered_opt is not None
+        and not sa_negative
+    )
+
+    total_wm = (wage_opt + material_opt) if can_eval_ratio else 0.0
+    audited = max(
+        total_wm,
+        total_exp_lakh_inr if total_exp_lakh_inr > 0 else 0.0,
+        sa_flagged_opt if (sa_flagged_opt is not None and sa_flagged_opt > 0) else 0.0,
+        max(wage_opt or 0.0, 0.0) + max(material_opt or 0.0, 0.0),
+        0.0,
+    )
+
+    material_share_pct: float | None = (
+        (material_opt / total_wm * 100.0) if (can_eval_ratio and material_opt is not None) else None
+    )
+    unrecovered: float | None = (
+        max(0.0, sa_flagged_opt - sa_recovered_opt)
+        if (can_eval_sa and sa_flagged_opt is not None and sa_recovered_opt is not None)
+        else None
+    )
+    unrecovered_pct: float | None = (
+        (unrecovered / sa_flagged_opt * 100.0)
+        if (can_eval_sa and unrecovered is not None and sa_flagged_opt is not None and sa_flagged_opt > 0)
+        else (0.0 if can_eval_sa else None)
+    )
 
     triggers: list[str] = []
-    if total_wm > 0 and material_share_pct > 40.0:
+    has_ratio_breach = can_eval_ratio and material_share_pct is not None and material_share_pct > 40.0
+    if has_ratio_breach and material_share_pct is not None:
         triggers.append(f"material_ratio={material_share_pct:.1f}% > 40% statutory ceiling (60:40 breach)")
-    if sa_flagged > 0 and unrecovered >= 100_000.0 and unrecovered_pct >= 50.0:
+
+    has_sa_breach = (
+        can_eval_sa
+        and sa_flagged_opt is not None
+        and sa_flagged_opt > 0
+        and unrecovered is not None
+        and unrecovered_pct is not None
+        and unrecovered >= 100_000.0
+        and unrecovered_pct >= 50.0
+    )
+    if has_sa_breach and unrecovered is not None and unrecovered_pct is not None:
         triggers.append(
             f"unrecovered_R9.2_social_audit=INR {unrecovered:,.0f} ({unrecovered_pct:.1f}% pending)"
         )
 
     if not triggers:
-        return None, audited, False
+        # Missing paired inputs or invalid negative spends must remain unevaluable, never cleared!
+        unevaluable = (
+            (not can_eval_ratio and not can_eval_sa)
+            or wm_partial
+            or wm_negative
+            or sa_partial
+            or sa_negative
+        )
+        return None, audited, unevaluable
 
     state_raw = _norm_str(rec.get("state_name") or rec.get("state"))
     district_raw = _norm_str(rec.get("district_name") or rec.get("district"))
@@ -569,30 +676,59 @@ def _eval_mgnrega(idx: int, rec: dict[str, Any]) -> tuple[AuditLeadCandidate | N
     jurisdiction = _fmt_jurisdiction(rec.get("jurisdiction") or state_raw)
     fiscal_year = _norm_str(rec.get("fiscal_year"), "MGNREGA MIS")
 
-    excess_material = max(0.0, material_inr - 0.40 * total_wm) if material_share_pct > 40.0 else 0.0
-    exposure = excess_material + unrecovered
-    severity = "critical" if (material_share_pct >= 55.0 or unrecovered >= 5_000_000.0 or exposure >= 100_000_000.0) else (
-        "high" if len(triggers) >= 2 or exposure >= 10_000_000.0 else "medium"
+    excess_material = (
+        max(0.0, material_opt - 0.40 * total_wm)
+        if (has_ratio_breach and material_opt is not None)
+        else 0.0
+    )
+    sa_unrecovered_for_exposure = unrecovered if (has_sa_breach and unrecovered is not None) else 0.0
+    exposure = max(0.0, excess_material + sa_unrecovered_for_exposure)
+    severity = (
+        "critical"
+        if (
+            (material_share_pct is not None and material_share_pct >= 55.0)
+            or (unrecovered is not None and unrecovered >= 5_000_000.0)
+            or exposure >= 100_000_000.0
+        )
+        else ("high" if len(triggers) >= 2 or exposure >= 10_000_000.0 else "medium")
     )
     row_num = _safe_int(rec.get("source_row_index"), idx + 1) or (idx + 1)
 
-    has_ratio_breach = total_wm > 0 and material_share_pct > 40.0
-    has_sa_breach = sa_flagged > 0 and unrecovered >= 100_000.0 and unrecovered_pct >= 50.0
-    if has_ratio_breach and has_sa_breach:
+    if has_ratio_breach and has_sa_breach and material_share_pct is not None:
         lead_title = f"MGNREGA Compliance Lead: 60:40 Ratio ({material_share_pct:.1f}% Material) & R9.2 Social Audit — {entity}"
-    elif has_ratio_breach:
+    elif has_ratio_breach and material_share_pct is not None:
         lead_title = f"MGNREGA Compliance Lead: 60:40 Ratio ({material_share_pct:.1f}% Material) — {entity}"
     else:
-        lead_title = f"MGNREGA Compliance Lead: R9.2 Social Audit Unrecovered Outlay ({unrecovered_pct:.0f}% Pending) — {entity}"
+        lead_title = (
+            f"MGNREGA Compliance Lead: R9.2 Social Audit Unrecovered Outlay "
+            f"({unrecovered_pct if unrecovered_pct is not None else 0.0:.0f}% Pending) — {entity}"
+        )
+
+    ratio_clause = (
+        f"material expenditure share is {material_share_pct:.1f}% "
+        f"(wage INR {wage_opt:,.0f}, material INR {material_opt:,.0f}; excess above 40% ceiling INR {excess_material:,.0f})"
+        if (can_eval_ratio and material_share_pct is not None and wage_opt is not None and material_opt is not None)
+        else "wage/material expenditure ratio unrecorded"
+    )
+    sa_clause = (
+        f"unrecovered R9.2 Social Audit flagged outlay stands at INR {unrecovered:,.0f} of INR {sa_flagged_opt:,.0f}"
+        if (can_eval_sa and unrecovered is not None and sa_flagged_opt is not None)
+        else "R9.2 Social Audit recovery status unrecorded"
+    )
+    excerpt_ratio = (
+        f"material={material_share_pct:.1f}% (wage INR {wage_opt:,.0f}, mat INR {material_opt:,.0f})"
+        if (can_eval_ratio and material_share_pct is not None and wage_opt is not None and material_opt is not None)
+        else f"social_audit_unrecovered=INR {unrecovered:,.0f} of INR {sa_flagged_opt:,.0f}"
+        if (can_eval_sa and unrecovered is not None and sa_flagged_opt is not None)
+        else "MGNREGA indicators"
+    )
 
     return (
         AuditLeadCandidate(
             title=lead_title,
             summary=(
                 f"Public record anomaly in MGNREGA expenditure & social audit records for {entity} "
-                f"({jurisdiction}, {fiscal_year}): material expenditure share is {material_share_pct:.1f}% "
-                f"(wage INR {wage_inr:,.0f}, material INR {material_inr:,.0f}; excess above 40% ceiling INR {excess_material:,.0f}) "
-                f"and unrecovered R9.2 Social Audit flagged outlay stands at INR {unrecovered:,.0f} of INR {sa_flagged:,.0f}. "
+                f"({jurisdiction}, {fiscal_year}): {ratio_clause}; {sa_clause}. "
                 f"Indicators: {'; '.join(triggers)}."
             ),
             methodology_code="M7",
@@ -612,15 +748,15 @@ def _eval_mgnrega(idx: int, rec: dict[str, Any]) -> tuple[AuditLeadCandidate | N
                 "is_fallback_identifier": not bool(explicit_wid),
                 "identifier_source": "explicit_source_id" if explicit_wid else "synthetic_fallback_state_district",
                 "financial_unit": "INR (converted from MIS Rs. In Lakhs)" if used_lakh_unit else "INR",
-                "wage_spend_inr": round(wage_inr, 2),
-                "material_spend_inr": round(material_inr, 2),
-                "material_share_pct": round(material_share_pct, 2),
-                "wage_share_pct": round(100.0 - material_share_pct, 2) if total_wm > 0 else 0.0,
-                "excess_material_inr": round(excess_material, 2),
-                "social_audit_flagged_inr": round(sa_flagged, 2),
-                "social_audit_recovered_inr": round(sa_recovered, 2),
-                "social_audit_unrecovered_inr": round(unrecovered, 2),
-                "unrecovered_pct": round(unrecovered_pct, 2),
+                "wage_spend_inr": round(wage_opt, 2) if (can_eval_ratio and wage_opt is not None) else None,
+                "material_spend_inr": round(material_opt, 2) if (can_eval_ratio and material_opt is not None) else None,
+                "material_share_pct": round(material_share_pct, 2) if material_share_pct is not None else None,
+                "wage_share_pct": round(100.0 - material_share_pct, 2) if material_share_pct is not None else None,
+                "excess_material_inr": round(excess_material, 2) if can_eval_ratio else None,
+                "social_audit_flagged_inr": round(sa_flagged_opt, 2) if (can_eval_sa and sa_flagged_opt is not None) else None,
+                "social_audit_recovered_inr": round(sa_recovered_opt, 2) if (can_eval_sa and sa_recovered_opt is not None) else None,
+                "social_audit_unrecovered_inr": round(unrecovered, 2) if unrecovered is not None else None,
+                "unrecovered_pct": round(unrecovered_pct, 2) if unrecovered_pct is not None else None,
                 "amount_type": "scheme_wage_and_material_expenditure",
             },
             rule_triggered="MGNREGA Sec 22 / Schedule II (60:40 Ratio) & Sec 17 R9.2 Social Audit (" + "; ".join(triggers) + ")",
@@ -630,7 +766,7 @@ def _eval_mgnrega(idx: int, rec: dict[str, Any]) -> tuple[AuditLeadCandidate | N
                     "work_id": work_id,
                     "row_id": row_num,
                     "source_url": _norm_str(rec.get("source_url"), "https://nrega.nic.in"),
-                    "excerpt": f"MGNREGA {entity}: material={material_share_pct:.1f}% (wage INR {wage_inr:,.0f}, mat INR {material_inr:,.0f})",
+                    "excerpt": f"MGNREGA {entity}: {excerpt_ratio}",
                 }
             ],
             benign_explanations=[
@@ -670,10 +806,10 @@ def run_m7_welfare_schemes(
         elif scheme == "MGNREGA":
             lead, audited, unevaluable = _eval_mgnrega(idx, rec)
         else:
-            audited = _to_float(rec.get("sanctioned_inr", rec.get("expenditure_inr", 0)))
+            audited = max(0.0, _first_num(rec, "sanctioned_inr", "expenditure_inr", default=0.0))
             unevaluable = True
 
-        total_audited += audited
+        total_audited += max(0.0, audited)
         if lead is not None:
             leads.append(lead)
         elif unevaluable:
@@ -688,6 +824,7 @@ def run_m7_welfare_schemes(
     total_detected = len(sorted_leads)
     max_leads = int(ctx.get("max_leads", 5))
     top_leads = sorted_leads[:max_leads] if (max_leads > 0 and total_detected > max_leads) else sorted_leads
+    omitted_leads = max(0, total_detected - len(top_leads))
 
     lead_note = (
         f"top {len(top_leads)} of {total_detected} verification lead(s)"
@@ -706,6 +843,7 @@ def run_m7_welfare_schemes(
         summary_text,
         {
             "unevaluable_count": unevaluable_count,
+            "omitted_leads": omitted_leads,
             "as_of_date": as_of_override.isoformat() if as_of_override else None,
             "amount_type": "scheme_outlay_and_expenditure",
         },

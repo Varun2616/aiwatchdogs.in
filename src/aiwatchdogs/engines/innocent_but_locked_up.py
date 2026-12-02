@@ -359,6 +359,44 @@ def _lookup_path(rec: dict[str, Any], key: str) -> Any:
     return None
 
 
+_PAGE_RECORD_META_KEYS: frozenset[str] = frozenset(
+    {
+        "page",
+        "raw_text",
+        "text",
+        "document",
+        "secondary_sha256",
+        "secondary_format",
+        "secondary_url",
+        "source_ref",
+        "source_url",
+        "source_row_index",
+        "source_format",
+        "archive_member",
+        "jurisdiction",
+        "sha256",
+        "observed_sha256",
+    }
+)
+
+_SKIP_FLATTEN_KEYS: frozenset[str] = frozenset(
+    {
+        "document",
+        "secondary_sha256",
+        "secondary_format",
+        "secondary_url",
+        "source_ref",
+        "source_url",
+        "source_row_index",
+        "source_format",
+        "archive_member",
+        "jurisdiction",
+        "sha256",
+        "observed_sha256",
+    }
+)
+
+
 def _flatten_record_text(rec: Any, *, depth: int = 0) -> str:
     """Recursively flatten a structured JSON/CSV/PDF/HTML record into deterministic searchable text."""
     if depth > 12 or rec is None:
@@ -373,24 +411,14 @@ def _flatten_record_text(rec: Any, *, depth: int = 0) -> str:
         parts = [_flatten_record_text(item, depth=depth + 1) for item in rec[:500]]
         return " ".join(p for p in parts if p)
     if isinstance(rec, dict):
-        if isinstance(rec.get("raw_text"), str) and rec["raw_text"].strip():
-            return rec["raw_text"]
-        if isinstance(rec.get("text"), str) and rec["text"].strip():
-            return rec["text"]
-        skip_keys = {
-            "document",
-            "secondary_sha256",
-            "secondary_format",
-            "source_ref",
-            "source_url",
-            "source_row_index",
-            "source_format",
-            "archive_member",
-            "jurisdiction",
-        }
+        if depth == 0 and _is_page_text_record(rec):
+            if isinstance(rec.get("raw_text"), str) and rec["raw_text"].strip():
+                return rec["raw_text"]
+            if isinstance(rec.get("text"), str) and rec["text"].strip():
+                return rec["text"]
         parts = []
         for k, v in rec.items():
-            if k in skip_keys or v is None or v == "":
+            if k in _SKIP_FLATTEN_KEYS or v is None or v == "":
                 continue
             val_txt = _flatten_record_text(v, depth=depth + 1)
             if val_txt:
@@ -400,7 +428,24 @@ def _flatten_record_text(rec: Any, *, depth: int = 0) -> str:
 
 
 def _is_page_text_record(rec: dict[str, Any]) -> bool:
-    return "page" in rec and ("raw_text" in rec or "text" in rec)
+    if not isinstance(rec, dict):
+        return False
+    if "page" not in rec or ("raw_text" not in rec and "text" not in rec):
+        return False
+    return not (set(rec.keys()) - _PAGE_RECORD_META_KEYS)
+
+
+def _pool_has_field(pool: list[dict[str, Any]], field: str) -> bool:
+    for row in pool:
+        if _is_page_text_record(row):
+            continue
+        if _lookup_path(row, field) not in (None, ""):
+            return True
+    return False
+
+
+def _pool_has_archive_members(pool: list[dict[str, Any]]) -> bool:
+    return any(isinstance(r.get("archive_member"), str) and r["archive_member"].strip() for r in pool)
 
 
 def _split_primary_and_secondary(
@@ -713,6 +758,44 @@ def run_p10_innocent_but_locked_up(
     }
 
     case_key = str(spec.get("case_key") or "").strip()
+
+    # R4-HIGH-38: Fail closed on primary or secondary SHA-256 verification failure or digest mismatch.
+    if ctx.get("digest_verified") is False or ctx.get("secondary_digest_verified") is False:
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "digest_verification_failed",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P10 unevaluable ({case_key or 'unknown'}): artifact SHA-256 verification failed.",
+            meta,
+        )
+
+    expected_sha_early = str(ctx.get("expected_sha256") or "").strip().lower() or None
+    observed_sha_early = str(ctx.get("observed_sha256") or "").strip().lower() or None
+    if expected_sha_early and observed_sha_early and expected_sha_early != observed_sha_early:
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "primary_sha256_mismatch",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P10 unevaluable ({case_key or 'unknown'}): primary document SHA-256 mismatch.",
+            meta,
+        )
+
     if not records or not spec or not case_key:
         meta.update({"verdict": "unevaluable", "unevaluable_count": 1, "reason": "missing_records_or_spec"})
         return (
@@ -747,16 +830,18 @@ def run_p10_innocent_but_locked_up(
             meta,
         )
 
-    custody_tokens = [
-        str(t).strip()
-        for t in (spec.get("custody_order_evidence_tokens") or [])
-        if isinstance(t, str) and str(t).strip()
-    ]
-    contempt_tokens = [
-        str(t).strip()
-        for t in (spec.get("contempt_or_outcome_evidence_tokens") or [])
-        if isinstance(t, str) and str(t).strip()
-    ]
+    raw_custody_tokens = spec.get("custody_order_evidence_tokens")
+    raw_contempt_tokens = spec.get("contempt_or_outcome_evidence_tokens")
+    custody_tokens = (
+        [str(t).strip() for t in raw_custody_tokens if isinstance(t, str) and str(t).strip()]
+        if isinstance(raw_custody_tokens, list)
+        else []
+    )
+    contempt_tokens = (
+        [str(t).strip() for t in raw_contempt_tokens if isinstance(t, str) and str(t).strip()]
+        if isinstance(raw_contempt_tokens, list)
+        else []
+    )
     if len(custody_tokens) < MIN_EVIDENCE_TOKENS or len(contempt_tokens) < MIN_EVIDENCE_TOKENS:
         meta.update(
             {
@@ -814,17 +899,20 @@ def run_p10_innocent_but_locked_up(
             meta,
         )
 
-    stage_1 = bool(spec.get("stage_1_acquittal_verified"))
-    stage_2 = bool(spec.get("stage_2_continued_detention_verified"))
-    stage_3 = bool(spec.get("stage_3_contempt_verified"))
-    stage_4 = bool(spec.get("stage_4_release_verified"))
-    release_verified = bool(spec.get("release_verified")) or stage_4
+    stage_1 = spec.get("stage_1_acquittal_verified") is True
+    stage_2 = spec.get("stage_2_continued_detention_verified") is True
+    stage_3 = spec.get("stage_3_contempt_verified") is True
+    stage_4 = spec.get("stage_4_release_verified") is True
+    release_verified = (spec.get("release_verified") is True) or stage_4
 
     overrun_days = _parse_optional_nonneg_int(spec.get("overrun_days"))
     if overrun_days is None and acq_dt is not None and release_dt is not None:
         overrun_days = max(0, (release_dt - acq_dt).days)
 
-    if overrun_mechanism == "timely_release_or_compliant" and stage_2 and (overrun_days or 0) > 1:
+    # R4-MED-40: Never clear timely_release_or_compliant when overrun_days > 1, stage_2, or stage_3 contempt is set.
+    if overrun_mechanism == "timely_release_or_compliant" and (
+        (overrun_days is not None and overrun_days > 1) or stage_2 or stage_3
+    ):
         meta.update(
             {
                 "verdict": "unevaluable",
@@ -837,26 +925,114 @@ def run_p10_innocent_but_locked_up(
             [],
             0,
             0.0,
-            f"P10 unevaluable ({case_key}): timely_release_or_compliant conflicts with continued detention overrun > 1 day.",
+            f"P10 unevaluable ({case_key}): timely_release_or_compliant conflicts with custody overrun > 1 day or continued detention/contempt.",
             meta,
         )
 
     primary_records, secondary_records, sec_sha_from_recs = _split_primary_and_secondary(records)
-    selector = spec.get("record_selector") if isinstance(spec.get("record_selector"), dict) else {}
+
+    # R4-HIGH-38: Verify primary and secondary record-level & context-level observed SHA-256 against expected SHA-256.
+    if expected_sha_early:
+        for rec in primary_records:
+            rec_sha = str(rec.get("observed_sha256") or rec.get("sha256") or "").strip().lower()
+            if rec_sha and rec_sha != expected_sha_early:
+                meta.update(
+                    {
+                        "verdict": "unevaluable",
+                        "unevaluable_count": 1,
+                        "reason": "primary_sha256_mismatch",
+                        "case_key": case_key,
+                    }
+                )
+                return (
+                    [],
+                    0,
+                    0.0,
+                    f"P10 unevaluable ({case_key}): primary document SHA-256 mismatch.",
+                    meta,
+                )
+
+    expected_sec_sha_early = str(ctx.get("secondary_expected_sha256") or "").strip().lower() or None
+    if expected_sec_sha_early:
+        observed_sec_candidates: list[str] = []
+        for k in ("secondary_observed_sha256", "observed_secondary_sha256", "secondary_sha256"):
+            v = str(ctx.get(k) or "").strip().lower()
+            if v:
+                observed_sec_candidates.append(v)
+        for rec in secondary_records:
+            for k in ("secondary_sha256", "observed_sha256", "sha256"):
+                v = str(rec.get(k) or "").strip().lower()
+                if v:
+                    observed_sec_candidates.append(v)
+        if any(obs != expected_sec_sha_early for obs in observed_sec_candidates):
+            meta.update(
+                {
+                    "verdict": "unevaluable",
+                    "unevaluable_count": 1,
+                    "reason": "secondary_sha256_mismatch",
+                    "case_key": case_key,
+                }
+            )
+            return (
+                [],
+                0,
+                0.0,
+                f"P10 unevaluable ({case_key}): secondary document SHA-256 mismatch.",
+                meta,
+            )
+
+    raw_selector = spec.get("record_selector")
+    if raw_selector is not None and not isinstance(raw_selector, dict):
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "invalid_record_selector",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P10 unevaluable ({case_key}): record_selector must be an object when provided.",
+            meta,
+        )
+    selector = raw_selector if isinstance(raw_selector, dict) else {}
     secondary_role = str(spec.get("secondary_role") or "").strip().lower()
     if secondary_role not in VALID_SECONDARY_ROLES:
         secondary_role = "contempt_order_document" if secondary_records else ""
 
-    # Apply optional archive_member filter when archive records carry member metadata
+    # Apply optional archive_member filter (R4-HIGH-38: filter secondary_records even when primary_records is NOT an archive).
     archive_member = str(selector.get("archive_member") or "").strip()
+    secondary_archive_member = str(selector.get("secondary_archive_member") or "").strip()
     if archive_member:
-        filtered_pri, pri_arc_fail = _apply_archive_member_filter(primary_records, archive_member)
-        if not pri_arc_fail:
-            primary_records = filtered_pri
-        elif secondary_records:
-            filtered_sec, sec_arc_fail = _apply_archive_member_filter(secondary_records, archive_member)
-            if not sec_arc_fail:
-                secondary_records = filtered_sec
+        pri_is_arc = _pool_has_archive_members(primary_records)
+        sec_is_arc = _pool_has_archive_members(secondary_records)
+        if pri_is_arc:
+            filtered_pri, pri_arc_fail = _apply_archive_member_filter(primary_records, archive_member)
+            if not pri_arc_fail:
+                primary_records = filtered_pri
+            elif sec_is_arc and not secondary_archive_member:
+                filtered_sec, sec_arc_fail = _apply_archive_member_filter(secondary_records, archive_member)
+                if not sec_arc_fail:
+                    secondary_records = filtered_sec
+                else:
+                    meta.update(
+                        {
+                            "verdict": "unevaluable",
+                            "unevaluable_count": 1,
+                            "reason": "archive_member_not_found",
+                            "case_key": case_key,
+                        }
+                    )
+                    return (
+                        [],
+                        0,
+                        0.0,
+                        f"P10 unevaluable ({case_key}): archive_member '{archive_member}' not found in verified archive.",
+                        meta,
+                    )
             else:
                 meta.update(
                     {
@@ -873,24 +1049,27 @@ def run_p10_innocent_but_locked_up(
                     f"P10 unevaluable ({case_key}): archive_member '{archive_member}' not found in verified archive.",
                     meta,
                 )
-        else:
-            meta.update(
-                {
-                    "verdict": "unevaluable",
-                    "unevaluable_count": 1,
-                    "reason": "archive_member_not_found",
-                    "case_key": case_key,
-                }
-            )
-            return (
-                [],
-                0,
-                0.0,
-                f"P10 unevaluable ({case_key}): archive_member '{archive_member}' not found in verified archive.",
-                meta,
-            )
+        elif sec_is_arc and not secondary_archive_member:
+            filtered_sec, sec_arc_fail = _apply_archive_member_filter(secondary_records, archive_member)
+            if not sec_arc_fail:
+                secondary_records = filtered_sec
+            else:
+                meta.update(
+                    {
+                        "verdict": "unevaluable",
+                        "unevaluable_count": 1,
+                        "reason": "archive_member_not_found",
+                        "case_key": case_key,
+                    }
+                )
+                return (
+                    [],
+                    0,
+                    0.0,
+                    f"P10 unevaluable ({case_key}): archive_member '{archive_member}' not found in secondary archive.",
+                    meta,
+                )
 
-    secondary_archive_member = str(selector.get("secondary_archive_member") or "").strip()
     if secondary_archive_member:
         if not secondary_records:
             meta.update(
@@ -927,16 +1106,37 @@ def run_p10_innocent_but_locked_up(
             )
         secondary_records = filtered_sec_arc
 
-    # Apply structured record selector when match_field + match_value are specified.
-    if selector.get("match_field") and selector.get("match_value"):
-        filtered_pri, pri_failed = _apply_record_selector(primary_records, selector)
-        if not pri_failed:
-            primary_records = filtered_pri
-        elif secondary_records:
-            filtered_sec, sec_failed = _apply_record_selector(secondary_records, selector)
-            if not sec_failed:
-                secondary_records = filtered_sec
-            else:
+    # Apply structured record selector when match_field / match_value are specified (R4-MED-40).
+    mf_raw = selector.get("match_field")
+    mv_raw = selector.get("match_value")
+    mf_clean = str(mf_raw).strip() if isinstance(mf_raw, str) else ""
+    mv_clean = str(mv_raw).strip() if isinstance(mv_raw, str) else ""
+    if bool(mf_raw not in (None, "")) != bool(mv_raw not in (None, "")) or (
+        (mf_raw not in (None, "") or mv_raw not in (None, "")) and (not mf_clean or not mv_clean)
+    ):
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "invalid_record_selector",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P10 unevaluable ({case_key}): record_selector must provide non-empty match_field and match_value together.",
+            meta,
+        )
+
+    if mf_clean and mv_clean:
+        pri_has_field = _pool_has_field(primary_records, mf_clean)
+        sec_has_field = _pool_has_field(secondary_records, mf_clean)
+        matched_any = False
+        if pri_has_field:
+            filtered_pri, pri_failed = _apply_record_selector(primary_records, selector)
+            if pri_failed:
                 meta.update(
                     {
                         "verdict": "unevaluable",
@@ -949,10 +1149,32 @@ def run_p10_innocent_but_locked_up(
                     [],
                     0,
                     0.0,
-                    f"P10 unevaluable ({case_key}): record_selector matched 0 rows in verified document bytes.",
+                    f"P10 unevaluable ({case_key}): record_selector matched 0 rows in primary document bytes.",
                     meta,
                 )
-        else:
+            primary_records = filtered_pri
+            matched_any = True
+        if sec_has_field:
+            filtered_sec, sec_failed = _apply_record_selector(secondary_records, selector)
+            if sec_failed:
+                meta.update(
+                    {
+                        "verdict": "unevaluable",
+                        "unevaluable_count": 1,
+                        "reason": "record_selector_no_match",
+                        "case_key": case_key,
+                    }
+                )
+                return (
+                    [],
+                    0,
+                    0.0,
+                    f"P10 unevaluable ({case_key}): record_selector matched 0 rows in secondary document bytes.",
+                    meta,
+                )
+            secondary_records = filtered_sec
+            matched_any = True
+        if not matched_any:
             meta.update(
                 {
                     "verdict": "unevaluable",
@@ -976,8 +1198,14 @@ def run_p10_innocent_but_locked_up(
     secondary_url = str(ctx.get("secondary_url") or ctx.get("secondary_dataset_url") or "").strip()
     has_secondary = bool(secondary_records) or (bool(secondary_url) and secondary_url != retrieval_url)
 
-    order_page_hint = selector.get("order_page") if isinstance(selector.get("order_page"), int) else None
-    contempt_page_hint = selector.get("contempt_page") if isinstance(selector.get("contempt_page"), int) else None
+    raw_o_page = selector.get("order_page")
+    raw_c_page = selector.get("contempt_page")
+    order_page_hint = (
+        raw_o_page if isinstance(raw_o_page, int) and not isinstance(raw_o_page, bool) and raw_o_page > 0 else None
+    )
+    contempt_page_hint = (
+        raw_c_page if isinstance(raw_c_page, int) and not isinstance(raw_c_page, bool) and raw_c_page > 0 else None
+    )
 
     if has_secondary and secondary_role == "acquittal_order_document":
         custody_segments = secondary_segments
@@ -1150,7 +1378,7 @@ def run_p10_innocent_but_locked_up(
         clean_custody_text(spec.get("statutory_anchor"), max_len=240)
         or "Constitution of India Art. 21; Contempt of Courts Act 1971 Sec. 2(b)/12; SC FASTER Guidelines"
     )
-    is_anchor_case = bool(spec.get("is_anchor_case"))
+    is_anchor_case = spec.get("is_anchor_case") is True
 
     (
         flagged,
@@ -1197,8 +1425,17 @@ def run_p10_innocent_but_locked_up(
         )
         return [], 1, audited_inr, cleared_summary, meta
 
+    raw_record_url = str(selector.get("record_url") or "").strip()
+    safe_record_url = ""
+    if raw_record_url:
+        try:
+            validate_safe_http_url(raw_record_url, require_https=False, allow_private=False)
+            safe_record_url = raw_record_url
+        except ValueError:
+            safe_record_url = ""
+
     landing_url = str(
-        selector.get("record_url") or ctx.get("source_landing_page") or ctx.get("source_url") or retrieval_url
+        safe_record_url or ctx.get("source_landing_page") or ctx.get("source_url") or retrieval_url
     ).strip()
     expected_sha = str(ctx.get("expected_sha256") or "").strip().lower() or None
     expected_sec_sha = (
@@ -1568,8 +1805,19 @@ def validate_context(ctx: Any, where: str) -> list[str]:
         if isinstance(overrun_raw, bool) or not isinstance(overrun_raw, int) or overrun_raw < 0 or overrun_raw > 20_000:
             errors.append(f"{prefix}.overrun_days must be null or a non-negative integer (<= 20000).")
 
-    if mech == "timely_release_or_compliant" and spec.get("stage_2_continued_detention_verified") is True and isinstance(overrun_raw, int) and overrun_raw > 1:
-        errors.append(f"{prefix} timely_release_or_compliant cannot combine with continued detention overrun > 1 day.")
+    computed_overrun = (
+        overrun_raw
+        if (isinstance(overrun_raw, int) and not isinstance(overrun_raw, bool))
+        else ((rel_dt - acq_dt).days if (acq_dt is not None and rel_dt is not None and rel_dt >= acq_dt) else None)
+    )
+    if mech == "timely_release_or_compliant" and (
+        (computed_overrun is not None and computed_overrun > 1)
+        or spec.get("stage_2_continued_detention_verified") is True
+        or spec.get("stage_3_contempt_verified") is True
+    ):
+        errors.append(
+            f"{prefix} timely_release_or_compliant cannot combine with custody overrun > 1 day or continued detention/contempt."
+        )
 
     comp_raw = spec.get("compensation_inr")
     if comp_raw is not None:
@@ -1614,8 +1862,12 @@ def validate_context(ctx: Any, where: str) -> list[str]:
         else:
             mf = selector.get("match_field")
             mv = selector.get("match_value")
-            if bool(mf) != bool(mv):
-                errors.append(f"{prefix}.record_selector must provide match_field and match_value together.")
+            mf_present = isinstance(mf, str) and bool(mf.strip())
+            mv_present = isinstance(mv, str) and bool(mv.strip())
+            if (mf not in (None, "") or mv not in (None, "")) and not (mf_present and mv_present):
+                errors.append(
+                    f"{prefix}.record_selector must provide non-empty string match_field and match_value together."
+                )
             if mf not in (None, "") and (not isinstance(mf, str) or len(mf) > 80):
                 errors.append(f"{prefix}.record_selector.match_field must be <= 80 chars.")
             if mv not in (None, "") and (not isinstance(mv, str) or len(mv) > 160):

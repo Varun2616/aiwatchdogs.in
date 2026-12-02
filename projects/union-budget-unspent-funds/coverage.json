@@ -14,7 +14,9 @@
     "2024-25",
     "2025-26"
   ],
-  "tasks": 10000,
+  "tasks": 10011,
+  "ub1_tasks": 10000,
+  "reading_tasks": 11,
   "lines": 19208,
   "lines_with_actuals": 14679,
   "lines_alone": 8322,

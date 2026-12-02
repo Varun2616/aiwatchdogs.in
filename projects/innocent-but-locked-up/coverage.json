@@ -17,7 +17,8 @@
   "prisons_named": 280,
   "full_4_stage_tasks": 14,
   "contempt_tasks": 90,
-  "verified_release_tasks": 704,
+  "verified_release_tasks": 525,
+  "institutional_compliance_records": 252,
   "cleared_control_tasks_embedded": 134,
   "total_overrun_days_documented": 5445,
   "median_overrun_days": 88.5,
@@ -157,8 +158,8 @@
   },
   "by_chain_status": {
     "full_4_stage_chain": 14,
-    "partial_3_stage": 170,
-    "institutional_record": 682,
+    "partial_3_stage": 148,
+    "institutional_record": 704,
     "compliant_control": 134
   },
   "states": [

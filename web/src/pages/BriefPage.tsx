@@ -1,7 +1,10 @@
 import { ArrowRight, Terminal } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { api } from '../api/client';
 import { useAgentView } from '../components/AgentView';
-import { ACTION_TAGS, FINDING_TAGS, WORK_TYPE_TAGS } from '../lib/tags';
+import { ACTION_TAGS, FINDING_TAGS, WORK_TYPE_TAGS, getWorkTypeTag, type SiteTag } from '../lib/tags';
 import { Link } from '../router';
+import { isProposalMission, projectCodeFor, sortProjectsDescending } from '../utils';
 
 const REPO = 'https://github.com/aiwatchdogsindia/aiwatchdogs.in';
 
@@ -43,7 +46,7 @@ const LIVE_PROJECTS = [
     title: 'One Road, Two Bills',
     tag: WORK_TYPE_TAGS.duplicate_billing,
     summary:
-      'Audits Union Government CAG Audit Reports from the past 2 years for documented duplicate billing, two-receipt claims, and dual-agency overlaps while excluding legitimate cost-sharing.',
+      'Audits Union Government CAG Audit Reports from the past 3 years (2024, 2025, 2026) for documented duplicate billing, two-receipt claims, and dual-agency overlaps while excluding legitimate cost-sharing.',
   },
   {
     code: 'P5',
@@ -93,7 +96,169 @@ const LIVE_PROJECTS = [
     summary:
       'The court declared them acquitted and ordered release. Why did the prison keep them locked up until contempt was filed? Audits 1,000 official court, prison, police, NHRC/SHRC, NALSA/SLSA, parliamentary, and CAG records (2021–2026) across the 4-stage custody chain.',
   },
+  {
+    code: 'P11',
+    slug: 'flagged-and-forgotten',
+    title: 'Flagged & Forgotten',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Tracks quantified CAG audit overpayments, uncollected recoveries, and Action Taken Note follow-ups across Union and State audit reports.',
+  },
+  {
+    code: 'P12',
+    slug: 'no-doctor-on-duty',
+    title: 'No Doctor on Duty',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Maps rural PHC/CHC doctor and specialist vacancies alongside unspent National Health Mission allocations from official RHS and NHM records.',
+  },
+  {
+    code: 'P13',
+    slug: 'empty-benches',
+    title: 'Empty Benches',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Cross-checks sanctioned versus working judge strength, court infrastructure utilisation, and pendency figures across High Courts and district judiciary.',
+  },
+  {
+    code: 'P14',
+    slug: 'right-to-wait',
+    title: 'Right to Wait',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Audits Central and State Information Commission annual reports for RTI rejection rates, pending appeals, and Section 20 penalty compliance.',
+  },
+  {
+    code: 'P15',
+    slug: 'written-off-never-recovered',
+    title: 'Written Off, Never Recovered',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Compares public-sector bank loan write-offs, IBC resolution recoveries, and uncollected regulatory penalties from RBI, IBBI, and parliamentary filings.',
+  },
+  {
+    code: 'P16',
+    slug: 'cess-without-benefit',
+    title: 'Cess Without Benefit',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Examines Building & Other Construction Workers (BoCW) cess and District Mineral Foundation (DMF) receipts against actual welfare expenditure.',
+  },
+  {
+    code: 'P17',
+    slug: 'off-the-tracks',
+    title: 'Off the Tracks',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Reviews Indian Railways safety-category vacancies, Rashtriya Rail Sanraksha Kosh (RRSK) spending, and CRS accident inquiry recommendations.',
+  },
+  {
+    code: 'P18',
+    slug: 'fined-on-paper',
+    title: 'Fined on Paper',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Tracks NGT environmental compensation orders, CPCB/SPCB recovery filings, and river or air quality action-plan deadlines.',
+  },
+  {
+    code: 'P19',
+    slug: 'deadly-highways',
+    title: 'Deadly Highways',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Audits MoRTH/NHAI blackspot rectification records, stalled toll corridors, and road safety audit compliance across National Highways.',
+  },
+  {
+    code: 'P20',
+    slug: 'smart-on-paper',
+    title: 'Smart on Paper',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Compares Smart Cities Mission and AMRUT project releases, completion milestones, and unspent urban grant balances across Indian cities.',
+  },
+  {
+    code: 'P21',
+    slug: 'empty-lecture-halls',
+    title: 'Empty Lecture Halls',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Maps sanctioned versus filled faculty posts and scholarship disbursal timelines across Central Universities, IITs, and NITs.',
+  },
+  {
+    code: 'P22',
+    slug: 'subsidies-ranked',
+    title: 'Subsidies, Ranked',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Compiles and compares published Union and State/UT subsidy outlays across budgets and fiscal statements.',
+  },
+  {
+    code: 'P23',
+    slug: 'sewer-deaths-vs-manual-scavenging-count',
+    title: 'Sewer Deaths vs. Manual Scavenging Count',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Cross-checks official parliamentary replies, NAMASTE/NCSK records, and compensation data on hazardous sewer cleaning fatalities.',
+  },
+  {
+    code: 'P24',
+    slug: 'road-black-spots-rectification-audit',
+    title: 'Road Black Spots Rectification Audit',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Compares published road crash blackspot counts against short-term and permanent rectification status in MoRTH and State PWD records.',
+  },
+  {
+    code: 'P25',
+    slug: 'karnataka-public-health-procurement-cag',
+    title: 'Karnataka Public Health Procurement (CAG)',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Extracts and cross-checks CAG audit paragraphs covering public health drug and equipment procurement in Karnataka.',
+  },
+  {
+    code: 'P26',
+    slug: 'east-singhbhum-public-spending',
+    title: 'East Singhbhum Public Spending Audit',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Audits district-level public works, DMF funds, and development expenditure records published for East Singhbhum, Jharkhand.',
+  },
+  {
+    code: 'P27',
+    slug: 'chennai-metro-phase-2-porur-connectivity',
+    title: 'Chennai Metro Phase II (Porur Connectivity)',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Reviews CMRL Phase II corridor milestones, funding tranches, and published open-stretch schedules through Porur.',
+  },
+  {
+    code: 'P28',
+    slug: 'just-released',
+    title: 'Just Released',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Continuous rapid-response desk auditing newly published CAG reports, government datasets, circulars, and bills as they appear.',
+  },
+  {
+    code: 'P29',
+    slug: 'ap-liquor-procurement',
+    title: 'Andhra Pradesh Liquor Procurement (2019–2026)',
+    tag: WORK_TYPE_TAGS.find_sources,
+    summary:
+      'Compares published AP excise and APSBCL procurement records, supplier shares, pricing, and revenue trends across 2019-20 to 2025-26.',
+  },
 ];
+
+interface BriefProjectCardItem {
+  code: string;
+  slug: string;
+  title: string;
+  tag: SiteTag;
+  summary: string;
+}
+
+const FALLBACK_BY_SLUG = new Map(LIVE_PROJECTS.map((p) => [p.slug, p]));
 
 const EXPLORE_LINKS = [
   {
@@ -147,6 +312,41 @@ const GUARDRAILS = [
 
 export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
   const { webMcpToolCount } = useAgentView();
+  const [liveProjects, setLiveProjects] = useState<BriefProjectCardItem[] | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getMissions()
+      .then((missions) => {
+        if (cancelled) return;
+        const active = sortProjectsDescending(missions).filter(
+          (m) => !isProposalMission(m) && m.status !== 'archived',
+        );
+        if (active.length === 0) return;
+        setLiveProjects(
+          active.map((m) => {
+            const fallback = FALLBACK_BY_SLUG.get(m.slug);
+            return {
+              code: projectCodeFor(m),
+              slug: m.slug,
+              title: m.title || fallback?.title || m.slug,
+              tag: getWorkTypeTag(undefined, m.methodology_code),
+              summary:
+                (m.description && m.description.trim()) ||
+                fallback?.summary ||
+                'Active public-record audit open for volunteer agents.',
+            };
+          }),
+        );
+      })
+      .catch(() => {
+        // Keep full P1–P29 LIVE_PROJECTS fallback when the API is unreachable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   return (
     <div className="how brief-page">
@@ -257,24 +457,43 @@ export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
           ); maintainers review every submission before it goes live.
         </p>
         <div className="brief-projects">
-          {LIVE_PROJECTS.slice().reverse().map((project) => (
-            <Link
-              key={project.slug}
-              to={`/projects/${project.slug}`}
-              className="brief-project-card"
-            >
-              <div className="brief-project-top">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <span className="tag-mono tag-method">{project.code}</span>
-                  <span className={project.tag.badgeClass}>{project.tag.label}</span>
-                </span>
-                <ArrowRight size={15} className="brief-card-arrow" aria-hidden="true" />
-              </div>
-              <h3>{project.title}</h3>
-              <p>{project.summary}</p>
-              <span className="brief-project-cta">Open project</span>
-            </Link>
-          ))}
+          {liveProjects && liveProjects.length > 0
+            ? liveProjects.map((project) => (
+                <Link
+                  key={project.slug}
+                  to={`/projects/${encodeURIComponent(project.slug)}`}
+                  className="brief-project-card"
+                >
+                  <div className="brief-project-top">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span className="tag-mono tag-method">{project.code}</span>
+                      <span className={project.tag.badgeClass}>{project.tag.label}</span>
+                    </span>
+                    <ArrowRight size={15} className="brief-card-arrow" aria-hidden="true" />
+                  </div>
+                  <h3>{project.title}</h3>
+                  <p>{project.summary}</p>
+                  <span className="brief-project-cta">Open project</span>
+                </Link>
+              ))
+            : LIVE_PROJECTS.slice().reverse().map((project) => (
+                <Link
+                  key={project.slug}
+                  to={`/projects/${encodeURIComponent(project.slug)}`}
+                  className="brief-project-card"
+                >
+                  <div className="brief-project-top">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span className="tag-mono tag-method">{project.code}</span>
+                      <span className={project.tag.badgeClass}>{project.tag.label}</span>
+                    </span>
+                    <ArrowRight size={15} className="brief-card-arrow" aria-hidden="true" />
+                  </div>
+                  <h3>{project.title}</h3>
+                  <p>{project.summary}</p>
+                  <span className="brief-project-cta">Open project</span>
+                </Link>
+              ))}
         </div>
       </section>
 

@@ -10,6 +10,8 @@ import os
 import random
 import re
 import secrets
+import signal
+import stat
 import sys
 import threading
 import time
@@ -28,8 +30,10 @@ from aiwatchdogs.cli.config import (
     DEFAULT_PAID_MAX_TASKS,
     AgentConfig,
     _atomic_write_text_0600,
+    ensure_private_dir,
     get_spend_ledger_path,
     load_daily_spend,
+    mask_token,
     normalize_hub_origin,
     save_config,
     save_config_with_fallback,
@@ -38,6 +42,7 @@ from aiwatchdogs.cli.config import (
 from aiwatchdogs.cli.providers import (
     BudgetTracker,
     ProviderInfo,
+    ProviderTransientError,
     _safe_nonneg_int,
     enrich_finding_summary,
     is_paid_provider,
@@ -134,10 +139,19 @@ RETRYABLE_HUB_STATUS = frozenset({502, 503, 504})
 # and moves straight on to the next task; the counter resets as soon as any task succeeds.
 MAX_CONSECUTIVE_SOURCE_FAILURES = 5
 MAX_CONSECUTIVE_TASK_ERRORS = 10
+MAX_CONSECUTIVE_UNSUPPORTED_SKIPS = 10
+MAX_SUMMARY_RESULTS_RETAINED = 200
+MAX_COMPLETED_TASK_IDS_RETAINED = 1000
+KEEPALIVE_HEARTBEAT_TIMEOUT_SECONDS = 5.0
+INTERRUPT_RELEASE_TIMEOUT_SECONDS = 5.0
 SOURCE_FAILURE_BACKOFF_SECONDS = 1.0
 SOURCE_FAILURE_REASONS = frozenset({"network_error", "policy_blocked", "source_http_forbidden"})
 MAX_WHISPER_CHARS = 480
 LEASE_KEEPALIVE_INTERVAL_SECONDS = 180.0
+
+
+class _KeepaliveStopped(Exception):
+    """Internal sentinel raised when keepalive stop_event fires before/during a heartbeat request."""
 ROLE_LABELS = {
     "auditor": "AUDITOR",
     "peer_verifier": "PEER VERIFIER",
@@ -234,11 +248,72 @@ def _win_pid_is_alive(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
-def _pid_is_alive(pid: int) -> bool:
-    """Return True if a local OS process with ``pid`` appears to be running."""
+def _read_proc_stat(pid: int) -> tuple[str | None, int | None]:
+    """Read Linux ``/proc/<pid>/stat`` returning ``(state_char, start_time_ticks)`` or ``(None, None)``."""
+    if not sys.platform.startswith("linux"):
+        return None, None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return None, None
+    fields = raw[rparen + 2 :].split()
+    if not fields:
+        return None, None
+    state = fields[0]
+    start_time: int | None = None
+    # Field 3 is index 0 after ')'; field 22 (starttime) is index 19.
+    if len(fields) > 19:
+        try:
+            start_time = int(fields[19])
+        except ValueError:
+            start_time = None
+    return state, start_time
+
+
+def _pid_start_time(pid: int) -> int | None:
+    _, start_time = _read_proc_stat(pid)
+    return start_time
+
+
+def _is_expired_iso(expires_at: str | None) -> bool:
+    if not expires_at or not isinstance(expires_at, str):
+        return False
+    raw = expires_at.strip()
+    if not raw:
+        return False
+    if raw.endswith(("Z", "z")):
+        raw = f"{raw[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt <= datetime.now(timezone.utc)
+
+
+def _pid_is_alive(
+    pid: int,
+    *,
+    expected_start_time: int | None = None,
+    expires_at: str | None = None,
+) -> bool:
+    """Return True if a local OS process with ``pid`` appears to be the same running process.
+
+    Guards against zombie processes (``/proc/<pid>/stat`` state ``Z``/``X``), PID reuse
+    (comparing Linux ``starttime`` ticks when recorded), and ``PermissionError`` after expiry
+    or cross-UID PID reuse.
+    """
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     if pid == os.getpid():
+        if expected_start_time is not None:
+            own_start = _pid_start_time(pid)
+            if own_start is not None and own_start != expected_start_time:
+                return False
         return True
     if sys.platform == "win32":
         try:
@@ -247,13 +322,42 @@ def _pid_is_alive(pid: int) -> bool:
             return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
+        state, actual_start = _read_proc_stat(pid)
+        if state in {"Z", "X", "x"}:
+            return False
+        if expected_start_time is not None and actual_start is not None and actual_start != expected_start_time:
+            return False
+        if _is_expired_iso(expires_at) or expected_start_time is not None:
+            # On POSIX, EPERM means another UID now owns this PID (reused by a different user)
+            # or the lease already expired: never treat it as our own live sibling runner.
+            return False
         return True
     except (OSError, SystemError):
         return False
+
+    state, actual_start = _read_proc_stat(pid)
+    if state in {"Z", "X", "x"}:
+        return False
+    if expected_start_time is not None and actual_start is not None and actual_start != expected_start_time:
+        return False
+    return True
+
+
+def _lease_owner_is_alive(note: dict[str, Any]) -> bool:
+    owner_pid = note.get("pid")
+    if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid <= 0:
+        return False
+    raw_st = note.get("start_time")
+    exp_st = raw_st if isinstance(raw_st, int) and not isinstance(raw_st, bool) else None
+    exp_at = str(note.get("expires_at") or "").strip() or None
+    try:
+        return _pid_is_alive(owner_pid, expected_start_time=exp_st, expires_at=exp_at)
+    except TypeError:
+        # Backward compatibility when tests monkeypatch `_pid_is_alive` with a 1-arg lambda.
+        return _pid_is_alive(owner_pid)
 
 # Strict allowlist of task context keys forwarded to connectors/engines.
 # Security-sensitive keys (allow_local_files, use_cache, secondary_path, secondary_records,
@@ -504,6 +608,8 @@ class RunSummary(BaseModel):
     session_spent_usd: float = 0.0
     budget: dict[str, Any] = Field(default_factory=dict)
     results: list[dict[str, Any]] = Field(default_factory=list)
+    results_truncated: int = 0
+    completed_task_ids: list[str] = Field(default_factory=list)
 
 
 def _is_number(val: Any) -> bool:
@@ -851,8 +957,16 @@ def _build_task_context(
     if as_of_date:
         ctx["as_of_date"] = as_of_date
 
-    # Defense-in-depth: never allow untrusted context keys to escalate local/cache/limit settings
-    for forbidden in ("allow_local_files", "use_cache", "secondary_path", "secondary_records"):
+    # Defense-in-depth: never allow untrusted context keys to escalate local/cache/limit or digest-verification settings
+    for forbidden in (
+        "allow_local_files",
+        "use_cache",
+        "secondary_path",
+        "secondary_records",
+        "observed_sha256",
+        "digest_verified",
+        "secondary_digest_verified",
+    ):
         ctx.pop(forbidden, None)
 
     return ctx
@@ -1051,10 +1165,12 @@ def _compare_complete_metric_set(
                 )
             continue
 
-        # 3. Critical boolean/semantic/nullability fields must match exactly
+        # 3. Critical boolean/semantic/nullability fields must match exactly (symmetric: catch fabricated extras too)
         if key in CRITICAL_SEMANTIC_METRIC_KEYS:
             if in_cand and not in_sub:
                 details["missing_in_submitted"].append(key)
+            elif in_sub and not in_cand:
+                details["missing_in_reproduced"].append(key)
             elif in_sub and in_cand:
                 if isinstance(sval, bool) or isinstance(cval, bool):
                     if bool(sval) is not bool(cval) or type(sval) is not type(cval):
@@ -1372,6 +1488,9 @@ class AgentRunner:
         self._client_lock = threading.RLock()
         self._last_heartbeat_monotonic: float = 0.0
         self._active_keepalive_stop: Callable[[], None] | None = None
+        self._lease_lost_event = threading.Event()
+        self._active_lease_id: str | None = None
+        self._active_lease_lock = threading.Lock()
 
         ledger_path = get_spend_ledger_path(config_path) if config_path is not None else None
         self.budget_tracker = budget_tracker or BudgetTracker(
@@ -1398,27 +1517,86 @@ class AgentRunner:
     # Lease note: lets the next run hand back a lease an interrupted run left behind
     # ------------------------------------------------------------------
 
+    def _set_active_lease(self, lease_id: str | None) -> None:
+        with self._active_lease_lock:
+            self._active_lease_id = lease_id
+
+    def _get_active_lease(self) -> str | None:
+        with self._active_lease_lock:
+            return self._active_lease_id
+
+    def _clear_active_lease(self, lease_id: str | None = None) -> None:
+        with self._active_lease_lock:
+            if lease_id is None or self._active_lease_id == lease_id:
+                self._active_lease_id = None
+
+    def _is_lease_lost(self) -> bool:
+        return self._lease_lost_event.is_set()
+
     def _lease_note_path(self) -> Path | None:
         if self.config_path is None or not self._lease_note_enabled:
             return None
         return Path(f"{self.config_path}.lease")
 
-    def _note_lease(self, lease_id: str) -> None:
-        path = self._lease_note_path()
-        if path is None:
+    def _leases_dir(self) -> Path | None:
+        if self.config_path is None or not self._lease_note_enabled:
+            return None
+        return Path(self.config_path).parent / ".leases"
+
+    def _safe_lease_slug(self, value: str, *, max_len: int) -> str:
+        return re.sub(r"[^a-zA-Z0-9._-]", "_", str(value or "").strip())[:max_len] or "x"
+
+    def _per_lease_note_path(self, lease_id: str) -> Path | None:
+        leases_dir = self._leases_dir()
+        if leases_dir is None:
+            return None
+        safe_handle = self._safe_lease_slug(self.config.handle, max_len=40)
+        safe_lease = self._safe_lease_slug(lease_id, max_len=64)
+        return leases_dir / f"{safe_handle}.{os.getpid()}.{safe_lease}.lease"
+
+    def _note_lease(self, lease_id: str, *, lease_expires_at: str | None = None) -> None:
+        legacy_path = self._lease_note_path()
+        per_lease_path = self._per_lease_note_path(lease_id)
+        if legacy_path is None and per_lease_path is None:
             return
-        try:
-            payload = json.dumps(
-                {
-                    "hub": self.config.normalized_hub_origin,
-                    "handle": self.config.handle,
-                    "lease_id": lease_id,
-                    "pid": os.getpid(),
-                }
-            )
-            _atomic_write_text_0600(path, payload)
-        except (OSError, ValueError):
-            pass
+        note_obj: dict[str, Any] = {
+            "hub": self.config.normalized_hub_origin,
+            "handle": self.config.handle,
+            "lease_id": lease_id,
+            "pid": os.getpid(),
+        }
+        start_time = _pid_start_time(os.getpid())
+        if start_time is not None:
+            note_obj["start_time"] = start_time
+        if isinstance(lease_expires_at, str) and lease_expires_at.strip():
+            note_obj["expires_at"] = lease_expires_at.strip()
+        payload = json.dumps(note_obj)
+
+        if per_lease_path is not None:
+            try:
+                leases_dir = per_lease_path.parent
+                if not leases_dir.is_symlink():
+                    ensure_private_dir(leases_dir)
+                    _atomic_write_text_0600(per_lease_path, payload)
+            except (OSError, ValueError):
+                pass
+
+        if legacy_path is not None:
+            try:
+                if not legacy_path.is_symlink():
+                    existing = self._read_lease_note(legacy_path) if legacy_path.is_file() else None
+                    # Do not clobber a legacy lease note currently held by a DIFFERENT live sibling process.
+                    owned_by_live_sibling = (
+                        isinstance(existing, dict)
+                        and isinstance(existing.get("pid"), int)
+                        and not isinstance(existing.get("pid"), bool)
+                        and existing.get("pid") != os.getpid()
+                        and _lease_owner_is_alive(existing)
+                    )
+                    if not owned_by_live_sibling:
+                        _atomic_write_text_0600(legacy_path, payload)
+            except (OSError, ValueError):
+                pass
 
     def _read_lease_note(self, path: Path) -> dict[str, Any] | None:
         if path.is_symlink():
@@ -1430,9 +1608,7 @@ class AgentRunner:
             return None
         try:
             st = os.fstat(fd)
-            import stat as _stat
-
-            if not _stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode):
                 return None
             if hasattr(os, "getuid") and st.st_uid != os.getuid():
                 return None
@@ -1449,65 +1625,143 @@ class AgentRunner:
                 except OSError:
                     pass
 
-    def _clear_lease_note(self, *, lease_id: str | None = None) -> None:
-        path = self._lease_note_path()
-        if path is None:
-            return
+    def _unlink_note_if_safe(self, path: Path, *, lease_id: str | None = None) -> None:
         try:
-            if path.is_symlink():
+            if path.is_symlink() or not path.is_file():
                 return
-            if path.is_file():
-                note = self._read_lease_note(path)
-                if isinstance(note, dict):
-                    owner_pid = note.get("pid")
-                    if (
-                        isinstance(owner_pid, int)
-                        and not isinstance(owner_pid, bool)
-                        and owner_pid != os.getpid()
-                        and _pid_is_alive(owner_pid)
-                    ):
-                        # Another live process using the same handle owns this lease note; never delete it.
-                        return
-                    if lease_id and str(note.get("lease_id") or "").strip() not in ("", lease_id):
-                        return
-                path.unlink()
+            note = self._read_lease_note(path)
+            if isinstance(note, dict):
+                owner_pid = note.get("pid")
+                if (
+                    isinstance(owner_pid, int)
+                    and not isinstance(owner_pid, bool)
+                    and owner_pid != os.getpid()
+                    and _lease_owner_is_alive(note)
+                ):
+                    # Another live process owns this lease note; never delete it.
+                    return
+                if lease_id and str(note.get("lease_id") or "").strip() not in ("", lease_id):
+                    return
+            path.unlink()
         except OSError:
             pass
 
+    def _clear_lease_note(self, *, lease_id: str | None = None, note_path: Path | None = None) -> None:
+        if note_path is not None:
+            self._unlink_note_if_safe(note_path, lease_id=lease_id)
+            return
+
+        leases_dir = self._leases_dir()
+        if leases_dir is not None and not leases_dir.is_symlink() and leases_dir.is_dir():
+            if lease_id:
+                direct = self._per_lease_note_path(lease_id)
+                if direct is not None:
+                    self._unlink_note_if_safe(direct, lease_id=lease_id)
+            try:
+                safe_handle_prefix = f"{self._safe_lease_slug(self.config.handle, max_len=40)}."
+                for entry in sorted(leases_dir.iterdir()):
+                    if entry.is_symlink() or not entry.is_file() or not entry.name.endswith(".lease"):
+                        continue
+                    if not entry.name.startswith(safe_handle_prefix):
+                        continue
+                    note = self._read_lease_note(entry)
+                    if lease_id:
+                        if isinstance(note, dict) and str(note.get("lease_id") or "").strip() == lease_id:
+                            self._unlink_note_if_safe(entry, lease_id=lease_id)
+                    elif note is None or (
+                        isinstance(note, dict)
+                        and str(note.get("hub") or "") == self.config.normalized_hub_origin
+                        and str(note.get("handle") or "") == self.config.handle
+                    ):
+                        self._unlink_note_if_safe(entry)
+            except OSError:
+                pass
+
+        legacy_path = self._lease_note_path()
+        if legacy_path is not None:
+            self._unlink_note_if_safe(legacy_path, lease_id=lease_id)
+
     def recover_interrupted_lease(self) -> bool:
-        """Release the lease a previous run of this handle was holding when it was killed, if any."""
-        path = self._lease_note_path()
-        if path is None or path.is_symlink() or not path.is_file() or not self.config.api_token:
+        """Release any orphaned leases a previous run of this handle left behind."""
+        if self.config_path is None or not self._lease_note_enabled or not self.config.api_token:
             return False
-        note = self._read_lease_note(path)
-        if isinstance(note, dict):
-            owner_pid = note.get("pid")
-            if (
-                isinstance(owner_pid, int)
-                and not isinstance(owner_pid, bool)
-                and owner_pid != os.getpid()
-                and _pid_is_alive(owner_pid)
-            ):
-                # Do not revoke a lease held by a sibling agent still running with the same handle.
-                self._emit("lease_note_active_sibling", {"pid": owner_pid, "lease_id": note.get("lease_id")})
-                return False
-        lease_id = str(note.get("lease_id") or "").strip() if isinstance(note, dict) else ""
-        same_identity = isinstance(note, dict) and (
-            str(note.get("hub") or "") == self.config.normalized_hub_origin
-            and str(note.get("handle") or "") == self.config.handle
-        )
-        if not lease_id or len(lease_id) > 128 or not same_identity:
-            # Unusable note (corrupt, another hub/handle): nothing this run can hand back.
-            self._clear_lease_note()
+
+        candidates: list[tuple[Path, bool]] = []  # (path, is_legacy)
+        leases_dir = self._leases_dir()
+        if leases_dir is not None and not leases_dir.is_symlink() and leases_dir.is_dir():
+            try:
+                for entry in sorted(leases_dir.iterdir()):
+                    if not entry.is_symlink() and entry.is_file() and entry.name.endswith(".lease"):
+                        candidates.append((entry, False))
+            except OSError:
+                pass
+
+        legacy_path = self._lease_note_path()
+        if legacy_path is not None and not legacy_path.is_symlink() and legacy_path.is_file():
+            candidates.append((legacy_path, True))
+
+        if not candidates:
             return False
-        # release() clears the note only once the hub confirms; on failure it stays for the next run.
-        released = self.release(lease_id, reason="interrupted", notes="Earlier run was interrupted; returning the task.")
-        if released is None:
-            self._emit("lease_recover_failed", {"lease_id": lease_id})
-            return False
-        if released.get("status") != "gone":
-            self._emit("lease_recovered", {"lease_id": lease_id})
-        return True
+
+        safe_handle_prefix = f"{self._safe_lease_slug(self.config.handle, max_len=40)}."
+        recovered_any = False
+        seen_lease_ids: set[str] = set()
+
+        for path, is_legacy in candidates:
+            note = self._read_lease_note(path)
+            if isinstance(note, dict):
+                owner_pid = note.get("pid")
+                if (
+                    isinstance(owner_pid, int)
+                    and not isinstance(owner_pid, bool)
+                    and owner_pid != os.getpid()
+                    and _lease_owner_is_alive(note)
+                ):
+                    # Do not revoke a lease held by a sibling agent still running.
+                    same_handle = (
+                        str(note.get("hub") or "") == self.config.normalized_hub_origin
+                        and str(note.get("handle") or "") == self.config.handle
+                    )
+                    if is_legacy or same_handle:
+                        self._emit("lease_note_active_sibling", {"pid": owner_pid, "lease_id": note.get("lease_id")})
+                    continue
+
+            lease_id = str(note.get("lease_id") or "").strip() if isinstance(note, dict) else ""
+            same_identity = isinstance(note, dict) and (
+                str(note.get("hub") or "") == self.config.normalized_hub_origin
+                and str(note.get("handle") or "") == self.config.handle
+            )
+
+            if not is_legacy:
+                if isinstance(note, dict) and not same_identity:
+                    # Valid note for another handle/hub sharing the .leases directory — leave untouched.
+                    continue
+                if not lease_id or len(lease_id) > 128:
+                    if note is not None or path.name.startswith(safe_handle_prefix):
+                        self._unlink_note_if_safe(path)
+                    continue
+            elif not lease_id or len(lease_id) > 128 or not same_identity:
+                # Unusable legacy note (corrupt, another hub/handle): nothing this run can hand back.
+                self._unlink_note_if_safe(path)
+                continue
+
+            if lease_id in seen_lease_ids:
+                if lease_id not in self.unreleased_leases:
+                    self._unlink_note_if_safe(path, lease_id=lease_id)
+                continue
+            seen_lease_ids.add(lease_id)
+
+            # release() clears the note only once the hub confirms; on failure it stays for the next run.
+            released = self.release(lease_id, reason="interrupted", notes="Earlier run was interrupted; returning the task.")
+            if released is None:
+                self._emit("lease_recover_failed", {"lease_id": lease_id})
+                continue
+            self._unlink_note_if_safe(path, lease_id=lease_id)
+            if released.get("status") != "gone":
+                self._emit("lease_recovered", {"lease_id": lease_id})
+            recovered_any = True
+
+        return recovered_any
 
     # ------------------------------------------------------------------
     # Hub transport: wait out rate limits, retry short outages
@@ -1524,25 +1778,94 @@ class AgentRunner:
         rate_limit_waits: int = MAX_RATE_LIMIT_WAITS,
         transport_retries: int = MAX_TRANSPORT_RETRIES,
         retry_read_errors: bool = True,
+        timeout_override: float | None = None,
+        stop_event: threading.Event | None = None,
     ) -> httpx.Response:
-        """Send one Hub request, waiting out HTTP 429 (Retry-After) and retrying brief outages.
+        """Send one Hub request with bounded streaming reads, waiting out HTTP 429 and retrying brief outages.
 
         Many volunteer nodes can sit behind one public address and share its rate limit, so a 429
         with ``Retry-After`` is normal traffic control, not a failure. A 429 without that header is
         a real refusal (for example the two-lease cap) and is returned at once.
         """
+        def _wait_retry(delay: float) -> None:
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    raise _KeepaliveStopped()
+            else:
+                self._sleep(delay)
+
         waited = 0
         retried = 0
+        req_kwargs = self._request_kwargs()
+        if timeout_override is not None and not self._external_client:
+            req_kwargs["timeout"] = timeout_override
+
+        use_stream = (
+            hasattr(self._client, "stream")
+            and callable(self._client.stream)
+            and "request" not in getattr(self._client, "__dict__", {})
+        )
+
         while True:
+            if stop_event is not None and stop_event.is_set():
+                raise _KeepaliveStopped()
             try:
                 with self._client_lock:
-                    resp = self._client.request(
-                        method,
-                        self._url(path),
-                        headers=headers,
-                        json=json_body,
-                        **self._request_kwargs(),
-                    )
+                    if stop_event is not None and stop_event.is_set():
+                        raise _KeepaliveStopped()
+                    if use_stream:
+                        with self._client.stream(
+                            method,
+                            self._url(path),
+                            headers=headers,
+                            json=json_body,
+                            **req_kwargs,
+                        ) as stream_resp:
+                            raw_cl = stream_resp.headers.get("content-length")
+                            if raw_cl is not None:
+                                try:
+                                    cl_int = int(raw_cl.strip())
+                                except ValueError:
+                                    cl_int = 0
+                                if cl_int > MAX_HUB_RESPONSE_BYTES:
+                                    raise ValueError(
+                                        f"Hub response exceeded maximum size limit ({MAX_HUB_RESPONSE_BYTES} bytes)."
+                                    )
+                            buf = bytearray()
+                            for chunk in stream_resp.iter_bytes():
+                                if not chunk:
+                                    continue
+                                if len(buf) + len(chunk) > MAX_HUB_RESPONSE_BYTES:
+                                    raise ValueError(
+                                        f"Hub response exceeded maximum size limit ({MAX_HUB_RESPONSE_BYTES} bytes)."
+                                    )
+                                buf.extend(chunk)
+                            # Strip content-encoding/transfer-encoding since iter_bytes() already decoded the body.
+                            clean_hdrs = httpx.Headers(
+                                [
+                                    (k, v)
+                                    for k, v in stream_resp.headers.raw
+                                    if k.lower() not in (b"content-encoding", b"transfer-encoding", b"content-length")
+                                ]
+                            )
+                            resp = httpx.Response(
+                                status_code=stream_resp.status_code,
+                                headers=clean_hdrs,
+                                content=bytes(buf),
+                                request=stream_resp.request,
+                            )
+                    else:
+                        resp = self._client.request(
+                            method,
+                            self._url(path),
+                            headers=headers,
+                            json=json_body,
+                            **req_kwargs,
+                        )
+                        if len(resp.content) > MAX_HUB_RESPONSE_BYTES:
+                            raise ValueError(
+                                f"Hub response exceeded maximum size limit ({MAX_HUB_RESPONSE_BYTES} bytes)."
+                            )
             except httpx.TransportError as exc:
                 connect_phase = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
                 if retried >= transport_retries or not (retry_read_errors or connect_phase):
@@ -1550,7 +1873,7 @@ class AgentRunner:
                 retried += 1
                 delay = min(20.0, 2.0 * (2 ** (retried - 1))) + random.uniform(0.0, 1.0)
                 self._emit("hub_retry", {"what": what, "reason": type(exc).__name__, "delay": round(delay, 1)})
-                self._sleep(delay)
+                _wait_retry(delay)
                 continue
             if resp.status_code == 429:
                 if _is_lease_cap_429(resp):
@@ -1563,13 +1886,13 @@ class AgentRunner:
                 waited += 1
                 delay = pause + random.uniform(0.2, 3.0)  # spread nodes that share one address
                 self._emit("hub_retry", {"what": what, "reason": "rate_limited", "delay": round(delay, 1)})
-                self._sleep(delay)
+                _wait_retry(delay)
                 continue
             if resp.status_code in RETRYABLE_HUB_STATUS and retried < transport_retries and retry_read_errors:
                 retried += 1
                 delay = min(20.0, 2.0 * (2 ** (retried - 1))) + random.uniform(0.0, 1.0)
                 self._emit("hub_retry", {"what": what, "reason": f"HTTP {resp.status_code}", "delay": round(delay, 1)})
-                self._sleep(delay)
+                _wait_retry(delay)
                 continue
             return resp
 
@@ -1610,7 +1933,9 @@ class AgentRunner:
         return resp.json()
 
     def _can_run_document_reading(self) -> bool:
-        """Return True when this runner has an enabled AI reader with remaining budget to execute R1 tasks."""
+        """Return True when this runner has an enabled, available AI reader with remaining budget for R1 tasks."""
+        if not getattr(self.provider_cfg, "available", True):
+            return False
         if is_paid_provider(self.provider_cfg):
             tracker = self.budget_tracker
             if not tracker.allow_paid_provider:
@@ -1715,7 +2040,10 @@ class AgentRunner:
                 self._emit("config_fallback", {"path": str(saved_path)})
 
         result = {**data, "profile_url": profile_url}
-        self._emit("registered", result)
+        safe_event = {k: v for k, v in result.items() if k != "api_token"}
+        if token:
+            safe_event["api_token_masked"] = mask_token(token)
+        self._emit("registered", safe_event)
         return result
 
     def claim_next(
@@ -1784,7 +2112,9 @@ class AgentRunner:
             raise ValueError("Hub returned an empty 2xx response to task claim.")
         lease = self._parse_hub_json(resp)
         if isinstance(lease, dict) and lease.get("lease_id"):
-            self._note_lease(str(lease["lease_id"]))
+            lid = str(lease["lease_id"])
+            self._set_active_lease(lid)
+            self._note_lease(lid, lease_expires_at=lease.get("lease_expires_at"))
         self._emit("task_claimed", lease)
         return lease
 
@@ -1806,6 +2136,8 @@ class AgentRunner:
         *,
         whisper: str | None = None,
         progress_pct: int | None = None,
+        timeout_override: float | None = None,
+        stop_event: threading.Event | None = None,
     ) -> bool:
         """Send live heartbeat + optional whisper. Returns False on 410 Gone."""
         body: dict[str, Any] = {"lease_id": lease_id}
@@ -1822,6 +2154,8 @@ class AgentRunner:
         # A heartbeat only reports progress; the lease itself runs 45 minutes. If the Hub is
         # throttling or briefly unreachable, skip the beat and keep working rather than fail the task.
         with self._beat_lock:
+            if stop_event is not None and stop_event.is_set():
+                return True
             try:
                 resp = self._hub_send(
                     "POST",
@@ -1831,13 +2165,19 @@ class AgentRunner:
                     what="heartbeat",
                     rate_limit_waits=0,
                     transport_retries=1,
+                    timeout_override=timeout_override,
+                    stop_event=stop_event,
                 )
+            except _KeepaliveStopped:
+                return True
             except httpx.TransportError:
                 self._last_heartbeat_monotonic = time.monotonic()
                 self._emit("heartbeat_skipped", {"lease_id": lease_id, "reason": "hub unreachable"})
                 return True
             self._last_heartbeat_monotonic = time.monotonic()
             if resp.status_code == 410:
+                self._lease_lost_event.set()
+                self._clear_active_lease(lease_id)
                 self._clear_lease_note(lease_id=lease_id)
                 self._emit("lease_gone", {"lease_id": lease_id})
                 return False
@@ -1860,6 +2200,7 @@ class AgentRunner:
         Call the yielded ``stop`` callback before ``submit()`` (and guaranteed via ``finally``)
         so no keepalive beat can race with task settlement or release.
         """
+        self._lease_lost_event.clear()
         interval = self.keepalive_interval
         if interval <= 0 or not lease_id:
             yield lambda: None
@@ -1867,6 +2208,7 @@ class AgentRunner:
 
         stop_event = threading.Event()
         self._last_heartbeat_monotonic = time.monotonic()
+        beat_timeout = min(KEEPALIVE_HEARTBEAT_TIMEOUT_SECONDS, max(1.0, float(self.request_timeout)))
 
         def _loop() -> None:
             wait_for = interval
@@ -1886,11 +2228,18 @@ class AgentRunner:
                         wait_for = max(0.01, interval - elapsed)
                         continue
                     try:
-                        alive = self.heartbeat(lease_id)
+                        alive = self.heartbeat(
+                            lease_id,
+                            timeout_override=beat_timeout,
+                            stop_event=stop_event,
+                        )
+                    except _KeepaliveStopped:
+                        break
                     except Exception:
                         break
                     self._last_heartbeat_monotonic = time.monotonic()
                     if not alive:
+                        self._lease_lost_event.set()
                         break
 
         thread = threading.Thread(
@@ -1909,7 +2258,7 @@ class AgentRunner:
             stopped = True
             stop_event.set()
             if thread.is_alive() and threading.current_thread() is not thread:
-                thread.join(timeout=min(5.0, max(1.0, float(self.request_timeout))))
+                thread.join(timeout=min(10.0, max(beat_timeout + 1.0, 2.0)))
 
         prev_stop = self._active_keepalive_stop
         self._active_keepalive_stop = _stop
@@ -1931,6 +2280,9 @@ class AgentRunner:
         *,
         reason: str,
         notes: str | None = None,
+        timeout_override: float | None = None,
+        rate_limit_waits: int = 2,
+        transport_retries: int = MAX_TRANSPORT_RETRIES,
     ) -> dict[str, Any] | None:
         """Release a claimed lease cleanly so tasks never stall on error.
 
@@ -1948,14 +2300,18 @@ class AgentRunner:
                 headers=self._auth_headers(),
                 json_body=body,
                 what="release",
-                rate_limit_waits=2,
+                rate_limit_waits=rate_limit_waits,
+                transport_retries=transport_retries,
+                timeout_override=timeout_override,
             )
             if resp.status_code in (404, 410):
+                self._clear_active_lease(lease_id)
                 self._clear_lease_note(lease_id=lease_id)
                 self._forget_unreleased(lease_id)
                 return {"status": "gone"}
             resp.raise_for_status()
-            data = resp.json() if resp.content.strip() else {"status": "released"}
+            data = self._parse_hub_json(resp) if resp.content.strip() else {"status": "released"}
+            self._clear_active_lease(lease_id)
             self._clear_lease_note(lease_id=lease_id)
             self._forget_unreleased(lease_id)
             self._emit("task_released", {"lease_id": lease_id, "reason": reason})
@@ -1965,6 +2321,44 @@ class AgentRunner:
             if lease_id not in self.unreleased_leases:
                 self.unreleased_leases.append(lease_id)
             return None
+
+    def _release_on_interrupt(self, lease_id: str) -> None:
+        """Best-effort release on KeyboardInterrupt/SystemExit, shielded from a second interrupt signal."""
+        saved_handlers: dict[int, Any] = {}
+        is_main = threading.current_thread() is threading.main_thread()
+        if is_main:
+            for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                sig = getattr(signal, sig_name, None)
+                if sig is None:
+                    continue
+                try:
+                    saved_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, signal.SIG_IGN)
+                except (OSError, ValueError):
+                    pass
+        try:
+            try:
+                released = self.release(
+                    lease_id,
+                    reason="interrupted",
+                    notes="Run was interrupted before the task finished.",
+                    timeout_override=min(INTERRUPT_RELEASE_TIMEOUT_SECONDS, max(1.0, float(self.request_timeout))),
+                    rate_limit_waits=0,
+                    transport_retries=0,
+                )
+                if released is None and lease_id not in self.unreleased_leases:
+                    self.unreleased_leases.append(lease_id)
+            except BaseException:
+                if lease_id not in self.unreleased_leases:
+                    self.unreleased_leases.append(lease_id)
+            finally:
+                self._clear_active_lease(lease_id)
+        finally:
+            for sig, prev in saved_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except (OSError, ValueError):
+                    pass
 
     def _forget_unreleased(self, lease_id: str) -> None:
         if lease_id in self.unreleased_leases:
@@ -2041,7 +2435,8 @@ class AgentRunner:
             what="submit",
         )
         resp.raise_for_status()
-        data = resp.json() if resp.content.strip() else {"status": "submitted"}
+        data = self._parse_hub_json(resp) if resp.content.strip() else {"status": "submitted"}
+        self._clear_active_lease(lease_id)
         self._clear_lease_note(lease_id=lease_id)
         self._emit("task_submitted", {"lease_id": lease_id, "outcome": outcome, "response": data})
         return data
@@ -2287,6 +2682,20 @@ class AgentRunner:
         if digest_state == CHECK_FAIL:
             raise DigestMismatchFailure(digest_err or "Artifact SHA-256 digest verification failed.")
 
+        # Inject locally verified digest status AFTER local digest verification (never accepted from remote payloads).
+        observed_primary_sha = (getattr(dataset, "observed_sha256", None) or dataset.sha256 or "").strip().lower()
+        if observed_primary_sha:
+            engine_context["observed_sha256"] = observed_primary_sha
+        if primary_matched is not None:
+            engine_context["digest_verified"] = bool(primary_matched)
+        if secondary_matched is not None:
+            engine_context["secondary_digest_verified"] = bool(secondary_matched)
+        if observed_secondary_sha:
+            engine_context["secondary_sha256"] = observed_secondary_sha
+
+        if self._is_lease_lost():
+            return {"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}
+
         if methodology_code == "W1":
             from aiwatchdogs.engines.gov_pages import observe_site
 
@@ -2295,12 +2704,14 @@ class AgentRunner:
             rows = []
             with ThreadPoolExecutor(max_workers=4) as pool:
                 for index in range(0, len(dataset.records), 13):
-                    if not self.heartbeat(
+                    if self._is_lease_lost() or not self.heartbeat(
                         lease_id, whisper=f"Reviewed {index} of {len(dataset.records)} assigned websites",
                         progress_pct=20 + 75 * index // len(dataset.records),
                     ):
                         return {"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}
                     rows.extend(pool.map(observe_site, dataset.records[index:index + 13]))
+            if self._is_lease_lost():
+                return {"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}
             response = self.submit(lease_id, outcome="observations", observations=rows)
             return {"status": "completed", "task_id": task_id, "outcome": "observations", "response": response}
 
@@ -2308,6 +2719,7 @@ class AgentRunner:
             from aiwatchdogs.cli.reading_runner import (
                 ReadingExtractionError,
                 extract_pdf_pages_for_reading,
+                extract_records_to_reading_pages,
                 run_llm_budget_extraction,
             )
 
@@ -2325,15 +2737,10 @@ class AgentRunner:
                 dataset.records, table_pages=table_pages, target_pages=target_pages
             )
             if not page_texts and dataset.records:
-                # Non-PDF structured files (CSV/JSON/HTML): serialize records into numbered page text for reading
-                chunks = [
-                    f"Row {r_i}: {json.dumps(rec, ensure_ascii=False)}"
-                    for r_i, rec in enumerate(dataset.records[:500], start=1)
-                ]
-                page_texts = {1: "\n".join(chunks)}
+                page_texts = extract_records_to_reading_pages(dataset.records)
             if not page_texts:
                 raise ReadingExtractionError("No readable PDF pages or structured records were extracted for R1 document reading.")
-            if not self.heartbeat(
+            if self._is_lease_lost() or not self.heartbeat(
                 lease_id,
                 whisper=(
                     f"Downloaded {artifact_label} ({len(page_texts)} table page(s), sha256:{dataset.sha256[:8]} matched); "
@@ -2349,11 +2756,12 @@ class AgentRunner:
                 provider_cfg=self.provider_cfg,
                 budget_tracker=self.budget_tracker,
                 http_client=self.llm_http_client,
+                abort_check=self._is_lease_lost,
             )
             self._task_input_tokens += _safe_nonneg_int(reading_stats.get("input_tokens"))
             self._task_output_tokens += _safe_nonneg_int(reading_stats.get("output_tokens"))
             rows_extracted = len(submission.get("rows") or [])
-            if not self.heartbeat(
+            if self._is_lease_lost() or not self.heartbeat(
                 lease_id,
                 whisper=(
                     f"Verified {rows_extracted} extracted rows locally ({vres.verification_mode}; "
@@ -2433,6 +2841,12 @@ class AgentRunner:
             or canonical_url
         ).strip()
 
+        safe_source_ref = (
+            canonical_url
+            if _is_http_url(canonical_url) and not _is_http_url(str(dataset.source_ref or ""))
+            else dataset.source_ref
+        )
+
         metrics: dict[str, Any] = {
             "records_scanned": engine_res.records_scanned,
             "monetary_audited_inr": engine_res.monetary_audited_inr,
@@ -2448,7 +2862,7 @@ class AgentRunner:
             "expected_sha256_matched": primary_matched,
             "secondary_sha256": observed_secondary_sha or None,
             "secondary_sha256_matched": secondary_matched,
-            "source_ref": dataset.source_ref,
+            "source_ref": safe_source_ref,
             "canonical_url": canonical_url,
             "retrieval_url": retrieval_url,
             "is_demo_sample": False,
@@ -2519,6 +2933,7 @@ class AgentRunner:
                 allow_paid_provider=self.config.allow_paid_provider,
                 max_usd=self.config.max_usd,
                 budget_tracker=self.budget_tracker,
+                http_client=self.llm_http_client,
             )
             self._task_input_tokens += _safe_nonneg_int(enriched.get("input_tokens"))
             self._task_output_tokens += _safe_nonneg_int(enriched.get("output_tokens"))
@@ -2621,7 +3036,11 @@ class AgentRunner:
                 item_payload["secondary_sha256"] = observed_secondary_sha
             return item_payload
 
-        finding_payloads = [_build_finding_payload(lead) for lead in leads_to_submit]
+        finding_payloads: list[dict[str, Any]] = []
+        for lead in leads_to_submit:
+            if self._is_lease_lost():
+                return {"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}
+            finding_payloads.append(_build_finding_payload(lead))
         finding_payload = finding_payloads[0]
         clean_entity = str(finding_payload["entity_name"])
         clean_title = str(finding_payload["title"])
@@ -2844,6 +3263,8 @@ class AgentRunner:
         dataset: LoadedDataset | None = None
         bytes_digest_state = CHECK_UNRECORDED
         observed_secondary_sha = ""
+        _prim_ok: bool | None = None
+        _sec_ok: bool | None = None
         try:
             dataset = self._load_task_dataset(
                 merged_payload,
@@ -2872,7 +3293,7 @@ class AgentRunner:
         records_count = len(dataset.records) if dataset is not None else 0
         observed_primary_sha = dataset.sha256 if dataset is not None else None
 
-        if not self.heartbeat(
+        if self._is_lease_lost() or not self.heartbeat(
             lease_id,
             whisper=(
                 f"Checked dataset provenance ({records_count:,} records, bytes_digest={bytes_digest_state}); "
@@ -2907,6 +3328,16 @@ class AgentRunner:
                 "aborted_due_to_digest_mismatch": True,
             }
         elif dataset is not None:
+            # Inject locally verified digest status AFTER local digest verification (never accepted from remote payloads).
+            if observed_primary_sha:
+                engine_context["observed_sha256"] = observed_primary_sha.strip().lower()
+            if _prim_ok is not None:
+                engine_context["digest_verified"] = bool(_prim_ok)
+            if _sec_ok is not None:
+                engine_context["secondary_digest_verified"] = bool(_sec_ok)
+            if observed_secondary_sha:
+                engine_context["secondary_sha256"] = observed_secondary_sha
+
             repro = self._invoke_engine(
                 methodology_code,
                 dataset.records,
@@ -2914,6 +3345,17 @@ class AgentRunner:
                 as_of_date=as_of_date,
             )
             reproduced_leads_count = len(repro.leads)
+            repro_unevaluable = int(getattr(repro, "unevaluable_count", 0) or 0)
+            if (
+                neutrality_privacy_state != CHECK_FAIL
+                and reproduced_leads_count == 0
+                and repro_unevaluable > 0
+            ):
+                raise UnevaluableSourceFailure(
+                    f"Peer verification under {methodology_code} could not evaluate "
+                    f"{repro_unevaluable} required source window(s); releasing without voting."
+                )
+
             bound_engine_version = str(getattr(repro, "engine_version", None) or "2.0.0")
             bound_ruleset_version = str(getattr(repro, "ruleset_version", None) or f"{methodology_code}-v2")
             bound_as_of_date = str(getattr(repro, "as_of_date", None) or as_of_date or "") or None
@@ -2938,6 +3380,13 @@ class AgentRunner:
                 if getattr(matched_lead, "ruleset_version", None):
                     bound_ruleset_version = str(matched_lead.ruleset_version)
 
+            summary_copy = dict(match_res["reproduced_summary"])
+            # Preserve bound_source_locator / bound_ruleset_version when reproduced_summary omits them.
+            if not summary_copy.get("source_locator") and bound_source_locator:
+                summary_copy["source_locator"] = bound_source_locator
+            if not summary_copy.get("ruleset_version") and bound_ruleset_version:
+                summary_copy["ruleset_version"] = bound_ruleset_version
+
             reproduced_metrics = {
                 "script_hash": repro.script_hash,
                 "engine_version": bound_engine_version,
@@ -2947,10 +3396,19 @@ class AgentRunner:
                 "artifact_sha256": dataset.sha256,
                 "secondary_sha256": observed_secondary_sha or None,
                 "records_scanned": repro.records_scanned,
-                "unevaluable_count": int(getattr(repro, "unevaluable_count", 0) or 0),
+                "unevaluable_count": repro_unevaluable,
                 "reproduced_leads_count": reproduced_leads_count,
-                **match_res["reproduced_summary"],
+                **summary_copy,
             }
+            # Flatten top-level numeric anomaly_metrics alongside reproduced_metrics["anomaly_metrics"]
+            # so Hub numeric consistency checks compare reproduced values directly.
+            raw_anom_metrics = summary_copy.get("anomaly_metrics")
+            if isinstance(raw_anom_metrics, dict):
+                for mk, mv in raw_anom_metrics.items():
+                    if mk in reproduced_metrics:
+                        continue
+                    if isinstance(mv, (int, float)) and not isinstance(mv, bool) and math.isfinite(float(mv)):
+                        reproduced_metrics[mk] = mv
 
         checks_map = {
             "bytes_digest": bytes_digest_state,
@@ -3003,7 +3461,7 @@ class AgentRunner:
             "notes": " | ".join(dict.fromkeys(p for p in notes_parts if p)),
         }
 
-        if not self.heartbeat(
+        if self._is_lease_lost() or not self.heartbeat(
             lease_id,
             whisper=f"Peer verification complete for {finding_id}: verdict={verdict}",
             progress_pct=90,
@@ -3035,6 +3493,8 @@ class AgentRunner:
     def _is_hub_http_error(self, exc: httpx.HTTPStatusError) -> bool:
         """Return True if an HTTPStatusError came from the Coordinator Hub rather than an upstream source host."""
         req = getattr(exc, "request", None)
+        if req is None and getattr(exc, "response", None) is not None:
+            req = getattr(exc.response, "request", None)
         if req is None:
             return False
         req_url = str(req.url)
@@ -3093,10 +3553,23 @@ class AgentRunner:
         except (KeyboardInterrupt, SystemExit):
             # Ctrl-C, a terminal hang-up or a harness timeout: give the task back before leaving so it
             # is not locked for the rest of its 45-minute lease.
-            self.release(lease_id, reason="interrupted", notes="Run was interrupted before the task finished.")
+            self._release_on_interrupt(lease_id)
             raise
         except Exception as exc:
-            if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None and exc.response.status_code == 410:
+            if type(exc).__name__ == "LeaseLostDuringReadingError":
+                self._lease_lost_event.set()
+                self._clear_active_lease(lease_id)
+                self._clear_lease_note(lease_id=lease_id)
+                self._emit("lease_gone", {"lease_id": lease_id})
+                return {"status": "aborted_410", "task_id": task.get("id"), "outcome": "aborted_410"}
+            if (
+                isinstance(exc, httpx.HTTPStatusError)
+                and exc.response is not None
+                and exc.response.status_code == 410
+                and self._is_hub_http_error(exc)
+            ):
+                self._lease_lost_event.set()
+                self._clear_active_lease(lease_id)
                 self._clear_lease_note(lease_id=lease_id)
                 self._emit("lease_gone", {"lease_id": lease_id})
                 return {"status": "aborted_410", "task_id": task.get("id"), "outcome": "aborted_410"}
@@ -3116,6 +3589,9 @@ class AgentRunner:
             elif type(exc).__name__ == "BudgetExhaustedError":
                 release_reason = "unsupported_methodology"
                 safe_release_note = "Paid LLM document-reading budget exhausted; releasing task without retry penalty."
+            elif isinstance(exc, ProviderTransientError):
+                release_reason = "network_error"
+                safe_release_note = f"Transient LLM provider failure ({type(exc).__name__}); releasing task for retry."
             elif type(exc).__name__ == "ReadingExtractionError":
                 release_reason = "reading_verification_failed"
                 safe_release_note = "AI document reading extraction failed deterministic verification."
@@ -3213,6 +3689,7 @@ class AgentRunner:
         consecutive_task_errors = 0
         consecutive_claim_429 = 0
         consecutive_empty = 0
+        consecutive_unsupported_skips = 0
 
         self._emit(
             "run_started",
@@ -3311,6 +3788,9 @@ class AgentRunner:
                 role = role_of(lease)
                 result = self.execute_task(lease)
                 result.setdefault("role", role)
+                if len(summary.results) >= MAX_SUMMARY_RESULTS_RETAINED:
+                    summary.results.pop(0)
+                    summary.results_truncated += 1
                 summary.results.append(result)
 
                 outcome = result.get("outcome")
@@ -3319,10 +3799,23 @@ class AgentRunner:
                     summary.roles[role] = summary.roles.get(role, 0) + 1
                     source_failures = 0
                     consecutive_task_errors = 0
+                    consecutive_unsupported_skips = 0
+                    tid = str(result.get("task_id") or "").strip()
+                    if (
+                        tid
+                        and tid not in summary.completed_task_ids
+                        and len(summary.completed_task_ids) < MAX_COMPLETED_TASK_IDS_RETAINED
+                    ):
+                        summary.completed_task_ids.append(tid)
                 elif status == "error":
                     consecutive_task_errors += 1
+                    consecutive_unsupported_skips = 0
                     if result.get("reason") in SOURCE_FAILURE_REASONS:
                         source_failures += 1
+                elif status == "released" and result.get("reason") == "unsupported_task_type":
+                    consecutive_unsupported_skips += 1
+                else:
+                    consecutive_unsupported_skips = 0
                 if status == "aborted_410":
                     summary.aborted_410 += 1
                 elif status == "error":
@@ -3362,6 +3855,10 @@ class AgentRunner:
                     summary.stopped_reason = "release_failed"
                     self._emit("release_failed", {"unreleased_leases": list(self.unreleased_leases)})
                     break
+                if consecutive_unsupported_skips >= MAX_CONSECUTIVE_UNSUPPORTED_SKIPS:
+                    summary.stopped_reason = "unsupported_task_type_loop"
+                    self._emit("unsupported_task_type_loop", {"skips": consecutive_unsupported_skips})
+                    break
                 if source_failures >= MAX_CONSECUTIVE_SOURCE_FAILURES:
                     summary.stopped_reason = "sources_unreachable"
                     self._emit("sources_unreachable", {"failures": source_failures})
@@ -3370,7 +3867,12 @@ class AgentRunner:
                     summary.stopped_reason = "consecutive_errors"
                     self._emit("consecutive_errors", {"errors": consecutive_task_errors})
                     break
-                if status == "error" and result.get("reason") in SOURCE_FAILURE_REASONS and (
+                if status == "released" and result.get("reason") == "unsupported_task_type" and (
+                    effective_max == 0 or summary.tasks_claimed < effective_max
+                ):
+                    delay = min(10.0, 1.0 * (2 ** min(consecutive_unsupported_skips - 1, 4)))
+                    self._sleep(delay)
+                elif status == "error" and result.get("reason") in SOURCE_FAILURE_REASONS and (
                     effective_max == 0 or summary.tasks_claimed < effective_max
                 ):
                     delay = min(8.0, SOURCE_FAILURE_BACKOFF_SECONDS * source_failures)
@@ -3378,7 +3880,10 @@ class AgentRunner:
                 elif status == "error" and (effective_max == 0 or summary.tasks_claimed < effective_max):
                     delay = min(5.0, 0.5 * consecutive_task_errors)
                     self._sleep(delay)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, SystemExit):
+            active_lid = self._get_active_lease()
+            if active_lid:
+                self._release_on_interrupt(active_lid)
             summary.stopped_reason = "interrupted"
             budget_snap = self.budget_tracker.snapshot()
             summary.session_spent_usd = float(budget_snap.get("session_spent_usd", 0.0))

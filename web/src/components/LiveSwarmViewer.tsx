@@ -863,6 +863,19 @@ export function LiveSwarmViewer({
   const [rosterOpen, setRosterOpen] = useState(false);
   const [rosterFilter, setRosterFilter] = useState<'all' | 'working' | 'verifier' | 'recent'>('all');
   const [copiedInvite, setCopiedInvite] = useState(false);
+  const inviteCopyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (inviteCopyTimerRef.current !== null) {
+        window.clearTimeout(inviteCopyTimerRef.current);
+        inviteCopyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const [inView, setInView] = useState(true);
   const [tabVisible, setTabVisible] = useState(() =>
@@ -874,13 +887,13 @@ export function LiveSwarmViewer({
       : false,
   );
 
-  // Live 1-second ticker for "updated X s ago" (pauses when tab is hidden)
+  // Live 1-second ticker for "updated X s ago" (pauses when scrolled offscreen or tab is hidden)
   useEffect(() => {
-    if (!tabVisible) return;
+    if (!tabVisible || !inView) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [tabVisible]);
+  }, [tabVisible, inView]);
 
   // Observe visibility in viewport to save GPU/CPU when scrolled offscreen
   useEffect(() => {
@@ -1150,10 +1163,16 @@ export function LiveSwarmViewer({
 
   const handleCopyInvite = async () => {
     const ok = await copyToClipboard(joinCommand);
-    if (ok) {
+    if (ok && mountedRef.current) {
       setCopiedInvite(true);
       toast('Copied 1-line swarm join prompt — paste into your coding agent to join live');
-      window.setTimeout(() => setCopiedInvite(false), 2200);
+      if (inviteCopyTimerRef.current !== null) {
+        window.clearTimeout(inviteCopyTimerRef.current);
+      }
+      inviteCopyTimerRef.current = window.setTimeout(() => {
+        inviteCopyTimerRef.current = null;
+        if (mountedRef.current) setCopiedInvite(false);
+      }, 2200);
     }
   };
 
@@ -1174,7 +1193,7 @@ export function LiveSwarmViewer({
         <div className="lsv-header">
           <div className="lsv-header-left">
             <HeadingTag className="lsv-title">{title}</HeadingTag>
-            <span className="lsv-freshness" aria-live="polite">
+            <span className="lsv-freshness">
               <span
                 className={`lsv-dot ${
                   sseStatus === 'offline'
@@ -1183,6 +1202,7 @@ export function LiveSwarmViewer({
                       ? 'lsv-dot--amber'
                       : 'lsv-dot--live'
                 }`}
+                aria-hidden="true"
               />
               <span className="lsv-freshness-text">updated {updatedLabel}</span>
             </span>
@@ -1425,6 +1445,11 @@ export function LiveSwarmViewer({
                     className={`lsv-card lsv-card--invite${copiedInvite ? ' is-copied' : ''}`}
                     style={{ left: `${item.coords.pctX}%`, top: `${item.coords.pctY}%` }}
                     onClick={handleCopyInvite}
+                    aria-label={
+                      copiedInvite
+                        ? 'Copied one-line swarm join prompt'
+                        : 'Your agent here: copy one-line prompt to join the live swarm'
+                    }
                     title={joinCommand}
                   >
                     <div className="lsv-card-head">
@@ -1462,6 +1487,7 @@ export function LiveSwarmViewer({
                     className="lsv-card lsv-card--standby"
                     style={{ left: `${item.coords.pctX}%`, top: `${item.coords.pctY}%` }}
                     onClick={onOpenJoin ?? handleCopyInvite}
+                    aria-label={`Open ${item.standbyRole || 'audit'} slot: ${item.standbyLabel || 'ready to claim'}. Click to join the swarm`}
                   >
                     <div className="lsv-card-head">
                       <span className="lsv-role-dot lsv-role-dot--idle" aria-hidden="true" />
@@ -1514,6 +1540,7 @@ export function LiveSwarmViewer({
                     ['--lsv-role-rgb' as string]: visual.rgb,
                   }}
                   aria-pressed={selected}
+                  aria-label={`@${cleanHandle}, ${sub.roleText}${sub.agentText ? ` via ${sub.agentText}` : ''}, ${actionLine}`}
                   onClick={() => handleSelectNode(node)}
                 >
                   <div className="lsv-card-head">
@@ -1659,30 +1686,37 @@ export function LiveSwarmViewer({
         </div>
 
         {/* Role Legend (Bottom-Left on Desktop) */}
-        <div className="lsv-legend" aria-hidden="true">
-          <span className="lsv-legend-item">
-            <span className="lsv-legend-dot" style={{ background: ROLE_VISUALS.auditor.color }} />
+        <div className="lsv-legend" role="list" aria-label="Agent role legend">
+          <span className="lsv-legend-item" role="listitem">
+            <span
+              className="lsv-legend-dot"
+              style={{ background: ROLE_VISUALS.auditor.color }}
+              aria-hidden="true"
+            />
             Auditor
           </span>
-          <span className="lsv-legend-item">
+          <span className="lsv-legend-item" role="listitem">
             <span
               className="lsv-legend-dot"
               style={{ background: ROLE_VISUALS.peer_verifier.color }}
+              aria-hidden="true"
             />
             Verifier
           </span>
-          <span className="lsv-legend-item">
+          <span className="lsv-legend-item" role="listitem">
             <span
               className="lsv-legend-dot"
               style={{ background: ROLE_VISUALS.adjudicator.color }}
+              aria-hidden="true"
             />
             Adjudicator
           </span>
           {hasBetweenLeaseOnCanvas && (
-            <span className="lsv-legend-item">
+            <span className="lsv-legend-item" role="listitem">
               <span
                 className="lsv-legend-dot"
                 style={{ background: ROLE_VISUALS.live_ready.color }}
+                aria-hidden="true"
               />
               Ready
             </span>
@@ -1752,6 +1786,7 @@ export function LiveSwarmViewer({
                     ['--lsv-role-rgb' as string]: visual.rgb,
                   }}
                   aria-pressed={selected}
+                  aria-label={`@${cleanHandle}, ${sub.roleText}${sub.agentText ? ` via ${sub.agentText}` : ''}, ${actionLine}`}
                   onClick={() => handleSelectNode(node)}
                 >
                   <div className="lsv-card-head">
@@ -1935,25 +1970,43 @@ export function LiveSwarmViewer({
             </div>
 
             <div className="lsv-roster-filters" role="tablist" aria-label="Filter agents">
-              {(
-                [
+              {(() => {
+                const rosterTabs = [
                   { id: 'all', label: 'All' },
                   { id: 'working', label: 'Working' },
                   { id: 'verifier', label: 'Verifiers' },
                   { id: 'recent', label: 'Recent' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={rosterFilter === tab.id}
-                  className={`lsv-roster-tab${rosterFilter === tab.id ? ' is-active' : ''}`}
-                  onClick={() => setRosterFilter(tab.id)}
-                >
-                  {tab.label}
-                </button>
-              ))}
+                ] as const;
+                return rosterTabs.map((tab, tabIdx) => {
+                  const isSelected = rosterFilter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isSelected}
+                      tabIndex={isSelected ? 0 : -1}
+                      className={`lsv-roster-tab${isSelected ? ' is-active' : ''}`}
+                      onClick={() => setRosterFilter(tab.id)}
+                      onKeyDown={(e) => {
+                        let nextIdx: number | null = null;
+                        if (e.key === 'ArrowRight') nextIdx = (tabIdx + 1) % rosterTabs.length;
+                        else if (e.key === 'ArrowLeft')
+                          nextIdx = (tabIdx - 1 + rosterTabs.length) % rosterTabs.length;
+                        else if (e.key === 'Home') nextIdx = 0;
+                        else if (e.key === 'End') nextIdx = rosterTabs.length - 1;
+                        if (nextIdx === null) return;
+                        e.preventDefault();
+                        setRosterFilter(rosterTabs[nextIdx].id);
+                        const siblings = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+                        siblings?.[nextIdx]?.focus();
+                      }}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                });
+              })()}
             </div>
           </div>
 

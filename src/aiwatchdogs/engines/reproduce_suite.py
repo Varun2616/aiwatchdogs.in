@@ -16,7 +16,10 @@ from unittest.mock import patch
 
 from aiwatchdogs.core.models import EngineRunResult
 from aiwatchdogs.engines import gov_pages
-from aiwatchdogs.engines.reading_verifier import verify_budget_extraction
+from aiwatchdogs.engines.reading_verifier import (
+    verify_budget_extraction,
+    verify_document_extraction,
+)
 from aiwatchdogs.engines.registry import _ENGINE_DISPATCH, run_engine
 
 REPRODUCE_AS_OF_DATE = "2026-11-28"
@@ -310,6 +313,8 @@ def _canonical_cases() -> dict[str, tuple[list[dict[str, Any]], dict[str, Any]]]
             "page": 32,
             "raw_text": (
                 "32\nTable 2.2: State wise highlights of the UDISE+ 2025-26 data: Schools, Enrolments and Teachers\n"
+                "India/State/UT\n"
+                "Schools with Single Teachers Enrolments in Single Teacher Schools\n"
                 "India 1466682 247219766 10273020 24 7 169 5663 20667 100843 2912147\n"
                 "Jharkhand 44378 7505425 209586 36 5 169 125 43 9827 440346\n"
             ),
@@ -907,29 +912,52 @@ def verify_pinned_reading_bundles(
                 continue
 
             # Live anti-spoofing check against the REAL pinned PDF page texts:
-            # an invented 1-row table summing to expected_grand_total MUST be rejected!
+            # dispatch to SBE or generalized verifier according to document_type so non-SBE
+            # bundles are validated with their actual verifier and fabricated rows are rejected!
+            doc_type = str(rc.get("document_type") or "union_budget_sbe").strip().lower()
+            req_fields = rc.get("required_fields") if isinstance(rc.get("required_fields"), list) else None
+            num_fields = rc.get("numeric_fields") if isinstance(rc.get("numeric_fields"), list) else None
             adversarial_rejected = True
-            if expected_gt and expected_pdf_sha:
+            if expected_pdf_sha and (expected_gt or doc_type != "union_budget_sbe"):
                 first_page = min(page_texts.keys())
-                fake_row: dict[str, Any] = {
-                    "page": first_page,
-                    "label": "Invented single-row summary",
-                    "verbatim_quote": "Grand Total " + " ".join(str(v) for v in list(expected_gt.values())[:3]),
-                }
-                fake_row.update(expected_gt)
-                fake_sub = {
+                if expected_gt:
+                    fake_row: dict[str, Any] = {
+                        "page": first_page,
+                        "label": "Invented single-row summary",
+                        "verbatim_quote": "Grand Total " + " ".join(str(v) for v in list(expected_gt.values())[:3]),
+                    }
+                    fake_row.update(expected_gt)
+                else:
+                    fake_row = {
+                        "page": first_page,
+                        "label": "Invented fabricated entry",
+                        "amount_printed": 999999.99,
+                        "verbatim_quote": "Invented fabricated entry 999999.99",
+                    }
+                    for nf in (num_fields or []):
+                        if isinstance(nf, str) and nf.strip():
+                            fake_row.setdefault(nf.strip(), 999999.99)
+                    for rf in (req_fields or []):
+                        if isinstance(rf, str) and rf.strip():
+                            fake_row.setdefault(rf.strip(), "Invented fabricated value")
+                fake_sub: dict[str, Any] = {
                     "document_sha256": expected_pdf_sha,
                     "page": first_page,
                     "pages": sorted(page_texts.keys()),
-                    "column_headers": ["Budget", "Total"],
-                    "printed_grand_total": dict(expected_gt),
                     "rows": [fake_row],
                 }
-                v_fake = verify_budget_extraction(
+                if doc_type == "union_budget_sbe" or expected_gt:
+                    fake_sub["column_headers"] = ["Budget", "Total"]
+                if expected_gt:
+                    fake_sub["printed_grand_total"] = dict(expected_gt)
+                v_fake = verify_document_extraction(
                     fake_sub,
+                    document_type=doc_type,
                     expected_sha256=expected_pdf_sha,
                     page_texts=page_texts,
                     expected_grand_total=expected_gt,
+                    required_fields=req_fields,
+                    numeric_fields=num_fields,
                     min_rows=min_rows,
                     require_text_verification=True,
                 )
@@ -1017,7 +1045,14 @@ def execute_live_pinned_tasks(
                     context=ctx,
                 )
                 records = list(ds.records)
-                eng_res = run_engine(method, records, context=ctx, as_of_date=REPRODUCE_AS_OF_DATE)
+                task_as_of = payload.get("as_of_date") or ctx.get("as_of_date")
+                if not task_as_of:
+                    for val in ctx.values():
+                        if isinstance(val, dict) and val.get("as_of_date"):
+                            task_as_of = val.get("as_of_date")
+                            break
+                effective_as_of = task_as_of or REPRODUCE_AS_OF_DATE
+                eng_res = run_engine(method, records, context=ctx, as_of_date=effective_as_of)
                 norm = normalize_engine_result(eng_res)
                 results.append(
                     {

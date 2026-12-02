@@ -14,7 +14,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ._common import clean, fmt_crore, fmt_inr, fmt_pct, metrics, num
+from aiwatchdogs.core.safety import scan_forbidden_terms
+
+from ._common import clean, fmt_crore, fmt_inr, fmt_num, fmt_pct, metrics, num
 
 _HEADLINE_TARGET = 95
 _HEADLINE_MAX = 100
@@ -121,11 +123,30 @@ def _named(entity: str) -> str:
     return f"the {entity}" if _TAKES_ARTICLE.search(entity) else entity
 
 
-def _adds_up(a_val: float, b_val: float, diff_inr: float) -> bool:
+def _needs_exact_crore(a_val: float, b_val: float, diff_inr: float | None) -> bool:
+    """True when whole-crore rounding would collapse distinct endpoints or contradict a small gap."""
+    if abs(a_val - b_val) > 1e-6 and fmt_crore(a_val) == fmt_crore(b_val):
+        return True
+    if diff_inr is not None:
+        diff_cr = diff_inr / 1e7
+        if 0 < diff_cr < 5.0:
+            shown_a = round(a_val, 2 if abs(a_val) < 100 else 0)
+            shown_b = round(b_val, 2 if abs(b_val) < 100 else 0)
+            shown_d = round(diff_cr, 2 if abs(diff_cr) < 100 else 0)
+            if abs(abs(shown_a - shown_b) - shown_d) > 0.1 * diff_cr:
+                return True
+    return False
+
+
+def _fmt_exact_crore(value: float) -> str:
+    return f"₹{fmt_num(value, 2)} crore"
+
+
+def _adds_up(a_val: float, b_val: float, diff_inr: float, *, exact_precision: bool = False) -> bool:
     """False when rounding would print two figures whose gap visibly disagrees with the printed difference."""
 
     def shown(value: float) -> float:
-        return round(value, 2 if abs(value) < 100 else 0)
+        return round(value, 2 if (exact_precision or abs(value) < 100) else 0)
 
     return abs(abs(shown(a_val) - shown(b_val)) - shown(diff_inr / 1e7)) <= 0.5
 
@@ -224,11 +245,16 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
             gap_inr = expected
     # Lakh and thousand figures are left out: only the rupee difference is stored in a unit a reader uses.
     figures = exact is not None and unit == "crore" and bool(a_val) and bool(b_val)
-    if figures and gap_inr and not _adds_up(a_val or 0.0, b_val or 0.0, gap_inr):
+    exact_crore = bool(figures and a_val is not None and b_val is not None and _needs_exact_crore(a_val, b_val, gap_inr))
+    if figures and gap_inr and not _adds_up(a_val or 0.0, b_val or 0.0, gap_inr, exact_precision=exact_crore):
         gap_inr = None
     diff = fmt_inr(gap_inr)
-    a_text = fmt_crore(a_val) if figures else ""
-    b_text = fmt_crore(b_val) if figures else ""
+    if figures and a_val is not None and b_val is not None:
+        a_text = _fmt_exact_crore(a_val) if exact_crore else fmt_crore(a_val)
+        b_text = _fmt_exact_crore(b_val) if exact_crore else fmt_crore(b_val)
+    else:
+        a_text = ""
+        b_text = ""
 
     budget = _join(kind, "budget")
     spending = _join(kind, "spending")
@@ -257,6 +283,8 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
                 f"{papers} show the {year_budget} for {named} was revised {moved} by {pct_text} "
                 f"from the budget estimate{tail}."
             )
+        if scan_forbidden_terms(f"{headline} {brief}"):
+            return "", ""
         return headline, brief
 
     if a_name == "actual" and b_name == "be_of_actual_year":
@@ -276,6 +304,8 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
                 f"{papers} show actual {spending} for {named}{' ' + in_year if in_year else ''} "
                 f"was {pct_text} {above} the budget estimate{gap}."
             )
+        if scan_forbidden_terms(f"{headline} {brief}"):
+            return "", ""
         return headline, brief
 
     if a_name not in {"be", "be_next"}:
@@ -311,4 +341,6 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
         brief = f"{papers} set the {year_budget} for {named} at {a_text}. {base_sentence} {b_text}{gap}."
     else:
         brief = f"{papers} set the {year_budget} for {named} {pct_text} {above} {base_brief}{gap}."
+    if scan_forbidden_terms(f"{headline} {brief}"):
+        return "", ""
     return headline, brief

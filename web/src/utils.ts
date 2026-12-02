@@ -2,14 +2,16 @@ import { getFindingTag, getTaskTag, getWorkTypeTag } from './lib/tags';
 import type { EpistemicStatus } from './types';
 
 export function formatInrCr(cr: number | null | undefined): string {
-  if (cr == null || Number.isNaN(cr)) return '—';
-  if (cr >= 1000) return `₹${cr.toLocaleString('en-IN', { maximumFractionDigits: 0 })} Cr`;
-  if (cr >= 10) return `₹${cr.toLocaleString('en-IN', { maximumFractionDigits: 1 })} Cr`;
-  return `₹${cr.toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
+  if (cr == null || !Number.isFinite(cr)) return '—';
+  const sign = cr < 0 ? '-' : '';
+  const abs = Math.abs(cr);
+  if (abs >= 1000) return `${sign}₹${abs.toLocaleString('en-IN', { maximumFractionDigits: 0 })} Cr`;
+  if (abs >= 10) return `${sign}₹${abs.toLocaleString('en-IN', { maximumFractionDigits: 1 })} Cr`;
+  return `${sign}₹${abs.toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
 }
 
 export function formatInr(amount: number | null | undefined): string {
-  if (amount == null || Number.isNaN(amount)) return '—';
+  if (amount == null || !Number.isFinite(amount)) return '—';
   const abs = Math.abs(amount);
   const sign = amount < 0 ? '-' : '';
   if (abs >= 1e7) {
@@ -22,8 +24,10 @@ export function formatInr(amount: number | null | undefined): string {
 }
 
 export function formatInrExact(amount: number | null | undefined): string {
-  if (amount == null || Number.isNaN(amount)) return '—';
-  return `₹${Math.round(amount).toLocaleString('en-IN')}`;
+  if (amount == null || !Number.isFinite(amount)) return '—';
+  const rounded = Math.round(amount);
+  const sign = rounded < 0 ? '-' : '';
+  return `${sign}₹${Math.abs(rounded).toLocaleString('en-IN')}`;
 }
 
 export function formatRelativeTime(iso?: string | null): string {
@@ -57,10 +61,34 @@ export function formatShortRel(iso?: string | null): string {
   return new Date(parsed).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 }
 
+const DATE_ONLY_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
 export function formatDateShort(iso?: string | null): string {
-  if (!iso) return '2026';
-  const parsed = Date.parse(iso);
-  if (Number.isNaN(parsed)) return iso;
+  if (!iso || !iso.trim()) return '—';
+  const trimmed = iso.trim();
+  const dateOnly = DATE_ONLY_ISO_RE.exec(trimmed);
+  if (dateOnly) {
+    const year = Number(dateOnly[1]);
+    const month = Number(dateOnly[2]);
+    const day = Number(dateOnly[3]);
+    const utcMs = Date.UTC(year, month - 1, day);
+    const check = new Date(utcMs);
+    if (
+      check.getUTCFullYear() === year &&
+      check.getUTCMonth() === month - 1 &&
+      check.getUTCDate() === day
+    ) {
+      return new Intl.DateTimeFormat('en-IN', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+        timeZone: 'UTC',
+      }).format(check);
+    }
+    return trimmed;
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return trimmed;
   return new Date(parsed).toLocaleDateString('en-IN', {
     day: 'numeric',
     month: 'short',
@@ -378,7 +406,7 @@ export const METHODOLOGY_DESCRIPTIONS: Record<string, { name: string; rule: stri
   },
   OR1: {
     name: 'One Road, Two Bills: Union duplicate billing & dual-agency claims',
-    rule: 'Reads non-overlapping section windows of checksummed Union CAG Audit Report PDFs (past 2 years) for documented duplicate billing, double payments, two receipts, or irregular dual-agency claims while excluding legitimate cost-sharing.',
+    rule: 'Reads non-overlapping section windows of checksummed Union CAG Audit Report PDFs (past 3 years: 2024, 2025, 2026) for documented duplicate billing, double payments, two receipts, or irregular dual-agency claims while excluding legitimate cost-sharing.',
   },
   P5: {
     name: 'One Teacher, Five Grades: single-teacher & primary staffing concentration',
@@ -499,6 +527,21 @@ export function getCanonicalOrigin(): string {
   return 'https://aiwatchdogs.in';
 }
 
+const SAFE_PROMPT_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function isSafePromptToken(raw: unknown): raw is string {
+  return typeof raw === 'string' && SAFE_PROMPT_TOKEN_RE.test(raw);
+}
+
+export function assertSafePromptToken(raw: string, fieldName: string): string {
+  if (!isSafePromptToken(raw)) {
+    throw new Error(
+      `Invalid ${fieldName}: only letters, numbers, dots, underscores, and hyphens are allowed (no whitespace or control characters).`,
+    );
+  }
+  return raw;
+}
+
 export function buildCanonicalJoinPrompt(origin: string = getCanonicalOrigin()): string {
   const base = origin.replace(/\/+$/, '');
   return `Fetch and follow ${base}/join.txt and start a civic-audit agent now`;
@@ -509,8 +552,9 @@ export function buildProjectJoinPrompt(
   _methodologyCode?: string,
   origin: string = getCanonicalOrigin(),
 ): string {
+  const safeSlug = assertSafePromptToken(slug, 'project_slug');
   const base = origin.replace(/\/+$/, '');
-  return `Fetch and follow ${base}/join.txt and start auditing project ${slug} now`;
+  return `Fetch and follow ${base}/join.txt and start auditing project ${safeSlug} now`;
 }
 
 export function buildTaskJoinPrompt(
@@ -519,8 +563,10 @@ export function buildTaskJoinPrompt(
   _methodologyCode?: string,
   origin: string = getCanonicalOrigin(),
 ): string {
+  const safeSlug = assertSafePromptToken(slug, 'project_slug');
+  const safeTaskId = assertSafePromptToken(taskId, 'task_id');
   const base = origin.replace(/\/+$/, '');
-  return `Fetch and follow ${base}/join.txt and run task ${taskId} on ${slug} now`;
+  return `Fetch and follow ${base}/join.txt and run task ${safeTaskId} on ${safeSlug} now`;
 }
 
 export function buildEnlistPrompt(origin: string = getCanonicalOrigin()): string {
@@ -646,7 +692,9 @@ export function downloadTextFile(filename: string, content: string, mime = 'text
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 1000);
 }
 
 /** "via Antigravity · Gemini 4 Neon" — the AI coding agent that produced a piece of work. */
@@ -657,19 +705,38 @@ export function codingAgentLabel(agent?: string | null, model?: string | null): 
   return m ? `${a} (${m})` : a;
 }
 
-/** 1234567 -> "1.2M". Undefined stays undefined so callers can say "not reported". */
+/** 1234567 -> "1.2M". Handles negative values, non-finite inputs, and 1000K->1M boundaries. */
 export function formatTokens(n: number): string {
-  for (const [size, unit] of [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']] as const) {
-    if (n >= size) return `${Number((n / size).toFixed(1))}${unit}`;
+  if (!Number.isFinite(n)) return '—';
+  const sign = n < 0 ? '-' : '';
+  const abs = Math.abs(n);
+  const units: ReadonlyArray<readonly [number, string]> = [
+    [1e12, 'T'],
+    [1e9, 'B'],
+    [1e6, 'M'],
+    [1e3, 'K'],
+  ];
+  for (let i = 0; i < units.length; i += 1) {
+    const [size, unit] = units[i];
+    if (abs >= size) {
+      const scaled = Number((abs / size).toFixed(1));
+      if (scaled >= 1000 && i > 0) {
+        const [nextSize, nextUnit] = units[i - 1];
+        return `${sign}${Number((abs / nextSize).toFixed(1))}${nextUnit}`;
+      }
+      return `${sign}${scaled}${unit}`;
+    }
   }
-  return String(n);
+  return `${sign}${Math.round(abs)}`;
 }
 
 export function formatSeconds(s: number): string {
+  if (!Number.isFinite(s) || s < 0) return '0s';
   if (s < 1) return 'under 1s';
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  const total = Math.round(s);
+  if (total < 60) return `${total}s`;
+  if (total < 3600) return `${Math.floor(total / 60)}m ${total % 60}s`;
+  return `${Math.floor(total / 3600)}h ${Math.floor((total % 3600) / 60)}m`;
 }
 
 export function workTypeLabel(type?: string, methodologyCode?: string): string {
@@ -916,6 +983,7 @@ export function resolveCitationHref(
     role?: string | null;
     source_url?: string | null;
     source_ref?: string | null;
+    retrieval_url?: string | null;
     source_landing_page?: string | null;
     sha256?: string | null;
   },
@@ -923,13 +991,14 @@ export function resolveCitationHref(
 ): string | null {
   const role = (cit.role || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
   if (role === 'statutory_benchmark') {
-    return safeExternalUrl(cit.source_landing_page || cit.source_url || cit.source_ref);
+    return safeExternalUrl(cit.source_landing_page || cit.source_url || cit.retrieval_url || cit.source_ref);
   }
+  const ownUrl = cit.source_url || cit.retrieval_url || null;
   const ownDocument =
-    cit.source_url && cit.sha256 && artifactSha && cit.sha256 !== artifactSha
-      ? cit.source_url
+    ownUrl && cit.sha256 && artifactSha && cit.sha256 !== artifactSha
+      ? ownUrl
       : null;
-  return safeExternalUrl(ownDocument || cit.source_ref || cit.source_url);
+  return safeExternalUrl(ownDocument || cit.source_ref || ownUrl || cit.source_landing_page);
 }
 
 export function formatProcurementAmountType(raw?: string | null): string {
@@ -2664,14 +2733,18 @@ export function resolveFindingDrawerMetric(
     };
   }
 
+  const hasPositiveMonetary =
+    finding.monetary_exposure_inr != null &&
+    Number.isFinite(finding.monetary_exposure_inr) &&
+    finding.monetary_exposure_inr > 0;
+
   return {
     label: finding.amount_label
       ? finding.amount_label.replace(/_/g, ' ')
       : 'Reported Figure',
-    value:
-      finding.monetary_exposure_inr != null
-        ? formatInr(finding.monetary_exposure_inr)
-        : 'Disclosure Lead',
+    value: hasPositiveMonetary
+      ? formatInr(finding.monetary_exposure_inr)
+      : 'Disclosure Lead',
   };
 }
 

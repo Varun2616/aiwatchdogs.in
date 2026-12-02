@@ -19,6 +19,8 @@ import math
 import re
 from typing import Any
 
+from aiwatchdogs.core.safety import scan_forbidden_terms
+
 from ._common import clean, fiscal_year, fmt_inr, fmt_num, metrics, num
 
 # The dispatcher clips at 110 and 260, and this writer stays clear of both. A headline keeps
@@ -284,10 +286,13 @@ def _opening(name: str, at: int) -> str:
 
 def _word_cut(name: str, room: int) -> str:
     """``name`` cut at the last word that fits. The last resort: it may stop part way through a phrase."""
+    if room <= 0:
+        return ""
     cut = name[: room + 1]
     cut = cut[: cut.rfind(" ")] if " " in cut[12:] else name[:room]
     if cut.count("(") != cut.count(")"):
-        cut = cut[: cut.rfind("(")]
+        open_idx = cut.rfind("(")
+        cut = cut[:open_idx] if open_idx >= 0 else cut.replace(")", "")
     words = cut.rstrip(" ,-/(&").split(" ")
     # '... and Response and Human' stopped one word into a new phrase: end before that 'and'.
     if len(words) > 4 and words[-2].lower() in ("and", "&"):
@@ -302,6 +307,8 @@ def _cut_name(name: str, room: int) -> str:
     that starts a further part of a long name. It may end before 'of', but not part way through
     an 'of X of Y' chain ('Project of Government' for 'Project of Government of India').
     """
+    if room <= 0:
+        return ""
     if len(name) <= room:
         return name
     clean_cuts: list[str] = []
@@ -352,13 +359,16 @@ def _amount(crore: Any, exact: bool = False) -> str:
 def _figures(budget: float | None, other: float | None, gap: float | None) -> tuple[str, str, str]:
     """The budget, the figure set against it and the gap, written so that they still add up.
 
-    Figures of ₹100 crore and more are rounded to whole crore. When that rounding would make
-    the three disagree by a crore, all three are given to the paise the budget prints.
+    Figures of ₹100 crore and more are rounded to whole crore. When that rounding would collapse
+    distinct endpoints to the same number, or make the three visibly disagree with the printed gap,
+    all three are given to two decimal places.
     """
     exact = False
     if budget is not None and other is not None and gap is not None:
         shown = [float(round(n)) if _whole(n) else n for n in (budget, other, gap)]
-        exact = abs(shown[0] - shown[1] - shown[2]) > 0.5
+        discrepancy = abs(shown[0] - shown[1] - shown[2])
+        collapsed = shown[0] == shown[1] and abs(budget - other) > 1e-6
+        exact = collapsed or discrepancy > 0.5 or (gap > 0 and discrepancy > 0.1 * gap)
     return _amount(budget, exact), _amount(other, exact), _amount(gap, exact)
 
 
@@ -557,7 +567,7 @@ def _actual_texts(m: dict[str, Any], year: str) -> tuple[list[str], list[str], s
 
     # A revised estimate of exactly zero may be the printed nil, and one that reads the same as the budget is no news.
     r_text = _amount(revised) if revised and budget is not None and abs(revised - budget) >= 0.005 else ""
-    if r_text == _amount(budget):
+    if r_text and (r_text == _amount(budget) or r_text == b_text):
         r_text = ""
     opening = f"Union Budget papers show {b_text} was budgeted{for_year}" if b_text else ""
     if not opening:
@@ -666,4 +676,6 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
     headline, cut, context = _headline(templates, name, contexts, terse, needs_context)
     named, plain = _place_sentences(name, parent, department, territory, context, cut, truncated)
     brief = _brief(leads, caveat, _NO_ACTUALS_NOTE if revised_only else "", named, plain, cut)
+    if scan_forbidden_terms(f"{headline} {brief}"):
+        return "", ""
     return headline, brief

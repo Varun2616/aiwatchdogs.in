@@ -321,10 +321,10 @@ FULL_COMPLIANT_HOME = """<!doctype html>
     <a href="/help">Help</a>
     <a href="/feedback">Feedback</a>
     <a href="/sitemap">Sitemap</a>
-    <a href="https://pgportal.gov.in/" target="_blank" rel="noopener">CPGRAMS Public Grievances</a>
-    <a href="https://www.india.gov.in/" target="_blank" rel="noopener">National Portal of India</a>
-    <a href="https://data.gov.in/" target="_blank" rel="noopener">Open Data</a>
-    <a href="https://x.com/govindia" target="_blank" rel="noopener">Official X</a>
+    <a href="https://pgportal.gov.in/" target="_blank" rel="noopener" title="External website that opens in a new window">CPGRAMS Public Grievances</a>
+    <a href="https://www.india.gov.in/" target="_blank" rel="noopener" title="External website that opens in a new window">National Portal of India</a>
+    <a href="https://data.gov.in/" target="_blank" rel="noopener" title="External website that opens in a new window">Open Data</a>
+    <a href="https://x.com/govindia" target="_blank" rel="noopener" title="External website that opens in a new window">Official X</a>
   </nav>
   <main id="main-content">
     <h1>Department of Education Public Portal</h1>

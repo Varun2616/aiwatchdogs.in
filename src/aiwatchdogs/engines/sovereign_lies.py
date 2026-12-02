@@ -289,6 +289,44 @@ def _lookup_path(rec: dict[str, Any], key: str) -> Any:
     return None
 
 
+_PAGE_RECORD_META_KEYS: frozenset[str] = frozenset(
+    {
+        "page",
+        "raw_text",
+        "text",
+        "document",
+        "secondary_sha256",
+        "secondary_format",
+        "secondary_url",
+        "source_ref",
+        "source_url",
+        "source_row_index",
+        "source_format",
+        "jurisdiction",
+        "archive_member",
+        "sha256",
+        "observed_sha256",
+    }
+)
+
+_SKIP_FLATTEN_KEYS: frozenset[str] = frozenset(
+    {
+        "document",
+        "secondary_sha256",
+        "secondary_format",
+        "secondary_url",
+        "source_ref",
+        "source_url",
+        "source_row_index",
+        "source_format",
+        "jurisdiction",
+        "archive_member",
+        "sha256",
+        "observed_sha256",
+    }
+)
+
+
 def _flatten_record_text(rec: Any, *, depth: int = 0) -> str:
     """Recursively flatten a structured JSON/CSV/PDF/HTML record into deterministic searchable text."""
     if depth > 12 or rec is None:
@@ -303,24 +341,15 @@ def _flatten_record_text(rec: Any, *, depth: int = 0) -> str:
         parts = [_flatten_record_text(item, depth=depth + 1) for item in rec[:500]]
         return " ".join(p for p in parts if p)
     if isinstance(rec, dict):
-        # Fast path for PDF/HTML/TXT text records produced by loader.py
-        if isinstance(rec.get("raw_text"), str) and rec["raw_text"].strip():
-            return rec["raw_text"]
-        if isinstance(rec.get("text"), str) and rec["text"].strip():
-            return rec["text"]
-        skip_keys = {
-            "document",
-            "secondary_sha256",
-            "secondary_format",
-            "source_ref",
-            "source_url",
-            "source_row_index",
-            "source_format",
-            "jurisdiction",
-        }
+        # Fast path ONLY for pure page-text records produced by loader.py (no sibling structured fields).
+        if depth == 0 and _is_page_text_record(rec):
+            if isinstance(rec.get("raw_text"), str) and rec["raw_text"].strip():
+                return rec["raw_text"]
+            if isinstance(rec.get("text"), str) and rec["text"].strip():
+                return rec["text"]
         parts: list[str] = []
         for k, v in rec.items():
-            if k in skip_keys or v is None or v == "":
+            if k in _SKIP_FLATTEN_KEYS or v is None or v == "":
                 continue
             val_txt = _flatten_record_text(v, depth=depth + 1)
             if val_txt:
@@ -330,7 +359,491 @@ def _flatten_record_text(rec: Any, *, depth: int = 0) -> str:
 
 
 def _is_page_text_record(rec: dict[str, Any]) -> bool:
-    return "page" in rec and ("raw_text" in rec or "text" in rec)
+    if not isinstance(rec, dict):
+        return False
+    if "page" not in rec or ("raw_text" not in rec and "text" not in rec):
+        return False
+    return not (set(rec.keys()) - _PAGE_RECORD_META_KEYS)
+
+
+def _pool_has_field(pool: list[dict[str, Any]], field: str) -> bool:
+    """Return True if any structured row in ``pool`` carries a non-empty value for ``field``."""
+    for row in pool:
+        if _is_page_text_record(row):
+            continue
+        val = _lookup_path(row, field)
+        if val not in (None, ""):
+            return True
+    return False
+
+
+_MONTH_MAP: dict[str, int] = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+
+_MONTH_NAMES_RE = (
+    r"january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec"
+)
+
+_FLEX_DATE_RE = re.compile(
+    rf"(?P<iso>\b\d{{4}}-\d{{2}}-\d{{2}}\b)"
+    rf"|(?P<dmy_num>\b\d{{1,2}}[./-]\d{{1,2}}[./-]\d{{4}}\b)"
+    rf"|(?P<dmy_word>\b(?P<d1>\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?(?P<m1>{_MONTH_NAMES_RE})\.?,?\s+(?P<y1>\d{{4}})\b)"
+    rf"|(?P<mdy_word>\b(?P<m2>{_MONTH_NAMES_RE})\.?\s+(?P<d2>\d{{1,2}})(?:st|nd|rd|th)?,?\s+(?P<y2>\d{{4}})\b)",
+    re.IGNORECASE,
+)
+
+_ANNOUNCED_END_CUE_RE = re.compile(
+    r"(?:"
+    r"(?:valid|effective|approved|notified|sanctioned|operational|scheduled|extended|applicable|open|active)?\s*"
+    r"(?:up\s*to|upto|until|till|through|ending\s+on|valid\s+till|valid\s+until|valid\s+up\s*to|"
+    r"scheduled\s+(?:to\s+end|expiry|closure|sunset|completion)\s*(?:on|of|:)?|"
+    r"originally\s+(?:notified|scheduled|approved|valid)\s*(?:up\s*to|upto|until|till|to)?|"
+    r"sunset\s+(?:date|on|of)?)\s*"
+    r"|(?:from\s+\d{1,2}(?:st|nd|rd|th)?\s+(?:" + _MONTH_NAMES_RE + r")\.?,?\s+\d{4}\s*(?:to|–|—|-)\s*)"
+    r"|(?:from\s+\d{1,2}[./-]\d{1,2}[./-]\d{4}\s*(?:to|–|—|-)\s*)"
+    r"|(?:\(\s*\d{1,2}(?:st|nd|rd|th)?\s+(?:" + _MONTH_NAMES_RE + r")\.?,?\s+\d{4}\s*(?:to|–|—|-)\s*)"
+    r")",
+    re.IGNORECASE,
+)
+
+_FY_RANGE_END_RE = re.compile(
+    r"\b(?:fy\s*)?(20\d{2})\s*[-–—]\s*(?:fy\s*)?(?:(20\d{2})|(\d{2}))\b",
+    re.IGNORECASE,
+)
+
+_DISCONTINUATION_CUE_RE = re.compile(
+    r"\b(?:discontinu\w*|terminat\w*|wound\s+up|wind\s+up|suspend\w*|clos(?:ed|ing|ure)|"
+    r"stopp(?:ed|ing)|ended|ending|lapsed|expir(?:ed|y|ing)|abolish\w*|withdrawn|withdrew|"
+    r"ceas(?:ed|ing)|curtail\w*|scrapp\w*|halted|cancel(?:led|ed)|sunset)\b",
+    re.IGNORECASE,
+)
+
+_ZERO_FUNDING_CLAIM_RE = re.compile(
+    r"(?:\b(?:zero|nil)\b|\b(?:inr|rs\.?|₹)\s*0(?:\.0+)?\b|\b0\.00\s*(?:cr|crore|lakh|lakhs|inr|rs)\b)",
+    re.IGNORECASE,
+)
+
+_FUNDING_DOMAIN_RE = re.compile(
+    r"\b(?:fund(?:s|ing|ed)?|release(?:s|d)?|disburs(?:al|ed|ement|ements)?|grant(?:s)?|"
+    r"outlay(?:s)?|allocat(?:ed|ion|ions)?|sanction(?:ed)?|transfer(?:s|red)?|budget(?:ed)?|"
+    r"expenditure|remit(?:ted|tance)?)\b",
+    re.IGNORECASE,
+)
+
+_FY_TOKEN_RE = re.compile(r"\b(?:fy\s*)?(20\d{2})\s*[-–—]\s*(\d{2,4})\b", re.IGNORECASE)
+_NUM_OR_NIL_CELL_RE = re.compile(
+    r"(?<![a-z0-9.])(?:nil|zero|n/?a|-|—|–|\d{1,3}(?:,\d{2,3})*(?:\.\d+)?|\d+(?:\.\d+)?)(?![a-z0-9.])",
+    re.IGNORECASE,
+)
+
+
+def _safe_date(year: int, month: int, day: int) -> date | None:
+    try:
+        d = date(year, month, day)
+        return d if date(1947, 8, 15) <= d <= date(2040, 12, 31) else None
+    except ValueError:
+        return None
+
+
+def _parse_flex_date_match(m: re.Match[str]) -> date | None:
+    if m.group("iso"):
+        return parse_iso_date(m.group("iso"))
+    if m.group("dmy_num"):
+        parts = re.split(r"[./-]", m.group("dmy_num"))
+        if len(parts) == 3:
+            return _safe_date(int(parts[2]), int(parts[1]), int(parts[0]))
+        return None
+    if m.group("dmy_word"):
+        mon = _MONTH_MAP.get(m.group("m1").lower().rstrip("."))
+        if mon:
+            return _safe_date(int(m.group("y1")), mon, int(m.group("d1")))
+        return None
+    if m.group("mdy_word"):
+        mon = _MONTH_MAP.get(m.group("m2").lower().rstrip("."))
+        if mon:
+            return _safe_date(int(m.group("y2")), mon, int(m.group("d2")))
+        return None
+    return None
+
+
+def _extract_dates_with_spans(text: str) -> list[tuple[date, int, int]]:
+    out: list[tuple[date, int, int]] = []
+    for m in _FLEX_DATE_RE.finditer(text or ""):
+        dt = _parse_flex_date_match(m)
+        if dt is not None:
+            out.append((dt, m.start(), m.end()))
+    return out
+
+
+def _date_corroborated_in_text(dt: date, text: str) -> bool:
+    """Return True if calendar date ``dt`` appears in ``text`` in any standard official date format."""
+    if not text:
+        return False
+    for parsed, _, _ in _extract_dates_with_spans(text):
+        if parsed == dt:
+            return True
+    # Also allow Month YYYY match when dt is month-start or month-end (e.g. "March 2024" for 2024-03-31).
+    month_names = [k for k, v in _MONTH_MAP.items() if v == dt.month]
+    if month_names:
+        pat = re.compile(rf"\b(?:{'|'.join(month_names)})\.?\s*,?\s*{dt.year}\b", re.IGNORECASE)
+        if pat.search(text):
+            return True
+    return False
+
+
+def _extract_announced_end_date(
+    spec: dict[str, Any],
+    promise_segments: list[_TextSegment],
+    all_segments: list[_TextSegment],
+) -> tuple[date | None, str]:
+    """Resolve announced/scheduled end date corroborated by verified document bytes."""
+    promise_text = "\n".join(s.raw_text for s in promise_segments)
+    all_text = "\n".join(s.raw_text for s in all_segments)
+
+    explicit_raw = (
+        spec.get("announced_end_date")
+        or spec.get("scheduled_end_date")
+        or spec.get("promised_end_date")
+    )
+    if explicit_raw not in (None, ""):
+        explicit_dt = parse_iso_date(explicit_raw)
+        if explicit_dt is None:
+            return None, "invalid_explicit_announced_end_date"
+        if _date_corroborated_in_text(explicit_dt, promise_text) or _date_corroborated_in_text(explicit_dt, all_text):
+            return explicit_dt, "spec_corroborated"
+        return None, "announced_end_date_not_in_document"
+
+    # Extract announced end date directly from verified promise/document bytes.
+    candidates: list[date] = []
+    for corpus in (promise_text, all_text):
+        if not corpus:
+            continue
+        for cue in _ANNOUNCED_END_CUE_RE.finditer(corpus):
+            window = corpus[cue.end() : cue.end() + 60]
+            for dt, start, _ in _extract_dates_with_spans(window):
+                if start <= 24:
+                    candidates.append(dt)
+                    break
+        # Explicit date ranges like "1 April 2019 - 31 March 2024" or "01.04.2019 to 31.03.2024"
+        dates_in_corpus = _extract_dates_with_spans(corpus)
+        for i in range(len(dates_in_corpus) - 1):
+            d1, _, e1 = dates_in_corpus[i]
+            d2, s2, _ = dates_in_corpus[i + 1]
+            between = corpus[e1:s2].strip().lower()
+            if d2 > d1 and between in {"to", "-", "–", "—", "until", "till", "up to", "upto", "through"}:
+                candidates.append(d2)
+        if candidates:
+            return max(candidates), "document_extracted"
+
+    # Fallback: explicit multi-year scheme period in promise text (e.g. "2019-2024" or "2019-24" with >=2 yr span)
+    for m in _FY_RANGE_END_RE.finditer(promise_text):
+        y_start = int(m.group(1))
+        if m.group(2):
+            y_end = int(m.group(2))
+        else:
+            y_end = (y_start // 100) * 100 + int(m.group(3))
+        if y_end >= y_start + 2 and y_end <= 2040:
+            # Multi-year scheme span e.g. 2019-24 ends 31 March 2024
+            dt = _safe_date(y_end, 3, 31)
+            if dt is not None:
+                candidates.append(dt)
+    if candidates:
+        return max(candidates), "document_span_extracted"
+    return None, "missing_announced_end_date"
+
+
+def _extract_actual_end_date(
+    spec: dict[str, Any],
+    walkback_segments: list[_TextSegment],
+) -> tuple[date | None, str]:
+    """Resolve actual discontinuation/closure date corroborated by verified walkback bytes."""
+    walkback_text = "\n".join(s.raw_text for s in walkback_segments)
+    if not walkback_text or not _DISCONTINUATION_CUE_RE.search(walkback_text):
+        return None, "missing_discontinuation_evidence"
+
+    explicit_raw = spec.get("actual_end_date") or spec.get("discontinuation_date")
+    if explicit_raw not in (None, ""):
+        explicit_dt = parse_iso_date(explicit_raw)
+        if explicit_dt is None:
+            return None, "invalid_explicit_actual_end_date"
+        if _date_corroborated_in_text(explicit_dt, walkback_text):
+            return explicit_dt, "spec_corroborated"
+        return None, "actual_end_date_not_in_document"
+
+    # Extract dates appearing near a discontinuation/closure/termination cue in verified walkback bytes.
+    cue_spans = [(m.start(), m.end()) for m in _DISCONTINUATION_CUE_RE.finditer(walkback_text)]
+    near_dates: list[date] = []
+    for dt, ds, de in _extract_dates_with_spans(walkback_text):
+        if any(abs(ds - ce) <= 140 or abs(cs - de) <= 140 for cs, ce in cue_spans):
+            near_dates.append(dt)
+
+    if near_dates:
+        # Prefer walkback_date if it is explicitly among the corroborated discontinuation dates.
+        wb_dt = parse_iso_date(spec.get("walkback_date"))
+        if wb_dt is not None and wb_dt in near_dates:
+            return wb_dt, "document_extracted_matching_walkback"
+        return min(near_dates), "document_extracted"
+
+    return None, "missing_actual_end_date"
+
+
+def _normalize_fy_label(y1_str: str, y2_str: str) -> str | None:
+    try:
+        y1 = int(y1_str)
+        y2 = int(y2_str)
+    except ValueError:
+        return None
+    if y2 < 100:
+        y2_full = (y1 // 100) * 100 + y2
+    else:
+        y2_full = y2
+    if y2_full != y1 + 1:
+        return None
+    return f"{y1}-{y2_full % 100:02d}"
+
+
+def _extract_fy_labels(text: str) -> list[str]:
+    seen: list[str] = []
+    for m in _FY_TOKEN_RE.finditer(text or ""):
+        label = _normalize_fy_label(m.group(1), m.group(2))
+        if label and label not in seen:
+            seen.append(label)
+    return seen
+
+
+def _is_zero_or_nil_token(tok: str) -> bool:
+    t = tok.strip().lower()
+    if t in {"nil", "zero", "-", "—", "–"}:
+        return True
+    cleaned = t.replace(",", "")
+    try:
+        return float(cleaned) == 0.0
+    except ValueError:
+        return False
+
+
+def _is_numeric_cell_token(tok: str) -> bool:
+    t = tok.strip().lower()
+    if t in {"nil", "zero", "-", "—", "–", "n/a", "na"}:
+        return True
+    cleaned = t.replace(",", "")
+    try:
+        val = float(cleaned)
+        return math.isfinite(val)
+    except ValueError:
+        return False
+
+
+def _verify_numeric_funding_binding(
+    spec: dict[str, Any],
+    walkback_records: list[dict[str, Any]],
+    walkback_segments: list[_TextSegment],
+) -> tuple[bool, str, dict[str, Any]]:
+    """Verify R3-005: bind state/entity + fiscal-year headers to actual amount values for numeric/zero funding claims."""
+    claim_text = " ".join(
+        str(spec.get(k) or "")
+        for k in ("tranche_or_phase", "walkback_summary", "revised_metric")
+    )
+    if not _FUNDING_DOMAIN_RE.search(claim_text):
+        return True, "", {}
+
+    is_zero_claim = bool(_ZERO_FUNDING_CLAIM_RE.search(claim_text))
+    if not is_zero_claim:
+        return True, "", {}
+
+    claimed_fys = _extract_fy_labels(claim_text)
+    state_or_ut = str(spec.get("state_or_ut") or "").strip()
+    if not state_or_ut:
+        jur_raw = str(spec.get("jurisdiction") or "").strip()
+        if ":" in jur_raw and jur_raw.lower().startswith(("state:", "ut:")):
+            state_or_ut = jur_raw.split(":", 1)[1].strip()
+    norm_state = _norm_search(state_or_ut) if state_or_ut else ""
+
+    # Determine minimum zero/nil year count claimed (e.g. "two consecutive", "2 years", or len(claimed_fys)).
+    min_zero_years = max(1, len(claimed_fys))
+    if re.search(r"\b(?:two|2)\s+(?:consecutive\s+)?(?:recent\s+)?(?:financial\s+|fiscal\s+)?years?\b", claim_text, re.IGNORECASE):
+        min_zero_years = max(min_zero_years, 2)
+    elif re.search(r"\b(?:three|3)\s+(?:consecutive\s+)?(?:recent\s+)?(?:financial\s+|fiscal\s+)?years?\b", claim_text, re.IGNORECASE):
+        min_zero_years = max(min_zero_years, 3)
+
+    # 1. Check structured rows first (CSV/JSON tables) if present.
+    structured_rows = [r for r in walkback_records if not _is_page_text_record(r)]
+    if structured_rows:
+        candidate_rows: list[dict[str, Any]] = []
+        for row in structured_rows:
+            if norm_state:
+                row_str = _norm_search(_flatten_record_text(row))
+                if _match_token_in_norm(norm_state, row_str) is None:
+                    continue
+            candidate_rows.append(row)
+
+        if not candidate_rows:
+            return False, "numeric_funding_entity_row_missing", {"claimed_fys": claimed_fys, "entity": state_or_ut}
+
+        for row in candidate_rows:
+            # Map FY-named columns in the structured dict to their values.
+            fy_col_values: dict[str, Any] = {}
+            all_zero_count = 0
+            for k, v in row.items():
+                if k in _SKIP_FLATTEN_KEYS:
+                    continue
+                k_fys = _extract_fy_labels(str(k))
+                v_str = str(v).strip() if v is not None else ""
+                if k_fys:
+                    for fy in k_fys:
+                        fy_col_values[fy] = v_str
+                if v_str and _is_zero_or_nil_token(v_str):
+                    all_zero_count += 1
+
+            if claimed_fys:
+                if all(fy in fy_col_values for fy in claimed_fys):
+                    if all(fy_col_values[fy] and _is_zero_or_nil_token(fy_col_values[fy]) for fy in claimed_fys):
+                        return True, "structured_fy_bound", {"claimed_fys": claimed_fys, "bound_values": {fy: fy_col_values[fy] for fy in claimed_fys}}
+                    return False, "numeric_funding_nonzero_in_claimed_fy", {
+                        "claimed_fys": claimed_fys,
+                        "observed_values": {fy: fy_col_values.get(fy) for fy in claimed_fys},
+                    }
+            # Fallback for structured row where FYs appear in prose field of that same row
+            row_raw = _flatten_record_text(row)
+            row_fys = _extract_fy_labels(row_raw)
+            if (not claimed_fys or all(fy in row_fys for fy in claimed_fys)) and all_zero_count >= min_zero_years:
+                return True, "structured_row_zero_bound", {"claimed_fys": claimed_fys, "zero_cells": all_zero_count}
+
+        return False, "numeric_funding_claim_unverified", {"claimed_fys": claimed_fys, "entity": state_or_ut}
+
+    # 2. Check prose / PDF-extracted table segments.
+    combined_raw = "\n".join(s.raw_text for s in walkback_segments)
+    doc_fys = _extract_fy_labels(combined_raw)
+    if claimed_fys and not all(fy in doc_fys for fy in claimed_fys):
+        return False, "numeric_funding_fy_header_missing", {
+            "claimed_fys": claimed_fys,
+            "observed_fys": doc_fys,
+        }
+
+    # Inspect each segment for table-header + entity-row alignment OR prose entity-window zero binding.
+    last_header_fys: list[str] = []
+    for seg in walkback_segments:
+        raw = seg.raw_text
+        seg_fys = _extract_fy_labels(raw)
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        # Detect table header line containing >= 2 FY columns (e.g. "State/UT  2022-23  2023-24  2024-25")
+        seg_header_fys: list[str] = []
+        for ln in lines:
+            ln_fys = _extract_fy_labels(ln)
+            if len(ln_fys) >= 2:
+                seg_header_fys = ln_fys
+                break
+        if seg_header_fys:
+            last_header_fys = seg_header_fys
+        header_fys = seg_header_fys or last_header_fys
+
+        if norm_state:
+            state_pat = _compile_token_pattern(norm_state)
+            entity_line_indices = [i for i, ln in enumerate(lines) if state_pat.search(_norm_search(ln)) is not None]
+            if not entity_line_indices:
+                continue
+
+            for idx in entity_line_indices:
+                eline = lines[idx]
+                norm_eline = _norm_search(eline)
+                sm = state_pat.search(norm_eline)
+                after_state = norm_eline[sm.end() :] if sm else norm_eline
+                # Parse numeric / nil cells on that row after the state name
+                cells = [m.group(0) for m in _NUM_OR_NIL_CELL_RE.finditer(after_state) if _is_numeric_cell_token(m.group(0))]
+                # Handle vertical pypdf cell extraction (e.g. "Sikkim\n7.9254\n0\n0")
+                if not cells and header_fys:
+                    follow_cells: list[str] = []
+                    for next_ln in lines[idx + 1 : idx + 1 + len(header_fys) + 2]:
+                        nl = next_ln.strip()
+                        if _is_numeric_cell_token(nl):
+                            follow_cells.append(nl)
+                        else:
+                            break
+                    if follow_cells:
+                        cells = follow_cells
+
+                # If tabular FY header exists and row has >= len(header_fys) numeric/nil cells, align strictly by column!
+                if header_fys and len(cells) >= len(header_fys):
+                    aligned_cells = cells[: len(header_fys)]
+                    col_map = dict(zip(header_fys, aligned_cells))
+                    if claimed_fys and all(fy in col_map for fy in claimed_fys):
+                        if all(_is_zero_or_nil_token(col_map[fy]) for fy in claimed_fys):
+                            return True, "table_fy_row_bound", {
+                                "entity": state_or_ut,
+                                "bound_values": {fy: col_map[fy] for fy in claimed_fys},
+                            }
+                        return False, "numeric_funding_nonzero_in_claimed_fy", {
+                            "entity": state_or_ut,
+                            "observed_values": {fy: col_map[fy] for fy in claimed_fys},
+                        }
+                    zero_cells = [c for c in aligned_cells if _is_zero_or_nil_token(c)]
+                    if len(zero_cells) >= min_zero_years:
+                        return True, "table_row_zero_bound", {"entity": state_or_ut, "zero_cells": len(zero_cells)}
+                    return False, "numeric_funding_nonzero_in_entity_row", {
+                        "entity": state_or_ut,
+                        "row_values": aligned_cells,
+                    }
+
+                # Non-tabular / single-line prose binding on the entity line
+                zero_cells_line = [c for c in cells if _is_zero_or_nil_token(c)]
+                prose_zero = bool(
+                    re.search(
+                        r"\b(?:nil|zero|0\.00|0\.0|no\s+(?:fund|funds|release|releases|grant|disbursement|allocation)|"
+                        r"did\s+not\s+(?:release|recommend|sanction|disburse)|not\s+released|unfunded)\b",
+                        norm_eline,
+                        re.IGNORECASE,
+                    )
+                )
+                if len(zero_cells_line) >= min_zero_years:
+                    return True, "entity_line_zero_bound", {"entity": state_or_ut, "zero_cells": len(zero_cells_line)}
+                if prose_zero and (not claimed_fys or all(fy in _extract_fy_labels(eline) or fy in seg_fys for fy in claimed_fys)):
+                    if not cells or any(_is_zero_or_nil_token(c) for c in cells) or re.search(
+                        r"\b(?:did\s+not\s+(?:release|recommend|sanction|disburse)|no\s+(?:fund|funds|release|releases|grant)|not\s+released|nil|zero)\b",
+                        norm_eline,
+                        re.IGNORECASE,
+                    ):
+                        return True, "entity_prose_zero_bound", {"entity": state_or_ut}
+        else:
+            # Union-level zero-funding claim: require explicit zero/nil/unfunded evidence alongside claimed FYs in same segment
+            if claimed_fys and not all(fy in seg_fys for fy in claimed_fys):
+                continue
+            if re.search(
+                r"\b(?:nil|zero|0\.00|no\s+(?:fund|funds|release|releases|grant|disbursement|allocation)|"
+                r"did\s+not\s+(?:release|recommend|sanction|disburse)|not\s+released|unfunded|rs\.?\s*0\b|inr\s*0\b|₹\s*0\b)\b",
+                seg.norm_text,
+                re.IGNORECASE,
+            ):
+                return True, "union_segment_zero_bound", {"claimed_fys": claimed_fys}
+
+    return False, "numeric_funding_claim_unverified", {
+        "claimed_fys": claimed_fys,
+        "entity": state_or_ut or "Union of India",
+    }
 
 
 def _split_primary_and_secondary(
@@ -528,6 +1041,8 @@ def evaluate_walkback_rule(
     scheme_slug: str,
     estimated_exposure_inr: float | None,
     days_from_promise_to_walkback: int | None,
+    announced_end_date: date | None = None,
+    actual_end_date: date | None = None,
 ) -> tuple[bool, str, str, list[str], str]:
     """Deterministically evaluate P8 mechanism, rules, signal category, and severity.
 
@@ -539,6 +1054,11 @@ def evaluate_walkback_rule(
     rule_triggered = WALKBACK_MECHANISM_RULES.get(walkback_mechanism, "")
     if not rule_triggered:
         return False, "", "", [], "low"
+
+    # R3-002: Premature discontinuation MUST prove BOTH an announced end date AND an earlier actual end date.
+    if walkback_mechanism == "premature_discontinuation":
+        if announced_end_date is None or actual_end_date is None or actual_end_date >= announced_end_date:
+            return False, "", "", [], "low"
 
     signal_category = walkback_mechanism
     triggered_rules = [rule_triggered]
@@ -597,6 +1117,44 @@ def run_p8_sovereign_lies(
     }
 
     case_key = str(spec.get("case_key") or "").strip()
+
+    # R4-HIGH-38: Fail closed on primary or secondary SHA-256 verification failure or digest mismatch.
+    if ctx.get("digest_verified") is False or ctx.get("secondary_digest_verified") is False:
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "digest_verification_failed",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P8 unevaluable ({case_key or 'unknown'}): artifact SHA-256 verification failed.",
+            meta,
+        )
+
+    expected_sha_early = str(ctx.get("expected_sha256") or "").strip().lower() or None
+    observed_sha_early = str(ctx.get("observed_sha256") or "").strip().lower() or None
+    if expected_sha_early and observed_sha_early and expected_sha_early != observed_sha_early:
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "primary_sha256_mismatch",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P8 unevaluable ({case_key or 'unknown'}): primary document SHA-256 mismatch.",
+            meta,
+        )
+
     if not records or not spec or not case_key:
         meta.update({"verdict": "unevaluable", "unevaluable_count": 1, "reason": "missing_records_or_spec"})
         return (
@@ -646,16 +1204,18 @@ def run_p8_sovereign_lies(
             meta,
         )
 
-    promise_tokens = [
-        str(t).strip()
-        for t in (spec.get("promise_evidence_tokens") or [])
-        if isinstance(t, str) and str(t).strip()
-    ]
-    walkback_tokens = [
-        str(t).strip()
-        for t in (spec.get("walkback_evidence_tokens") or [])
-        if isinstance(t, str) and str(t).strip()
-    ]
+    raw_promise_tokens = spec.get("promise_evidence_tokens")
+    raw_walkback_tokens = spec.get("walkback_evidence_tokens")
+    promise_tokens = (
+        [str(t).strip() for t in raw_promise_tokens if isinstance(t, str) and str(t).strip()]
+        if isinstance(raw_promise_tokens, list)
+        else []
+    )
+    walkback_tokens = (
+        [str(t).strip() for t in raw_walkback_tokens if isinstance(t, str) and str(t).strip()]
+        if isinstance(raw_walkback_tokens, list)
+        else []
+    )
     if len(promise_tokens) < MIN_EVIDENCE_TOKENS or len(walkback_tokens) < MIN_EVIDENCE_TOKENS:
         meta.update(
             {
@@ -674,63 +1234,110 @@ def run_p8_sovereign_lies(
         )
 
     primary_records, secondary_records, sec_sha_from_recs = _split_primary_and_secondary(records)
-    selector = spec.get("record_selector") if isinstance(spec.get("record_selector"), dict) else {}
+
+    # R4-HIGH-38: Verify primary/secondary record-level and context-level observed SHA-256 against expected SHA-256.
+    if expected_sha_early:
+        for rec in primary_records:
+            rec_sha = str(rec.get("observed_sha256") or rec.get("sha256") or "").strip().lower()
+            if rec_sha and rec_sha != expected_sha_early:
+                meta.update(
+                    {
+                        "verdict": "unevaluable",
+                        "unevaluable_count": 1,
+                        "reason": "primary_sha256_mismatch",
+                        "case_key": case_key,
+                    }
+                )
+                return (
+                    [],
+                    0,
+                    0.0,
+                    f"P8 unevaluable ({case_key}): primary document SHA-256 mismatch.",
+                    meta,
+                )
+
+    expected_sec_sha_early = str(ctx.get("secondary_expected_sha256") or "").strip().lower() or None
+    if expected_sec_sha_early:
+        observed_sec_candidates: list[str] = []
+        for k in ("secondary_observed_sha256", "observed_secondary_sha256", "secondary_sha256"):
+            v = str(ctx.get(k) or "").strip().lower()
+            if v:
+                observed_sec_candidates.append(v)
+        for rec in secondary_records:
+            for k in ("secondary_sha256", "observed_sha256", "sha256"):
+                v = str(rec.get(k) or "").strip().lower()
+                if v:
+                    observed_sec_candidates.append(v)
+        if any(obs != expected_sec_sha_early for obs in observed_sec_candidates):
+            meta.update(
+                {
+                    "verdict": "unevaluable",
+                    "unevaluable_count": 1,
+                    "reason": "secondary_sha256_mismatch",
+                    "case_key": case_key,
+                }
+            )
+            return (
+                [],
+                0,
+                0.0,
+                f"P8 unevaluable ({case_key}): secondary document SHA-256 mismatch.",
+                meta,
+            )
+
+    raw_selector = spec.get("record_selector")
+    if raw_selector is not None and not isinstance(raw_selector, dict):
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "invalid_record_selector",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P8 unevaluable ({case_key}): record_selector must be an object when provided.",
+            meta,
+        )
+    selector = raw_selector if isinstance(raw_selector, dict) else {}
     secondary_role = str(spec.get("secondary_role") or "").strip().lower()
     if secondary_role not in VALID_SECONDARY_ROLES:
         secondary_role = "walkback_document" if secondary_records else ""
 
-    # Apply structured record selector when match_field + match_value are specified.
-    if selector.get("match_field") and selector.get("match_value"):
-        if secondary_records and secondary_role == "promise_document":
-            # Primary is structured walkback/parliament record; secondary is launch doc (or vice versa)
+    # Apply structured record selector when match_field / match_value are specified (R4-MED-40).
+    mf_raw = selector.get("match_field")
+    mv_raw = selector.get("match_value")
+    mf_clean = str(mf_raw).strip() if isinstance(mf_raw, str) else ""
+    mv_clean = str(mv_raw).strip() if isinstance(mv_raw, str) else ""
+    if bool(mf_raw not in (None, "")) != bool(mv_raw not in (None, "")) or (
+        (mf_raw not in (None, "") or mv_raw not in (None, "")) and (not mf_clean or not mv_clean)
+    ):
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "invalid_record_selector",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P8 unevaluable ({case_key}): record_selector must provide non-empty match_field and match_value together.",
+            meta,
+        )
+
+    if mf_clean and mv_clean:
+        pri_has_field = _pool_has_field(primary_records, mf_clean)
+        sec_has_field = _pool_has_field(secondary_records, mf_clean)
+        matched_any = False
+        if pri_has_field:
             filtered_pri, pri_failed = _apply_record_selector(primary_records, selector)
-            if not pri_failed:
-                primary_records = filtered_pri
-            else:
-                filtered_sec, sec_failed = _apply_record_selector(secondary_records, selector)
-                if not sec_failed:
-                    secondary_records = filtered_sec
-                else:
-                    meta.update(
-                        {
-                            "verdict": "unevaluable",
-                            "unevaluable_count": 1,
-                            "reason": "record_selector_no_match",
-                            "case_key": case_key,
-                        }
-                    )
-                    return (
-                        [],
-                        0,
-                        0.0,
-                        f"P8 unevaluable ({case_key}): record_selector matched 0 rows in verified document bytes.",
-                        meta,
-                    )
-        else:
-            filtered_pri, pri_failed = _apply_record_selector(primary_records, selector)
-            if not pri_failed:
-                primary_records = filtered_pri
-            elif secondary_records:
-                filtered_sec, sec_failed = _apply_record_selector(secondary_records, selector)
-                if not sec_failed:
-                    secondary_records = filtered_sec
-                else:
-                    meta.update(
-                        {
-                            "verdict": "unevaluable",
-                            "unevaluable_count": 1,
-                            "reason": "record_selector_no_match",
-                            "case_key": case_key,
-                        }
-                    )
-                    return (
-                        [],
-                        0,
-                        0.0,
-                        f"P8 unevaluable ({case_key}): record_selector matched 0 rows in verified document bytes.",
-                        meta,
-                    )
-            else:
+            if pri_failed:
                 meta.update(
                     {
                         "verdict": "unevaluable",
@@ -743,9 +1350,47 @@ def run_p8_sovereign_lies(
                     [],
                     0,
                     0.0,
-                    f"P8 unevaluable ({case_key}): record_selector matched 0 rows in verified document bytes.",
+                    f"P8 unevaluable ({case_key}): record_selector matched 0 rows in primary document bytes.",
                     meta,
                 )
+            primary_records = filtered_pri
+            matched_any = True
+        if sec_has_field:
+            filtered_sec, sec_failed = _apply_record_selector(secondary_records, selector)
+            if sec_failed:
+                meta.update(
+                    {
+                        "verdict": "unevaluable",
+                        "unevaluable_count": 1,
+                        "reason": "record_selector_no_match",
+                        "case_key": case_key,
+                    }
+                )
+                return (
+                    [],
+                    0,
+                    0.0,
+                    f"P8 unevaluable ({case_key}): record_selector matched 0 rows in secondary document bytes.",
+                    meta,
+                )
+            secondary_records = filtered_sec
+            matched_any = True
+        if not matched_any:
+            meta.update(
+                {
+                    "verdict": "unevaluable",
+                    "unevaluable_count": 1,
+                    "reason": "record_selector_no_match",
+                    "case_key": case_key,
+                }
+            )
+            return (
+                [],
+                0,
+                0.0,
+                f"P8 unevaluable ({case_key}): record_selector matched 0 rows in verified document bytes.",
+                meta,
+            )
 
     primary_segments = _build_segments(primary_records, "primary")
     secondary_segments = _build_segments(secondary_records, "secondary")
@@ -754,23 +1399,33 @@ def run_p8_sovereign_lies(
     secondary_url = str(ctx.get("secondary_url") or ctx.get("secondary_dataset_url") or "").strip()
     has_secondary = bool(secondary_records) or (bool(secondary_url) and secondary_url != retrieval_url)
 
-    promise_page_hint = selector.get("promise_page") if isinstance(selector.get("promise_page"), int) else None
-    walkback_page_hint = selector.get("walkback_page") if isinstance(selector.get("walkback_page"), int) else None
+    raw_p_page = selector.get("promise_page")
+    raw_w_page = selector.get("walkback_page")
+    promise_page_hint = (
+        raw_p_page if isinstance(raw_p_page, int) and not isinstance(raw_p_page, bool) and raw_p_page > 0 else None
+    )
+    walkback_page_hint = (
+        raw_w_page if isinstance(raw_w_page, int) and not isinstance(raw_w_page, bool) and raw_w_page > 0 else None
+    )
 
     # Determine which verified byte corpus must prove the launch promise vs the subsequent walk-back.
     # Use `has_secondary` (not `bool(secondary_segments)`) so a scanned/empty secondary PDF fails closed!
     if has_secondary and secondary_role == "promise_document":
         promise_segments = secondary_segments
         walkback_segments = primary_segments
+        walkback_pool = primary_records
     elif has_secondary and secondary_role in {"", "walkback_document"}:
         promise_segments = primary_segments
         walkback_segments = secondary_segments
+        walkback_pool = secondary_records
     elif has_secondary and secondary_role == "corroborating_record":
         promise_segments = primary_segments + secondary_segments
         walkback_segments = primary_segments + secondary_segments
+        walkback_pool = primary_records + secondary_records
     else:
         promise_segments = primary_segments
         walkback_segments = primary_segments
+        walkback_pool = primary_records
 
     promise_ver = _verify_evidence_tokens(promise_tokens, promise_segments, preferred_page=promise_page_hint)
     walkback_ver = _verify_evidence_tokens(walkback_tokens, walkback_segments, preferred_page=walkback_page_hint)
@@ -895,15 +1550,121 @@ def run_p8_sovereign_lies(
     gov_era = clean_scheme_text(spec.get("government_era_or_launch_year"), max_len=64)
     promise_dt = parse_iso_date(spec.get("promise_date"))
     walkback_dt = parse_iso_date(spec.get("walkback_date"))
+    if promise_dt is not None and walkback_dt is not None and walkback_dt < promise_dt:
+        meta.update(
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "walkback_precedes_promise",
+                "case_key": case_key,
+            }
+        )
+        return (
+            [],
+            0,
+            0.0,
+            f"P8 unevaluable ({case_key}): walkback_date ({walkback_dt.isoformat()}) precedes promise_date ({promise_dt.isoformat()}).",
+            meta,
+        )
+
     promise_date_iso = promise_dt.isoformat() if promise_dt else str(spec.get("promise_date") or "").strip()
     walkback_date_iso = walkback_dt.isoformat() if walkback_dt else (str(spec.get("walkback_date") or "").strip() or None)
-    launch_year = promise_dt.year if promise_dt else (int(spec["launch_year"]) if isinstance(spec.get("launch_year"), int) else None)
+    raw_launch_year = spec.get("launch_year")
+    launch_year = (
+        promise_dt.year
+        if promise_dt
+        else (
+            int(raw_launch_year)
+            if isinstance(raw_launch_year, int) and not isinstance(raw_launch_year, bool)
+            else None
+        )
+    )
     walkback_year = walkback_dt.year if walkback_dt else None
     days_between = (
         max(0, (walkback_dt - promise_dt).days)
         if (promise_dt is not None and walkback_dt is not None and walkback_dt >= promise_dt)
         else None
     )
+
+    # R3-005: For numeric/zero funding claims, bind state/entity + FY headers to actual row/window values.
+    if walkback_mechanism != "grandfathered_or_honored":
+        num_ok, num_reason, num_detail = _verify_numeric_funding_binding(spec, walkback_pool, walkback_segments)
+        if not num_ok:
+            meta.update(
+                {
+                    "verdict": "unevaluable",
+                    "unevaluable_count": 1,
+                    "reason": num_reason or "numeric_funding_claim_unverified",
+                    "case_key": case_key,
+                    "numeric_binding_detail": num_detail,
+                }
+            )
+            return (
+                [],
+                0,
+                0.0,
+                (
+                    f"P8 unevaluable ({case_key}): numeric funding claim could not be bound to "
+                    f"entity and fiscal-year values in verified bytes ({num_reason})."
+                ),
+                meta,
+            )
+
+    # R3-002: Premature discontinuation MUST prove BOTH an announced end date AND an earlier actual end date.
+    announced_end_dt: date | None = None
+    actual_end_dt: date | None = None
+    if walkback_mechanism == "premature_discontinuation":
+        all_verified_segments = (
+            primary_segments + secondary_segments
+            if secondary_segments
+            else primary_segments
+        )
+        announced_end_dt, ann_status = _extract_announced_end_date(spec, promise_segments, all_verified_segments)
+        actual_end_dt, act_status = _extract_actual_end_date(spec, walkback_segments)
+        if announced_end_dt is None or actual_end_dt is None:
+            meta.update(
+                {
+                    "verdict": "unevaluable",
+                    "unevaluable_count": 1,
+                    "reason": "missing_premature_discontinuation_dates",
+                    "case_key": case_key,
+                    "announced_end_date": announced_end_dt.isoformat() if announced_end_dt else None,
+                    "actual_end_date": actual_end_dt.isoformat() if actual_end_dt else None,
+                    "announced_end_status": ann_status,
+                    "actual_end_status": act_status,
+                }
+            )
+            return (
+                [],
+                0,
+                0.0,
+                (
+                    f"P8 unevaluable ({case_key}): premature_discontinuation requires documentary evidence "
+                    f"of both an announced end date ({ann_status}) and an earlier actual end date ({act_status})."
+                ),
+                meta,
+            )
+        if actual_end_dt >= announced_end_dt:
+            meta.update(
+                {
+                    "verdict": "unevaluable",
+                    "unevaluable_count": 1,
+                    "reason": "scheduled_expiry_not_premature",
+                    "case_key": case_key,
+                    "announced_end_date": announced_end_dt.isoformat(),
+                    "actual_end_date": actual_end_dt.isoformat(),
+                }
+            )
+            return (
+                [],
+                0,
+                0.0,
+                (
+                    f"P8 unevaluable ({case_key}): actual end date ({actual_end_dt.isoformat()}) is not earlier than "
+                    f"announced end date ({announced_end_dt.isoformat()}); scheduled expiry is not premature discontinuation."
+                ),
+                meta,
+            )
 
     promise_summary = clean_scheme_text(spec.get("promise_summary"), max_len=600)
     promise_document_ref = clean_scheme_text(spec.get("promise_document_ref"), max_len=200)
@@ -917,8 +1678,8 @@ def run_p8_sovereign_lies(
     estimated_exposure_inr = _parse_optional_exposure(spec.get("estimated_exposure_inr"))
     exposure_basis = clean_scheme_text(spec.get("exposure_basis"), max_len=200) or None
     audited_inr = float(estimated_exposure_inr) if estimated_exposure_inr is not None else 0.0
-    is_sgb_anchor = bool(spec.get("is_sgb_anchor"))
-    is_anchor_case = bool(spec.get("is_anchor_case")) or is_sgb_anchor
+    is_sgb_anchor = spec.get("is_sgb_anchor") is True
+    is_anchor_case = (spec.get("is_anchor_case") is True) or is_sgb_anchor
 
     flagged, rule_triggered, signal_category, triggered_rules, severity = evaluate_walkback_rule(
         walkback_mechanism=walkback_mechanism,
@@ -927,6 +1688,8 @@ def run_p8_sovereign_lies(
         scheme_slug=scheme_slug,
         estimated_exposure_inr=estimated_exposure_inr,
         days_from_promise_to_walkback=days_between,
+        announced_end_date=announced_end_dt,
+        actual_end_date=actual_end_dt,
     )
 
     safe_promise_tokens = [clean_scheme_text(t, max_len=120) for t in promise_ver.matched_tokens]
@@ -953,8 +1716,17 @@ def run_p8_sovereign_lies(
         )
         return [], 1, audited_inr, cleared_summary, meta
 
+    raw_record_url = str(selector.get("record_url") or "").strip()
+    safe_record_url = ""
+    if raw_record_url:
+        try:
+            validate_safe_http_url(raw_record_url, require_https=False, allow_private=False)
+            safe_record_url = raw_record_url
+        except ValueError:
+            safe_record_url = ""
+
     landing_url = str(
-        selector.get("record_url") or ctx.get("source_landing_page") or ctx.get("source_url") or retrieval_url
+        safe_record_url or ctx.get("source_landing_page") or ctx.get("source_url") or retrieval_url
     ).strip()
     expected_sha = str(ctx.get("expected_sha256") or "").strip().lower() or None
     expected_sec_sha = (
@@ -1105,6 +1877,8 @@ def run_p8_sovereign_lies(
             "walkback_mechanism": walkback_mechanism,
             "retroactive_impact": retroactive_impact,
             "days_from_promise_to_walkback": days_between,
+            "announced_end_date": announced_end_dt.isoformat() if announced_end_dt else None,
+            "actual_end_date": actual_end_dt.isoformat() if actual_end_dt else None,
             "promised_metric": promised_metric,
             "revised_metric": revised_metric,
             "metric_unit": metric_unit,
@@ -1341,6 +2115,16 @@ def validate_context(ctx: Any, where: str) -> list[str]:
 
     if not isinstance(spec.get("is_sgb_anchor"), bool):
         errors.append(f"{where}.payload.context.sovereign_lies.is_sgb_anchor must be a boolean.")
+    if spec.get("is_anchor_case") is not None and not isinstance(spec.get("is_anchor_case"), bool):
+        errors.append(f"{where}.payload.context.sovereign_lies.is_anchor_case must be a boolean when provided.")
+    if spec.get("launch_year") is not None and (
+        isinstance(spec.get("launch_year"), bool) or not isinstance(spec.get("launch_year"), int)
+    ):
+        errors.append(f"{where}.payload.context.sovereign_lies.launch_year must be an integer when provided.")
+    for end_key in ("announced_end_date", "scheduled_end_date", "promised_end_date", "actual_end_date", "discontinuation_date"):
+        end_val = spec.get(end_key)
+        if end_val not in (None, "") and (not isinstance(end_val, str) or parse_iso_date(end_val) is None):
+            errors.append(f"{where}.payload.context.sovereign_lies.{end_key} must be a valid YYYY-MM-DD date when provided.")
 
     for fmt_key in ("source_format", "secondary_source_format"):
         fmt_val = spec.get(fmt_key)
@@ -1363,9 +2147,11 @@ def validate_context(ctx: Any, where: str) -> list[str]:
         else:
             mf = selector.get("match_field")
             mv = selector.get("match_value")
-            if bool(mf) != bool(mv):
+            mf_present = isinstance(mf, str) and bool(mf.strip())
+            mv_present = isinstance(mv, str) and bool(mv.strip())
+            if (mf not in (None, "") or mv not in (None, "")) and not (mf_present and mv_present):
                 errors.append(
-                    f"{where}.payload.context.sovereign_lies.record_selector must provide match_field and match_value together."
+                    f"{where}.payload.context.sovereign_lies.record_selector must provide non-empty string match_field and match_value together."
                 )
             if mf not in (None, "") and (not isinstance(mf, str) or len(mf) > 80):
                 errors.append(f"{where}.payload.context.sovereign_lies.record_selector.match_field must be <= 80 chars.")

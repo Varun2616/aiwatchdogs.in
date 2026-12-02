@@ -46,7 +46,7 @@ def _to_float_opt(value: Any) -> float | None:
         parsed = float(value)
         return parsed if math.isfinite(parsed) else None
     text = str(value).strip().replace(",", "").replace("₹", "").replace("INR", "").strip()
-    if not text or text in {"--", "-", "NA", "N/A", "null", "None"}:
+    if not text or text.lower() in {"--", "-", "na", "n/a", "null", "none"}:
         return None
     try:
         parsed = float(text)
@@ -113,12 +113,17 @@ def _find_bidder_overlaps(competing_bidders: list[dict[str, Any]]) -> tuple[list
     addr_to_vendors: dict[str, set[str]] = defaultdict(set)
 
     for bidder in competing_bidders:
-        vname = _norm_str(bidder.get("vendor_name") or bidder.get("name") or bidder.get("cin"), "Bidder")
+        raw_vname = _norm_str(bidder.get("vendor_name") or bidder.get("name") or bidder.get("cin"), "Bidder")
+        # Normalize vendor identity case-insensitively and whitespace-insensitively so
+        # "ABC Ltd" vs "abc ltd" does not self-overlap (R4-HIGH-39).
+        vkey = re.sub(r"\s+", " ", raw_vname).casefold()
         for din in _as_list(bidder.get("dins") or bidder.get("director_dins")):
-            din_to_vendors[din].add(vname)
-        addr = _norm_str(bidder.get("registered_address")).lower()
+            din_norm = din.strip().upper()
+            if din_norm:
+                din_to_vendors[din_norm].add(vkey)
+        addr = re.sub(r"\s+", " ", _norm_str(bidder.get("registered_address"))).lower()
         if addr:
-            addr_to_vendors[addr].add(vname)
+            addr_to_vendors[addr].add(vkey)
 
     shared_dins = sorted(din for din, vendors in din_to_vendors.items() if len(vendors) >= 2)
     shared_addrs = sorted(addr for addr, vendors in addr_to_vendors.items() if len(vendors) >= 2)
@@ -128,7 +133,6 @@ def _find_bidder_overlaps(competing_bidders: list[dict[str, Any]]) -> tuple[list
 def _is_electoral_bond_ledger(records: list[dict[str, Any]]) -> bool:
     if not records:
         return False
-    sample = records[0]
     eb_keys = {
         "purchaser_name",
         "Name of the Purchaser",
@@ -141,7 +145,7 @@ def _is_electoral_bond_ledger(records: list[dict[str, Any]]) -> bool:
         "date_of_encashment",
         "Date of Encashment",
     }
-    return bool(set(sample.keys()) & eb_keys)
+    return any(isinstance(rec, dict) and bool(set(rec.keys()) & eb_keys) for rec in records)
 
 
 def _run_electoral_bond_csr_disclosure(
@@ -257,6 +261,8 @@ def _run_electoral_bond_csr_disclosure(
         else:
             group_key = f"name:{strict_k}"
 
+        row_source_url = _norm_str(rec.get("source_url"))
+        row_secondary_url = _norm_str(rec.get("secondary_source_url"))
         entry = entities.get(group_key)
         if entry is None:
             entry = {
@@ -280,17 +286,46 @@ def _run_electoral_bond_csr_disclosure(
                 "party_totals": defaultdict(float),
                 "dates": [],
                 "sample_bonds": [],
-                "source_url": _norm_str(rec.get("source_url"), "https://www.eci.gov.in"),
-                "secondary_source_url": _norm_str(rec.get("secondary_source_url"), "https://www.csr.gov.in"),
+                "source_url": row_source_url or "https://www.eci.gov.in",
+                "has_explicit_source_url": bool(row_source_url),
+                "secondary_source_url": row_secondary_url or "https://www.csr.gov.in",
+                "has_explicit_secondary_url": bool(row_secondary_url),
             }
             entities[group_key] = entry
+        else:
+            # Merge metadata deterministically without row-0 bias (R4-HIGH-39).
+            if bond_source_cin and not entry["bond_source_cin"]:
+                entry["bond_source_cin"] = bond_source_cin
+            if csr_name and not entry["matched_csr_company_name"]:
+                entry["matched_csr_company_name"] = csr_name
+                entry["display_name"] = csr_name
+            if csr_total_inr > 0 and entry["csr_total_inr"] <= 0:
+                entry["csr_total_inr"] = csr_total_inr
+            if csr_rank is not None and entry["csr_rank"] is None:
+                entry["csr_rank"] = csr_rank
+            if exact_verified and not entry["exact_identifier_verified"]:
+                entry["exact_identifier_verified"] = True
+                entry["join_basis"] = "exact_cin"
+                entry["join_match_tier"] = "exact_cin"
+                entry["join_ambiguous"] = False
+            elif join_ambiguous and not entry["exact_identifier_verified"]:
+                entry["join_ambiguous"] = True
+            if is_csr_linked:
+                entry["is_csr_linked"] = True
+            if row_source_url and not entry["has_explicit_source_url"]:
+                entry["source_url"] = row_source_url
+                entry["has_explicit_source_url"] = True
+            if row_secondary_url and not entry["has_explicit_secondary_url"]:
+                entry["secondary_source_url"] = row_secondary_url
+                entry["has_explicit_secondary_url"] = True
 
+        row_idx = _safe_int(rec.get("source_row_index"), default=idx + 1) or (idx + 1)
         entry["bond_source_purchaser_names"].add(purchaser)
         entry["join_candidate_cins"].update(candidate_cins)
         entry["join_candidate_names"].update(candidate_names)
         entry["eb_total_inr"] += max(0.0, amt)
         entry["bond_count"] += 1
-        entry["row_indices"].append(int(rec.get("source_row_index") or (idx + 1)))
+        entry["row_indices"].append(row_idx)
         entry["party_totals"][party] += max(0.0, amt)
         dt = _parse_date(
             rec.get("date_of_purchase")
@@ -300,10 +335,11 @@ def _run_electoral_bond_csr_disclosure(
         )
         if dt:
             entry["dates"].append(dt)
-        if len(entry["sample_bonds"]) < 5:
-            bond_no = _norm_str(rec.get("bond_number") or rec.get("Bond Number"), f"row-{idx + 1}")
-            prefix = _norm_str(rec.get("prefix") or rec.get("Prefix"))
-            entry["sample_bonds"].append((int(rec.get("source_row_index") or (idx + 1)), f"{prefix}{bond_no}", amt, party, dt))
+        bond_no = _norm_str(rec.get("bond_number") or rec.get("Bond Number"), f"row-{row_idx}")
+        prefix = _norm_str(rec.get("prefix") or rec.get("Prefix"))
+        entry["sample_bonds"].append(
+            (row_idx, f"{prefix}{bond_no}", max(0.0, amt), party, dt, purchaser, row_source_url or entry["source_url"])
+        )
 
     leads: list[AuditLeadCandidate] = []
     cleared_records = 0
@@ -337,7 +373,8 @@ def _run_electoral_bond_csr_disclosure(
         fy_end = _indian_fy_label(max(dates)) if dates else "FY 2023-24"
         fy_span = f"{fy_start} to {fy_end}" if fy_start != fy_end else fy_start
 
-        safe_company = _neutralize_text(entry["display_name"])
+        display_name = entry["matched_csr_company_name"] or (raw_purchasers[0] if raw_purchasers else entry["display_name"])
+        safe_company = _neutralize_text(display_name)
         safe_party = _neutralize_text(top_party)
         eb_to_csr_ratio = (eb_inr / csr_inr) if (csr_inr > 0 and not join_ambiguous) else None
 
@@ -401,17 +438,21 @@ def _run_electoral_bond_csr_disclosure(
         )
 
         severity = "high" if eb_inr >= 100.0 * _INR_CRORE else "medium"
+        top_sample_bonds = sorted(
+            entry["sample_bonds"],
+            key=lambda b: (-float(b[2]), b[4].isoformat() if b[4] else "", b[1], b[0]),
+        )[:5]
         citations = [
             {
                 "record_id": f"{matched_csr_cin or safe_company}:{bno}",
                 "row_id": r_idx,
-                "source_url": entry["source_url"],
+                "source_url": b_url,
                 "excerpt": (
-                    f"Bond {bno} ({_neutralize_text(raw_purchasers[0])}): disclosed_bond_value=INR {b_amt:,.0f} -> "
+                    f"Bond {bno} ({_neutralize_text(b_purchaser)}): disclosed_bond_value=INR {b_amt:,.0f} -> "
                     f"{_neutralize_text(b_party)} ({b_dt.isoformat() if b_dt else 'date N/A'})"
                 ),
             }
-            for r_idx, bno, b_amt, b_party, b_dt in entry["sample_bonds"]
+            for r_idx, bno, b_amt, b_party, b_dt, b_purchaser, b_url in top_sample_bonds
         ]
 
         leads.append(
@@ -476,6 +517,7 @@ def _run_electoral_bond_csr_disclosure(
     total_detected = len(sorted_leads)
     max_leads = int(ctx.get("max_leads", 5))
     top_leads = sorted_leads[:max_leads] if (max_leads > 0 and total_detected > max_leads) else sorted_leads
+    omitted_leads = max(0, total_detected - len(top_leads))
 
     lead_note = (
         f"top {len(top_leads)} of {total_detected} neutral disclosure lead(s)"
@@ -491,7 +533,11 @@ def _run_electoral_bond_csr_disclosure(
         cleared_records,
         round(total_audited, 2),
         summary_text,
-        {"unevaluable_count": 0, "amount_type": "disclosed_bond_value"},
+        {
+            "unevaluable_count": 0,
+            "omitted_leads": omitted_leads,
+            "amount_type": "disclosed_bond_value",
+        },
     )
 
 
@@ -510,6 +556,8 @@ def run_m8_corporate_proximity(
 
     leads: list[AuditLeadCandidate] = []
     cleared_count = 0
+    unevaluable_count = 0
+    incompatible_date_count = 0
     total_audited = 0.0
 
     tender_bidders: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -524,11 +572,33 @@ def run_m8_corporate_proximity(
                 }
             )
 
-    seen_overlap_tenders: set[str] = set()
+    # Pre-compute overlaps and select a single deterministic, row-order-independent canonical row
+    # per tender_id for the competing-bidder overlap signal (R4-HIGH-39).
+    row_overlaps: list[tuple[list[str], list[str]]] = []
+    canonical_overlap_winner: dict[str, tuple[tuple[float, str, str, str], int]] = {}
+    for idx, rec in enumerate(records):
+        tid = _norm_str(rec.get("tender_id"), f"PROX-{idx + 1}")
+        bidders_list: list[dict[str, Any]] = []
+        if isinstance(rec.get("competing_bidders"), list):
+            bidders_list.extend(b for b in rec["competing_bidders"] if isinstance(b, dict))
+        elif tid in tender_bidders and len(tender_bidders[tid]) >= 2:
+            bidders_list.extend(b for b in tender_bidders[tid] if isinstance(b, dict))
+        s_dins, s_addrs = _find_bidder_overlaps(bidders_list)
+        row_overlaps.append((s_dins, s_addrs))
+        if s_dins or s_addrs:
+            raw_aw = max(0.0, _first_num(rec, "award_value_inr", "value_inr"))
+            v_key = _norm_str(rec.get("vendor_name") or rec.get("supplier_name")).casefold()
+            c_key = _norm_str(rec.get("cin")).upper()
+            b_key = _norm_str(rec.get("buyer_name") or rec.get("entity_name") or rec.get("department")).casefold()
+            rank_key = (-raw_aw, v_key, c_key, b_key)
+            prev = canonical_overlap_winner.get(tid)
+            if prev is None or rank_key < prev[0]:
+                canonical_overlap_winner[tid] = (rank_key, idx)
 
     for idx, rec in enumerate(records):
-        award_val = _first_num(rec, "award_value_inr", "value_inr")
-        total_audited += max(0.0, award_val)
+        award_val_raw = _first_num(rec, "award_value_inr", "value_inr")
+        award_val = max(0.0, award_val_raw)
+        total_audited += award_val
 
         tender_id = _norm_str(rec.get("tender_id"), f"PROX-{idx + 1}")
         buyer = _neutralize_text(
@@ -546,48 +616,64 @@ def run_m8_corporate_proximity(
 
         inc_dt = _parse_date(rec.get("incorporation_date"))
         award_dt = _parse_date(rec.get("award_date"))
-        if rec.get("company_age_days") not in (None, ""):
-            company_age_days: int | None = _safe_int(rec.get("company_age_days"), default=0)
+        explicit_age_flt = _to_float_opt(rec.get("company_age_days"))
+        company_age_days: int | None
+        date_chronology_incompatible = False
+        if explicit_age_flt is not None:
+            company_age_days = int(round(explicit_age_flt))
+            if company_age_days < 0:
+                date_chronology_incompatible = True
         elif inc_dt and award_dt:
-            company_age_days = max(0, (award_dt - inc_dt).days)
+            company_age_days = (award_dt - inc_dt).days
+            if company_age_days < 0:
+                date_chronology_incompatible = True
         else:
             company_age_days = None
 
+        if date_chronology_incompatible:
+            incompatible_date_count += 1
+
+        # Exclude negative company ages (incorporated after award) from new-company rule (R3-108).
         new_entity_flag = (
             company_age_days is not None
+            and company_age_days >= 0
             and company_age_days < new_entity_days_cutoff
             and award_val >= major_contract_inr
         )
 
-        bidders_list: list[dict[str, Any]] = []
-        if isinstance(rec.get("competing_bidders"), list):
-            bidders_list.extend(b for b in rec["competing_bidders"] if isinstance(b, dict))
-        elif tender_id in tender_bidders and len(tender_bidders[tender_id]) >= 2:
-            bidders_list.extend(b for b in tender_bidders[tender_id] if isinstance(b, dict))
+        shared_dins, shared_addrs = row_overlaps[idx]
+        overlap_flag = bool(
+            (shared_dins or shared_addrs)
+            and canonical_overlap_winner.get(tender_id, (None, -1))[1] == idx
+        )
 
-        shared_dins, shared_addrs = _find_bidder_overlaps(bidders_list)
-        overlap_flag = bool(shared_dins or shared_addrs)
-        if overlap_flag and tender_id in seen_overlap_tenders:
-            overlap_flag = False
-        elif overlap_flag:
-            seen_overlap_tenders.add(tender_id)
-
-        electoral_inr = _first_num(rec, "electoral_bond_inr", "political_disclosure_inr")
+        electoral_inr = max(0.0, _first_num(rec, "electoral_bond_inr", "political_disclosure_inr"))
         disc_dt = _parse_date(rec.get("disclosure_date") or rec.get("bond_purchase_date"))
+        explicit_gap_flt = _to_float_opt(rec.get("days_between_disclosure_and_award"))
         days_gap: int | None = None
-        if rec.get("days_between_disclosure_and_award") not in (None, ""):
-            days_gap = abs(_safe_int(rec.get("days_between_disclosure_and_award"), default=0))
+        if explicit_gap_flt is not None:
+            days_gap = abs(int(round(explicit_gap_flt)))
         elif disc_dt and award_dt:
             days_gap = abs((award_dt - disc_dt).days)
 
+        # Require a valid measured date interval before triggering 180-day proximity rule (R3-109).
         disclosure_proximity_flag = (
             electoral_inr > 0
             and award_val >= electoral_award_cutoff
-            and (days_gap is None or days_gap <= 180)
+            and days_gap is not None
+            and days_gap <= 180
+        )
+        disclosure_unmeasured = (
+            electoral_inr > 0
+            and award_val >= electoral_award_cutoff
+            and days_gap is None
         )
 
         if not (new_entity_flag or overlap_flag or disclosure_proximity_flag):
-            cleared_count += 1
+            if date_chronology_incompatible or disclosure_unmeasured or award_val_raw < 0:
+                unevaluable_count += 1
+            else:
+                cleared_count += 1
             continue
 
         signals: list[str] = []
@@ -602,9 +688,9 @@ def run_m8_corporate_proximity(
             if shared_addrs:
                 overlap_parts.append(f"shared_registered_address_count={len(shared_addrs)}")
             signals.append("competing_bidder_overlap(" + "; ".join(overlap_parts) + ")")
-        if disclosure_proximity_flag:
+        if disclosure_proximity_flag and days_gap is not None:
             signals.append(
-                f"disclosed_bond_value=INR {electoral_inr:,.0f}_within_{days_gap if days_gap is not None else 'N/A'}d_of_award"
+                f"disclosed_bond_value=INR {electoral_inr:,.0f}_within_{days_gap}d_of_award"
             )
 
         severity = "high" if (len(signals) >= 2 or overlap_flag or award_val >= 100_000_000) else "medium"
@@ -637,8 +723,9 @@ def run_m8_corporate_proximity(
                     "cin": cin,
                     "award_value_inr": round(award_val, 2),
                     "company_age_days": company_age_days,
-                    "shared_dins": shared_dins,
-                    "shared_address_count": len(shared_addrs),
+                    "date_chronology_incompatible": date_chronology_incompatible,
+                    "shared_dins": shared_dins if overlap_flag else [],
+                    "shared_address_count": len(shared_addrs) if overlap_flag else 0,
                     "disclosed_bond_value_inr": round(electoral_inr, 2),
                     "electoral_disclosure_inr": round(electoral_inr, 2),
                     "days_between_disclosure_and_award": days_gap,
@@ -670,15 +757,26 @@ def run_m8_corporate_proximity(
     total_detected = len(sorted_leads)
     max_leads = int(ctx.get("max_leads", 5))
     top_leads = sorted_leads[:max_leads] if (max_leads > 0 and total_detected > max_leads) else sorted_leads
+    omitted_leads = max(0, total_detected - len(top_leads))
 
+    lead_note = (
+        f"top {len(top_leads)} of {total_detected} neutral disclosure/proximity lead(s)"
+        if total_detected > len(top_leads)
+        else f"{len(top_leads)} neutral disclosure/proximity lead(s)"
+    )
     summary_text = (
         f"M8 scanned {len(records)} corporate-procurement records (INR {total_audited:,.0f} audited): "
-        f"{len(top_leads)} neutral disclosure/proximity lead(s), {cleared_count} cleared record(s)."
+        f"{lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s)."
     )
     return (
         top_leads,
         cleared_count,
         round(total_audited, 2),
         summary_text,
-        {"unevaluable_count": 0, "amount_type": "award_value"},
+        {
+            "unevaluable_count": unevaluable_count,
+            "omitted_leads": omitted_leads,
+            "incompatible_date_count": incompatible_date_count,
+            "amount_type": "award_value",
+        },
     )

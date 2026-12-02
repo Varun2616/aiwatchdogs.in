@@ -46,7 +46,9 @@ import json
 import logging
 import math
 import multiprocessing
+import os
 import re
+import secrets
 import sys
 import time
 import unicodedata
@@ -57,11 +59,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
-import httpx
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.append(str(REPO_ROOT / "src"))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _safe_http import safe_fetch_bytes  # noqa: E402
 
 from aiwatchdogs.core.safety import (  # noqa: E402
     contains_pii,
@@ -84,7 +89,12 @@ AUDIT_WINDOW_END = date(2026, 11, 28)
 EVENT_WINDOW_START = date(2023, 11, 1)
 EVENT_WINDOW_END = date(2027, 6, 30)
 AUDIT_WINDOW_YEARS: tuple[int, ...] = (2023, 2024, 2025, 2026)
-AUDIT_WINDOW_LABEL = "Nov 2023 – Nov 2026 (3 years)"
+AUDIT_WINDOW_LABEL = "Nov 2023 – Nov 2026 (3 years; 1,000 selected checks)"
+SCORECARD_SCOPE_NOTE = (
+    "Counts and percentages summarize the 1,000 curated SHA-256-pinned examination conduct checks "
+    "(disrupted notices plus flawless-conduct benchmarks), not an exhaustive or random sample rate "
+    "across all Indian government examinations."
+)
 
 HOOK_TEXT = (
     "Did India's government exams happen on time and flawlessly — or get delayed, postponed, "
@@ -496,25 +506,40 @@ def _fetch_one_url(
     last_err: Exception | None = None
     for attempt in range(3):
         try:
-            with httpx.Client(headers=headers, follow_redirects=True, timeout=35.0) as client:
-                r1 = client.get(clean_u)
-                if r1.status_code != 200:
-                    raise RuntimeError(f"HTTP {r1.status_code} for {clean_u}")
-                raw1 = r1.content
-                if len(raw1) < 40:
-                    raise RuntimeError(f"Body too small ({len(raw1)}B) for {clean_u}")
-                sha1 = hashlib.sha256(raw1).hexdigest()
-                if expected_sha and sha1 != expected_sha:
-                    raise RuntimeError(f"SHA-256 mismatch for {clean_u}: expected {expected_sha}, got {sha1}")
-                if double_check:
-                    r2 = client.get(clean_u)
-                    if r2.status_code != 200:
-                        raise RuntimeError(f"Second GET HTTP {r2.status_code} for {clean_u}")
-                    sha2 = hashlib.sha256(r2.content).hexdigest()
-                    if sha2 != sha1:
-                        raise RuntimeError(f"Byte-stability drift on {clean_u}: {sha1[:12]} != {sha2[:12]}")
-                fp.write_bytes(raw1)
-                return clean_u, sha1, len(raw1), fp
+            r1 = safe_fetch_bytes(
+                clean_u,
+                headers=headers,
+                timeout=35.0,
+                retries=1,
+                retry_backoff=0.0,
+                require_https=True,
+            )
+            raw1 = r1.content
+            if len(raw1) < 40:
+                raise RuntimeError(f"Body too small ({len(raw1)}B) for {clean_u}")
+            sha1 = hashlib.sha256(raw1).hexdigest()
+            if expected_sha and sha1 != expected_sha:
+                raise RuntimeError(f"SHA-256 mismatch for {clean_u}: expected {expected_sha}, got {sha1}")
+            if double_check:
+                r2 = safe_fetch_bytes(
+                    clean_u,
+                    headers=headers,
+                    timeout=35.0,
+                    retries=1,
+                    retry_backoff=0.0,
+                    require_https=True,
+                )
+                sha2 = hashlib.sha256(r2.content).hexdigest()
+                if sha2 != sha1:
+                    raise RuntimeError(f"Byte-stability drift on {clean_u}: {sha1[:12]} != {sha2[:12]}")
+            tmp_fp = fp.with_name(f".{fp.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+            try:
+                tmp_fp.write_bytes(raw1)
+                os.replace(tmp_fp, fp)
+            finally:
+                if tmp_fp.exists():
+                    tmp_fp.unlink(missing_ok=True)
+            return clean_u, sha1, len(raw1), fp
         except Exception as exc:
             last_err = exc
             time.sleep(0.7 * (attempt + 1))
@@ -549,21 +574,58 @@ def _parse_blob_worker(args: tuple[str, str, str, str]) -> tuple[str, str, str, 
         expected_sha256=sha,
     )
     pages = len(ds.records) if ds.format == "pdf" else 1
-    pc_file.write_text(
-        json.dumps(
-            {
-                "url": url,
-                "sha256": ds.sha256,
-                "fmt": ds.format,
-                "byte_size": ds.byte_size,
-                "pages": pages,
-                "records": ds.records,
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+    payload_txt = json.dumps(
+        {
+            "url": url,
+            "sha256": ds.sha256,
+            "fmt": ds.format,
+            "byte_size": ds.byte_size,
+            "pages": pages,
+            "records": ds.records,
+        },
+        ensure_ascii=False,
     )
+    tmp_pc = pc_file.with_name(f".{pc_file.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    try:
+        tmp_pc.write_text(payload_txt, encoding="utf-8")
+        os.replace(tmp_pc, pc_file)
+    finally:
+        if tmp_pc.exists():
+            tmp_pc.unlink(missing_ok=True)
     return url, ds.sha256, ds.format, ds.byte_size, pages, ds.records
+
+
+def _allocate_unique_p9_task_id(
+    jlvl: str,
+    raw_slug: str,
+    seq_num: int,
+    used_task_ids: set[str],
+    *,
+    existing_tid: str = "",
+) -> str:
+    """Allocate a canonical, unique P9 task ID with bounded collision probing (never infinite loops)."""
+    if (
+        existing_tid
+        and P9_TASK_ID_RE.fullmatch(existing_tid)
+        and existing_tid.startswith(f"p9-{jlvl}-")
+        and existing_tid not in used_task_ids
+    ):
+        return existing_tid
+
+    base_slug = slugify(raw_slug, max_len=38)
+    if len(base_slug) < 2 or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", base_slug):
+        base_slug = "exam"
+
+    start_seq = ((max(1, int(seq_num)) - 1) % 9999) + 1
+    for offset in range(9999):
+        candidate_seq = ((start_seq - 1 + offset) % 9999) + 1
+        tid = f"p9-{jlvl}-{base_slug}-{candidate_seq:04d}"
+        if tid not in used_task_ids and P9_TASK_ID_RE.fullmatch(tid):
+            return tid
+
+    raise RuntimeError(
+        f"Exhausted all 9,999 sequence numbers allocating P9 task ID for prefix p9-{jlvl}-{base_slug}"
+    )
 
 
 def _canonicalize_jurisdiction(raw: dict[str, Any]) -> tuple[str, str, str | None]:
@@ -875,21 +937,18 @@ def _normalize_raw_record(
 
     # Unique canonical P9 task ID: p9-(union|state|ut)-<slug>-NNNN
     existing_tid = str(raw.get("task_id") or "").strip()
-    if existing_tid and P9_TASK_ID_RE.fullmatch(existing_tid) and existing_tid.startswith(f"p9-{jlvl}-") and existing_tid not in used_task_ids:
-        tid = existing_tid
+    if seq_num == 1 and jlvl == "union" and "ugc-net" in exam_slug:
+        raw_id_slug = "ugc-net-june-2024"
     else:
-        if seq_num == 1 and jlvl == "union" and "ugc-net" in exam_slug:
-            id_slug = "ugc-net-june-2024"
-        else:
-            prefix_s = "" if jlvl == "union" else slugify(state_or_ut or "", max_len=12) + "-"
-            id_slug = slugify(f"{prefix_s}{exam_slug}", max_len=38)
-            if len(id_slug) < 2:
-                id_slug = "exam"
-        tid = f"p9-{jlvl}-{id_slug}-{seq_num:04d}"
-        while tid in used_task_ids or not P9_TASK_ID_RE.fullmatch(tid):
-            id_slug = slugify(id_slug[:32], max_len=32) or "exam"
-            seq_alt = (seq_num + len(used_task_ids)) % 9999 + 1
-            tid = f"p9-{jlvl}-{id_slug}-{seq_alt:04d}"
+        prefix_s = "" if jlvl == "union" else slugify(state_or_ut or "", max_len=12) + "-"
+        raw_id_slug = f"{prefix_s}{exam_slug}"
+    tid = _allocate_unique_p9_task_id(
+        jlvl,
+        raw_id_slug,
+        seq_num,
+        used_task_ids,
+        existing_tid=existing_tid,
+    )
     used_task_ids.add(tid)
 
     is_anchor = bool(raw.get("is_anchor_case"))
@@ -1344,9 +1403,11 @@ Audit **1,000 SHA-256-pinned Indian government examination conduct records** acr
 - **Primary Record:** {a0.get('source_url', '')}
 - **Secondary Record:** {a0.get('secondary_url') or 'Single official document'}
 
-## 3-Year Audit Scorecard (`{coverage['total_tasks']}` Exams · Nov 2023 – Nov 2026 · All 28 States + 8 UTs + Union)
-- **Did Not Happen Flawlessly:** `{hc['not_flawless_count']}` (`{hc['not_flawless_rate_pct']}%`)
-- **Happened Flawlessly (Cleared Benchmark):** `{hc['flawless_count']}` (`{hc['flawless_rate_pct']}%`)
+## 3-Year Selected-Checks Scorecard (`{coverage['total_tasks']}` Selected Checks · Nov 2023 – Nov 2026 · All 28 States + 8 UTs + Union)
+> **Scope Note:** {coverage.get('scorecard_scope', SCORECARD_SCOPE_NOTE)}
+
+- **Disrupted / Did Not Happen Flawlessly (within selected checks):** `{hc['not_flawless_count']}` (`{hc['not_flawless_rate_pct']}%` of selected checks)
+- **Happened Flawlessly (Cleared Benchmark within selected checks):** `{hc['flawless_count']}` (`{hc['flawless_rate_pct']}%` of selected checks)
 - **Disruption Breakdown:**
   - `cancelled_after_conduct` (Took Exam, Then Cancelled): `{hc['cancelled_after_conduct']}`
   - `postponed`: `{hc['postponed']}`
@@ -1393,20 +1454,10 @@ def main() -> None:
 
     t_start = time.time()
 
-    # Optional P9 engine + project validator import (available once backend P9 is merged or via PYTHONPATH)
-    has_p9_engine = False
-    run_engine = None
-    validate_project = None
-    try:
-        from aiwatchdogs.engines.auditing_government_exams import validate_context as _p9_vc  # noqa: F401
-        from aiwatchdogs.engines.registry import run_engine as _re
-        from aiwatchdogs.projects import validate_project as _vp
-
-        run_engine = _re
-        validate_project = _vp
-        has_p9_engine = True
-    except Exception:
-        has_p9_engine = False
+    # Mandatory P9 engine + project validator imports: fail loudly rather than skipping verification.
+    from aiwatchdogs.engines.auditing_government_exams import validate_context as _p9_vc  # noqa: F401
+    from aiwatchdogs.engines.registry import run_engine
+    from aiwatchdogs.projects import validate_project
 
     if args.catalogs:
         catalog_paths = [p for p in args.catalogs if p.exists()]
@@ -1432,7 +1483,8 @@ def main() -> None:
         selected_raw = _select_1000_records(all_raw)
         print(f"Selected exactly {len(selected_raw)} diverse records.", flush=True)
 
-    assert len(selected_raw) == TARGET_TASKS, f"Expected {TARGET_TASKS} tasks, got {len(selected_raw)}"
+    if len(selected_raw) != TARGET_TASKS:
+        raise RuntimeError(f"Expected {TARGET_TASKS} tasks, got {len(selected_raw)}")
 
     # 1. Collect all unique pinned URLs -> expected SHA-256
     url_expected: dict[str, str] = {}
@@ -1491,8 +1543,8 @@ def main() -> None:
             if done % 150 == 0 or done == len(parse_jobs):
                 print(f"  parsed {done}/{len(parse_jobs)} artifacts ({time.time() - t_start:.1f}s)", flush=True)
 
-    # 4. Build strict P9 tasks and dry-run EVERY SINGLE TASK
-    print(f"Assembling & verifying all {TARGET_TASKS} P9 tasks (engine_available={has_p9_engine})...", flush=True)
+    # 4. Build strict P9 tasks and dry-run EVERY SINGLE TASK through the real P9 engine
+    print(f"Assembling & verifying all {TARGET_TASKS} P9 tasks through deterministic P9 engine...", flush=True)
     tasks: list[dict[str, Any]] = []
     used_task_ids: set[str] = set()
     used_case_keys: set[str] = set()
@@ -1513,45 +1565,29 @@ def main() -> None:
             used_titles=used_titles,
         )
         p = task["payload"]
-        s = p["context"]["auditing_government_exams"]
-        if has_p9_engine and run_engine is not None:
-            pri_url = p["retrieval_url"]
-            sec_url = p.get("secondary_url")
-            pri_recs = parsed_records[pri_url]
-            if sec_url and sec_url != pri_url:
-                sec_sha, sec_fmt, _, _ = url_info[sec_url]
-                combined = [{**rec, "document": "primary"} for rec in pri_recs] + [
-                    {**rec, "document": "secondary", "secondary_sha256": sec_sha, "secondary_format": sec_fmt}
-                    for rec in parsed_records[sec_url]
-                ]
-            else:
-                combined = pri_recs
-
-            res = run_engine(METHODOLOGY_CODE, combined, p["context"], as_of_date=AS_OF_DATE)
-            if res.unevaluable_count > 0:
-                dry_unevaluable += res.unevaluable_count
-                raise RuntimeError(f"FAIL-CLOSED: Task #{idx} {task['id']} evaluated as unevaluable: {res.summary}")
-            if res.leads:
-                dry_leads += len(res.leads)
-                by_severity[str(res.leads[0].severity)] += 1
-            elif res.cleared_count > 0:
-                dry_cleared += res.cleared_count
-            else:
-                raise RuntimeError(f"Task #{idx} {task['id']} produced neither lead nor cleared verdict: {res.summary}")
+        pri_url = p["retrieval_url"]
+        sec_url = p.get("secondary_url")
+        pri_recs = parsed_records[pri_url]
+        if sec_url and sec_url != pri_url:
+            sec_sha, sec_fmt, _, _ = url_info[sec_url]
+            combined = [{**rec, "document": "primary"} for rec in pri_recs] + [
+                {**rec, "document": "secondary", "secondary_sha256": sec_sha, "secondary_format": sec_fmt}
+                for rec in parsed_records[sec_url]
+            ]
         else:
-            if s["disruption_type"] == "flawless_conduct":
-                dry_cleared += 1
-            else:
-                dry_leads += 1
-                sev = _evaluate_severity_local(
-                    disruption_type=s["disruption_type"],
-                    disruption_reason_category=s["disruption_reason_category"],
-                    students_sat=s["students_took_exam_before_cancellation"],
-                    delay_days=s["delay_days"],
-                    affected_candidates_count=s["affected_candidates_count"],
-                    is_anchor_case=s["is_anchor_case"],
-                )
-                by_severity[sev] += 1
+            combined = pri_recs
+
+        res = run_engine(METHODOLOGY_CODE, combined, p["context"], as_of_date=AS_OF_DATE)
+        if res.unevaluable_count > 0:
+            dry_unevaluable += res.unevaluable_count
+            raise RuntimeError(f"FAIL-CLOSED: Task #{idx} {task['id']} evaluated as unevaluable: {res.summary}")
+        if res.leads:
+            dry_leads += len(res.leads)
+            by_severity[str(res.leads[0].severity)] += 1
+        elif res.cleared_count > 0:
+            dry_cleared += res.cleared_count
+        else:
+            raise RuntimeError(f"Task #{idx} {task['id']} produced neither lead nor cleared verdict: {res.summary}")
 
         tasks.append(task)
         if idx % 250 == 0 or idx == TARGET_TASKS:
@@ -1560,8 +1596,14 @@ def main() -> None:
                 flush=True,
             )
 
-    assert len(tasks) == TARGET_TASKS
-    assert dry_unevaluable == 0
+    if len(tasks) != TARGET_TASKS:
+        raise RuntimeError(f"Expected {TARGET_TASKS} built P9 tasks, got {len(tasks)}")
+    if dry_unevaluable != 0:
+        raise RuntimeError(f"P9 dry-run produced {dry_unevaluable} unevaluable tasks")
+    if (dry_leads + dry_cleared) != len(tasks):
+        raise RuntimeError(
+            f"P9 dry-run verdict mismatch: leads={dry_leads} + cleared={dry_cleared} != total={len(tasks)}"
+        )
 
     # 5. Aggregate coverage.json & documents.csv aligned 1:1 with `@backend` desk.py
     by_disruption_type: dict[str, dict[str, Any]] = {
@@ -1871,7 +1913,7 @@ def main() -> None:
         "documented_affected_candidates_total": doc_cands_total,
     }
     dry_run_summary = {
-        "status": "verified",
+        "status": "verified" if (dry_unevaluable == 0 and (dry_leads + dry_cleared) == total_audited) else "failed",
         "evaluated_tasks": total_audited,
         "flagged_leads": dry_leads,
         "cleared_flawless": dry_cleared,
@@ -1887,6 +1929,7 @@ def main() -> None:
         "hook": HOOK_TEXT,
         "generated_on": AS_OF_DATE,
         "as_of_date": AS_OF_DATE,
+        "scorecard_scope": SCORECARD_SCOPE_NOTE,
         "audit_window": {
             "start_date": AUDIT_WINDOW_START.isoformat(),
             "end_date": AUDIT_WINDOW_END.isoformat(),
@@ -1960,11 +2003,10 @@ def main() -> None:
     print("Running automated quality gates, BNS neutrality & DPDP PII checks...", flush=True)
     _run_quality_gates(tasks, coverage, parsed_records)
 
-    if has_p9_engine and validate_project is not None:
-        val_errs = validate_project(project_obj, filename_stem=PROJECT_SLUG)
-        if val_errs:
-            raise RuntimeError(f"Generated project failed validate_project ({len(val_errs)} errors): {val_errs[:10]}")
-        print("  validate_project(): PASS (0 errors)", flush=True)
+    val_errs = validate_project(project_obj, filename_stem=PROJECT_SLUG)
+    if val_errs:
+        raise RuntimeError(f"Generated project failed validate_project ({len(val_errs)} errors): {val_errs[:10]}")
+    print("  validate_project(): PASS (0 errors)", flush=True)
 
     for label, blob in (
         ("coverage.json", json.dumps(coverage, ensure_ascii=False)),

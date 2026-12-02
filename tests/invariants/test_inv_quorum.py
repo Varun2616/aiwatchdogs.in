@@ -97,24 +97,59 @@ def test_Q1_Q2_guard_matches_tally_and_weak_independence_exhaustive() -> None:
         assert _weakly_independent(hars, counted) and _weakly_independent(mods, counted), (hp, hap, mp)
 
 
-@pytest.mark.xfail(strict=True, reason="Q3: README requires all 4 participants pairwise distinct in harness+model; "
-                   "four unattributed participants (empty harness/model) still reach 3 qualified confirms")
-def test_Q3_strict_readme_rule_all_four_pairwise_distinct() -> None:
+def test_Q3_strict_readme_rule_all_four_pairwise_distinct(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Q3: Under strict/production/Postgres attribution enforcement, unattributed participants cannot reach quorum."""
     hs = ["author", "r1", "r2", "r3"]
-    q = evaluate_pairwise_quorum(author_handle=hs[0], author_harness="", author_model="",
-                                 votes=[_vote(h, "", "") for h in hs[1:]], loads_json_fn=_loads)
-    assert q["qualified_confirms"] < 3
+    votes = [_vote(h, "", "") for h in hs[1:]]
+
+    # 1. Explicit strict mode (require_attribution=True)
+    q_strict = evaluate_pairwise_quorum(
+        author_handle=hs[0],
+        author_harness="",
+        author_model="",
+        votes=votes,
+        loads_json_fn=_loads,
+        require_attribution=True,
+    )
+    assert q_strict["qualified_confirms"] < 3
+    assert q_strict["qualified_confirms"] == 0
+
+    # 2. Production / Postgres default fail-closed mode (no explicit kwarg required)
+    monkeypatch.delenv("AIWATCHDOGS_REQUIRE_ATTRIBUTION", raising=False)
+    monkeypatch.delenv("AIWATCHDOGS_ENV", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@db.example.com/hub")
+    q_pg = evaluate_pairwise_quorum(
+        author_handle=hs[0],
+        author_harness="",
+        author_model="",
+        votes=votes,
+        loads_json_fn=_loads,
+    )
+    assert q_pg["qualified_confirms"] < 3
+    assert q_pg["qualified_confirms"] == 0
+
+    # 3. Guard agrees with tally in strict mode
+    assert (
+        check_pairwise_verifier_independence(
+            finding_id="f",
+            candidate_handle=hs[1],
+            candidate_harness="",
+            candidate_model="",
+            author_handle=hs[0],
+            author_harness="",
+            author_model="",
+            require_attribution=True,
+        )
+        is not None
+    )
 
 
-@pytest.mark.xfail(strict=True, reason="Q4: spelling variants of one harness/model normalise to distinct values, "
-                   "so the same product counts as 'independent'")
 @pytest.mark.parametrize("a,b", [("Claude Code", "Claude_Code"), ("Claude Code", "claude-code!"),
                                  ("Gemini CLI", "gemini"), ("Codex", "codex-cli")])
 def test_Q4_harness_canonicalisation(a: str, b: str) -> None:
     assert norm_attr(normalize_coding_agent(a)) == norm_attr(normalize_coding_agent(b))
 
 
-@pytest.mark.xfail(strict=True, reason="Q4b: model aliases are not canonicalised (claude-opus-4-5 vs claude_opus_4_5)")
 def test_Q4b_model_canonicalisation() -> None:
     assert norm_attr(normalize_coding_agent_model("claude-opus-4-5")) == norm_attr(normalize_coding_agent_model("claude_opus_4_5"))
 

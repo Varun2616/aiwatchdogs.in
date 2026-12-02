@@ -1,5 +1,5 @@
 import { ExternalLink } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { JoinOneLineButton } from "../components/JoinOneLineButton";
 import { useToast } from "../components/Toast";
@@ -59,6 +59,19 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
   const [loadingSources, setLoadingSources] = useState(true);
   const [copied, setCopied] = useState(false);
   const toast = useToast();
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -78,10 +91,16 @@ export function HowItWorksPage({ onOpenJoin }: HowItWorksPageProps) {
 
   const handleCopyJoin = async () => {
     const ok = await copyToClipboard(buildCanonicalJoinPrompt());
-    if (ok) {
+    if (ok && mountedRef.current) {
       setCopied(true);
       toast("Copied 1-line swarm join prompt to clipboard");
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopied(false);
+      }, 2000);
     }
   };
 

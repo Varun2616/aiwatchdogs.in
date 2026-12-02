@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
+import inspect
 import ipaddress
 import logging
 import math
@@ -16,6 +18,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote as url_quote
 from urllib.parse import urlsplit
 
 import anyio
@@ -27,8 +30,16 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import Match
 
-from aiwatchdogs.core.safety import compute_client_ip_hash, compute_token_digest
+from aiwatchdogs.core.safety import (
+    MIN_CRYPTO_SECRET_LENGTH,
+    compute_client_ip_hash,
+    compute_token_digest,
+    scrub_pii,
+    verify_token_digest,
+)
 from aiwatchdogs.hub import releases as release_watch
 from aiwatchdogs.core.usage import MAX_TOKENS, UsageReport
 from aiwatchdogs.hub.agent_access import (
@@ -50,7 +61,6 @@ from aiwatchdogs.hub.agent_access import (
     render_index_md,
     render_leaderboard_md,
     render_live_md,
-    render_llms_full_txt,
     render_llms_txt,
     render_markdown_for_path,
     render_mcp_discovery,
@@ -106,7 +116,17 @@ logger = logging.getLogger("aiwatchdogs.hub")
 
 MAX_REQUEST_BODY_BYTES = int(os.environ.get("AIWATCHDOGS_MAX_BODY_BYTES", str(256 * 1024)))
 READING_VERIFY_MAX_BODY_BYTES = 1024 * 1024  # 1 MiB for 200k-char UTF-8 page_text payloads
+PROTOCOL_SUBMIT_MAX_BODY_BYTES = 589_824  # 512 KiB max_artifact_bytes + 64 KiB JSON envelope headroom
+_PROTOCOL_SUBMIT_PATH_RE = re.compile(r"^/v1/desk/leases/[^/]+/submit$")
 
+# NOTE (CSP policy rationale):
+# - `style-src 'self' 'unsafe-inline'` is retained intentionally because the React frontend
+#   uses dynamic inline `style={{...}}` attributes (progress bars, heatmaps, layout spacing)
+#   with zero inline `<style>` tags; this value is kept in exact byte-for-byte parity with
+#   `vercel.json` (verified by test_csp_img_src_allows_github_avatars_in_app_and_vercel_json).
+# - Script execution stays strictly locked (`script-src 'self' https://www.googletagmanager.com`,
+#   no `'unsafe-inline'` or `'unsafe-eval'`), alongside `object-src 'none'`, `frame-src 'none'`,
+#   `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`, and `upgrade-insecure-requests`.
 SECURITY_CSP = (
     "default-src 'self'; "
     "script-src 'self' https://www.googletagmanager.com; "
@@ -179,11 +199,12 @@ class MaxBodySizeMiddleware:
             return
 
         req_path = str(scope.get("path") or "")
-        limit_bytes = (
-            max(self.max_bytes, READING_VERIFY_MAX_BODY_BYTES)
-            if req_path == "/api/reading/verify"
-            else self.max_bytes
-        )
+        if req_path == "/api/reading/verify":
+            limit_bytes = max(self.max_bytes, READING_VERIFY_MAX_BODY_BYTES)
+        elif _PROTOCOL_SUBMIT_PATH_RE.fullmatch(req_path):
+            limit_bytes = max(self.max_bytes, PROTOCOL_SUBMIT_MAX_BODY_BYTES)
+        else:
+            limit_bytes = self.max_bytes
 
         for raw_key, raw_val in scope.get("headers") or ():
             if raw_key.lower() == b"content-length":
@@ -257,7 +278,11 @@ class TransientDbLockMiddleware:
             await self.app(scope, receive, _tracking_send)
         except Exception as exc:
             if is_transient_db_lock_error(exc) and not response_started:
-                logger.warning("Transient DB lock/serialization conflict on %s: %s", scope.get("path"), exc)
+                logger.warning(
+                    "Transient DB lock/serialization conflict on %s: %s",
+                    scope.get("path"),
+                    redact_database_url(str(exc)),
+                )
                 response = JSONResponse(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     content={"detail": "Database is busy with a concurrent update; please retry shortly."},
@@ -526,6 +551,48 @@ def _is_production_env() -> bool:
     return bool(
         os.environ.get("VERCEL")
         or os.environ.get("AIWATCHDOGS_ENV", "").strip().lower() in {"prod", "production"}
+        or os.environ.get("VERCEL_ENV", "").strip().lower() == "production"
+    )
+
+
+def _is_strict_prod_secrets_enforced() -> bool:
+    """Return True when production deployments must fail closed on missing/short crypto secrets."""
+    env_name = os.environ.get("AIWATCHDOGS_ENV", "").strip().lower()
+    vercel_env = os.environ.get("VERCEL_ENV", "").strip().lower()
+    return (
+        env_name in {"prod", "production"}
+        or vercel_env == "production"
+        or os.environ.get("AIWATCHDOGS_ENFORCE_PROD_SECRETS", "").strip().lower() in {"1", "true", "yes"}
+        or os.environ.get("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS", "").strip().lower() in {"1", "true", "yes"}
+    )
+
+
+def validate_hub_production_secrets(*, force: bool = False) -> None:
+    """Fail closed at startup in production when required cryptographic secrets are missing or < 16 chars."""
+    if not force and not _is_strict_prod_secrets_enforced():
+        return
+    problems: list[str] = []
+    for var_name in (
+        "AIWATCHDOGS_TOKEN_PEPPER",
+        "AIWATCHDOGS_IP_HASH_SECRET",
+        "AIWATCHDOGS_VOTE_SALT",
+    ):
+        val = os.environ.get(var_name, "").strip()
+        if not val:
+            problems.append(f"{var_name} is missing")
+        elif len(val) < MIN_CRYPTO_SECRET_LENGTH:
+            problems.append(f"{var_name} must be at least {MIN_CRYPTO_SECRET_LENGTH} characters")
+    if problems:
+        raise RuntimeError(
+            "Production cryptographic secret validation failed: " + "; ".join(problems) + "."
+        )
+
+
+def _is_release_watch_configured() -> bool:
+    """Return True iff CRON_SECRET or AIWATCHDOGS_RELEASES_SECRET is configured with >= 16 characters."""
+    return any(
+        len(os.environ.get(var_name, "").strip()) >= 16
+        for var_name in ("CRON_SECRET", "AIWATCHDOGS_RELEASES_SECRET")
     )
 
 
@@ -698,6 +765,47 @@ _DEFAULT_TRUSTED_PROXY_NETS = (
     ipaddress.ip_network("fe80::/10"),        # IPv6 link-local
 )
 
+# Published Cloudflare edge egress ranges (https://www.cloudflare.com/ips-v4, /ips-v6).
+_CLOUDFLARE_PROXY_NETS = (
+    ipaddress.ip_network("173.245.48.0/20"),
+    ipaddress.ip_network("103.21.244.0/22"),
+    ipaddress.ip_network("103.22.200.0/22"),
+    ipaddress.ip_network("103.31.4.0/22"),
+    ipaddress.ip_network("141.101.64.0/18"),
+    ipaddress.ip_network("108.162.192.0/18"),
+    ipaddress.ip_network("190.93.240.0/20"),
+    ipaddress.ip_network("188.114.96.0/20"),
+    ipaddress.ip_network("197.234.240.0/22"),
+    ipaddress.ip_network("198.41.128.0/17"),
+    ipaddress.ip_network("162.158.0.0/15"),
+    ipaddress.ip_network("104.16.0.0/13"),
+    ipaddress.ip_network("104.24.0.0/14"),
+    ipaddress.ip_network("172.64.0.0/13"),
+    ipaddress.ip_network("131.0.72.0/22"),
+    ipaddress.ip_network("2400:cb00::/32"),
+    ipaddress.ip_network("2606:4700::/32"),
+    ipaddress.ip_network("2803:f800::/32"),
+    ipaddress.ip_network("2405:b500::/32"),
+    ipaddress.ip_network("2405:8100::/32"),
+    ipaddress.ip_network("2a06:98c0::/29"),
+    ipaddress.ip_network("2c0f:f248::/32"),
+)
+
+
+def _is_cloudflare_peer(peer_host: str | None) -> bool:
+    raw_peer = str(peer_host or "").strip()
+    if not raw_peer:
+        return False
+    peer_ip = _normalize_ip_address(raw_peer)
+    if peer_ip is None:
+        return False
+    return any(peer_ip.version == net.version and peer_ip in net for net in _CLOUDFLARE_PROXY_NETS)
+
+
+def _is_trusted_cloudflare_peer(peer_host: str | None) -> bool:
+    """Return True iff the direct peer is either an allowed local/configured proxy or a Cloudflare edge IP."""
+    return _is_trusted_proxy_peer(peer_host) or _is_cloudflare_peer(peer_host)
+
 
 def _normalize_ip_address(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
@@ -765,11 +873,14 @@ def _parse_proxy_client_ip(raw_header: str, *, take_last: bool = False) -> str |
 
 def _extract_client_ip(request: Request) -> str:
     """Extract a trusted client IP for rate limiting & SSE slot capping (never spoofable headers)."""
-    # Only trust CF-Connecting-IP when explicitly deployed behind Cloudflare proxy.
+    peer_host = request.client.host if request.client else None
+    # Only trust CF-Connecting-IP when explicitly deployed behind Cloudflare AND the direct
+    # peer is a verified trusted proxy or official Cloudflare IPv4/IPv6 CIDR range.
     if os.environ.get("AIWATCHDOGS_TRUST_CLOUDFLARE", "").strip().lower() in {"1", "true", "yes"}:
-        cf_ip = _parse_proxy_client_ip(request.headers.get("cf-connecting-ip", ""))
-        if cf_ip:
-            return cf_ip
+        if _is_trusted_cloudflare_peer(peer_host):
+            cf_ip = _parse_proxy_client_ip(request.headers.get("cf-connecting-ip", ""))
+            if cf_ip:
+                return cf_ip
     # Only trust x-vercel-forwarded-for when actually running on Vercel edge.
     if os.environ.get("VERCEL"):
         vercel_ip = _parse_proxy_client_ip(
@@ -780,13 +891,12 @@ def _extract_client_ip(request: Request) -> str:
     # Only trust X-Real-IP when explicitly deployed behind a trusted reverse proxy (e.g. Caddy/nginx)
     # AND the direct TCP peer matches AIWATCHDOGS_TRUSTED_PROXY_IPS (or private/loopback/link-local).
     if os.environ.get("AIWATCHDOGS_TRUST_PROXY", "").strip().lower() in {"1", "true", "yes"}:
-        peer_host = request.client.host if request.client else None
         if _is_trusted_proxy_peer(peer_host):
             real_ip = _parse_proxy_client_ip(request.headers.get("x-real-ip", ""))
             if real_ip:
                 return real_ip
-    if request.client and request.client.host:
-        return str(request.client.host)[:64]
+    if peer_host:
+        return str(peer_host)[:64]
     return "unknown"
 
 
@@ -803,6 +913,7 @@ def _parse_last_event_id(since_id: int | None, last_event_id: str | None) -> int
 
 
 def _build_cors_origins() -> list[str]:
+    is_prod = _is_production_env()
     origins = [
         "https://aiwatchdogs.in",
         "https://www.aiwatchdogs.in",
@@ -812,7 +923,7 @@ def _build_cors_origins() -> list[str]:
             origin = f"https://{host}"
             if origin not in origins:
                 origins.append(origin)
-    if not _is_production_env():
+    if not is_prod:
         origins.extend(
             [
                 "http://localhost:5173",
@@ -824,9 +935,70 @@ def _build_cors_origins() -> list[str]:
     extra = os.environ.get("AIWATCHDOGS_CORS_ORIGINS", "")
     for item in extra.split(","):
         cleaned = item.strip().rstrip("/")
-        if cleaned and cleaned.startswith(("http://", "https://")) and cleaned not in origins:
+        if not cleaned:
+            continue
+        try:
+            parsed = urlsplit(cleaned)
+        except ValueError:
+            continue
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if (
+            scheme not in {"http", "https"}
+            or not host
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+        ):
+            continue
+        if scheme == "http":
+            if is_prod or host not in {"localhost", "127.0.0.1", "::1"}:
+                logger.warning("Ignoring non-HTTPS CORS origin %r in %s mode.", cleaned, "production" if is_prod else "dev")
+                continue
+        if cleaned not in origins:
             origins.append(cleaned)
     return origins
+
+
+def _desk_rate_limit_int(env_name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(env_name, str(default))))
+    except ValueError:
+        return default
+
+
+def _agent_rate_token_key(token: str | None) -> str:
+    clean = (token or "").strip()
+    if not clean:
+        return ""
+    try:
+        digest = compute_token_digest(clean)
+    except RuntimeError:
+        digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+    return digest.rsplit(":", 1)[-1][:24]
+
+
+def enforce_desk_write_rate_limit(
+    desk: DeskService,
+    request: Request,
+    *,
+    action: str,
+    token: str | None,
+    agent_default: int,
+    ip_default: int,
+    window_seconds: int = 60,
+) -> None:
+    """Enforce per-IP and per-agent (hashed token) write ceilings on desk mutation routes."""
+    act_upper = action.upper()
+    ip_limit = _desk_rate_limit_int(f"AIWATCHDOGS_DESK_{act_upper}_IP_LIMIT", ip_default)
+    agent_limit = _desk_rate_limit_int(f"AIWATCHDOGS_DESK_{act_upper}_AGENT_LIMIT", agent_default)
+    checks: list[tuple[str, int]] = [(f"desk_{action}_ip:{_rate_key_ip(request)}", ip_limit)]
+    tok_key = _agent_rate_token_key(token)
+    if tok_key:
+        checks.append((f"desk_{action}_agent:{tok_key}", agent_limit))
+    desk.check_rate_limits(checks, window_seconds=window_seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -970,6 +1142,13 @@ def create_app(
     require_postgres: bool = False,
 ) -> FastAPI:
     """Factory creating a configured AI Watchdogs India Coordinator Hub FastAPI app."""
+    validate_hub_production_secrets()
+    if not _is_release_watch_configured():
+        logger.warning(
+            "Release watcher cron authentication is not configured "
+            "(CRON_SECRET / AIWATCHDOGS_RELEASES_SECRET missing or < 16 chars); "
+            "POST /api/releases/scan will return HTTP 503."
+        )
     read_only = is_read_only_deployment()
     db = Database(
         db_path=db_path,
@@ -997,7 +1176,7 @@ def create_app(
         desk.slug_aliases = slug_aliases(db=db)
         desk.project_codes = project_codes_by_slug(db=db)
     except Exception as exc:  # a bad project file must never stop the hub from starting
-        logger.warning("Could not read project slug aliases: %s", exc)
+        logger.warning("Could not read project slug aliases: %s", redact_database_url(str(exc)))
     dist_dir = _resolve_web_dist(web_dist)
     is_prod = _is_production_env()
     enable_docs = (not is_prod) or (os.environ.get("AIWATCHDOGS_ENABLE_DOCS") == "1")
@@ -1028,38 +1207,46 @@ def create_app(
     application.state.web_dist = dist_dir
 
     def _sanitize_validation_obj(obj: Any) -> Any:
+        if obj is None or isinstance(obj, (bool, int, str)):
+            return obj
         if isinstance(obj, float):
             return repr(obj) if not math.isfinite(obj) else obj
+        if isinstance(obj, BaseException):
+            scrubbed, _ = scrub_pii(str(obj))
+            return scrubbed[:500]
         if isinstance(obj, dict):
             return {str(k): _sanitize_validation_obj(v) for k, v in obj.items()}
-        if isinstance(obj, (list, tuple)):
+        if isinstance(obj, (list, tuple, set, frozenset)):
             return [_sanitize_validation_obj(v) for v in obj]
         if isinstance(obj, bytes):
-            return obj.decode("utf-8", errors="replace")
-        return obj
+            scrubbed, _ = scrub_pii(obj.decode("utf-8", errors="replace"))
+            return scrubbed[:500]
+        scrubbed, _ = scrub_pii(str(obj))
+        return scrubbed[:500]
 
-    from aiwatchdogs.hub.protocol import DATA_BOUNDARY_HEADER, PROTOCOL_ID
+    from aiwatchdogs.hub.protocol import DATA_BOUNDARY_HEADER, PROTOCOL_ID, PROTOCOL_VERSION
 
     def _is_protocol_path(path: str) -> bool:
         return path == "/.well-known/crowdsourcecompute.json" or path == "/v1" or path.startswith("/v1/")
 
-    @application.exception_handler(HTTPException)
-    async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    @application.exception_handler(StarletteHTTPException)
+    async def _http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         headers = dict(exc.headers or {})
         if _is_protocol_path(request.url.path):
             headers.setdefault("X-CrowdsourceCompute-Protocol", PROTOCOL_ID)
+            headers.setdefault("X-CrowdsourceCompute-Version", PROTOCOL_VERSION)
             headers.setdefault("X-CrowdsourceCompute-Data-Boundary", DATA_BOUNDARY_HEADER)
             if isinstance(exc.detail, dict):
                 body: dict[str, Any] = {
                     **exc.detail,
                     "detail": exc.detail,
                 }
-                body.setdefault("error", f"http_{exc.status_code}")
+                body.setdefault("error", "not_found" if exc.status_code == 404 else f"http_{exc.status_code}")
                 body.setdefault("message", str(exc.detail.get("message") or exc.detail.get("error") or "Request failed"))
             else:
-                msg = str(exc.detail or "Request failed")
+                msg = str(exc.detail or ("Protocol endpoint not found" if exc.status_code == 404 else "Request failed"))
                 body = {
-                    "error": f"http_{exc.status_code}",
+                    "error": "not_found" if exc.status_code == 404 else f"http_{exc.status_code}",
                     "message": msg,
                     "detail": exc.detail,
                 }
@@ -1068,7 +1255,7 @@ def create_app(
 
     @application.exception_handler(RequestValidationError)
     async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-        # Ensure non-finite floats (NaN/Infinity) inside Pydantic error details serialize cleanly as HTTP 422.
+        # Ensure non-finite floats and BaseException values inside Pydantic error details serialize cleanly as HTTP 422.
         errors = _sanitize_validation_obj(exc.errors())
         if _is_protocol_path(request.url.path):
             return JSONResponse(
@@ -1080,6 +1267,7 @@ def create_app(
                 },
                 headers={
                     "X-CrowdsourceCompute-Protocol": PROTOCOL_ID,
+                    "X-CrowdsourceCompute-Version": PROTOCOL_VERSION,
                     "X-CrowdsourceCompute-Data-Boundary": DATA_BOUNDARY_HEADER,
                 },
             )
@@ -1117,6 +1305,7 @@ def create_app(
             "Link",
             "Retry-After",
             "X-CrowdsourceCompute-Protocol",
+            "X-CrowdsourceCompute-Version",
             "X-CrowdsourceCompute-Data-Boundary",
             "X-CrowdsourceCompute-Open-Units",
         ],
@@ -1131,10 +1320,12 @@ def create_app(
     @application.head("/health", response_model=None, include_in_schema=False)
     def health() -> JSONResponse | dict[str, Any]:
         db_ok = db.health_check()
+        release_watch_configured = _is_release_watch_configured()
         if _is_production_env():
             payload: dict[str, Any] = {
                 "status": "ok" if db_ok else "degraded",
                 "db_ok": db_ok,
+                "release_watch_configured": release_watch_configured,
                 "timestamp": utc_now_iso(),
             }
         else:
@@ -1147,6 +1338,7 @@ def create_app(
                 "db_backend": db.backend,
                 "schema_version": schema_ver,
                 "sse_subscribers": broker.subscriber_count,
+                "release_watch_configured": release_watch_configured,
                 "timestamp": utc_now_iso(),
             }
         if not db_ok:
@@ -1221,7 +1413,12 @@ def create_app(
         # Part B: new audit reports, datasets and bills become Stage 1 tasks in the "Just Released" project.
         summary["tasks"] = release_watch.queue_release_tasks(db)
         # Alert only on what the swarm will actually audit; routine press notes stay on /releases.
-        summary["alerts"] = release_watch.send_alerts(summary["tasks"]["queued"])
+        # Persist per-destination delivery state in DB and retry pending failed deliveries.
+        queued_items = summary["tasks"].get("queued") or []
+        if queued_items:
+            summary["alerts"] = release_watch.send_alerts(queued_items, db=db)
+        else:
+            summary["alerts"] = release_watch.retry_pending_alerts(db)
         return summary
 
     @application.post("/api/releases/scan", include_in_schema=False)
@@ -1381,9 +1578,9 @@ def create_app(
                 },
                 headers={"Cache-Control": "public, max-age=60, s-maxage=300"},
             )
-        client_ip = _extract_client_ip(request)
+        client_key = _rate_key_ip(request)
         try:
-            broker.acquire_client_slot(client_ip)
+            broker.acquire_client_slot(client_key)
         except SSESubscriberLimitError as exc:
             raise HTTPException(
                 status_code=exc.status_code,
@@ -1391,7 +1588,7 @@ def create_app(
                 headers={"Retry-After": "10"},
             ) from exc
 
-        effective_keepalive = max(5.0, keepalive) if keepalive is not None else (15.0 if is_vercel else 15.0)
+        effective_keepalive = max(5.0, keepalive) if keepalive is not None else 15.0
         max_allowed_dur = 45.0 if is_vercel else 300.0
         default_dur = 45.0 if is_vercel else 120.0
         effective_max_duration = (
@@ -1407,7 +1604,7 @@ def create_app(
                 if slot_released:
                     return
                 slot_released = True
-            broker.release_client_slot(client_ip)
+            broker.release_client_slot(client_key)
 
         try:
             return _SlotGuardedStreamingResponse(
@@ -1437,9 +1634,33 @@ def create_app(
         return read_cache.get_or_compute("/api/missions", (), desk.list_missions)
 
     @application.get("/api/missions/{slug}")
-    def api_mission_detail(slug: str, response: Response) -> dict[str, Any]:
+    def api_mission_detail(
+        slug: str,
+        response: Response,
+        findings_limit: int | None = Query(default=None, ge=1, le=500),
+        findings_offset: int = Query(default=0, ge=0, le=50_000),
+        tasks_limit: int | None = Query(default=None, ge=1, le=1000),
+        tasks_offset: int = Query(default=0, ge=0, le=50_000),
+    ) -> dict[str, Any]:
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
-        return read_cache.get_or_compute("/api/missions/{slug}", slug, lambda: desk.get_mission_detail(slug))
+        if findings_limit is None and findings_offset == 0 and tasks_limit is None and tasks_offset == 0:
+            return read_cache.get_or_compute("/api/missions/{slug}", slug, lambda: desk.get_mission_detail(slug))
+        detail_params = inspect.signature(desk.get_mission_detail).parameters
+        kwargs: dict[str, Any] = {}
+        if findings_limit is not None and "findings_limit" in detail_params:
+            kwargs["findings_limit"] = findings_limit
+        if findings_offset and "findings_offset" in detail_params:
+            kwargs["findings_offset"] = findings_offset
+        if tasks_limit is not None and "tasks_limit" in detail_params:
+            kwargs["tasks_limit"] = tasks_limit
+        if tasks_offset and "tasks_offset" in detail_params:
+            kwargs["tasks_offset"] = tasks_offset
+        cache_key = (slug, findings_limit, findings_offset, tasks_limit, tasks_offset)
+        return read_cache.get_or_compute(
+            "/api/missions/{slug}/page",
+            cache_key,
+            lambda: desk.get_mission_detail(slug, **kwargs),
+        )
 
     @application.get("/api/missions/{slug}/observations/{task_id}")
     def website_observations(slug: str, task_id: str, response: Response) -> dict[str, Any]:
@@ -1817,24 +2038,59 @@ def create_app(
         )
         return desk.create_sponsor_pledge(body.model_dump())
 
+    def _stream_ledger_csv_response() -> StreamingResponse:
+        iter_fn = getattr(desk, "iter_ledger_csv_rows", None)
+        if callable(iter_fn):
+            row_iter = iter_fn()
+        else:
+            row_iter = iter([desk.export_ledger_csv()])
+        return StreamingResponse(
+            row_iter,
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="aiwatchdogs-treasury-ledger.csv"',
+                "Cache-Control": _DETAIL_READ_CACHE,
+            },
+        )
+
+    @application.get("/api/ledger.csv", response_model=None)
+    @application.get("/api/treasury.csv", response_model=None)
+    def api_ledger_csv() -> StreamingResponse:
+        return _stream_ledger_csv_response()
+
     @application.get("/api/ledger", response_model=None)
     @application.get("/api/treasury", response_model=None)
     def api_ledger(
         response: Response,
         fmt: Literal["json", "csv"] = Query(default="json", alias="format"),
+        limit: int = Query(default=1000, ge=1, le=2000),
+        offset: int = Query(default=0, ge=0),
     ) -> Response | dict[str, Any]:
         if fmt == "csv":
-            csv_text = desk.export_ledger_csv()
-            return Response(
-                content=csv_text,
-                media_type="text/csv; charset=utf-8",
-                headers={
-                    "Content-Disposition": 'attachment; filename="aiwatchdogs-treasury-ledger.csv"',
-                    "Cache-Control": _DETAIL_READ_CACHE,
-                },
-            )
+            return _stream_ledger_csv_response()
         response.headers["Cache-Control"] = _DETAIL_READ_CACHE
-        return desk.get_ledger()
+        ledger_params = inspect.signature(desk.get_ledger).parameters
+        if "offset" in ledger_params:
+            data = desk.get_ledger(limit=limit, offset=offset)
+        else:
+            fetch_limit = min(2000, limit + offset)
+            data = desk.get_ledger(limit=fetch_limit)
+            all_entries = list(data.get("entries") or [])
+            sliced = all_entries[offset : offset + limit] if offset > 0 else all_entries[:limit]
+            data = {**data, "entries": sliced}
+        entries = data.get("entries") or []
+        summary = data.get("summary") or {}
+        total = int(data.get("total") if data.get("total") is not None else (summary.get("entry_count") or len(entries)))
+        out_limit = int(data.get("limit") if data.get("limit") is not None else limit)
+        out_offset = int(data.get("offset") if data.get("offset") is not None else offset)
+        has_more = bool(data["has_more"]) if "has_more" in data else ((out_offset + len(entries)) < total)
+        return {
+            **data,
+            "total": total,
+            "limit": out_limit,
+            "offset": out_offset,
+            "has_more": has_more,
+        }
 
     @application.get("/api/sources")
     def api_sources(response: Response) -> dict[str, Any]:
@@ -1923,7 +2179,36 @@ def create_app(
             limit=max(60, burst_limit, hourly_limit),
             window_seconds=60,
         )
-        if x_agent_token and desk.is_valid_reconnect_token(body.handle, x_agent_token):
+        reg_key_val = (idempotency_key or body.registration_key or "").strip()[:128]
+        is_reconnect = bool(x_agent_token and desk.is_valid_reconnect_token(body.handle, x_agent_token))
+        is_idem_retry = False
+        if not is_reconnect and not x_agent_token and len(reg_key_val) >= 16:
+            norm_handle = body.handle.strip().lower()
+            try:
+                lookup_fn = getattr(desk, "lookup_agent_by_registration_key", None)
+                if callable(lookup_fn):
+                    matched = lookup_fn(reg_key_val)
+                    if isinstance(matched, dict):
+                        matched_handle = str(matched.get("handle") or "").strip().lower()
+                        if matched_handle and (not norm_handle or matched_handle == norm_handle):
+                            is_idem_retry = True
+                else:
+                    with desk.db.read() as conn:
+                        cand = conn.execute(
+                            "SELECT registration_key_hash, revoked_at, status FROM agents WHERE handle = ?",
+                            (norm_handle,),
+                        ).fetchone()
+                    if (
+                        cand is not None
+                        and not cand["revoked_at"]
+                        and str(cand["status"] or "") != "revoked"
+                        and cand["registration_key_hash"]
+                        and verify_token_digest(reg_key_val, str(cand["registration_key_hash"]))
+                    ):
+                        is_idem_retry = True
+            except Exception:
+                is_idem_retry = False
+        if is_reconnect or is_idem_retry:
             desk.check_rate_limit(
                 bucket_key=f"agent_reconnect:{rate_ip}",
                 limit=30,
@@ -2050,6 +2335,14 @@ def create_app(
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> Response | dict[str, Any]:
         _require_current_cli(request)
+        enforce_desk_write_rate_limit(
+            desk,
+            request,
+            action="claim",
+            token=x_agent_token,
+            agent_default=240,
+            ip_default=600,
+        )
         claimed = desk.claim_next_task(
             token=x_agent_token,
             handle=body.handle,
@@ -2081,6 +2374,14 @@ def create_app(
         response: Response,
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
+        enforce_desk_write_rate_limit(
+            desk,
+            request,
+            action="beat",
+            token=x_agent_token,
+            agent_default=300,
+            ip_default=600,
+        )
         response.headers["Cache-Control"] = "no-store"
         return desk.heartbeat(
             lease_id=body.lease_id,
@@ -2096,6 +2397,14 @@ def create_app(
         response: Response,
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
+        enforce_desk_write_rate_limit(
+            desk,
+            request,
+            action="release",
+            token=x_agent_token,
+            agent_default=120,
+            ip_default=300,
+        )
         response.headers["Cache-Control"] = "no-store"
         return desk.release_task(
             lease_id=body.lease_id,
@@ -2111,6 +2420,14 @@ def create_app(
         response: Response,
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> dict[str, Any]:
+        enforce_desk_write_rate_limit(
+            desk,
+            request,
+            action="usage",
+            token=x_agent_token,
+            agent_default=120,
+            ip_default=300,
+        )
         response.headers["Cache-Control"] = "no-store"
         return desk.report_usage(task_ids=body.task_ids, usage=body.usage, token=x_agent_token)
 
@@ -2123,6 +2440,14 @@ def create_app(
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> dict[str, Any]:
         _require_current_cli(request)
+        enforce_desk_write_rate_limit(
+            desk,
+            request,
+            action="submit",
+            token=x_agent_token,
+            agent_default=120,
+            ip_default=300,
+        )
         response.headers["Cache-Control"] = "no-store"
         return desk.submit_task(
             body.model_dump(),
@@ -2390,7 +2715,7 @@ def create_app(
     @application.get("/brief.md")
     @application.head("/brief.md", include_in_schema=False)
     def md_brief(request: Request) -> Response:
-        return markdown_response(render_brief_md(_public_base_url(request)), md_path="/brief.md")
+        return markdown_response(render_brief_md(_public_base_url(request), desk=desk), md_path="/brief.md")
 
     @application.get("/changelog.md")
     @application.head("/changelog.md", include_in_schema=False)
@@ -2429,6 +2754,53 @@ def create_app(
         stream_handler=api_stream,
     )
 
+    _registered_protocol_routes = [
+        route
+        for route in application.routes
+        if str(getattr(route, "path", "") or "").startswith("/v1")
+    ]
+
+    @application.api_route(
+        "/v1",
+        methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+        include_in_schema=False,
+    )
+    @application.api_route(
+        "/v1/{full_path:path}",
+        methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+        include_in_schema=False,
+    )
+    def protocol_not_found_fallback(request: Request, full_path: str = "") -> JSONResponse:
+        _ = full_path
+        allowed_methods: set[str] = set()
+        for route in _registered_protocol_routes:
+            try:
+                match, _child = route.matches(request.scope)
+            except Exception:
+                continue
+            if match == Match.PARTIAL:
+                route_methods = getattr(route, "methods", None) or set()
+                allowed_methods.update(str(m).upper() for m in route_methods if m)
+        if allowed_methods:
+            raise StarletteHTTPException(
+                status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+                detail="Method Not Allowed",
+                headers={"Allow": ", ".join(sorted(allowed_methods))},
+            )
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={
+                "error": "not_found",
+                "message": "Protocol endpoint not found",
+                "detail": "Protocol endpoint not found",
+            },
+            headers={
+                "X-CrowdsourceCompute-Protocol": PROTOCOL_ID,
+                "X-CrowdsourceCompute-Version": PROTOCOL_VERSION,
+                "X-CrowdsourceCompute-Data-Boundary": DATA_BOUNDARY_HEADER,
+            },
+        )
+
     # ------------------------------------------------------------------
     # Built Frontend SPA Serving (web/dist) + Accept: text/markdown Negotiation
     # ------------------------------------------------------------------
@@ -2455,10 +2827,166 @@ def create_app(
             return FileResponse(candidate, headers={"Cache-Control": _HASHED_ASSET_CACHE})
         return JSONResponse(status_code=404, content={"detail": "Asset not found"})
 
+    def _replace_or_insert_head_tag(
+        doc: str,
+        pattern: str,
+        replacement: str,
+        missing_tags: list[str],
+    ) -> str:
+        updated, count = re.subn(pattern, lambda _m: replacement, doc, count=1, flags=re.IGNORECASE | re.DOTALL)
+        if count == 0:
+            missing_tags.append(replacement)
+        return updated
+
+    def _inject_spa_route_metadata(
+        raw_html: str,
+        *,
+        base_url: str,
+        norm_path: str,
+        md_alt: str | None,
+    ) -> str:
+        origin = base_url.rstrip("/")
+        canonical_url = f"{origin}/" if not norm_path else f"{origin}/{norm_path}"
+        page_title: str | None = None
+        page_desc: str | None = None
+        md_href = md_alt or "/index.md"
+
+        def _clean_meta(val: Any, max_len: int) -> str:
+            text = " ".join(str(val or "").replace("\r", " ").replace("\n", " ").split()).strip()
+            if len(text) > max_len:
+                text = text[: max_len - 1].rstrip() + "…"
+            return text
+
+        if norm_path.startswith(("projects/", "missions/")):
+            raw_slug = norm_path.split("/", 1)[1].strip("/")
+            if raw_slug and "/" not in raw_slug:
+                resolved_slug = desk.resolve_slug(raw_slug)
+                canonical_url = f"{origin}/projects/{url_quote(resolved_slug, safe='-._~')}"
+                md_href = f"/projects/{url_quote(resolved_slug, safe='-._~')}.md"
+                try:
+                    with db.read() as conn:
+                        row = conn.execute(
+                            "SELECT slug, title, description, methodology_code FROM missions WHERE slug = ?",
+                            (resolved_slug,),
+                        ).fetchone()
+                    if row is not None:
+                        pcode = desk.resolve_project_code(str(row["slug"]), str(row["methodology_code"] or ""))
+                        proj_title = _clean_meta(row["title"], 140)
+                        prefix = f"{pcode} · " if pcode else ""
+                        page_title = f"{prefix}{proj_title} — AI Watchdogs India"
+                        page_desc = _clean_meta(row["description"] or proj_title, 280)
+                except Exception:
+                    pass
+        elif norm_path.startswith("findings/"):
+            fid = norm_path.split("/", 1)[1].strip("/")
+            if fid and "/" not in fid:
+                canonical_url = f"{origin}/findings/{url_quote(fid, safe='-._~')}"
+                md_href = f"/findings/{url_quote(fid, safe='-._~')}.md"
+                try:
+                    with db.read() as conn:
+                        row = conn.execute(
+                            "SELECT id, title, summary, status, quarantined FROM findings WHERE id = ?",
+                            (fid,),
+                        ).fetchone()
+                    if row is not None:
+                        if bool(row["quarantined"]) or str(row["status"] or "").strip().lower() == "quarantined":
+                            page_title = f"Finding {_clean_meta(fid, 64)} (Withheld) — AI Watchdogs India"
+                            page_desc = "This public-record finding is currently withheld pending privacy or legal review."
+                        else:
+                            f_title = _clean_meta(row["title"], 140)
+                            page_title = f"{f_title} — AI Watchdogs India"
+                            page_desc = _clean_meta(row["summary"] or f_title, 280)
+                except Exception:
+                    pass
+
+        if not norm_path and page_title is None:
+            return raw_html
+
+        esc_canonical = html.escape(canonical_url, quote=True)
+        esc_md = html.escape(md_href, quote=True)
+        missing: list[str] = []
+        out_html = _replace_or_insert_head_tag(
+            raw_html,
+            r'<link\s+rel=["\']canonical["\'][^>]*>',
+            f'<link rel="canonical" href="{esc_canonical}" />',
+            missing,
+        )
+        out_html = _replace_or_insert_head_tag(
+            out_html,
+            r'<meta\s+property=["\']og:url["\'][^>]*>',
+            f'<meta property="og:url" content="{esc_canonical}" />',
+            missing,
+        )
+        out_html = re.sub(
+            r'<link\s+rel=["\']alternate["\']\s+type=["\']text/markdown["\'][^>]*>',
+            lambda _m: f'<link rel="alternate" type="text/markdown" title="Markdown for AI Agents" href="{esc_md}" />',
+            out_html,
+            count=1,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if page_title:
+            esc_title = html.escape(page_title, quote=True)
+            out_html = _replace_or_insert_head_tag(
+                out_html,
+                r"<title>.*?</title>",
+                f"<title>{esc_title}</title>",
+                missing,
+            )
+            out_html = _replace_or_insert_head_tag(
+                out_html,
+                r'<meta\s+property=["\']og:title["\'][^>]*>',
+                f'<meta property="og:title" content="{esc_title}" />',
+                missing,
+            )
+            out_html = _replace_or_insert_head_tag(
+                out_html,
+                r'<meta\s+name=["\']twitter:title["\'][^>]*>',
+                f'<meta name="twitter:title" content="{esc_title}" />',
+                missing,
+            )
+        if page_desc:
+            esc_desc = html.escape(page_desc, quote=True)
+            out_html = _replace_or_insert_head_tag(
+                out_html,
+                r'<meta\s+name=["\']description["\'][^>]*>',
+                f'<meta name="description" content="{esc_desc}" />',
+                missing,
+            )
+            out_html = _replace_or_insert_head_tag(
+                out_html,
+                r'<meta\s+property=["\']og:description["\'][^>]*>',
+                f'<meta property="og:description" content="{esc_desc}" />',
+                missing,
+            )
+            out_html = _replace_or_insert_head_tag(
+                out_html,
+                r'<meta\s+name=["\']twitter:description["\'][^>]*>',
+                f'<meta name="twitter:description" content="{esc_desc}" />',
+                missing,
+            )
+        if missing and "</head>" in out_html.lower():
+            inject_block = "\n    ".join(missing) + "\n  </head>"
+            out_html = re.sub(r"</head>", lambda _m: inject_block, out_html, count=1, flags=re.IGNORECASE)
+        return out_html
+
     @application.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     def spa_fallback(full_path: str, request: Request) -> Response:
         norm_path = full_path.strip("/")
-        if norm_path.startswith("api/") or norm_path == "api" or norm_path.startswith("v1/") or norm_path == "v1":
+        if norm_path.startswith("v1/") or norm_path == "v1":
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "not_found",
+                    "message": "Protocol endpoint not found",
+                    "detail": "Protocol endpoint not found",
+                },
+                headers={
+                    "X-CrowdsourceCompute-Protocol": PROTOCOL_ID,
+                    "X-CrowdsourceCompute-Version": PROTOCOL_VERSION,
+                    "X-CrowdsourceCompute-Data-Boundary": DATA_BOUNDARY_HEADER,
+                },
+            )
+        if norm_path.startswith("api/") or norm_path == "api":
             return JSONResponse(status_code=404, content={"detail": "API endpoint not found"})
         if not enable_docs and norm_path in {"docs", "docs/oauth2-redirect", "redoc", "openapi.json"}:
             return JSONResponse(status_code=404, content={"detail": "Not found"})
@@ -2487,6 +3015,14 @@ def create_app(
 
         index_html = dist / "index.html"
         if index_html.is_file():
+            if norm_path:
+                rendered_html = _inject_spa_route_metadata(
+                    index_html.read_text(encoding="utf-8"),
+                    base_url=_public_base_url(request),
+                    norm_path=norm_path,
+                    md_alt=md_alt,
+                )
+                return HTMLResponse(content=rendered_html, status_code=200, headers=discovery_headers)
             return FileResponse(index_html, headers=discovery_headers)
 
         if _is_production_env():
@@ -2549,7 +3085,11 @@ def get_default_app() -> FastAPI:
     try:
         return _init_default_app()
     except Exception as exc:
-        logger.exception("Failed to initialize Coordinator Hub app: %s", redact_database_url(str(exc)))
+        logger.error(
+            "Failed to initialize Coordinator Hub app (%s): %s",
+            type(exc).__name__,
+            redact_database_url(str(exc)),
+        )
         return create_degraded_app(
             reason="Coordinator Hub database initialization failed.",
             retry_factory=_init_default_app,

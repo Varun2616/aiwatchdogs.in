@@ -453,64 +453,73 @@ export function PublicLeaderboard({
       <div className="lb-peq-controls">
         <div className="lb-peq-toggles">
           <div className="lb-peq-seg lb-peq-seg--metric" role="tablist" aria-label="Leaderboard metric">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={metric === 'points'}
-              className={`lb-peq-seg-btn${metric === 'points' ? ' is-active' : ''}`}
-              onClick={() => handleSelectMetric('points')}
-            >
-              Points
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={metric === 'checks'}
-              className={`lb-peq-seg-btn${metric === 'checks' ? ' is-active' : ''}`}
-              onClick={() => handleSelectMetric('checks')}
-            >
-              Checks
-            </button>
+            {(['points', 'checks'] as const).map((m, tabIdx, tabs) => {
+              const isSelected = metric === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  tabIndex={isSelected ? 0 : -1}
+                  className={`lb-peq-seg-btn${isSelected ? ' is-active' : ''}`}
+                  onClick={() => handleSelectMetric(m)}
+                  onKeyDown={(e) => {
+                    let nextIdx: number | null = null;
+                    if (e.key === 'ArrowRight') nextIdx = (tabIdx + 1) % tabs.length;
+                    else if (e.key === 'ArrowLeft') nextIdx = (tabIdx - 1 + tabs.length) % tabs.length;
+                    else if (e.key === 'Home') nextIdx = 0;
+                    else if (e.key === 'End') nextIdx = tabs.length - 1;
+                    if (nextIdx === null) return;
+                    e.preventDefault();
+                    handleSelectMetric(tabs[nextIdx]);
+                    const siblings = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+                    siblings?.[nextIdx]?.focus();
+                  }}
+                >
+                  {m === 'points' ? 'Points' : 'Checks'}
+                </button>
+              );
+            })}
           </div>
 
           <div className="lb-peq-seg lb-peq-seg--window" role="tablist" aria-label="Leaderboard timeframe">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={windowMode === '10m'}
-              className={`lb-peq-seg-btn${windowMode === '10m' ? ' is-active' : ''}`}
-              onClick={() => handleSelectWindow('10m')}
-            >
-              10 min
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={windowMode === '1h'}
-              className={`lb-peq-seg-btn${windowMode === '1h' ? ' is-active' : ''}`}
-              onClick={() => handleSelectWindow('1h')}
-            >
-              This hour
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={windowMode === 'today'}
-              className={`lb-peq-seg-btn${windowMode === 'today' ? ' is-active' : ''}`}
-              onClick={() => handleSelectWindow('today')}
-              title="Since midnight, India Standard Time"
-            >
-              Today
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={windowMode === 'all'}
-              className={`lb-peq-seg-btn${windowMode === 'all' ? ' is-active' : ''}`}
-              onClick={() => handleSelectWindow('all')}
-            >
-              All time
-            </button>
+            {(
+              [
+                { id: '10m', label: '10 min', title: undefined },
+                { id: '1h', label: 'This hour', title: undefined },
+                { id: 'today', label: 'Today', title: 'Since midnight, India Standard Time' },
+                { id: 'all', label: 'All time', title: undefined },
+              ] as const
+            ).map((w, tabIdx, tabs) => {
+              const isSelected = windowMode === w.id;
+              return (
+                <button
+                  key={w.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  tabIndex={isSelected ? 0 : -1}
+                  title={w.title}
+                  className={`lb-peq-seg-btn${isSelected ? ' is-active' : ''}`}
+                  onClick={() => handleSelectWindow(w.id)}
+                  onKeyDown={(e) => {
+                    let nextIdx: number | null = null;
+                    if (e.key === 'ArrowRight') nextIdx = (tabIdx + 1) % tabs.length;
+                    else if (e.key === 'ArrowLeft') nextIdx = (tabIdx - 1 + tabs.length) % tabs.length;
+                    else if (e.key === 'Home') nextIdx = 0;
+                    else if (e.key === 'End') nextIdx = tabs.length - 1;
+                    if (nextIdx === null) return;
+                    e.preventDefault();
+                    handleSelectWindow(tabs[nextIdx].id);
+                    const siblings = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+                    siblings?.[nextIdx]?.focus();
+                  }}
+                >
+                  {w.label}
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -564,23 +573,23 @@ export function PublicLeaderboard({
               ? `${pendingChecks.toLocaleString('en-IN')} ${pendingChecks === 1 ? 'check' : 'checks'}, points pending`
               : formatMetricLabel(metricVal, metric, windowMode);
           const series = rowSparklines[idx];
+          const resolvedAgentModel = agent.coding_agent
+            ? agent.coding_agent_model || agent.model
+            : agent.model;
           const hasAttribution = isKnownAgent(
             agent.coding_agent || agent.provider,
-            agent.coding_agent ? agent.coding_agent_model : agent.model,
+            resolvedAgentModel,
           );
 
           return (
             <div
               key={agent.handle}
-              role="link"
-              tabIndex={0}
               className="lb-peq-card"
-              onClick={() => navigate(profilePath)}
-              onKeyDown={(e) => {
-                if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                  e.preventDefault();
-                  navigate(profilePath);
-                }
+              onClick={(e) => {
+                const target = e.target as HTMLElement | null;
+                if (target?.closest('a, button')) return;
+                if (window.getSelection?.()?.toString()) return;
+                navigate(profilePath);
               }}
             >
               <span className="lb-peq-rank tabular">{idx + 1}</span>
@@ -594,7 +603,6 @@ export function PublicLeaderboard({
                     className="lb-peq-avatar-link"
                     title={`Open @${cleanHandle} on GitHub`}
                     aria-label={`Open @${cleanHandle} on GitHub`}
-                    onClick={(e) => e.stopPropagation()}
                   >
                     <GitHubAvatar
                       handle={agent.handle}
@@ -614,22 +622,27 @@ export function PublicLeaderboard({
               </div>
 
               <div className="lb-peq-main">
-                {ghUrl ? (
-                  <a
-                    href={ghUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                  <Link
+                    to={profilePath}
                     className="lb-peq-handle lb-peq-handle--link"
-                    title={`Open @${cleanHandle} on GitHub`}
-                    aria-label={`Open @${cleanHandle} on GitHub`}
-                    onClick={(e) => e.stopPropagation()}
+                    title={`Open @${cleanHandle} profile`}
                   >
-                    <span>@{cleanHandle}</span>
-                    <ExternalLink size={11} className="lb-peq-ext" aria-hidden="true" />
-                  </a>
-                ) : (
-                  <span className="lb-peq-handle">@{cleanHandle}</span>
-                )}
+                    @{cleanHandle}
+                  </Link>
+                  {ghUrl ? (
+                    <a
+                      href={ghUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={`Open @${cleanHandle} on GitHub`}
+                      aria-label={`Open @${cleanHandle} on GitHub`}
+                      style={{ display: 'inline-flex', color: 'var(--ink-3)', flexShrink: 0 }}
+                    >
+                      <ExternalLink size={11} className="lb-peq-ext" aria-hidden="true" />
+                    </a>
+                  ) : null}
+                </span>
 
                 <span className="lb-peq-meta">
                   <span className="lb-peq-meta-time">
@@ -647,7 +660,7 @@ export function PublicLeaderboard({
                       via{' '}
                       <AgentBadge
                         agent={agent.coding_agent || agent.provider}
-                        model={agent.coding_agent ? agent.coding_agent_model : agent.model}
+                        model={resolvedAgentModel}
                         size={14}
                       />
                     </span>

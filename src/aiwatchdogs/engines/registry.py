@@ -1,4 +1,7 @@
-"""Registry and dispatcher for the deterministic Indian civic-audit engines (M1-M8, P1, UB1, OR1, P5, P6, P7, P8, P9, P10)."""
+"""Registry and dispatcher for the 17 registered deterministic Indian civic-audit engines
+(M1-M8, P1, UB1, OR1, P5-P10). Two additional standalone engines — W1 (``gov_pages``) and
+R1 (``reading_verifier``) — run via dedicated entry points, bringing the full suite to 19 engines.
+"""
 
 from __future__ import annotations
 
@@ -61,6 +64,7 @@ _NON_RULE_CONTEXT_KEYS = frozenset(
         "max_zip_members",
         "max_parse_rows",
         "max_pdf_pages",
+        "max_pdf_chars",
         "dataset_url",
         "source_url",
         "canonical_url",
@@ -72,6 +76,9 @@ _NON_RULE_CONTEXT_KEYS = frozenset(
         "expected_sha256",
         "secondary_expected_sha256",
         "secondary_sha256",
+        "observed_sha256",
+        "digest_verified",
+        "secondary_digest_verified",
         "official_publisher",
         "source_landing_page",
         "mirror_name",
@@ -80,6 +87,17 @@ _NON_RULE_CONTEXT_KEYS = frozenset(
         "as_of_date",
     }
 )
+
+_NESTED_SPEC_KEYS: dict[str, str] = {
+    "UB1": "union_budget",
+    "OR1": "one_road_two_bills",
+    "P5": "one_teacher_five_grades",
+    "P6": "parliaments_to_do_list",
+    "P7": "only_one_bid",
+    "P8": "sovereign_lies",
+    "P9": "auditing_government_exams",
+    "P10": "innocent_but_locked_up",
+}
 
 EngineCallable = Callable[
     [list[dict[str, Any]], dict[str, Any] | None],
@@ -415,6 +433,55 @@ def _normalize_as_of_date(value: str | date | datetime | None) -> str | None:
     return raw
 
 
+def _resolve_as_of_date(
+    code: str,
+    config: dict[str, Any] | None,
+    explicit_as_of: str | date | datetime | None = None,
+) -> str | None:
+    """Resolve ``as_of_date`` from explicit override, top-level context, or nested engine spec."""
+    if explicit_as_of is not None:
+        return _normalize_as_of_date(explicit_as_of)
+    if not isinstance(config, dict):
+        return None
+    top = _normalize_as_of_date(config.get("as_of_date"))
+    if top is not None:
+        return top
+    spec_key = _NESTED_SPEC_KEYS.get(code)
+    if spec_key:
+        spec = config.get(spec_key)
+        if isinstance(spec, dict):
+            nested = _normalize_as_of_date(spec.get("as_of_date"))
+            if nested is not None:
+                return nested
+    for key in sorted(config.keys()):
+        val = config[key]
+        if isinstance(val, dict) and "as_of_date" in val:
+            nested = _normalize_as_of_date(val.get("as_of_date"))
+            if nested is not None:
+                return nested
+    return None
+
+
+def _canonicalize_config_value(val: Any) -> Any:
+    """Convert rule-config values (including tuples, sets, and nested dicts/lists) into deterministic JSON data."""
+    if val is None or isinstance(val, (str, int, float, bool)):
+        return val
+    if isinstance(val, (date, datetime)):
+        return val.isoformat()
+    if isinstance(val, dict):
+        return {
+            str(k): _canonicalize_config_value(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize_config_value(v) for v in val]
+    if isinstance(val, (set, frozenset)):
+        items = [_canonicalize_config_value(v) for v in val]
+        items.sort(key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":"), default=str))
+        return items
+    return str(val)
+
+
 def _canonical_rule_config(context: dict[str, Any] | None) -> dict[str, Any]:
     if not context:
         return {}
@@ -425,12 +492,8 @@ def _canonical_rule_config(context: dict[str, Any] | None) -> dict[str, Any]:
         val = context[key]
         if isinstance(val, (str, int, float, bool)) or val is None:
             out[key] = val
-        elif isinstance(val, (list, dict)):
-            try:
-                json.dumps(val, sort_keys=True)
-                out[key] = val
-            except TypeError:
-                out[key] = str(val)
+        elif isinstance(val, (list, dict, tuple, set, frozenset, date, datetime)):
+            out[key] = _canonicalize_config_value(val)
     return out
 
 
@@ -448,9 +511,7 @@ def get_engine_fingerprint(
         )
     _, engine_module = _ENGINE_DISPATCH[code]
     ruleset_version = RULESET_VERSIONS[code]
-    normalized_as_of = _normalize_as_of_date(
-        as_of_date if as_of_date is not None else (config or {}).get("as_of_date")
-    )
+    normalized_as_of = _resolve_as_of_date(code, config, as_of_date)
     rule_cfg = _canonical_rule_config(config)
     config_hash = compute_sha256(json.dumps(rule_cfg, sort_keys=True, separators=(",", ":")))
 
@@ -574,7 +635,9 @@ def run_engine(
     *,
     as_of_date: str | date | datetime | None = None,
 ) -> EngineRunResult:
-    """Run one deterministic civic-audit engine (M1-M8, P1, UB1) with full fingerprint manifest, neutrality & recursive PII safety."""
+    """Run one of the 17 registered deterministic civic-audit engines (M1-M8, P1, UB1, OR1, P5-P10;
+    W1 gov_pages and R1 reading_verifier run standalone) with full fingerprint manifest, neutrality & recursive PII safety.
+    """
     code = methodology_code.upper().strip()
     if code not in _ENGINE_DISPATCH:
         raise ValueError(
@@ -589,9 +652,7 @@ def run_engine(
     effective_ctx = {
         k: v for k, v in (context or {}).items() if k not in stripped_keys
     }
-    normalized_as_of = _normalize_as_of_date(
-        as_of_date if as_of_date is not None else effective_ctx.get("as_of_date")
-    )
+    normalized_as_of = _resolve_as_of_date(code, effective_ctx, as_of_date)
     if normalized_as_of is not None:
         effective_ctx["as_of_date"] = normalized_as_of
 
@@ -605,7 +666,8 @@ def run_engine(
 
     ruleset_version = RULESET_VERSIONS[code]
     verified_leads = [_sanitize_and_lint_lead(lead, ruleset_version) for lead in raw_leads]
-    fingerprint = get_engine_fingerprint(code, config=effective_ctx, as_of_date=normalized_as_of)
+    resolved_as_of = normalized_as_of or _normalize_as_of_date(engine_meta.get("as_of_date"))
+    fingerprint = get_engine_fingerprint(code, config=effective_ctx, as_of_date=resolved_as_of)
 
     return EngineRunResult(
         methodology_code=code,
@@ -619,7 +681,7 @@ def run_engine(
         summary=summary,
         engine_version=ENGINE_VERSION,
         ruleset_version=ruleset_version,
-        as_of_date=normalized_as_of or engine_meta.get("as_of_date"),
+        as_of_date=resolved_as_of,
         fingerprint_manifest=fingerprint,
         amount_type=engine_meta.get("amount_type"),
     )

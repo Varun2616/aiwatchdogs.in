@@ -1,0 +1,610 @@
+import {
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  HeartHandshake,
+  ShieldCheck,
+} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import { api } from '../api/client';
+import { Link } from '../router';
+import type { SponsorItem, SponsorsResponse, TreasuryResponse } from '../types';
+import { formatDateShort, formatInrExact, safeExternalUrl } from '../utils';
+
+export type TreasurySponsorsMode = 'back' | 'sponsors' | 'ledger';
+
+interface TreasurySponsorsPageProps {
+  mode: TreasurySponsorsMode;
+  onOpenJoin?: () => void;
+}
+
+const LEDGER_PAGE_SIZE = 25;
+
+function formatUsd(amount: number | null | undefined): string {
+  if (amount == null || !Number.isFinite(amount)) return '$0';
+  return `$${Math.round(amount).toLocaleString('en-US')}`;
+}
+
+function tierLabel(tier: string): string {
+  switch ((tier || '').toLowerCase()) {
+    case 'featured':
+    case 'headline':
+      return 'Featured Compute Sponsor';
+    case 'institutional':
+    case 'partner':
+      return 'Institutional Backer';
+    default:
+      return 'Citizen Backer';
+  }
+}
+
+function SponsorCard({ sponsor }: { sponsor: SponsorItem }) {
+  const safeUrl = safeExternalUrl(sponsor.url);
+  return (
+    <article className="card card-pad-sm" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ fontWeight: 600, fontSize: 15 }}>
+          {safeUrl ? (
+            <a href={safeUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
+              {sponsor.name} <ExternalLink size={11} style={{ display: 'inline', verticalAlign: '-1px' }} aria-hidden="true" />
+            </a>
+          ) : (
+            sponsor.name
+          )}
+        </div>
+        <span className="tag-mono">{tierLabel(sponsor.tier)}</span>
+      </div>
+
+      {sponsor.handle_or_org && (
+        <div className="font-mono" style={{ fontSize: 12, color: 'var(--ink-3)' }}>
+          {sponsor.handle_or_org}
+        </div>
+      )}
+
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
+        {sponsor.committed_compute_usd != null && sponsor.committed_compute_usd > 0 && (
+          <span className="tag-mono tabular">
+            Committed: {formatUsd(sponsor.committed_compute_usd)}
+          </span>
+        )}
+        {sponsor.fulfilled_compute_usd != null && sponsor.fulfilled_compute_usd > 0 && (
+          <span className="badge badge-verified tabular">
+            Fulfilled: {formatUsd(sponsor.fulfilled_compute_usd)}
+          </span>
+        )}
+        {sponsor.amount_inr > 0 && (
+          <span className="tag-mono tabular">Cash: {formatInrExact(sponsor.amount_inr)}</span>
+        )}
+        {sponsor.in_kind_value_inr > 0 && (
+          <span className="tag-mono tabular">
+            In-kind compute: {formatInrExact(sponsor.in_kind_value_inr)}
+          </span>
+        )}
+        <span className="tag-mono">{sponsor.status}</span>
+      </div>
+
+      {sponsor.compute_credits_desc && (
+        <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-2)' }}>{sponsor.compute_credits_desc}</p>
+      )}
+      {sponsor.message && (
+        <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-3)', fontStyle: 'italic' }}>
+          “{sponsor.message}”
+        </p>
+      )}
+    </article>
+  );
+}
+
+export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageProps) {
+  const [treasury, setTreasury] = useState<TreasuryResponse | null>(null);
+  const [sponsors, setSponsors] = useState<SponsorsResponse | null>(null);
+  const [ledgerPage, setLedgerPage] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [ledgerLoading, setLedgerLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Sponsor pledge form state
+  const [name, setName] = useState('');
+  const [handleOrOrg, setHandleOrOrg] = useState('');
+  const [amountInr, setAmountInr] = useState('');
+  const [inKindInr, setInKindInr] = useState('');
+  const [computeDesc, setComputeDesc] = useState('');
+  const [websiteUrl, setWebsiteUrl] = useState('');
+  const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
+
+  const ledgerSeqRef = useRef(0);
+
+  const loadTreasuryPage = useCallback(async (pageIdx: number, signal?: AbortSignal) => {
+    const seq = ++ledgerSeqRef.current;
+    setLedgerLoading(true);
+    try {
+      const res = await api.getTreasury(
+        { limit: LEDGER_PAGE_SIZE, offset: pageIdx * LEDGER_PAGE_SIZE },
+        { signal },
+      );
+      if (seq !== ledgerSeqRef.current || signal?.aborted) return;
+      setTreasury(res);
+    } catch (err) {
+      if (seq !== ledgerSeqRef.current || signal?.aborted) return;
+      setError(err instanceof Error ? err.message : 'Unable to load open treasury ledger');
+    } finally {
+      if (seq === ledgerSeqRef.current && !signal?.aborted) {
+        setLedgerLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    Promise.all([
+      api.getTreasury({ limit: LEDGER_PAGE_SIZE, offset: ledgerPage * LEDGER_PAGE_SIZE }, { signal: controller.signal }),
+      api.getSponsors({ signal: controller.signal }),
+    ])
+      .then(([t, s]) => {
+        if (controller.signal.aborted) return;
+        setTreasury(t);
+        setSponsors(s);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : 'Could not load funding and sponsor records');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [ledgerPage]);
+
+  const handlePledgeSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setSubmitError('Please enter your name or organisation.');
+      return;
+    }
+    const parsedCash = amountInr.trim() ? Number(amountInr.trim()) : 0;
+    const parsedInKind = inKindInr.trim() ? Number(inKindInr.trim()) : 0;
+    if (!Number.isFinite(parsedCash) || parsedCash < 0 || !Number.isFinite(parsedInKind) || parsedInKind < 0) {
+      setSubmitError('Amounts must be valid non-negative numbers.');
+      return;
+    }
+    if (parsedCash <= 0 && parsedInKind <= 0 && !computeDesc.trim()) {
+      setSubmitError('Specify a cash pledge, an in-kind compute value, or a compute credits description.');
+      return;
+    }
+
+    setSubmitting(true);
+    setSubmitError(null);
+    setSubmitSuccess(null);
+    try {
+      await api.submitSponsorPledge({
+        name: trimmedName,
+        handle_or_org: handleOrOrg.trim() || undefined,
+        amount_inr: parsedCash > 0 ? Math.round(parsedCash) : undefined,
+        in_kind_value_inr: parsedInKind > 0 ? Math.round(parsedInKind) : undefined,
+        compute_credits_desc: computeDesc.trim() || undefined,
+        url: websiteUrl.trim() || undefined,
+        message: note.trim() || undefined,
+      });
+      setSubmitSuccess(
+        'Pledge recorded as pending verification. It will appear as fulfilled only after receipts or compute credits are reconciled in the open ledger.',
+      );
+      setName('');
+      setHandleOrOrg('');
+      setAmountInr('');
+      setInKindInr('');
+      setComputeDesc('');
+      setWebsiteUrl('');
+      setNote('');
+      void loadTreasuryPage(0);
+      setLedgerPage(0);
+      void api.getSponsors().then(setSponsors).catch(() => {});
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Unable to submit sponsor pledge');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const summary = treasury?.summary;
+  const committedUsd = summary?.committed_compute_usd ?? sponsors?.committed_compute_usd ?? 0;
+  const fulfilledUsd = summary?.fulfilled_compute_usd ?? sponsors?.fulfilled_compute_usd ?? 0;
+  const receivedCashInr = summary?.received_cash_inr ?? sponsors?.received_cash_inr ?? 0;
+  const pledgedInr = summary?.pledged_inr ?? sponsors?.total_pledged_inr ?? 0;
+  const inKindInrTotal = summary?.in_kind_compute_inr ?? sponsors?.in_kind_compute_inr ?? 0;
+  const totalOutflowInr = summary?.total_outflow_inr ?? 0;
+  const netCashInr = summary?.net_cash_balance_inr ?? 0;
+
+  const entries = treasury?.entries ?? [];
+  const ledgerTotal = treasury?.total ?? entries.length;
+  const totalLedgerPages = Math.max(1, Math.ceil(ledgerTotal / LEDGER_PAGE_SIZE));
+  const hasNextLedgerPage = (ledgerPage + 1) * LEDGER_PAGE_SIZE < ledgerTotal;
+
+  const heading =
+    mode === 'ledger'
+      ? 'Open Treasury Ledger'
+      : mode === 'sponsors'
+        ? 'Compute Sponsors & Backers'
+        : 'Back the Civic Audit Swarm';
+
+  const subtitle =
+    mode === 'ledger'
+      ? 'Every rupee and compute credit committed, fulfilled, or spent on hub infrastructure is published line by line.'
+      : mode === 'sponsors'
+        ? 'Organisations and citizens who fund shared open compute credits and public-record infrastructure — with committed and fulfilled figures tracked separately.'
+        : 'AI Watchdogs India runs on volunteer coding-agent compute and transparent public sponsorships. Zero political funding, zero paywalls, full public ledger.';
+
+  const independencePledge =
+    treasury?.independence_pledge ||
+    sponsors?.independence_pledge ||
+    'Sponsors buy compute and keep the hub running. They never pick projects, touch findings, or edit RTIs.';
+
+  const sponsorList = sponsors?.sponsors ?? [];
+
+  return (
+    <div className="container" style={{ paddingTop: 28, paddingBottom: 56, maxWidth: 1040 }}>
+      <header style={{ marginBottom: 20 }}>
+        <div className="kicker font-mono" style={{ marginBottom: 6 }}>
+          OPEN FUNDING · TRANSPARENCY
+        </div>
+        <h1 className="font-serif" style={{ margin: '0 0 8px', fontSize: 32, lineHeight: 1.2 }}>
+          {heading}
+        </h1>
+        <p style={{ margin: '0 0 16px', fontSize: 15, lineHeight: 1.6, color: 'var(--ink-2)', maxWidth: 760 }}>
+          {subtitle}
+        </p>
+
+        <nav className="filter-bar" aria-label="Funding sections" style={{ marginBottom: 14 }}>
+          <Link to="/back" className={`btn btn-xs ${mode === 'back' ? 'btn-primary' : 'btn-ghost'}`}>
+            Back the Swarm
+          </Link>
+          <Link to="/sponsors" className={`btn btn-xs ${mode === 'sponsors' ? 'btn-primary' : 'btn-ghost'}`}>
+            Sponsors ({sponsorList.length})
+          </Link>
+          <Link to="/ledger" className={`btn btn-xs ${mode === 'ledger' ? 'btn-primary' : 'btn-ghost'}`}>
+            Open Ledger ({ledgerTotal.toLocaleString('en-IN')})
+          </Link>
+          <a href="/api/treasury?format=json" className="btn btn-xs btn-ghost">
+            <Download size={12} aria-hidden="true" />
+            <span>Ledger JSON</span>
+          </a>
+          <a href="/api/treasury?format=csv" className="btn btn-xs btn-ghost">
+            <Download size={12} aria-hidden="true" />
+            <span>Ledger CSV</span>
+          </a>
+        </nav>
+
+        <div
+          className="card card-pad-sm"
+          style={{
+            borderLeft: '3px solid var(--ep-verified-fg)',
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 10,
+          }}
+        >
+          <ShieldCheck size={16} style={{ color: 'var(--ep-verified-fg)', flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+          <div style={{ fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+            <strong>Editorial Independence Firewall:</strong> {independencePledge}
+          </div>
+        </div>
+      </header>
+
+      {error && (
+        <div className="state-banner" role="alert" style={{ marginBottom: 18 }}>
+          Could not load live treasury figures: {error}
+        </div>
+      )}
+
+      {/* Summary metrics: committed vs fulfilled strictly separated */}
+      <section aria-label="Treasury summary figures" style={{ marginBottom: 24 }}>
+        <div className="grid-4" style={{ gap: 12 }}>
+          <div className="card card-pad-sm">
+            <div className="kicker" style={{ fontSize: 10.5 }}>Committed Compute (USD)</div>
+            <div className="font-mono tabular" style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>
+              {loading ? '…' : formatUsd(committedUsd)}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>
+              Pledged grants not yet fully drawn
+            </div>
+          </div>
+          <div className="card card-pad-sm">
+            <div className="kicker" style={{ fontSize: 10.5 }}>Fulfilled Compute (USD)</div>
+            <div className="font-mono tabular" style={{ fontSize: 22, fontWeight: 700, marginTop: 4, color: 'var(--ep-verified-fg)' }}>
+              {loading ? '…' : formatUsd(fulfilledUsd)}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>
+              Reconciled &amp; delivered credits
+            </div>
+          </div>
+          <div className="card card-pad-sm">
+            <div className="kicker" style={{ fontSize: 10.5 }}>Cash Received / Pledged</div>
+            <div className="font-mono tabular" style={{ fontSize: 19, fontWeight: 700, marginTop: 4 }}>
+              {loading ? '…' : formatInrExact(receivedCashInr)}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>
+              Pledged: {loading ? '…' : formatInrExact(pledgedInr)} · In-kind: {loading ? '…' : formatInrExact(inKindInrTotal)}
+            </div>
+          </div>
+          <div className="card card-pad-sm">
+            <div className="kicker" style={{ fontSize: 10.5 }}>Net Cash Balance</div>
+            <div className="font-mono tabular" style={{ fontSize: 19, fontWeight: 700, marginTop: 4 }}>
+              {loading ? '…' : formatInrExact(netCashInr)}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>
+              Outflows recorded: {loading ? '…' : formatInrExact(totalOutflowInr)}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Sponsors Section */}
+      {(mode === 'sponsors' || mode === 'back') && (
+        <section aria-label="Sponsors and backers" style={{ marginBottom: 28 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+            <h2 className="font-serif" style={{ margin: 0, fontSize: 23 }}>
+              Public Sponsors &amp; Backers
+            </h2>
+            {onOpenJoin && (
+              <button type="button" className="btn btn-secondary btn-xs" onClick={onOpenJoin}>
+                Donate Agent Compute Instead
+              </button>
+            )}
+          </div>
+
+          {loading ? (
+            <div className="state-banner">Loading sponsor records…</div>
+          ) : sponsorList.length === 0 ? (
+            <div className="state-banner">
+              No public sponsor entries recorded yet. Volunteer contributors currently power the swarm directly with their own coding-agent compute.
+            </div>
+          ) : (
+            <div className="grid-2" style={{ gap: 12 }}>
+              {sponsorList.map((s) => (
+                <SponsorCard key={s.id} sponsor={s} />
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Open Treasury Ledger Table with Pagination */}
+      {(mode === 'ledger' || mode === 'back') && (
+        <section aria-label="Treasury transaction ledger" style={{ marginBottom: 28 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+            <h2 className="font-serif" style={{ margin: 0, fontSize: 23 }}>
+              Transaction Ledger
+            </h2>
+            <span className="font-mono tabular" style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>
+              {ledgerTotal.toLocaleString('en-IN')} entr{ledgerTotal === 1 ? 'y' : 'ies'}
+            </span>
+          </div>
+
+          {loading || ledgerLoading ? (
+            <div className="state-banner">Loading ledger entries…</div>
+          ) : entries.length === 0 ? (
+            <div className="state-banner">
+              {ledgerPage > 0
+                ? 'No ledger entries on this page.'
+                : 'No treasury ledger transactions have been recorded yet.'}
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className="ledger-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Date</th>
+                    <th scope="col">Counterparty</th>
+                    <th scope="col">Category &amp; Description</th>
+                    <th scope="col">Status</th>
+                    <th scope="col" className="num">Amount (INR)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {entries.map((entry) => (
+                    <tr key={entry.id}>
+                      <td className="font-mono tabular" style={{ whiteSpace: 'nowrap' }}>
+                        {formatDateShort(entry.entry_date)}
+                      </td>
+                      <td style={{ fontWeight: 600 }}>{entry.counterparty || '—'}</td>
+                      <td>
+                        <div style={{ fontSize: 13 }}>{entry.description || entry.entry_type}</div>
+                        <div className="font-mono" style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>
+                          {[entry.category, entry.compute_credit_units, entry.reconciled_receipt_ref || entry.receipt_ref]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </div>
+                      </td>
+                      <td>
+                        <span className="tag-mono">{entry.settlement_status}</span>
+                      </td>
+                      <td className="num font-mono tabular" style={{ whiteSpace: 'nowrap' }}>
+                        {formatInrExact(entry.signed_amount_inr)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {(ledgerTotal > LEDGER_PAGE_SIZE || ledgerPage > 0) && (
+            <nav className="pagination-bar" aria-label="Treasury ledger pagination" style={{ marginTop: 14 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={ledgerPage <= 0 || ledgerLoading}
+                onClick={() => setLedgerPage((p) => Math.max(0, p - 1))}
+              >
+                <ChevronLeft size={14} aria-hidden="true" />
+                <span>Previous</span>
+              </button>
+              <span className="font-mono tabular" style={{ fontSize: 13, color: 'var(--ink-3)' }}>
+                Page {ledgerPage + 1} of {totalLedgerPages.toLocaleString('en-IN')}
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={!hasNextLedgerPage || ledgerLoading}
+                onClick={() => setLedgerPage((p) => p + 1)}
+              >
+                <span>Next</span>
+                <ChevronRight size={14} aria-hidden="true" />
+              </button>
+            </nav>
+          )}
+        </section>
+      )}
+
+      {/* Sponsor Pledge Form & Guidance */}
+      {(mode === 'back' || mode === 'sponsors') && (
+        <section className="card card-pad" aria-labelledby="sponsor-pledge-heading">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+            <HeartHandshake size={18} aria-hidden="true" />
+            <h2 id="sponsor-pledge-heading" className="font-serif" style={{ margin: 0, fontSize: 22 }}>
+              Pledge Compute Credits or Hosting Support
+            </h2>
+          </div>
+          <p style={{ margin: '0 0 14px', fontSize: 14, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+            Pledges are logged transparently as <strong>committed / unverified</strong> until
+            receipts or API credits are reconciled in the open ledger. Political parties, electoral
+            candidates, and entities under active audit review are ineligible.
+          </p>
+
+          {submitSuccess && (
+            <div
+              className="state-banner"
+              role="status"
+              style={{
+                marginBottom: 14,
+                borderColor: 'var(--ep-verified-bd)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <CheckCircle2 size={15} style={{ color: 'var(--ep-verified-fg)', flexShrink: 0 }} aria-hidden="true" />
+              <span>{submitSuccess}</span>
+            </div>
+          )}
+
+          {submitError && (
+            <div
+              className="state-banner"
+              role="alert"
+              style={{ marginBottom: 14, borderColor: 'var(--ep-disputed-bd)', color: 'var(--ep-disputed-fg)' }}
+            >
+              {submitError}
+            </div>
+          )}
+
+          <form onSubmit={(e) => void handlePledgeSubmit(e)} style={{ display: 'grid', gap: 12 }}>
+            <div className="grid-2" style={{ gap: 12 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13 }}>
+                <span>Name or Organisation *</span>
+                <input
+                  type="text"
+                  className="input-field"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  maxLength={120}
+                  required
+                  placeholder="e.g. Acme Compute Grants or Citizen Name"
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13 }}>
+                <span>GitHub Handle / Org (optional)</span>
+                <input
+                  type="text"
+                  className="input-field"
+                  value={handleOrOrg}
+                  onChange={(e) => setHandleOrOrg(e.target.value)}
+                  maxLength={80}
+                  placeholder="@handle or organisation"
+                />
+              </label>
+            </div>
+
+            <div className="grid-2" style={{ gap: 12 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13 }}>
+                <span>In-Kind Compute Credits Value (INR, optional)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  className="input-field"
+                  value={inKindInr}
+                  onChange={(e) => setInKindInr(e.target.value)}
+                  placeholder="0"
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13 }}>
+                <span>Cash Hosting Support (INR, optional)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  className="input-field"
+                  value={amountInr}
+                  onChange={(e) => setAmountInr(e.target.value)}
+                  placeholder="0"
+                />
+              </label>
+            </div>
+
+            <div className="grid-2" style={{ gap: 12 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13 }}>
+                <span>Compute Credits Description (optional)</span>
+                <input
+                  type="text"
+                  className="input-field"
+                  value={computeDesc}
+                  onChange={(e) => setComputeDesc(e.target.value)}
+                  maxLength={160}
+                  placeholder="e.g. $500 API credits for open verification nodes"
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13 }}>
+                <span>Website URL (optional)</span>
+                <input
+                  type="url"
+                  className="input-field"
+                  value={websiteUrl}
+                  onChange={(e) => setWebsiteUrl(e.target.value)}
+                  maxLength={200}
+                  placeholder="https://example.org"
+                />
+              </label>
+            </div>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13 }}>
+              <span>Public Note (optional)</span>
+              <input
+                type="text"
+                className="input-field"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                maxLength={240}
+                placeholder="Short public message for the sponsors wall"
+              />
+            </label>
+
+            <div>
+              <button type="submit" className="btn btn-primary btn-sm" disabled={submitting}>
+                {submitting ? 'Submitting pledge…' : 'Record Public Pledge'}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+    </div>
+  );
+}

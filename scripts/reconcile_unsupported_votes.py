@@ -3,14 +3,18 @@
 
 Identifies `peer_verifications` rows whose `notes` match `Unknown methodology_code` (or
 equivalent missing-engine signatures, as documented in Issues #56, #57, and #69), previews
-all affected votes, findings, and contributor points in `--dry-run` mode (the default),
-and — when invoked with `--apply` — removes the invalid votes, deducts the unearned
-15-point verification awards, recomputes finding consensus using canonical
-`evaluate_pairwise_quorum`, and re-queues missing peer-verification slots where needed.
+all affected votes, findings, and contributor points in `--dry-run` mode (the default,
+opened strictly read-only without migrations or DB creation), and — when invoked with
+`--apply --i-understand` and `AIWATCHDOGS_ALLOW_DESTRUCTIVE=1` — removes the invalid votes,
+deducts actual `score_events` point awards keyed by `agents.id`, recomputes finding
+consensus using canonical `evaluate_pairwise_quorum` (applying server-confirmed PII/legal
+gating and protecting editorially settled findings), and re-queues missing peer-verification
+slots where needed.
 
 Usage:
     uv run python scripts/reconcile_unsupported_votes.py --db ./data/hub.db --dry-run
-    uv run python scripts/reconcile_unsupported_votes.py --db ./data/hub.db --apply
+    AIWATCHDOGS_ALLOW_DESTRUCTIVE=1 uv run python scripts/reconcile_unsupported_votes.py \
+        --db ./data/hub.db --apply --i-understand
     uv run python scripts/reconcile_unsupported_votes.py --postgres-url "$DATABASE_URL" --dry-run
 """
 
@@ -26,16 +30,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from aiwatchdogs.hub.database import Database, dumps_json, loads_json
+from aiwatchdogs.hub.database import Database, dumps_json, loads_json, validate_postgres_url
+from aiwatchdogs.hub.desk import DeskService
 from aiwatchdogs.hub.quorum import (
     DEFAULT_REQUIRED_QUORUM,
     evaluate_pairwise_quorum,
     is_unsupported_engine_vote,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFY_POINTS_PER_VOTE = 15
 AUTHOR_VERIFIED_BONUS_POINTS = 20
 VERIFIED_FINDING_STATUSES: frozenset[str] = frozenset({"verified", "rti_filed"})
+SETTLED_FINDING_STATUSES: frozenset[str] = frozenset(
+    {"retracted", "retracted_false_positive", "under_review", "quarantined", "cleared", "resolved_explained"}
+)
+SETTLED_EDITORIAL_STATUSES: frozenset[str] = frozenset({"restored", "retracted", "quarantined"})
 
 
 def _require_github_verified_quorum() -> bool:
@@ -60,6 +70,34 @@ def _row_get(row: Any, key: str, default: Any = None) -> Any:
         return default
 
 
+def _is_known_production_db_path(db_path: Path) -> bool:
+    """Return True if *db_path* resolves to a known production or default live DB mount."""
+    resolved = db_path.expanduser().resolve()
+    prod_roots = [Path("/app/data").resolve()]
+    for root in prod_roots:
+        if resolved == root or root in resolved.parents:
+            return True
+    known_files = [
+        (REPO_ROOT / "data" / "aiwatchdogs.db").resolve(),
+        (Path.home() / ".local" / "share" / "aiwatchdogs" / "aiwatchdogs.db").resolve(),
+    ]
+    env_db = (os.environ.get("AIWATCHDOGS_DB_PATH") or "").strip()
+    if env_db:
+        known_files.append(Path(env_db).expanduser().resolve())
+    return any(resolved == target for target in known_files)
+
+
+def _is_editorially_settled(old_status: str, old_editorial: str) -> bool:
+    """Return True if the finding's terminal/editorial status must not be reopened or overwritten."""
+    if old_status in SETTLED_FINDING_STATUSES:
+        return True
+    if old_editorial in SETTLED_EDITORIAL_STATUSES:
+        return True
+    if old_editorial == "corrected" and old_status in (VERIFIED_FINDING_STATUSES | SETTLED_FINDING_STATUSES):
+        return True
+    return False
+
+
 def reconcile_unsupported_votes(
     db: Database,
     *,
@@ -73,11 +111,14 @@ def reconcile_unsupported_votes(
     clean_fid = (finding_id_filter or "").strip() or None
     req_gh = _require_github_verified_quorum() if require_github_verified is None else bool(require_github_verified)
 
-    with db.transaction() as conn:
+    ctx_mgr = db.transaction() if apply else db.read()
+    with ctx_mgr as conn:
         clauses = ["1=1"]
         params: list[Any] = []
         if clean_handle:
-            clauses.append("(LOWER(TRIM(COALESCE(pv.contributor_id, ''))) = ? OR LOWER(TRIM(COALESCE(pv.verifier_handle, ''))) = ?)")
+            clauses.append(
+                "(LOWER(TRIM(COALESCE(pv.contributor_id, ''))) = ? OR LOWER(TRIM(COALESCE(pv.verifier_handle, ''))) = ?)"
+            )
             params.extend([clean_handle, clean_handle])
         if clean_fid:
             clauses.append("pv.finding_id = ?")
@@ -100,6 +141,10 @@ def reconcile_unsupported_votes(
         bad_votes_by_finding: dict[str, int] = defaultdict(int)
         points_by_handle: dict[str, int] = defaultdict(int)
         votes_by_handle: dict[str, int] = defaultdict(int)
+        points_by_agent_id: dict[str, int] = defaultdict(int)
+        votes_by_agent_id: dict[str, int] = defaultdict(int)
+        points_by_handle_fallback: dict[str, int] = defaultdict(int)
+        votes_by_handle_fallback: dict[str, int] = defaultdict(int)
 
         for r in rows:
             if not is_unsupported_engine_vote(r):
@@ -133,6 +178,9 @@ def reconcile_unsupported_votes(
             frow = conn.execute(
                 """
                 SELECT f.id, f.mission_id, f.mission_slug, f.methodology_code, f.title,
+                       f.summary, f.editorial_interpretation, f.entity_name, f.jurisdiction,
+                       f.suggested_authority, f.rule_triggered, f.benign_explanations_json,
+                       f.anomaly_metrics_json, f.citations_json, f.source_locator_json, f.agent_trace_json,
                        f.status, f.editorial_status, f.quarantined, f.required_quorum, f.verified_at,
                        f.submitted_by, f.submitted_by_agent_id,
                        f.submitted_coding_agent, f.submitted_coding_agent_model,
@@ -162,7 +210,7 @@ def reconcile_unsupported_votes(
 
             all_votes = conn.execute(
                 """
-                SELECT pv.id, pv.contributor_id, pv.verifier_handle, pv.verdict, pv.checks_json,
+                SELECT pv.id, pv.verifier_node_id, pv.contributor_id, pv.verifier_handle, pv.verdict, pv.checks_json,
                        pv.reproduced_metrics_json, pv.confidence, pv.coding_agent, pv.coding_agent_model,
                        pv.notes, pv.created_at,
                        pva.github_verified, pva.github_user_id, pva.registered_ip_hash
@@ -179,15 +227,51 @@ def reconcile_unsupported_votes(
             if not removed_votes:
                 continue
 
-            # Tally deductions strictly for non-quarantined votes that will actually be deleted;
-            # flag_pii_or_legal awards 0 points in DeskService so deducts 0 points here.
+            removed_for_f = [str(v["id"]) for v in removed_votes]
+            ph = ",".join("?" for _ in removed_for_f)
+            # Compute exact score deductions from actual score_events rows (keyed by agent_id),
+            # never hardcoding 15 * count or matching solely by handle.
+            se_rows = conn.execute(
+                f"""
+                SELECT se.id, se.agent_id, se.agent_handle, se.points, se.ref_id
+                FROM score_events se
+                WHERE se.event_type = 'peer_verification' AND se.ref_id IN ({ph})
+                """,
+                tuple(removed_for_f),
+            ).fetchall()
+            vote_by_id = {str(v["id"]): v for v in removed_votes}
+            for se in se_rows:
+                pts = int(_row_get(se, "points", 0) or 0)
+                if pts <= 0:
+                    continue
+                ref_vote = vote_by_id.get(str(_row_get(se, "ref_id", "") or ""))
+                aid = str(
+                    _row_get(se, "agent_id", "")
+                    or _row_get(ref_vote, "verifier_node_id", "")
+                    or ""
+                ).strip()
+                shdl = str(
+                    _row_get(se, "agent_handle", "")
+                    or _row_get(ref_vote, "contributor_id", "")
+                    or _row_get(ref_vote, "verifier_handle", "")
+                    or ""
+                ).strip().lower()
+                if aid:
+                    points_by_agent_id[aid] += pts
+                elif shdl:
+                    points_by_handle_fallback[shdl] += pts
+                if shdl:
+                    points_by_handle[shdl] += pts
+
             for v in removed_votes:
                 vhdl = str(v["contributor_id"] or v["verifier_handle"] or "").strip().lower()
-                vverdict = str(v["verdict"] or "").strip().lower()
+                vaid = str(_row_get(v, "verifier_node_id", "") or "").strip()
+                if vaid:
+                    votes_by_agent_id[vaid] += 1
+                elif vhdl:
+                    votes_by_handle_fallback[vhdl] += 1
                 if vhdl:
                     votes_by_handle[vhdl] += 1
-                    if vverdict != "flag_pii_or_legal":
-                        points_by_handle[vhdl] += VERIFY_POINTS_PER_VOTE
             deleted_votes_count += len(removed_votes)
 
             required = max(1, int(_row_get(frow, "required_quorum", DEFAULT_REQUIRED_QUORUM) or DEFAULT_REQUIRED_QUORUM))
@@ -207,21 +291,34 @@ def reconcile_unsupported_votes(
             qc = int(qres["qualified_confirms"])
             dc = int(qres["dispute_count"])
             cons = float(qres["consensus"])
-            if qres["has_pii_or_legal_flag"]:
-                new_status = "quarantined"
-                new_editorial = "quarantined"
-                new_quarantined = 1
-            else:
+            settled = _is_editorially_settled(old_status, old_editorial)
+
+            if settled:
+                new_status = old_status
                 new_editorial = old_editorial
                 new_quarantined = old_quarantined
-                if old_status in ("retracted", "under_review"):
-                    new_status = old_status
-                elif qc >= required and cons >= 0.75 and (dc == 0 or qc >= max(3, required)):
-                    new_status = "rti_filed" if old_status == "rti_filed" else "verified"
-                elif dc >= 2 and cons < 0.5:
-                    new_status = "retracted_false_positive" if qres["all_fp"] else "disputed"
+            else:
+                server_confirmed_pii_legal = False
+                if qres["has_pii_or_legal_flag"]:
+                    server_confirmed_pii_legal, _ = DeskService._server_confirms_pii_or_legal_violation(frow)
+
+                if qres["has_pii_or_legal_flag"] and server_confirmed_pii_legal:
+                    new_status = "quarantined"
+                    new_editorial = "quarantined"
+                    new_quarantined = 1
                 else:
-                    new_status = "peer_review"
+                    new_editorial = (
+                        "under_review"
+                        if (qres["has_pii_or_legal_flag"] and old_editorial == "none")
+                        else old_editorial
+                    )
+                    new_quarantined = old_quarantined
+                    if qc >= required and cons >= 0.75 and (dc == 0 or qc >= max(3, required)):
+                        new_status = "rti_filed" if old_status == "rti_filed" else "verified"
+                    elif dc >= 2 and cons < 0.5:
+                        new_status = "retracted_false_positive" if qres["all_fp"] else "disputed"
+                    else:
+                        new_status = "peer_review"
 
             was_verified = old_status in VERIFIED_FINDING_STATUSES and not bool(old_quarantined)
             is_verified = new_status in VERIFIED_FINDING_STATUSES and not bool(new_quarantined)
@@ -231,7 +328,7 @@ def reconcile_unsupported_votes(
                 (fid,),
             ).fetchone()
             open_pv = int(open_pv_row["c"] or 0) if open_pv_row else 0
-            needed_slots = max(0, (required - qc) - open_pv) if new_status == "peer_review" else 0
+            needed_slots = max(0, (required - qc) - open_pv) if (not settled and new_status == "peer_review") else 0
 
             finding_transitions.append(
                 {
@@ -239,6 +336,7 @@ def reconcile_unsupported_votes(
                     "old_status": old_status,
                     "new_status": new_status,
                     "editorial_status": new_editorial,
+                    "settled_protected": settled,
                     "surviving_confirms": qc,
                     "surviving_disputes": dc,
                     "consensus": cons,
@@ -247,9 +345,7 @@ def reconcile_unsupported_votes(
             )
 
             if apply:
-                removed_for_f = [str(v["id"]) for v in removed_votes]
                 if removed_for_f:
-                    ph = ",".join("?" for _ in removed_for_f)
                     conn.execute(f"DELETE FROM peer_verifications WHERE id IN ({ph})", tuple(removed_for_f))
                     conn.execute(
                         f"DELETE FROM score_events WHERE event_type = 'peer_verification' AND ref_id IN ({ph})",
@@ -375,8 +471,22 @@ def reconcile_unsupported_votes(
                         requeued_tasks += 1
 
         if apply:
-            for hdl, vcount in votes_by_handle.items():
-                pts = int(points_by_handle.get(hdl, 0))
+            for aid in sorted(set(votes_by_agent_id) | set(points_by_agent_id)):
+                vcount = int(votes_by_agent_id.get(aid, 0))
+                pts = int(points_by_agent_id.get(aid, 0))
+                conn.execute(
+                    """
+                    UPDATE agents
+                    SET compute_score = CASE WHEN compute_score >= ? THEN compute_score - ? ELSE 0 END,
+                        verifications_done = CASE WHEN verifications_done >= ? THEN verifications_done - ? ELSE 0 END,
+                        tasks_completed = CASE WHEN tasks_completed >= ? THEN tasks_completed - ? ELSE 0 END
+                    WHERE id = ?
+                    """,
+                    (pts, pts, vcount, vcount, vcount, vcount, aid),
+                )
+            for hdl in sorted(set(votes_by_handle_fallback) | set(points_by_handle_fallback)):
+                vcount = int(votes_by_handle_fallback.get(hdl, 0))
+                pts = int(points_by_handle_fallback.get(hdl, 0))
                 conn.execute(
                     """
                     UPDATE agents
@@ -436,6 +546,7 @@ def reconcile_unsupported_votes(
         "affected_findings_count": len(affected_findings),
         "requeued_peer_verify_tasks": requeued_tasks,
         "points_adjustment_by_handle": dict(sorted(points_by_handle.items())),
+        "points_adjustment_by_agent_id": dict(sorted(points_by_agent_id.items())),
         "votes_removed_by_handle": dict(sorted(votes_by_handle.items())),
         "finding_transitions": finding_transitions,
     }
@@ -447,22 +558,97 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--postgres-url", type=str, default=None, help="PostgreSQL connection URL.")
     parser.add_argument("--handle", type=str, default=None, help="Optional single contributor handle filter.")
     parser.add_argument("--finding-id", type=str, default=None, help="Optional single finding ID filter.")
-    parser.add_argument("--apply", action="store_true", help="Apply reconciliation (default is dry-run).")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Preview reconciliation read-only (default).")
+    mode.add_argument("--apply", action="store_true", help="Apply reconciliation (requires --i-understand and AIWATCHDOGS_ALLOW_DESTRUCTIVE=1).")
+    parser.add_argument(
+        "--i-understand",
+        action="store_true",
+        help="Required confirmation flag for --apply acknowledging destructive DB edits.",
+    )
+    parser.add_argument(
+        "--allow-production-path",
+        action="store_true",
+        help="Explicitly allow --apply against a known production/default SQLite path.",
+    )
     args = parser.parse_args(argv)
 
     if not args.db and not args.postgres_url:
         parser.error("Provide --db <sqlite_path> or --postgres-url <url>.")
+    if args.db and args.postgres_url:
+        parser.error("Specify only one of --db or --postgres-url, not both.")
 
-    db = Database(db_path=args.db, database_url=args.postgres_url)
-    try:
-        report = reconcile_unsupported_votes(
-            db,
-            apply=args.apply,
-            handle_filter=args.handle,
-            finding_id_filter=args.finding_id,
-        )
-    finally:
-        db.close()
+    pg_url: str | None = None
+    if args.postgres_url is not None:
+        try:
+            pg_url = validate_postgres_url(args.postgres_url)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    if args.apply:
+        if not args.i_understand or os.environ.get("AIWATCHDOGS_ALLOW_DESTRUCTIVE", "").strip() != "1":
+            print(
+                "ERROR: --apply is destructive and requires BOTH --i-understand and AIWATCHDOGS_ALLOW_DESTRUCTIVE=1.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.db is not None and _is_known_production_db_path(args.db) and not args.allow_production_path:
+            print(
+                f"ERROR: Refusing to --apply against known production DB path {args.db} without --allow-production-path.",
+                file=sys.stderr,
+            )
+            return 2
+
+    if not args.apply:
+        try:
+            db = Database(
+                db_path=args.db,
+                database_url=pg_url,
+                read_only=True,
+                migrate=False,
+                create_if_missing=False,
+            )
+        except FileNotFoundError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        try:
+            report = reconcile_unsupported_votes(
+                db,
+                apply=False,
+                handle_filter=args.handle,
+                finding_id_filter=args.finding_id,
+            )
+        finally:
+            db.close()
+    else:
+        if args.db is not None and not args.db.exists():
+            print(f"ERROR: SQLite database does not exist: {args.db}", file=sys.stderr)
+            return 2
+        db = Database(db_path=args.db, database_url=pg_url, migrate=False, create_if_missing=False)
+        try:
+            preview = reconcile_unsupported_votes(
+                db,
+                apply=False,
+                handle_filter=args.handle,
+                finding_id_filter=args.finding_id,
+            )
+            print(
+                f"Applying reconciliation: bad_votes={preview['bad_votes_count']}, "
+                f"votes_to_delete={preview['deleted_votes_count']}, "
+                f"skipped_quarantined={preview['skipped_quarantined_votes_count']}, "
+                f"affected_findings={preview['affected_findings_count']}, "
+                f"requeue_slots={preview['requeued_peer_verify_tasks']}",
+                file=sys.stderr,
+            )
+            report = reconcile_unsupported_votes(
+                db,
+                apply=True,
+                handle_filter=args.handle,
+                finding_id_filter=args.finding_id,
+            )
+        finally:
+            db.close()
 
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0

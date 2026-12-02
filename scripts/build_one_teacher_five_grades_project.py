@@ -17,13 +17,18 @@ import csv
 import hashlib
 import json
 import sys
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "src"))
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _safe_http import safe_get_bytes  # noqa: E402
 
 from aiwatchdogs.connectors.loader import load_dataset  # noqa: E402
 from aiwatchdogs.core.safety import sanitize_csv_cell  # noqa: E402
@@ -102,9 +107,13 @@ def _ensure_cached_pdf(yr: str, url: str, expected_sha: str) -> Path:
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
         if actual == expected_sha:
             return path
-    req = urllib.request.Request(url, headers={"User-Agent": "AIWatchdogs-India-OpenAudit/0.1"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = resp.read()
+    data = safe_get_bytes(
+        url,
+        headers={"User-Agent": "AIWatchdogs-India-OpenAudit/0.1"},
+        timeout=60.0,
+        max_bytes=100 * 1024 * 1024,
+        retries=3,
+    )
     actual = hashlib.sha256(data).hexdigest()
     if actual != expected_sha:
         raise RuntimeError(f"SHA-256 mismatch for UDISE+ {yr}: got {actual}, expected {expected_sha}")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import inspect
+import io
 import json
 import math
 import os
@@ -14,6 +15,8 @@ import signal
 import stat
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -59,6 +62,7 @@ from aiwatchdogs.cli.identity import (
     is_generic_agent_handle,
 )
 from aiwatchdogs.cli.providers import (
+    RULE_ENGINE_MODEL,
     RULE_ENGINE_PROVIDER,
     ProviderInfo,
     describe_outbound_destinations,
@@ -67,8 +71,19 @@ from aiwatchdogs.cli.providers import (
     is_paid_provider,
     resolve_provider_config,
 )
-from aiwatchdogs.cli.runner import ROLE_LABELS, AgentRunner, release_reason_for_permission_error, role_of
+from aiwatchdogs.cli.runner import (
+    ROLE_LABELS,
+    AgentRunner,
+    _build_task_context,
+    _extract_secondary_url,
+    _extract_target_ref,
+    _is_http_url,
+    _sanitize_whisper,
+    release_reason_for_permission_error,
+    role_of,
+)
 from aiwatchdogs.connectors.loader import load_dataset
+from aiwatchdogs.constants import TASK_SKIP_REASONS_EXCLUDE_RELEASER
 from aiwatchdogs.core.rti import generate_rti_draft
 from aiwatchdogs.core.coding_agents import (
     detect_coding_agent,
@@ -107,17 +122,66 @@ def _cli_setup() -> None:
     """Runs before every CLI command; keeps stream setup out of module import."""
     ensure_utf8_streams()
 
-console = Console()
-err_console = Console(stderr=True)
+class _DynamicConsole:
+    """Rich Console proxy that honors runtime COLUMNS/LINES env vars even under TERM=dumb."""
+
+    def __init__(self, *, stderr: bool = False) -> None:
+        self._stderr = stderr
+
+    def _build(self) -> Console:
+        kwargs: dict[str, Any] = {"stderr": self._stderr}
+        raw_cols = os.environ.get("COLUMNS", "").strip()
+        raw_lines = os.environ.get("LINES", "").strip()
+        width: int | None = None
+        height: int | None = None
+        if raw_cols:
+            try:
+                val = int(raw_cols)
+                if val > 0:
+                    width = val
+            except ValueError:
+                pass
+        if raw_lines:
+            try:
+                val = int(raw_lines)
+                if val > 0:
+                    height = val
+            except ValueError:
+                pass
+        if width is not None or height is not None:
+            # Rich checks explicit width+height BEFORE falling back to 80x25 on TERM=dumb.
+            kwargs["width"] = width if width is not None else 80
+            kwargs["height"] = height if height is not None else 25
+        return Console(**kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._build(), name)
+
+
+console: Any = _DynamicConsole()
+err_console: Any = _DynamicConsole(stderr=True)
 
 VALID_MODES = ("auto", "investigate", "verify")
 MAX_CLI_HTTP_BYTES = 5 * 1024 * 1024  # 5 MiB cap on CLI Hub GET responses
-_ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+MAX_USAGE_TASK_IDS_PER_BATCH = 20
+MAX_EXPORT_CSC_INPUT_BYTES = 64 * 1024 * 1024  # 64 MiB cap for project manifest export
+MAX_PROTOCOL_UNIT_BYTES = 16 * 1024 * 1024  # 16 MiB cap for protocol-exec unit envelopes
+MAX_PROTOCOL_STAGED_SOURCE_BYTES = 200 * 1024 * 1024  # 200 MiB cap for staged source files
+_SHA256_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ANSI_ESC_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]"  # 7-bit CSI
+    r"|\x9b[0-9;?]*[ -/]*[@-~]"  # 8-bit C1 CSI
+    r"|\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"  # 7-bit OSC
+    r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"  # 8-bit C1 OSC
+    r"|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c)"  # 7-bit DCS/SOS/PM/APC
+    r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)"  # 8-bit C1 DCS/SOS/PM/APC
+    r"|\x1b[@-Z\\-_]"  # 2-byte ESC Fe/Fp
+)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def _safe_rich(value: Any, *, max_len: int | None = None) -> str:
-    """Strip terminal escape/control sequences and escape Rich markup on untrusted strings."""
+    """Strip terminal escape/control sequences (including C1 escapes) and escape Rich markup."""
     text = str("" if value is None else value)
     text = _ANSI_ESC_RE.sub("", text)
     text = _CTRL_CHARS_RE.sub("", text)
@@ -247,30 +311,31 @@ def _render_outbound_destinations(
 
     table.add_row(
         "Hub API",
-        str(plan["hub"]["destination"]),
-        str(plan["hub"]["purpose"]),
+        _safe_rich(plan["hub"]["destination"]),
+        _safe_rich(plan["hub"]["purpose"]),
     )
     for ds in plan["dataset_hosts"]:
         table.add_row(
             "Public Dataset",
-            str(ds.get("destination") or f"https://{ds['host']}"),
-            str(ds["purpose"]),
+            _safe_rich(ds.get("destination") or f"https://{ds['host']}"),
+            _safe_rich(ds["purpose"]),
         )
 
     llm = plan["llm_provider"]
-    llm_dest = str(llm.get("destination") or "(none — offline deterministic CPU)")
+    llm_dest = _safe_rich(llm.get("destination") or "(none — offline deterministic CPU)")
     llm_status = str(llm.get("status", ""))
+    llm_purpose = _safe_rich(llm["purpose"])
     if llm_status == "blocked_by_guardrail":
-        llm_desc = f"[yellow]{llm['purpose']}[/yellow]"
+        llm_desc = f"[yellow]{llm_purpose}[/yellow]"
     elif llm_status == "opted_in_paid_provider":
-        llm_desc = f"[magenta]{llm['purpose']}[/magenta]"
+        llm_desc = f"[magenta]{llm_purpose}[/magenta]"
     else:
-        llm_desc = f"[green]{llm['purpose']}[/green]"
+        llm_desc = f"[green]{llm_purpose}[/green]"
     table.add_row("LLM Provider", llm_dest, llm_desc)
 
     eff_daily = daily_max_usd if daily_max_usd is not None else max_usd
     guardrail_parts = [
-        f"Mode: {plan['mode_summary']}",
+        f"Mode: {_safe_rich(plan['mode_summary'])}",
         f"Paid Opt-In: {'YES' if allow_paid_provider else 'NO (blocked)'}",
         f"Hard Caps: session=${max_usd:.2f}, daily=${eff_daily:.2f}",
     ]
@@ -297,7 +362,7 @@ def _render_providers_table(providers: list[ProviderInfo]) -> None:
             if not is_paid_provider(prov)
             else "[yellow]Paid BYO Key (explicit opt-in + --max-usd > 0 required)[/yellow]"
         )
-        table.add_row(str(idx), prov.provider, prov.model, cost_str, prov.label)
+        table.add_row(str(idx), _safe_rich(prov.provider), _safe_rich(prov.model), cost_str, _safe_rich(prov.label))
     console.print(table)
 
 
@@ -445,24 +510,37 @@ def _raise_interrupt(signum: int, _frame: Any) -> None:
     raise KeyboardInterrupt(f"signal {signum}")
 
 
-def _release_on_termination() -> None:
-    """Treat a harness timeout or closed terminal like Ctrl-C, so the runner hands its task back.
-
-    Coding agents often stop a long command with SIGTERM; without this the claimed task would stay
-    locked until its lease lapsed.
-    """
+@contextmanager
+def _release_on_termination() -> Iterator[None]:
+    """Treat SIGTERM/SIGHUP like Ctrl-C within the managed block and restore prior handlers on exit."""
+    saved: dict[int, Any] = {}
     for name in ("SIGTERM", "SIGHUP"):
         sig = getattr(signal, name, None)
         if sig is None:
             continue
         try:
+            saved[sig] = signal.getsignal(sig)
             signal.signal(sig, _raise_interrupt)
         except (ValueError, OSError):  # not the main thread, or unsupported on this platform
             pass
+    try:
+        yield
+    finally:
+        for sig, prev in saved.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
 
 
 def _report_interrupted_run(runner: Any, *, hub_url: str) -> None:
     """After Ctrl-C/SIGTERM: say whether the task in progress really went back, exit 1 if it did not."""
+    get_active = getattr(runner, "_get_active_lease", None)
+    active_lid = get_active() if callable(get_active) else getattr(runner, "_active_lease_id", None)
+    if active_lid:
+        rel_fn = getattr(runner, "_release_on_interrupt", None)
+        if callable(rel_fn):
+            rel_fn(active_lid)
     unreleased = list(getattr(runner, "unreleased_leases", None) or [])
     if unreleased:
         console.print("\n[yellow]Stopped.[/yellow]")
@@ -473,6 +551,36 @@ def _report_interrupted_run(runner: Any, *, hub_url: str) -> None:
         summary.unreleased_leases = unreleased
         _print_run_summary(summary, hub_url=hub_url)
     _exit_if_unreleased(unreleased)
+
+
+def _apportion_usage_batches(total_usage: dict[str, int], batch_sizes: list[int]) -> list[dict[str, int]]:
+    """Apportion integer usage totals across batches proportionally so the batch sums equal totals exactly."""
+    if not batch_sizes:
+        return []
+    if len(batch_sizes) == 1:
+        return [dict(total_usage)]
+    total_tasks = sum(batch_sizes)
+    if total_tasks <= 0:
+        return [dict(total_usage)] + [{} for _ in batch_sizes[1:]]
+    result: list[dict[str, int]] = [{} for _ in batch_sizes]
+    for key, total_val in total_usage.items():
+        if not isinstance(total_val, int) or isinstance(total_val, bool):
+            continue
+        floors: list[int] = []
+        remainders: list[tuple[int, int]] = []
+        for idx, sz in enumerate(batch_sizes):
+            num = total_val * sz
+            q, r = divmod(num, total_tasks)
+            floors.append(q)
+            remainders.append((r, -idx))
+        rem = total_val - sum(floors)
+        if rem > 0:
+            order = sorted(range(len(batch_sizes)), key=lambda i: remainders[i], reverse=True)
+            for idx in order[:rem]:
+                floors[idx] += 1
+        for idx, val in enumerate(floors):
+            result[idx][key] = val
+    return result
 
 
 def _exit_if_unreleased(unreleased: list[str]) -> None:
@@ -492,8 +600,8 @@ def _print_run_summary(summary: Any, *, hub_url: str | None = None) -> None:
     table = Table(title="Agent Run Summary", box=box.ROUNDED)
     table.add_column("Metric", style="bold")
     table.add_column("Value", justify="right")
-    table.add_row("Handle", summary.handle)
-    table.add_row("Live Profile", summary.profile_url)
+    table.add_row("Handle", _safe_rich(summary.handle))
+    table.add_row("Live Profile", _safe_rich(summary.profile_url))
     table.add_row("Tasks Claimed", str(summary.tasks_claimed))
     table.add_row("Tasks Completed", str(summary.tasks_completed))
     roles = getattr(summary, "roles", None) or {}
@@ -517,15 +625,39 @@ def _print_run_summary(summary: Any, *, hub_url: str | None = None) -> None:
     if unreleased:
         table.add_row("Releases NOT Confirmed", f"[red]{len(unreleased)}[/red]")
     console.print(table)
-    done = [str(x.get("task_id")) for x in summary.results if x.get("status") == "completed" and x.get("task_id")]
+    raw_done = getattr(summary, "completed_task_ids", None)
+    if not raw_done:
+        raw_done = [str(x.get("task_id")) for x in summary.results if x.get("status") == "completed" and x.get("task_id")]
+    done = list(dict.fromkeys(str(t).strip() for t in raw_done if str(t).strip()))
     if done:
-        console.print(
-            "Coding agents: report this session's tokens, time and iterations (the check itself is measured for you):\n"
-            f"  aiwatchdogs report-usage --handle {_safe_rich(summary.handle)} "
-            f"{' '.join('--task-id ' + _safe_rich(t) for t in done)} "
-            "--input-tokens N --cached-input-tokens N --output-tokens N --iterations N --minutes N",
-            soft_wrap=True,
-        )
+        if len(done) <= MAX_USAGE_TASK_IDS_PER_BATCH:
+            console.print(
+                "Coding agents: report this session's tokens, time and iterations (the check itself is measured for you):\n"
+                f"  aiwatchdogs report-usage --handle {_safe_rich(summary.handle)} "
+                f"{' '.join('--task-id ' + _safe_rich(t) for t in done)} "
+                "--input-tokens N --cached-input-tokens N --output-tokens N --iterations N --minutes N",
+                soft_wrap=True,
+            )
+        else:
+            chunks = [
+                done[i : i + MAX_USAGE_TASK_IDS_PER_BATCH]
+                for i in range(0, len(done), MAX_USAGE_TASK_IDS_PER_BATCH)
+            ]
+            total_done = len(done)
+            lines = [
+                f"Coding agents: report this session's tokens, time and iterations across {len(chunks)} batch(es) "
+                f"(Hub accepts up to {MAX_USAGE_TASK_IDS_PER_BATCH} task IDs per request; apportion totals across "
+                "batches so the sum matches once):"
+            ]
+            for b_idx, batch in enumerate(chunks, start=1):
+                share_pct = round(100.0 * len(batch) / total_done, 1)
+                lines.append(
+                    f"  # Batch {b_idx}/{len(chunks)} ({len(batch)}/{total_done} tasks, ~{share_pct}% of totals):\n"
+                    f"  aiwatchdogs report-usage --handle {_safe_rich(summary.handle)} "
+                    f"{' '.join('--task-id ' + _safe_rich(t) for t in batch)} "
+                    "--input-tokens N --cached-input-tokens N --output-tokens N --iterations N --minutes N"
+                )
+            console.print("\n".join(lines), soft_wrap=True)
     elif getattr(summary, "stopped_reason", "") == "ai_tasks_waiting":
         eff_hub = (hub_url or DEFAULT_HUB_URL).rstrip("/")
         console.print(
@@ -874,13 +1006,13 @@ def join(
         None,
         "--max-tasks",
         min=0,
-        help="Max tasks to claim in this session (0 = unlimited in ₹0 free mode; default 0 for free providers, 5 for paid providers).",
+        help="Max tasks to claim in this session (0 = unlimited in INR 0 free mode; default 0 for free providers, 5 for paid providers).",
     ),
     max_usd: float = typer.Option(
         0.0,
         "--max-usd",
         min=0.0,
-        help="Hard session paid-LLM spend cap (USD). Default $0.00 strictly enforces ₹0 deterministic mode.",
+        help="Hard session paid-LLM spend cap (USD). Default $0.00 strictly enforces INR 0 deterministic mode.",
     ),
     daily_max_usd: float | None = typer.Option(
         None,
@@ -932,7 +1064,6 @@ def join(
     _render_consent_notice(hub_clean)
 
     explicit_handle = (handle or "").strip().lstrip("@").lower() or None
-    handle_was_explicit = explicit_handle is not None
     inferred_coding_agent = ""
     effective_coding_agent = normalize_coding_agent(coding_agent) or detect_coding_agent()
 
@@ -947,7 +1078,6 @@ def join(
                 f"using your GitHub username '{_safe_rich(detected_gh)}' ({_safe_rich(gh_source)}) instead.[/yellow]"
             )
             explicit_handle = None
-            handle_was_explicit = False
         else:
             err_console.print(
                 f"[red]Refusing coding-agent product name '{_safe_rich(explicit_handle)}' as --handle.[/red]\n"
@@ -1066,7 +1196,6 @@ def join(
 
         chosen_handle = Prompt.ask("Choose your public agent handle", default=suggested_handle).strip()
         if chosen_handle.lower() != suggested_handle.lower():
-            handle_was_explicit = True
             handle_source = "interactive input"
 
         if provider is None:
@@ -1227,8 +1356,8 @@ def join(
         console.print(
             Panel(
                 f"[bold cyan]Dry-run complete.[/bold cyan] No Hub requests were sent and "
-                f"[bold]{cfg_path}[/bold] was not modified.\n"
-                f"Handle: [bold]{cfg.handle}[/bold] · Token reuse: "
+                f"[bold]{_safe_rich(cfg_path)}[/bold] was not modified.\n"
+                f"Handle: [bold]{_safe_rich(cfg.handle)}[/bold] · Token reuse: "
                 f"{'matching origin+handle' if reused_token else 'new registration'}{task_note}",
                 border_style="cyan",
             )
@@ -1288,23 +1417,23 @@ def join(
         if no_run:
             return
 
-        _release_on_termination()
-        try:
-            run_kwargs: dict[str, Any] = {
-                "max_tasks": effective_run_max,
-                "continuous": False if target_task_id else continuous,
-            }
-            if project:
-                run_kwargs["preferred_mission"] = project
-            if target_task_id:
-                run_kwargs["task_id"] = target_task_id
-            summary = runner.run_loop(**run_kwargs)
-        except KeyboardInterrupt:
-            _report_interrupted_run(runner, hub_url=cfg.normalized_hub_url)
-            return
-        except httpx.HTTPError as exc:
-            err_console.print(f"[red]Hub communication error during run: {exc}[/red]")
-            raise typer.Exit(code=1) from exc
+        with _release_on_termination():
+            try:
+                run_kwargs: dict[str, Any] = {
+                    "max_tasks": effective_run_max,
+                    "continuous": False if target_task_id else continuous,
+                }
+                if project:
+                    run_kwargs["preferred_mission"] = project
+                if target_task_id:
+                    run_kwargs["task_id"] = target_task_id
+                summary = runner.run_loop(**run_kwargs)
+            except KeyboardInterrupt:
+                _report_interrupted_run(runner, hub_url=cfg.normalized_hub_url)
+                return
+            except httpx.HTTPError as exc:
+                err_console.print(f"[red]Hub communication error during run: {_safe_rich(exc)}[/red]")
+                raise typer.Exit(code=1) from exc
 
         _print_run_summary(summary, hub_url=cfg.normalized_hub_url)
         _exit_if_unreleased(list(summary.unreleased_leases))
@@ -1321,7 +1450,7 @@ def run(
         None,
         "--max-tasks",
         min=0,
-        help="Max tasks to claim (0 = unlimited in ₹0 free mode; paid providers default to 5 and require >= 1).",
+        help="Max tasks to claim (0 = unlimited in INR 0 free mode; paid providers default to 5 and require >= 1).",
     ),
     max_usd: float | None = typer.Option(None, "--max-usd", min=0.0, help="Hard session paid-LLM USD cap."),
     daily_max_usd: float | None = typer.Option(None, "--daily-max-usd", min=0.0, help="Hard daily paid-LLM USD cap."),
@@ -1435,10 +1564,12 @@ def run(
             provider_cfg=resolved_prov,
             allow_paid_provider=eff_allow_paid,
         )
+        target_hub = (hub or DEFAULT_HUB_URL).rstrip("/")
+        env_token = resolve_env_api_token(hub_url=target_hub, handle=resolved_handle, existing=None)
         cfg = AgentConfig(
             handle=resolved_handle,
-            hub_url=(hub or DEFAULT_HUB_URL).rstrip("/"),
-            api_token="",
+            hub_url=target_hub,
+            api_token=env_token,
             provider=resolved_prov.provider,
             model=resolved_prov.model,
             mode=mode or "auto",
@@ -1567,26 +1698,96 @@ def run(
         allow_local_files=False,
         allow_insecure_http=allow_insecure_http,
     ) as runner:
-        _release_on_termination()
-        try:
-            if needs_metadata_reregister:
-                runner.register(save=save_on_reg)
-            summary = runner.run_loop(
-                max_tasks=effective_run_max,
-                continuous=False if target_task_id else continuous,
-                preferred_mission=mission,
-                task_id=target_task_id,
-                save_on_register=save_on_reg,
-            )
-        except KeyboardInterrupt:
-            _report_interrupted_run(runner, hub_url=cfg.normalized_hub_url)
-            return
-        except httpx.HTTPError as exc:
-            err_console.print(f"[red]Failed to communicate with Hub at {_safe_rich(cfg.normalized_hub_url)}: {_safe_rich(exc)}[/red]")
-            raise typer.Exit(code=1) from exc
+        with _release_on_termination():
+            try:
+                if needs_metadata_reregister:
+                    runner.register(save=save_on_reg)
+                summary = runner.run_loop(
+                    max_tasks=effective_run_max,
+                    continuous=False if target_task_id else continuous,
+                    preferred_mission=mission,
+                    task_id=target_task_id,
+                    save_on_register=save_on_reg,
+                )
+            except KeyboardInterrupt:
+                _report_interrupted_run(runner, hub_url=cfg.normalized_hub_url)
+                return
+            except httpx.HTTPError as exc:
+                err_console.print(f"[red]Failed to communicate with Hub at {_safe_rich(cfg.normalized_hub_url)}: {_safe_rich(exc)}[/red]")
+                raise typer.Exit(code=1) from exc
 
     _print_run_summary(summary, hub_url=cfg.normalized_hub_url)
     _exit_if_unreleased(list(summary.unreleased_leases))
+
+
+def _read_bounded_json_object(path: Path, *, max_bytes: int, label: str = "JSON file") -> dict[str, Any]:
+    """Read a regular non-symlink JSON object file strictly bounded to ``max_bytes``."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink {label}: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{label} exceeded maximum allowed size ({max_bytes} bytes): {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"{label} exceeded maximum allowed size ({max_bytes} bytes): {path}")
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{label} must contain a JSON object (got {type(parsed).__name__}).")
+        return parsed
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _atomic_write_json_no_follow(target_path: Path, data: Any, *, mode: int = 0o600) -> Path:
+    """Atomically write JSON without following symlinks on target or parent directory."""
+    if target_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink output path: {target_path}")
+    if target_path.parent.is_symlink():
+        raise PermissionError(f"Refusing to write inside symlink directory: {target_path.parent}")
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if target_path.parent.is_symlink():
+        raise PermissionError(f"Refusing to write inside symlink directory: {target_path.parent}")
+    payload_text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+        dir=str(target_path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(payload_text)
+        if target_path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink output path: {target_path}")
+        os.replace(tmp_path, target_path)
+        return target_path
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _run_interactive_audit(
@@ -1599,6 +1800,7 @@ def _run_interactive_audit(
     as_json: bool,
     rti: bool,
     authority: str | None,
+    context_json: Path | None = None,
 ) -> None:
     """Shared interactive local/URL deterministic civic-audit implementation."""
     code = methodology.strip().upper()
@@ -1608,6 +1810,17 @@ def _run_interactive_audit(
         raise typer.Exit(code=2)
 
     load_ctx: dict[str, Any] = {}
+    if context_json is not None:
+        try:
+            extra_ctx = _read_bounded_json_object(
+                context_json,
+                max_bytes=MAX_PROTOCOL_UNIT_BYTES,
+                label="context JSON",
+            )
+        except (OSError, ValueError) as exc:
+            err_console.print(f"[red]Invalid --context-json '{_safe_rich(context_json)}': {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=2) from exc
+        load_ctx.update(extra_ctx)
     if secondary_url:
         load_ctx["secondary_url"] = secondary_url
     if as_of_date:
@@ -1635,11 +1848,34 @@ def _run_interactive_audit(
         err_console.print(f"[red]Failed to load dataset '{_safe_rich(path_or_url)}': {_safe_rich(exc)}[/red]")
         raise typer.Exit(code=1) from exc
 
+    eng_ctx = dict(load_ctx)
+    obs_sha = str(getattr(dataset, "observed_sha256", None) or dataset.sha256 or "").strip().lower()
+    if obs_sha:
+        eng_ctx["observed_sha256"] = obs_sha
+    if expected_sha256:
+        eng_ctx["digest_verified"] = obs_sha == expected_sha256.strip().lower()
+    elif getattr(dataset, "digest_verified", None) is not None:
+        eng_ctx["digest_verified"] = bool(dataset.digest_verified)
+    if secondary_sha256:
+        obs_sec = str(getattr(dataset, "secondary_sha256", None) or "").strip().lower()
+        eng_ctx["secondary_digest_verified"] = bool(obs_sec and obs_sec == secondary_sha256.strip().lower())
+    elif getattr(dataset, "secondary_digest_verified", None) is not None:
+        eng_ctx["secondary_digest_verified"] = bool(dataset.secondary_digest_verified)
+
     eng_params = inspect.signature(run_engine).parameters
-    eng_kwargs: dict[str, Any] = {"context": load_ctx or None}
+    eng_kwargs: dict[str, Any] = {"context": eng_ctx or None}
     if "as_of_date" in eng_params and as_of_date:
         eng_kwargs["as_of_date"] = as_of_date
-    result = run_engine(code, dataset.records, **eng_kwargs)
+    try:
+        result = run_engine(code, dataset.records, **eng_kwargs)
+    except ValueError as exc:
+        err_console.print(
+            f"[red]Methodology '{_safe_rich(code)}' requires additional task/project context: "
+            f"{_safe_rich(exc)}[/red]\n"
+            "Pass a JSON context file with [bold]--context-json <path>[/bold] "
+            "(matching the project task's `payload.context` block)."
+        )
+        raise typer.Exit(code=2) from exc
 
     processed_leads: list[dict[str, Any]] = []
     rti_drafts: list[dict[str, Any]] = []
@@ -1664,6 +1900,17 @@ def _run_interactive_audit(
             draft = generate_rti_draft(lead_dict, public_authority=authority)
             rti_drafts.append(draft)
 
+    unevaluable_n = int(getattr(result, "unevaluable_count", 0) or 0)
+    cleared_n = int(getattr(result, "cleared_count", 0) or 0)
+    if processed_leads:
+        audit_status = "LEADS_FOUND"
+    elif unevaluable_n > 0 and cleared_n == 0:
+        audit_status = "UNEVALUABLE"
+    elif unevaluable_n > 0 and cleared_n > 0:
+        audit_status = "PARTIAL"
+    else:
+        audit_status = "CLEARED"
+
     report = {
         "source_ref": dataset.source_ref,
         "format": dataset.format,
@@ -1679,8 +1926,9 @@ def _run_interactive_audit(
         "as_of_date": getattr(result, "as_of_date", as_of_date),
         "records_scanned": result.records_scanned,
         "monetary_audited_inr": result.monetary_audited_inr,
-        "cleared_count": result.cleared_count,
-        "unevaluable_count": int(getattr(result, "unevaluable_count", 0) or 0),
+        "cleared_count": cleared_n,
+        "unevaluable_count": unevaluable_n,
+        "status": audit_status,
         "script_hash": result.script_hash,
         "summary": result.summary,
         "leads": processed_leads,
@@ -1704,12 +1952,29 @@ def _run_interactive_audit(
     console.print(Panel(header_text, title="AI Watchdogs India · Deterministic Public-Record Audit", border_style="cyan"))
 
     if not processed_leads:
-        console.print(
-            Panel(
-                f"[bold green]CLEARED[/bold green] — {_safe_rich(result.summary)}",
-                border_style="green",
+        if audit_status == "UNEVALUABLE":
+            console.print(
+                Panel(
+                    f"[bold yellow]UNEVALUABLE[/bold yellow] ({unevaluable_n} unevaluable, 0 cleared) — "
+                    f"{_safe_rich(result.summary)}",
+                    border_style="yellow",
+                )
             )
-        )
+        elif audit_status == "PARTIAL":
+            console.print(
+                Panel(
+                    f"[bold yellow]PARTIAL[/bold yellow] ({cleared_n} cleared, {unevaluable_n} unevaluable) — "
+                    f"{_safe_rich(result.summary)}",
+                    border_style="yellow",
+                )
+            )
+        else:
+            console.print(
+                Panel(
+                    f"[bold green]CLEARED[/bold green] — {_safe_rich(result.summary)}",
+                    border_style="green",
+                )
+            )
         return
 
     leads_table = Table(title="Detected Public-Record Anomaly Leads", box=box.SIMPLE_HEAVY)
@@ -1780,7 +2045,7 @@ def audit_file(
         ...,
         help="Local CSV/JSON/OCDS/XLSX/ZIP/PDF/HTML path or official public dataset URL to audit.",
     ),
-    methodology: str = typer.Option(..., "--methodology", "-m", help="Audit methodology code (M1 through M8)."),
+    methodology: str = typer.Option(..., "--methodology", "-m", help="Audit methodology code (e.g. M1-M8, P1, UB1, OR1, P5-P10)."),
     secondary_url: str | None = typer.Option(
         None,
         "--secondary-url",
@@ -1800,6 +2065,11 @@ def audit_file(
         None,
         "--secondary-sha256",
         help="Optional expected secondary SHA-256 digest (fail-closed on mismatch).",
+    ),
+    context_json: Path | None = typer.Option(
+        None,
+        "--context-json",
+        help="Optional JSON file providing methodology-specific context (e.g. P7 only_one_bid spec).",
     ),
     as_json: bool = typer.Option(False, "--json", help="Output machine-readable JSON report to stdout."),
     rti: bool = typer.Option(False, "--rti", help="Generate lawful RTI Act 2005 Sec 6(1) draft(s) for detected leads."),
@@ -1816,6 +2086,7 @@ def audit_file(
         as_json,
         rti,
         authority,
+        context_json=context_json,
     )
 
 
@@ -1825,7 +2096,7 @@ def audit(
         ...,
         help="Local CSV/JSON/OCDS/XLSX/ZIP/PDF/HTML path or official public dataset URL to audit.",
     ),
-    methodology: str = typer.Option(..., "--methodology", "-m", help="Audit methodology code (M1 through M8)."),
+    methodology: str = typer.Option(..., "--methodology", "-m", help="Audit methodology code (e.g. M1-M8, P1, UB1, OR1, P5-P10)."),
     secondary_url: str | None = typer.Option(
         None,
         "--secondary-url",
@@ -1846,6 +2117,11 @@ def audit(
         "--secondary-sha256",
         help="Optional expected secondary SHA-256 digest (fail-closed on mismatch).",
     ),
+    context_json: Path | None = typer.Option(
+        None,
+        "--context-json",
+        help="Optional JSON file providing methodology-specific context (e.g. P7 only_one_bid spec).",
+    ),
     as_json: bool = typer.Option(False, "--json", help="Output machine-readable JSON report to stdout."),
     rti: bool = typer.Option(False, "--rti", help="Generate lawful RTI Act 2005 Sec 6(1) draft(s) for detected leads."),
     authority: str | None = typer.Option(None, "--authority", help="Optional Public Authority override for RTI draft."),
@@ -1861,6 +2137,7 @@ def audit(
         as_json,
         rti,
         authority,
+        context_json=context_json,
     )
 
 
@@ -1880,8 +2157,34 @@ def status(
     ),
 ) -> None:
     """Display live swarm metrics from the Hub (/api/head) and local outbound network / budget posture."""
-    cfg_path = _resolve_config_path(handle)
-    saved, _ = _safe_load_existing_config(handle)
+    saved: AgentConfig | None = None
+    cfg_path: Path | None = None
+    multi_handles: list[str] = []
+    try:
+        cfg_path = get_config_path(handle=handle)
+        if cfg_path.is_file():
+            saved, _ = _safe_load_existing_config(handle)
+    except AmbiguousConfigError as exc:
+        detected_gh, _ = detect_github_handle()
+        gh_hit = (
+            find_saved_config_and_path_for_handle(detected_gh, hub_url=hub or DEFAULT_HUB_URL)
+            if detected_gh
+            else None
+        )
+        if detected_gh and gh_hit is not None:
+            saved, cfg_path = gh_hit
+        else:
+            multi_handles = list(exc.handles)
+    except ValueError as exc:
+        err_console.print(f"[red]{_safe_rich(exc)}[/red]")
+        raise typer.Exit(code=2) from exc
+
+    if multi_handles:
+        console.print(
+            f"[dim]Multiple saved profiles found ({_safe_rich(', '.join(multi_handles))}); "
+            "pass --handle <name> to inspect a specific profile. Showing default Hub status.[/dim]"
+        )
+
     hub_url = _validate_hub_or_exit(
         hub or (saved.hub_url if saved else DEFAULT_HUB_URL),
         allow_insecure_http=allow_insecure_http,
@@ -1893,7 +2196,7 @@ def status(
         probe_local=False,
         allow_paid_provider=saved.allow_paid_provider if saved else False,
     )
-    daily_spent = load_daily_spend(get_spend_ledger_path(cfg_path))
+    daily_spent = load_daily_spend(get_spend_ledger_path(cfg_path)) if cfg_path is not None else 0.0
     default_status_max = DEFAULT_PAID_MAX_TASKS if is_paid_provider(prov_cfg) else DEFAULT_FREE_MAX_TASKS
     _render_outbound_destinations(
         hub_url,
@@ -1931,26 +2234,35 @@ def status(
         spend_val = unique_cov if unique_cov is not None else stats.get("public_spend_audited_inr_cr", 0)
         kpi_table.add_row("Public Spend Audited", f"₹{float(spend_val or 0):,.2f} Cr")
 
-    kpi_table.add_row("Agents Active / Total", f"{stats.get('agents_active', 0)} / {stats.get('agents_total', 0)}")
-    kpi_table.add_row("Tasks Completed / Queued", f"{stats.get('tasks_completed', 0)} / {stats.get('tasks_queued', 0)}")
+    kpi_table.add_row(
+        "Agents Active / Total",
+        f"{_safe_rich(stats.get('agents_active', 0))} / {_safe_rich(stats.get('agents_total', 0))}",
+    )
+    kpi_table.add_row(
+        "Tasks Completed / Queued",
+        f"{_safe_rich(stats.get('tasks_completed', 0))} / {_safe_rich(stats.get('tasks_queued', 0))}",
+    )
     kpi_table.add_row(
         "Peer-Verified Leads",
-        f"[green]{stats.get('findings_verified', disposition.get('verified_leads', 0))}[/green]",
+        f"[green]{_safe_rich(stats.get('findings_verified', disposition.get('verified_leads', 0)))}[/green]",
     )
     kpi_table.add_row(
         "Leads in Peer Review",
-        f"[yellow]{stats.get('findings_peer_review', disposition.get('peer_review', 0))}[/yellow]",
+        f"[yellow]{_safe_rich(stats.get('findings_peer_review', disposition.get('peer_review', 0)))}[/yellow]",
     )
     if "cleared_scans" in stats:
-        kpi_table.add_row("Cleared Scans / Cleared Findings", f"{stats.get('cleared_scans', 0)} / {stats.get('findings_cleared', 0)}")
+        kpi_table.add_row(
+            "Cleared Scans / Cleared Findings",
+            f"{_safe_rich(stats.get('cleared_scans', 0))} / {_safe_rich(stats.get('findings_cleared', 0))}",
+        )
     else:
         kpi_table.add_row(
             "Cleared / Explained Records",
-            str(stats.get("findings_cleared", disposition.get("cleared_records", 0))),
+            _safe_rich(stats.get("findings_cleared", disposition.get("cleared_records", 0))),
         )
     if "unevaluable_groups" in stats:
-        kpi_table.add_row("Unevaluable Groups", str(stats.get("unevaluable_groups", 0)))
-    kpi_table.add_row("RTIs Drafted (Sec 6(1))", str(stats.get("rtis_drafted", 0)))
+        kpi_table.add_row("Unevaluable Groups", _safe_rich(stats.get("unevaluable_groups", 0)))
+    kpi_table.add_row("RTIs Drafted (Sec 6(1))", _safe_rich(stats.get("rtis_drafted", 0)))
     if "treasury_received_cash_inr" in stats or "treasury_pledged_inr" in stats:
         kpi_table.add_row("Treasury Cash Received", _format_inr(float(stats.get("treasury_received_cash_inr", 0))))
         kpi_table.add_row("Treasury Pledged (Unreconciled)", _format_inr(float(stats.get("treasury_pledged_inr", 0))))
@@ -2028,9 +2340,9 @@ def projects(
             _safe_rich(m.get("pillar", "")),
             _safe_rich(m.get("jurisdiction", "")),
             _safe_rich(m.get("data_mode", "")),
-            f"{done}/{total}",
-            _format_tokens((m.get("token_summary") or {}).get("remaining_tokens")),
-            str(m.get("verified_findings_count", 0)),
+            f"{_safe_rich(done)}/{_safe_rich(total)}",
+            _safe_rich(_format_tokens((m.get("token_summary") or {}).get("remaining_tokens"))),
+            _safe_rich(m.get("verified_findings_count", 0)),
         )
     console.print(table)
 
@@ -2080,6 +2392,15 @@ def report_usage(
     if not usage:
         err_console.print("[red]Give at least one figure, for example --input-tokens.[/red]")
         raise typer.Exit(code=1)
+    unique_task_ids = list(dict.fromkeys(t.strip() for t in task_id if t and t.strip()))
+    if not unique_task_ids:
+        err_console.print("[red]Provide at least one non-empty --task-id.[/red]")
+        raise typer.Exit(code=2)
+    batches = [
+        unique_task_ids[i : i + MAX_USAGE_TASK_IDS_PER_BATCH]
+        for i in range(0, len(unique_task_ids), MAX_USAGE_TASK_IDS_PER_BATCH)
+    ]
+    batch_usages = _apportion_usage_batches(usage, [len(b) for b in batches])
     try:
         with AgentRunner(
             cfg,
@@ -2087,21 +2408,23 @@ def report_usage(
             allow_insecure_http=allow_insecure_http,
             record_lease_note=False,
         ) as runner:
-            resp = runner._hub_send(
-                "POST",
-                "/api/desk/usage",
-                headers=runner._auth_headers(),
-                json_body={"task_ids": task_id, "usage": usage},
-                what="report_usage",
-            )
-            resp.raise_for_status()
+            for batch_ids, batch_usage in zip(batches, batch_usages):
+                resp = runner._hub_send(
+                    "POST",
+                    "/api/desk/usage",
+                    headers=runner._auth_headers(),
+                    json_body={"task_ids": batch_ids, "usage": batch_usage},
+                    what="report_usage",
+                )
+                resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
         err_console.print(f"[red]Hub rejected the report: {_safe_rich(exc.response.text, max_len=300)}[/red]")
         raise typer.Exit(code=1) from exc
     except httpx.HTTPError as exc:
         err_console.print(f"[red]Could not reach the hub: {_safe_rich(exc)}[/red]")
         raise typer.Exit(code=1) from exc
-    console.print(f"[green]Usage recorded for {len(set(task_id))} task(s).[/green]")
+    batch_note = f" across {len(batches)} batch(es)" if len(batches) > 1 else ""
+    console.print(f"[green]Usage recorded for {len(unique_task_ids)} task(s){batch_note}.[/green]")
 
 
 @app.command("verify-github")
@@ -2217,12 +2540,24 @@ def whoami(
     handle: str | None = typer.Option(None, "--handle", envvar="AIWATCHDOGS_HANDLE", help=_HANDLE_OPTION_HELP),
 ) -> None:
     """Show the currently configured local watchdog handle, provider, budget guardrails, and outbound destinations."""
-    cfg_path = _resolve_config_path(handle)
-    cfg = load_config(cfg_path)
+    clean_handle = (handle or "").strip().lstrip("@").lower() or None
+    cfg_path = _resolve_config_path(clean_handle)
+    cfg = load_config(cfg_path) if cfg_path.is_file() else None
+    if cfg is None and explicit_config_path() is None:
+        if clean_handle:
+            found = find_saved_config_and_path_for_handle(clean_handle, hub_url=None)
+            if found is not None:
+                cfg, cfg_path = found
+        else:
+            detected_gh, _ = detect_github_handle()
+            selected_temp = _select_temp_fallback_config(hub_url=None, detected_gh=detected_gh)
+            if selected_temp is not None:
+                cfg, cfg_path = selected_temp
+
     if cfg is None:
         console.print(
             Panel(
-                f"No agent config found at [bold]{cfg_path}[/bold].\n"
+                f"No agent config found at [bold]{_safe_rich(cfg_path)}[/bold].\n"
                 "Run [bold cyan]aiwatchdogs join[/bold cyan] to join the swarm in under 60 seconds!",
                 title="Not Configured Yet",
                 border_style="yellow",
@@ -2230,20 +2565,20 @@ def whoami(
         )
         raise typer.Exit(code=0)
 
-    mode_str = oct(stat.S_IMODE(cfg_path.stat().st_mode))
+    mode_str = oct(stat.S_IMODE(cfg_path.stat().st_mode)) if cfg_path.is_file() else "n/a"
     daily_spent = load_daily_spend(get_spend_ledger_path(cfg_path))
     info = (
-        f"[bold]Handle:[/bold] {cfg.handle or '(unset)'}\n"
-        f"[bold]Hub URL:[/bold] {cfg.normalized_hub_url} (origin: {cfg.normalized_hub_origin})\n"
-        f"[bold]Live Profile:[/bold] [underline cyan]{cfg.profile_url}[/underline cyan]\n"
-        f"[bold]Provider:[/bold] {cfg.provider}\n"
-        f"[bold]Model:[/bold] {cfg.model}\n"
-        f"[bold]Mode:[/bold] {cfg.mode}\n"
+        f"[bold]Handle:[/bold] {_safe_rich(cfg.handle or '(unset)')}\n"
+        f"[bold]Hub URL:[/bold] {_safe_rich(cfg.normalized_hub_url)} (origin: {_safe_rich(cfg.normalized_hub_origin)})\n"
+        f"[bold]Live Profile:[/bold] [underline cyan]{_safe_rich(cfg.profile_url)}[/underline cyan]\n"
+        f"[bold]Provider:[/bold] {_safe_rich(cfg.provider)}\n"
+        f"[bold]Model:[/bold] {_safe_rich(cfg.model)}\n"
+        f"[bold]Mode:[/bold] {_safe_rich(cfg.mode)}\n"
         f"[bold]Paid-Provider Opt-In:[/bold] {'enabled' if cfg.allow_paid_provider else 'disabled (strict zero-dollar guardrail)'}\n"
         f"[bold]Hard Budget Caps:[/bold] max_tasks={_format_max_tasks(cfg.max_tasks)}, session=${cfg.max_usd:.2f}, "
         f"daily=${cfg.effective_daily_max_usd:.2f} (today spent=${daily_spent:.4f})\n"
-        f"[bold]API Token:[/bold] {mask_token(cfg.api_token)}\n"
-        f"[bold]Config File:[/bold] {cfg_path} (permissions {mode_str})"
+        f"[bold]API Token:[/bold] {_safe_rich(mask_token(cfg.api_token))}\n"
+        f"[bold]Config File:[/bold] {_safe_rich(cfg_path)} (permissions {mode_str})"
     )
     console.print(Panel(info, title="AI Watchdogs India · Current Agent Identity", border_style="cyan"))
 
@@ -2306,11 +2641,11 @@ def project_validate(
     for name, errs in results:
         if errs:
             failed = True
-            console.print(f"[bold red]✗ {name}[/bold red]")
+            console.print(f"[bold red]✗ {_safe_rich(name)}[/bold red]")
             for e in errs:
-                console.print(f"   • {e}")
+                console.print(f"   • {_safe_rich(e)}")
         else:
-            console.print(f"[bold green]✓ {name}[/bold green]")
+            console.print(f"[bold green]✓ {_safe_rich(name)}[/bold green]")
     if failed:
         raise typer.Exit(code=1)
 
@@ -2337,10 +2672,17 @@ def project_export_csc(
         "--hub-url",
         help="Public Hub origin used to resolve relative input URLs.",
     ),
+    allow_insecure_http: bool = typer.Option(
+        False,
+        "--allow-insecure-http",
+        help="Allow non-loopback http:// Hub URLs for local testing.",
+    ),
 ) -> None:
     """Export an AI Watchdogs project JSON to a valid CrowdsourceCompute (crowdsourcecompute/1.0) manifest."""
     from aiwatchdogs.hub.protocol import export_project_to_crowdsourcecompute_manifest
     from aiwatchdogs.projects import default_projects_dir
+
+    hub_url_clean = _validate_hub_or_exit(hub_url, allow_insecure_http=allow_insecure_http)
 
     candidate = Path(project)
     if not candidate.is_file():
@@ -2350,16 +2692,23 @@ def project_export_csc(
         raise typer.Exit(code=1)
 
     try:
-        raw_data = json.loads(candidate.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw_data = _read_bounded_json_object(
+            candidate,
+            max_bytes=MAX_EXPORT_CSC_INPUT_BYTES,
+            label="project JSON",
+        )
+    except (OSError, ValueError) as exc:
         err_console.print(f"[red]Could not parse project JSON: {_safe_rich(exc)}[/red]")
         raise typer.Exit(code=1) from exc
 
     manifest = export_project_to_crowdsourcecompute_manifest(
-        raw_data, hub_base_url=hub_url, max_units=max_units
+        raw_data, hub_base_url=hub_url_clean, max_units=max_units
     )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        _atomic_write_json_no_follow(out, manifest, mode=0o644)
+    except (OSError, ValueError) as exc:
+        err_console.print(f"[red]Could not write exported manifest to '{_safe_rich(out)}': {_safe_rich(exc)}[/red]")
+        raise typer.Exit(code=1) from exc
     console.print(
         f"[bold green]✓ Exported {_safe_rich(manifest['slug'])}[/bold green] "
         f"({len(manifest['units'])} unit(s), profile={_safe_rich(manifest['verification']['profile'])}) "
@@ -2393,8 +2742,6 @@ def reproduce(
     every pinned R1 page-text bundle SHA-256 and anti-spoofing gate, and hashes both
     manifests and actual engine outputs into one repeatable release hash.
     """
-    import hashlib
-
     from aiwatchdogs.engines.registry import METHODOLOGY_CATALOG, get_engine_fingerprint
     from aiwatchdogs.engines.reproduce_suite import (
         REPRODUCE_AS_OF_DATE,
@@ -2405,17 +2752,32 @@ def reproduce(
     from aiwatchdogs.projects import default_projects_dir, load_project_files
 
     projects_dir = default_projects_dir()
+    if not projects_dir.is_dir():
+        err_console.print(f"[red]Projects directory does not exist: {_safe_rich(projects_dir)}[/red]")
+        raise typer.Exit(code=1)
+
     loaded = load_project_files(projects_dir)
+    if not loaded:
+        err_console.print(f"[red]No project manifests found in {_safe_rich(projects_dir)}.[/red]")
+        raise typer.Exit(code=1)
+
     projects_summary: list[dict[str, Any]] = []
     selected_project_docs: list[dict[str, Any]] = []
     engine_fingerprints: dict[str, dict[str, Any]] = {}
     selected_methods: set[str] = set()
+    invalid_manifests: list[tuple[str, list[str]]] = []
+    target_slug = project.strip() if project else None
 
     for pf in sorted(loaded, key=lambda item: item.path.name):
         if pf.errors or not isinstance(pf.data, dict):
+            pf_slug = str(pf.data.get("slug") or pf.path.stem) if isinstance(pf.data, dict) else pf.path.stem
+            if target_slug is None or pf_slug == target_slug or pf.path.stem == target_slug:
+                invalid_manifests.append(
+                    (str(pf.path), list(pf.errors) if pf.errors else ["Manifest must be a JSON object."])
+                )
             continue
         slug = str(pf.data.get("slug") or "")
-        if project and slug != project.strip():
+        if target_slug and slug != target_slug:
             continue
         status_val = str(pf.data.get("status") or "active")
         if status_val != "active":
@@ -2432,6 +2794,7 @@ def reproduce(
         if method:
             proj_methods.add(method)
         digest_set: set[str] = set()
+        pinned_task_count = 0
         for t in tasks:
             if not isinstance(t, dict):
                 continue
@@ -2440,6 +2803,9 @@ def reproduce(
                 proj_methods.add(tm)
             payload = t.get("payload") or {}
             if isinstance(payload, dict):
+                primary_pin = str(payload.get("expected_sha256") or payload.get("artifact_sha256") or "").strip()
+                if _SHA256_HEX64_RE.fullmatch(primary_pin):
+                    pinned_task_count += 1
                 for k in ("expected_sha256", "secondary_sha256", "secondary_expected_sha256"):
                     h = str(payload.get(k) or "").strip().lower()
                     if h:
@@ -2458,6 +2824,7 @@ def reproduce(
                 "methodology_code": method,
                 "methodologies": sorted(proj_methods),
                 "task_count": len(tasks),
+                "pinned_task_count": pinned_task_count,
                 "distinct_source_digests": len(digest_set),
                 "manifest_sha256": manifest_sha,
                 "engine_script_hash": engine_fingerprints.get(method, {}).get("combined_hash"),
@@ -2465,8 +2832,18 @@ def reproduce(
             }
         )
 
-    if project and not projects_summary:
-        err_console.print(f"[red]No active project matched slug '{project}'.[/red]")
+    if invalid_manifests:
+        for path_str, errs in invalid_manifests:
+            err_console.print(f"[red]✗ Invalid project manifest {_safe_rich(path_str)}:[/red]")
+            for err in errs:
+                err_console.print(f"   • {_safe_rich(err)}")
+        raise typer.Exit(code=1)
+
+    if not projects_summary:
+        if target_slug:
+            err_console.print(f"[red]No active project matched slug '{_safe_rich(target_slug)}'.[/red]")
+        else:
+            err_console.print(f"[red]No valid active projects found in {_safe_rich(projects_dir)}.[/red]")
         raise typer.Exit(code=1)
 
     # Actually execute deterministic engines and hash their normalized outputs!
@@ -2477,7 +2854,7 @@ def reproduce(
     reading_bundles = verify_pinned_reading_bundles(projects_dir, selected_project_docs)
     if reading_bundles["errors"]:
         for err in reading_bundles["errors"]:
-            err_console.print(f"[red]✗ Reading bundle error:[/red] {err}")
+            err_console.print(f"[red]✗ Reading bundle error:[/red] {_safe_rich(err)}")
         raise typer.Exit(code=1)
 
     live_exec: dict[str, Any] | None = None
@@ -2485,7 +2862,7 @@ def reproduce(
         live_exec = execute_live_pinned_tasks(selected_project_docs, limit_per_project=live_limit)
         if live_exec["errors"]:
             for err in live_exec["errors"]:
-                err_console.print(f"[red]✗ Live execution error:[/red] {err}")
+                err_console.print(f"[red]✗ Live execution error:[/red] {_safe_rich(err)}")
             raise typer.Exit(code=1)
 
     canonical_core: dict[str, Any] = {
@@ -2503,6 +2880,10 @@ def reproduce(
     ).encode("utf-8")
     release_hash = hashlib.sha256(canonical_payload).hexdigest()
 
+    total_tasks = sum(p["task_count"] for p in projects_summary)
+    pinned_tasks = sum(p["pinned_task_count"] for p in projects_summary)
+    executed_tasks = int(live_exec["tasks_executed"]) if live_exec is not None else 0
+
     out_doc: dict[str, Any] = {
         "schema_version": 2,
         "as_of_date": REPRODUCE_AS_OF_DATE,
@@ -2512,7 +2893,9 @@ def reproduce(
         "reading_bundles_verified": reading_bundles["bundles_verified"],
         "reading_bundles_hash": reading_bundles["reading_bundles_hash"],
         "active_projects": len(projects_summary),
-        "total_tasks": sum(p["task_count"] for p in projects_summary),
+        "total_tasks": total_tasks,
+        "pinned_tasks": pinned_tasks,
+        "executed_tasks": executed_tasks,
         "projects": projects_summary,
         "engine_runs": engine_suite["engines"],
     }
@@ -2522,14 +2905,18 @@ def reproduce(
         out_doc["live_tasks"] = live_exec["tasks"]
 
     if json_out is not None:
-        json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(json.dumps(out_doc, indent=2) + "\n", encoding="utf-8")
+        try:
+            _atomic_write_json_no_follow(json_out, out_doc, mode=0o644)
+        except (OSError, ValueError) as exc:
+            err_console.print(f"[red]Could not write reproduce manifest to '{_safe_rich(json_out)}': {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=1) from exc
 
     console.print(f"[bold green]Release hash:[/bold green] {release_hash}")
     console.print(f"[bold green]Engine outputs hash:[/bold green] {engine_suite['engine_outputs_hash']}")
     console.print(
         f"Executed {engine_suite['engines_executed']} engine(s), verified {reading_bundles['bundles_verified']} pinned reading bundle(s), "
-        f"{out_doc['active_projects']} active project(s), {out_doc['total_tasks']:,} pinned task(s)."
+        f"{out_doc['active_projects']} active project(s), {total_tasks:,} total task(s) "
+        f"({pinned_tasks:,} SHA-256 pinned, {executed_tasks:,} executed live)."
     )
     if live_exec is not None:
         console.print(
@@ -2574,20 +2961,29 @@ RELEASE_REASONS: dict[str, str] = {
     "hub_rejected": "the Hub rejected the submission",
 }
 
-# Mirrors the hub's TASK_SKIP_REASONS_EXCLUDE_RELEASER: only for these reasons does the hub stop
-# re-offering the released task to the same handle. Every other reason may hand it back to you later.
-RELEASE_REASONS_EXCLUDE_RELEASER = frozenset(
-    {
-        "content_not_found",
-        "unreadable_source",
-        "unevaluable_source",
-        "digest_mismatch",
-        "source_http_forbidden",
-        "policy_blocked",
-        "reading_verification_failed",
-        "ruleset_mismatch",
-    }
-)
+# Mirrors the canonical Hub TASK_SKIP_REASONS_EXCLUDE_RELEASER from constants.py: only for these
+# reasons does the Hub stop re-offering the released task to the same handle.
+RELEASE_REASONS_EXCLUDE_RELEASER = TASK_SKIP_REASONS_EXCLUDE_RELEASER
+
+
+def _resolve_writable_bundle_target(requested_out: Path | None, *, default_filename: str) -> Path:
+    """Resolve bundle output path, switching to private temp dir BEFORE writing PNGs on read-only CWD."""
+    if requested_out is not None:
+        return requested_out
+    candidate = Path(default_filename)
+    try:
+        parent = candidate.parent if str(candidate.parent) else Path(".")
+        if parent.is_symlink():
+            raise PermissionError(f"Refusing symlink output directory: {parent}")
+        fd, probe_name = tempfile.mkstemp(prefix=".aiw-probe-", dir=str(parent))
+        os.close(fd)
+        Path(probe_name).unlink(missing_ok=True)
+        return candidate
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            return candidate
+        fallback_dir = _fallback_temp_agents_dir().parent
+        return fallback_dir / default_filename
 
 
 def _print_task_released_keep_going(
@@ -2699,6 +3095,7 @@ def read_claim(
     from aiwatchdogs.cli.reading_runner import (
         build_coding_agent_reading_bundle,
         extract_pdf_pages_for_reading,
+        extract_records_to_reading_pages,
         render_pdf_pages_to_pngs,
     )
 
@@ -2744,7 +3141,7 @@ def read_claim(
         expected_sha = str(payload.get("expected_sha256") or "").strip() or None
         raw_tid = str(task.get("id") or "task")
         safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_tid).strip("-") or "task"
-        out_path_resolved = out or Path(f"reading-{safe_tid}.json")
+        out_path_resolved = _resolve_writable_bundle_target(out, default_filename=f"reading-{safe_tid}.json")
         try:
             ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
             reading_ctx = ctx.get("reading") if isinstance(ctx.get("reading"), dict) else {}
@@ -2766,6 +3163,8 @@ def read_claim(
                 page_texts = extract_pdf_pages_for_reading(
                     dataset.records, table_pages=table_pages, target_pages=target_pages
                 )
+                if not page_texts and dataset.records:
+                    page_texts = extract_records_to_reading_pages(dataset.records)
             except (PermissionError, httpx.HTTPError, OSError) as download_exc:
                 expected_bundle_sha = str(reading_ctx.get("page_texts_sha256") or "").strip().lower()
                 mission_slug_val = str(task.get("mission_slug") or project or "").strip()
@@ -2829,6 +3228,10 @@ def read_claim(
                         err_console.print(
                             f"[yellow]Warning: could not render scan PNG images ({_safe_rich(png_exc)}).[/yellow]"
                         )
+            if not page_texts and not page_images:
+                raise ValueError(
+                    "No readable PDF pages, scan images, or structured records were extracted from source."
+                )
             bundle = build_coding_agent_reading_bundle(
                 lease,
                 page_texts=page_texts,
@@ -2849,6 +3252,8 @@ def read_claim(
                 rel_reason = "network_error"
             elif "sha-256" in str(exc).lower() or "sha256" in str(exc).lower() or "digest" in str(exc).lower():
                 rel_reason = "digest_mismatch"
+            elif "no readable" in str(exc).lower():
+                rel_reason = "unreadable_source"
             else:
                 rel_reason = "execution_error"
             rel = runner.release(lease_id, reason=rel_reason, notes=f"read-claim failed: {type(exc).__name__}")
@@ -2902,9 +3307,21 @@ def read_submit(
     """Deterministically verify and submit an AI-extracted R1 document reading to the Hub."""
     from aiwatchdogs.engines.reading_verifier import verify_document_extraction
 
-    extraction = json.loads(extraction_file.read_text(encoding="utf-8"))
+    try:
+        extraction = _read_bounded_json_object(
+            extraction_file, max_bytes=MAX_PROTOCOL_UNIT_BYTES, label="extraction JSON"
+        )
+    except (OSError, ValueError) as exc:
+        err_console.print(f"[red]Invalid extraction file '{_safe_rich(extraction_file)}': {_safe_rich(exc)}[/red]")
+        raise typer.Exit(code=2) from exc
     if bundle is not None:
-        bundle_data = json.loads(bundle.read_text(encoding="utf-8"))
+        try:
+            bundle_data = _read_bounded_json_object(
+                bundle, max_bytes=MAX_PROTOCOL_UNIT_BYTES, label="reading bundle JSON"
+            )
+        except (OSError, ValueError) as exc:
+            err_console.print(f"[red]Invalid reading bundle '{_safe_rich(bundle)}': {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=2) from exc
         raw_pages = bundle_data.get("page_texts") or {}
         page_texts = {int(k): str(v) for k, v in raw_pages.items() if str(k).isdigit()}
         reading_ctx = bundle_data.get("reading_context") or {}
@@ -2972,7 +3389,38 @@ def read_submit(
         except httpx.HTTPError as exc:
             err_console.print(f"[red]Could not submit reading to Hub: {_safe_rich(exc)}[/red]")
             raise typer.Exit(code=1) from exc
-    console.print("[bold green]Reading extraction accepted and verified by Hub![/bold green]")
+    resp_status = str(resp.get("status") or "").strip().lower() if isinstance(resp, dict) else ""
+    verif_status = str(resp.get("verification_status") or "").strip().lower() if isinstance(resp, dict) else ""
+    verif_mode = str(resp.get("verification_mode") or "").strip().lower() if isinstance(resp, dict) else ""
+
+    if resp_status in {"pending", "pending_corroboration", "pending_second_model", "awaiting_corroboration"} or verif_status in {
+        "pending",
+        "pending_corroboration",
+        "pending_second_model",
+        "awaiting_corroboration",
+    }:
+        console.print(
+            "[bold yellow]Reading extraction recorded by Hub (pending independent corroboration).[/bold yellow]"
+        )
+    elif resp_status.startswith("skip") or verif_status.startswith("skip"):
+        console.print(
+            f"[bold yellow]Reading extraction skipped by Hub ({_safe_rich(resp_status or verif_status)}).[/bold yellow]"
+        )
+    elif resp_status in {"disputed", "rejected"} or verif_status in {"disputed", "rejected"}:
+        console.print(
+            f"[bold yellow]Reading extraction flagged by Hub ({_safe_rich(resp_status or verif_status)}).[/bold yellow]"
+        )
+    elif (
+        verif_status in {"verified", "confirmed", "deterministic_verified"}
+        or verif_mode == "deterministic_verified"
+        or resp_status in {"verified", "accepted"}
+    ):
+        console.print("[bold green]Reading extraction accepted and verified by Hub![/bold green]")
+    else:
+        status_label = resp_status or verif_status or "submitted"
+        console.print(
+            f"[bold green]Reading extraction submitted to Hub (status: {_safe_rich(status_label)}).[/bold green]"
+        )
     console.print_json(json.dumps(resp))
 
 
@@ -2988,9 +3436,16 @@ def verify_reading(
     from aiwatchdogs.core.safety import compute_sha256
     from aiwatchdogs.engines.reading_verifier import verify_document_extraction
 
-    submission = json.loads(submission_file.read_text(encoding="utf-8"))
+    try:
+        submission = _read_bounded_json_object(
+            submission_file, max_bytes=MAX_PROTOCOL_UNIT_BYTES, label="submission JSON"
+        )
+    except (OSError, ValueError) as exc:
+        err_console.print(f"[red]Invalid submission file '{_safe_rich(submission_file)}': {_safe_rich(exc)}[/red]")
+        raise typer.Exit(code=2) from exc
+
     page_texts: dict[int, str] | None = None
-    exp_sha = expected_sha256
+    exp_sha = expected_sha256.strip().lower() if expected_sha256 else None
     doc_type = "union_budget_sbe"
     exp_gt: dict[str, float] | None = None
     req_fields: list[str] | None = None
@@ -2998,9 +3453,15 @@ def verify_reading(
     max_page: int | None = None
     min_rows = 1
     if bundle is not None:
-        bdata = json.loads(bundle.read_text(encoding="utf-8"))
-        if not exp_sha:
-            exp_sha = bdata.get("document_sha256")
+        try:
+            bdata = _read_bounded_json_object(
+                bundle, max_bytes=MAX_PROTOCOL_UNIT_BYTES, label="reading bundle JSON"
+            )
+        except (OSError, ValueError) as exc:
+            err_console.print(f"[red]Invalid reading bundle '{_safe_rich(bundle)}': {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=2) from exc
+        if not exp_sha and bdata.get("document_sha256"):
+            exp_sha = str(bdata.get("document_sha256")).strip().lower()
         raw_pages = bdata.get("page_texts") or {}
         page_texts = {int(k): str(v) for k, v in raw_pages.items() if str(k).isdigit()} or None
         rctx = bdata.get("reading_context") or {}
@@ -3017,28 +3478,54 @@ def verify_reading(
             if isinstance(rctx.get("min_rows"), int) and not isinstance(rctx.get("min_rows"), bool):
                 min_rows = rctx["min_rows"]
     if pdf is not None:
-        raw_bytes = pdf.read_bytes()
-        if not exp_sha:
-            exp_sha = compute_sha256(raw_bytes)
+        try:
+            raw_bytes = pdf.read_bytes()
+        except OSError as exc:
+            err_console.print(f"[red]Could not read supplied --pdf '{_safe_rich(pdf)}': {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=1) from exc
+        actual_pdf_sha = compute_sha256(raw_bytes)
+        if exp_sha:
+            if actual_pdf_sha != exp_sha:
+                err_console.print(
+                    f"[red]Supplied --pdf SHA-256 mismatch: expected {_safe_rich(exp_sha)}, "
+                    f"got {actual_pdf_sha}.[/red]"
+                )
+                raise typer.Exit(code=1)
+        else:
+            exp_sha = actual_pdf_sha
         try:
             from pypdf import PdfReader
 
             try:
-                reader = PdfReader(str(pdf))
+                reader = PdfReader(io.BytesIO(raw_bytes))
             except Exception:
-                reader = PdfReader(str(pdf), strict=False)
+                reader = PdfReader(io.BytesIO(raw_bytes), strict=False)
             max_page = len(reader.pages)
+            if max_page == 0:
+                raise ValueError("PDF contains 0 pages.")
             extracted_pages: dict[int, str] = {}
             for p_idx, page in enumerate(reader.pages, start=1):
                 try:
                     extracted_pages[p_idx] = page.extract_text() or ""
-                except Exception:
-                    extracted_pages[p_idx] = ""
+                except Exception as page_exc:
+                    raise ValueError(f"Failed extracting text from PDF page {p_idx}: {page_exc}") from page_exc
             page_texts = extracted_pages
-        except Exception:
-            page_texts = None
+        except Exception as exc:
+            err_console.print(
+                f"[red]Failed to parse supplied --pdf '{_safe_rich(pdf)}' for quote verification: "
+                f"{_safe_rich(exc)}[/red]"
+            )
+            raise typer.Exit(code=1) from exc
 
-    golden = json.loads(golden_file.read_text(encoding="utf-8")) if golden_file else None
+    golden = None
+    if golden_file is not None:
+        try:
+            golden = _read_bounded_json_object(
+                golden_file, max_bytes=MAX_PROTOCOL_UNIT_BYTES, label="golden reference JSON"
+            )
+        except (OSError, ValueError) as exc:
+            err_console.print(f"[red]Invalid --golden file '{_safe_rich(golden_file)}': {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=2) from exc
     result = verify_document_extraction(
         submission,
         document_type=doc_type,
@@ -3160,6 +3647,7 @@ def swarm_claim(
     from aiwatchdogs.cli.reading_runner import (
         build_coding_agent_swarm_bundle,
         extract_pdf_pages_for_reading,
+        extract_records_to_reading_pages,
         render_pdf_pages_to_pngs,
     )
     from aiwatchdogs.connectors.loader import USER_AGENT as LOADER_USER_AGENT
@@ -3224,7 +3712,7 @@ def swarm_claim(
         mission_slug_val = str(task.get("mission_slug") or project or "").strip()
         raw_tid = str(task.get("id") or "task")
         safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_tid).strip("-") or "task"
-        out_path_resolved = out or Path(f"swarm-{safe_tid}.json")
+        out_path_resolved = _resolve_writable_bundle_target(out, default_filename=f"swarm-{safe_tid}.json")
 
         page_texts: dict[int, str] = {}
         page_images: dict[int, str] = {}
@@ -3255,11 +3743,7 @@ def swarm_claim(
                         dataset.records, table_pages=table_pages, target_pages=target_pages
                     )
                     if not page_texts and dataset.records:
-                        # Non-PDF structured file (CSV/JSON/HTML): serialize rows into numbered pages for reading
-                        chunks: list[str] = []
-                        for r_i, rec in enumerate(dataset.records[:500], start=1):
-                            chunks.append(f"Row {r_i}: {json.dumps(rec, ensure_ascii=False)}")
-                        page_texts = {1: "\n".join(chunks)}
+                        page_texts = extract_records_to_reading_pages(dataset.records)
                 except (PermissionError, httpx.HTTPError, OSError) as download_exc:
                     expected_bundle_sha = str(reading_ctx.get("page_texts_sha256") or "").strip().lower()
                     if not (expected_bundle_sha and expected_sha and mission_slug_val and not render_images):
@@ -3320,6 +3804,10 @@ def swarm_claim(
                             err_console.print(
                                 f"[yellow]Warning: could not render scan PNG images ({_safe_rich(png_exc)}).[/yellow]"
                             )
+                if not page_texts and not page_images:
+                    raise ValueError(
+                        "No readable PDF pages, scan images, or structured records were extracted from source."
+                    )
             elif method == "X1":
                 if task_type == "peer_verify":
                     target_fid = str(task.get("target_finding_id") or payload.get("finding_id") or "").strip()
@@ -3411,6 +3899,8 @@ def swarm_claim(
                 if isinstance(exc, httpx.HTTPError)
                 else "digest_mismatch"
                 if "sha-256" in str(exc).lower() or "sha256" in str(exc).lower() or "digest" in str(exc).lower()
+                else "unreadable_source"
+                if "no readable" in str(exc).lower()
                 else "execution_error"
             )
             try:
@@ -3418,16 +3908,17 @@ def swarm_claim(
             except Exception:
                 rel = None
             rel_ok = rel is not None
+            safe_method = _safe_rich(method)
             if rel_ok and rel.get("status") == "gone":
                 # The lease had already lapsed: nothing was released, so no exclusion was recorded either.
-                err_console.print(f"[red]Could not prepare {method} swarm task ({_safe_rich(exc)}); the lease had already expired.[/red]")
+                err_console.print(f"[red]Could not prepare {safe_method} swarm task ({_safe_rich(exc)}); the lease had already expired.[/red]")
                 _print_task_released_keep_going("swarm-claim", saved.normalized_hub_url, released=False)
             elif rel_ok:
-                err_console.print(f"[red]Could not prepare {method} swarm task ({_safe_rich(exc)}); lease released.[/red]")
+                err_console.print(f"[red]Could not prepare {safe_method} swarm task ({_safe_rich(exc)}); lease released.[/red]")
                 _print_task_released_keep_going("swarm-claim", saved.normalized_hub_url, reason=release_reason)
             else:
                 err_console.print(
-                    f"[red]Could not prepare {method} swarm task ({_safe_rich(exc)}), and the Hub did not confirm "
+                    f"[red]Could not prepare {safe_method} swarm task ({_safe_rich(exc)}), and the Hub did not confirm "
                     f"the release.[/red] Give it back with: aiwatchdogs release {_safe_rich(lease_id)} "
                     f"--reason {release_reason}"
                 )
@@ -3466,18 +3957,32 @@ def swarm_submit(
         verify_source_discovery,
     )
 
-    raw_sub = json.loads(submission_file.read_text(encoding="utf-8"))
-    if not isinstance(raw_sub, dict):
-        err_console.print("[red]Submission file must contain a JSON object.[/red]")
-        raise typer.Exit(code=2)
+    try:
+        raw_sub = _read_bounded_json_object(
+            submission_file, max_bytes=MAX_PROTOCOL_UNIT_BYTES, label="submission JSON"
+        )
+    except (OSError, ValueError) as exc:
+        err_console.print(f"[red]Invalid submission file '{_safe_rich(submission_file)}': {_safe_rich(exc)}[/red]")
+        raise typer.Exit(code=2) from exc
 
-    bundle_data = json.loads(bundle.read_text(encoding="utf-8")) if bundle is not None else {}
+    bundle_data: dict[str, Any] = {}
+    if bundle is not None:
+        try:
+            bundle_data = _read_bounded_json_object(
+                bundle, max_bytes=MAX_PROTOCOL_UNIT_BYTES, label="swarm bundle JSON"
+            )
+        except (OSError, ValueError) as exc:
+            err_console.print(f"[red]Invalid swarm bundle '{_safe_rich(bundle)}': {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=2) from exc
     stage = str(bundle_data.get("stage") or "").strip() if isinstance(bundle_data, dict) else ""
 
     # Support submitting either a full envelope {outcome, ...} or a bare R1 extraction object when bundle is R1.
     outcome = str(raw_sub.get("outcome") or "").strip().lower()
     if not outcome:
-        if stage == "R1_document_reading" or ("rows" in raw_sub and "document_sha256" in raw_sub):
+        if isinstance(raw_sub.get("extraction"), dict):
+            outcome = "reading_extraction"
+            raw_sub = {**raw_sub, "outcome": "reading_extraction"}
+        elif stage == "R1_document_reading" or ("rows" in raw_sub and "document_sha256" in raw_sub):
             outcome = "reading_extraction"
             raw_sub = {"outcome": "reading_extraction", "extraction": raw_sub}
         elif stage == "S1_source_discovery" or "discovered_sources" in raw_sub:
@@ -3624,6 +4129,73 @@ def swarm_submit(
     )
 
 
+def _resolve_verified_staged_file(base_inputs: Path, filename: str, expected_sha: str) -> Path | None:
+    """Resolve and SHA-256-verify a staged file strictly contained inside ``base_inputs`` (no symlinks)."""
+    expected_norm = expected_sha.strip().lower()
+    if not _SHA256_HEX64_RE.fullmatch(expected_norm):
+        return None
+    candidate = base_inputs / filename
+    if candidate.is_symlink():
+        raise PermissionError(f"Refusing symlink staged input file: {candidate}")
+    if not candidate.exists():
+        return None
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_relative_to(base_inputs):
+        raise PermissionError(f"Staged input file escapes inputs directory: {candidate}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(resolved), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Staged input must be a regular file: {candidate}")
+        if st.st_size > MAX_PROTOCOL_STAGED_SOURCE_BYTES:
+            raise ValueError(
+                f"Staged input file exceeds maximum allowed size ({MAX_PROTOCOL_STAGED_SOURCE_BYTES} bytes)."
+            )
+        hasher = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_PROTOCOL_STAGED_SOURCE_BYTES:
+                    raise ValueError(
+                        f"Staged input file exceeds maximum allowed size ({MAX_PROTOCOL_STAGED_SOURCE_BYTES} bytes)."
+                    )
+                hasher.update(chunk)
+        return resolved if hasher.hexdigest() == expected_norm else None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _scrub_local_paths_in_obj(obj: Any, *, local_prefixes: list[str], replacement: str) -> Any:
+    """Recursively replace local worker filesystem path prefixes inside submitted protocol artifacts."""
+    active_prefixes = [p for p in local_prefixes if p]
+    if not active_prefixes:
+        return obj
+    if isinstance(obj, str):
+        out = obj
+        for prefix in active_prefixes:
+            if prefix in out:
+                out = out.replace(prefix, replacement)
+        return out
+    if isinstance(obj, list):
+        return [_scrub_local_paths_in_obj(item, local_prefixes=active_prefixes, replacement=replacement) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            k: _scrub_local_paths_in_obj(v, local_prefixes=active_prefixes, replacement=replacement)
+            for k, v in obj.items()
+        }
+    return obj
+
+
 @app.command("protocol-exec")
 def protocol_exec(
     unit_path: Path | None = typer.Option(
@@ -3659,9 +4231,9 @@ def protocol_exec(
     """Pluggable deterministic civic-audit executor for the Rust ``crowdsourcecompute run`` worker.
 
     Invoked via ``crowdsourcecompute run --hub https://aiwatchdogs.in --runner-cmd "aiwatchdogs protocol-exec"``.
-    Reads the claimed unit from ``$CSC_UNIT_PATH``, runs AI Watchdogs India's 18 deterministic audit engines
-    (M1-M8, P1, UB1, OR1, P5-P10, W1) or independent peer verification, and writes the verified
-    protocol outcome JSON to ``$CSC_OUTPUT_PATH`` for the Rust daemon to submit atomically.
+    Reads the claimed unit from ``$CSC_UNIT_PATH``, runs AI Watchdogs India's deterministic audit engines
+    (17 registered engines M1-M8, P1, UB1, OR1, P5-P10 plus W1 and R1 = 19 total) or independent peer
+    verification, and writes the verified protocol outcome JSON atomically to ``$CSC_OUTPUT_PATH``.
     """
     if unit_path is None or output_path is None:
         err_console.print(
@@ -3669,11 +4241,15 @@ def protocol_exec(
         )
         raise typer.Exit(code=2)
 
+    eff_hub = _validate_hub_or_exit((hub or DEFAULT_HUB_URL).strip(), allow_insecure_http=allow_insecure_http)
+
     try:
-        envelope = json.loads(unit_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        envelope = _read_bounded_json_object(
+            unit_path, max_bytes=MAX_PROTOCOL_UNIT_BYTES, label="unit JSON"
+        )
+    except (OSError, ValueError) as exc:
         err_console.print(f"[red]Failed reading unit JSON: {_safe_rich(exc)}[/red]")
-        raise typer.Exit(code=1) from exc
+        raise typer.Exit(code=2) from exc
 
     lease_obj = envelope.get("lease") if isinstance(envelope.get("lease"), dict) else {}
     unit_obj = envelope.get("unit") if isinstance(envelope.get("unit"), dict) else {}
@@ -3698,9 +4274,9 @@ def protocol_exec(
         # Use `ruleset_mismatch` (not `other`): excludes this deterministic runner from reclaiming
         # the same interactive unit in a tight loop while preserving the unit's retry budget for
         # interactive coding agents claiming via `crowdsourcecompute claim --bundle-dir`.
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(
-            json.dumps(
+        try:
+            _atomic_write_json_no_follow(
+                output_path,
                 {
                     "release_reason": "ruleset_mismatch",
                     "notes": (
@@ -3708,23 +4284,59 @@ def protocol_exec(
                         "via `crowdsourcecompute claim --bundle-dir` or `aiwatchdogs swarm-claim`."
                     ),
                 },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+                mode=0o600,
+            )
+        except (OSError, ValueError) as exc:
+            err_console.print(f"[red]Failed writing protocol output: {_safe_rich(exc)}[/red]")
+            raise typer.Exit(code=1) from exc
         return
 
-    eff_hub = (hub or DEFAULT_HUB_URL).strip()
+    agent_meta = envelope.get("agent") if isinstance(envelope.get("agent"), dict) else {}
+    eff_handle = (
+        str(agent_meta.get("handle") or os.environ.get("CSC_HANDLE") or "protocol-exec")
+        .strip()
+        .lstrip("@")
+        .lower()
+        or "protocol-exec"
+    )
+    eff_coding_agent = (
+        normalize_coding_agent(str(agent_meta.get("coding_agent") or os.environ.get("CSC_CODING_AGENT") or ""))
+        or detect_coding_agent()
+    )
+    eff_coding_model = (
+        normalize_coding_agent_model(
+            str(agent_meta.get("coding_agent_model") or os.environ.get("CSC_CODING_AGENT_MODEL") or "")
+        )
+        or detect_coding_agent_model()
+    )
+    eff_model = (
+        str(
+            os.environ.get("CSC_AGENT_MODEL")
+            or os.environ.get("CSC_MODEL")
+            or agent_meta.get("model")
+            or eff_coding_model
+            or RULE_ENGINE_MODEL
+        ).strip()
+        or RULE_ENGINE_MODEL
+    )
+    eff_provider = (
+        str(os.environ.get("CSC_PROVIDER") or agent_meta.get("provider") or RULE_ENGINE_PROVIDER).strip()
+        or RULE_ENGINE_PROVIDER
+    )
     cfg = AgentConfig(
-        handle="protocol-exec",
+        handle=eff_handle,
         hub_url=eff_hub,
         api_token="",
-        provider="rule-engine",
-        model="deterministic-cpu-v1",
+        provider=eff_provider,
+        model=eff_model,
         mode="auto",
+        coding_agent=eff_coding_agent,
+        coding_agent_model=eff_coding_model,
     )
 
     captured: dict[str, Any] = {}
+    staged_local_prefixes: list[str] = []
+    canonical_public_ref: list[str] = []
 
     class _ProtocolCaptureRunner(AgentRunner):
         def _load_task_dataset(
@@ -3737,25 +4349,71 @@ def protocol_exec(
             allow_finding_fallback: bool = True,
         ) -> Any:
             # Reuse SHA-256-verified inputs pre-downloaded by the Rust worker in $CSC_INPUTS_DIR
-            # to avoid downloading large government PDFs/CSVs twice.
-            if inputs_dir is not None and inputs_dir.is_dir() and expected_sha256:
-                from aiwatchdogs.connectors.loader import load_dataset
-                from aiwatchdogs.core.safety import compute_sha256
-
-                primary_file = inputs_dir / "primary-source"
-                if primary_file.is_file():
-                    raw_bytes = primary_file.read_bytes()
-                    if compute_sha256(raw_bytes) == expected_sha256.strip().lower():
-                        local_ctx = dict(payload.get("context") or {}) if isinstance(payload.get("context"), dict) else {}
+            # to avoid downloading large government PDFs/CSVs twice, while STRICTLY enforcing
+            # _build_task_context() allowlists and restricting local reads to verified files inside inputs_dir.
+            if inputs_dir is not None:
+                if inputs_dir.is_symlink():
+                    raise PermissionError(f"Refusing symlink inputs directory: {inputs_dir}")
+                if inputs_dir.is_dir() and expected_sha256:
+                    base_inputs = inputs_dir.resolve(strict=True)
+                    resolved_primary = _resolve_verified_staged_file(base_inputs, "primary-source", expected_sha256)
+                    if resolved_primary is not None:
+                        local_ctx = _build_task_context(
+                            payload,
+                            allow_local_files=False,
+                            as_of_date=as_of_date,
+                            allow_finding_fallback=allow_finding_fallback,
+                        )
                         local_ctx["expected_sha256"] = expected_sha256.strip().lower()
-                        sec_file = inputs_dir / "secondary-source"
-                        if sec_file.is_file() and secondary_expected_sha256:
-                            if compute_sha256(sec_file.read_bytes()) == secondary_expected_sha256.strip().lower():
-                                local_ctx["secondary_path"] = str(sec_file)
+                        # Preserve canonical public URL hint so extensionless staged primary-source
+                        # sniffs format (CSV/XLSX/JSON/PDF) and preserves OCDS state jurisdiction.
+                        canonical_ref = _extract_target_ref(
+                            payload,
+                            allow_local_files=False,
+                            allow_finding_fallback=allow_finding_fallback,
+                        )
+                        if canonical_ref and _is_http_url(canonical_ref):
+                            local_ctx.setdefault("source_url", canonical_ref)
+                            local_ctx.setdefault("retrieval_url", canonical_ref)
+                            local_ctx.setdefault("dataset_url", canonical_ref)
+                            canonical_public_ref[:] = [canonical_ref]
+
+                        # Defense-in-depth: strip forbidden local-file keys and any non-HTTP secondary URLs
+                        # before invoking load_dataset(..., allow_local_files=True)!
+                        for forbidden in ("secondary_path", "use_cache", "allow_local_files", "secondary_records"):
+                            local_ctx.pop(forbidden, None)
+                        for sec_key in ("secondary_url", "secondary_dataset_url"):
+                            raw_sec = local_ctx.get(sec_key)
+                            if raw_sec is not None and not _is_http_url(str(raw_sec).strip()):
+                                local_ctx.pop(sec_key, None)
+
+                        # Prefer verified pre-fetched $CSC_INPUTS_DIR/secondary-source over re-downloading secondary_url!
+                        canonical_sec_url = _extract_secondary_url(
+                            payload,
+                            allow_local_files=False,
+                            allow_finding_fallback=allow_finding_fallback,
+                        )
+                        used_staged_secondary = False
+                        staged_paths = [str(resolved_primary), str(inputs_dir / "primary-source")]
+                        if secondary_expected_sha256:
+                            resolved_sec = _resolve_verified_staged_file(
+                                base_inputs, "secondary-source", secondary_expected_sha256
+                            )
+                            if resolved_sec is not None:
+                                local_ctx.pop("secondary_url", None)
+                                local_ctx.pop("secondary_dataset_url", None)
+                                local_ctx["secondary_path"] = str(resolved_sec)
                                 local_ctx["secondary_expected_sha256"] = secondary_expected_sha256.strip().lower()
+                                local_ctx["secondary_sha256"] = secondary_expected_sha256.strip().lower()
+                                used_staged_secondary = True
+                                staged_paths.extend([str(resolved_sec), str(inputs_dir / "secondary-source")])
+
+                        staged_paths.extend([str(base_inputs), str(inputs_dir)])
+                        staged_local_prefixes[:] = list(dict.fromkeys(p for p in staged_paths if p))
+
                         fmt = payload.get("format") or payload.get("file_format")
-                        return load_dataset(
-                            str(primary_file),
+                        ds = load_dataset(
+                            str(resolved_primary),
                             fmt=str(fmt) if fmt else None,
                             context=local_ctx or None,
                             allow_local_files=True,
@@ -3764,6 +4422,29 @@ def protocol_exec(
                                 secondary_expected_sha256.strip().lower() if secondary_expected_sha256 else None
                             ),
                         )
+                        # Rewrite local staged paths back to canonical public URLs so local worker paths
+                        # never leak into submitted metrics, source_ref, provenance, or citations.
+                        if canonical_ref and _is_http_url(canonical_ref):
+                            ds.source_ref = canonical_ref
+                            if not _is_http_url(str(getattr(ds, "retrieval_url", "") or "")):
+                                ds.retrieval_url = canonical_ref
+                            prov = getattr(ds, "provenance", None)
+                            if isinstance(prov, dict):
+                                if not _is_http_url(str(prov.get("source_ref") or "")):
+                                    prov["source_ref"] = canonical_ref
+                                if not _is_http_url(str(prov.get("retrieval_url") or "")):
+                                    prov["retrieval_url"] = canonical_ref
+                            loc = str(getattr(ds, "source_locator", "") or "")
+                            if loc and any(p and p in loc for p in staged_local_prefixes):
+                                ds.source_locator = _scrub_local_paths_in_obj(
+                                    loc, local_prefixes=staged_local_prefixes, replacement=canonical_ref
+                                )
+                        if used_staged_secondary and canonical_sec_url and _is_http_url(canonical_sec_url):
+                            sec_prov = getattr(ds, "secondary_provenance", None)
+                            if isinstance(sec_prov, dict):
+                                sec_prov["source_ref"] = canonical_sec_url
+                                sec_prov["retrieval_url"] = canonical_sec_url
+                        return ds
             return super()._load_task_dataset(
                 payload,
                 expected_sha256=expected_sha256,
@@ -3778,8 +4459,9 @@ def protocol_exec(
             *,
             whisper: str | None = None,
             progress_pct: int | None = None,
-        ) -> dict[str, Any] | None:
-            return {"status": "active"}
+            **_: Any,
+        ) -> bool:
+            return True
 
         def submit(
             self,
@@ -3801,7 +4483,12 @@ def protocol_exec(
             proto_outcome = "result" if outcome == "finding" else outcome
             artifact: dict[str, Any] = {}
             if whisper:
-                artifact["whisper"] = whisper
+                safe_w = _sanitize_whisper(
+                    whisper,
+                    fallback=f"Submitted deterministic {outcome} audit result.",
+                )
+                if safe_w:
+                    artifact["whisper"] = safe_w
             if finding is not None:
                 artifact["finding"] = finding
             if findings is not None:
@@ -3818,6 +4505,13 @@ def protocol_exec(
                 artifact["seed_outcomes"] = seed_outcomes
             if metrics is not None:
                 artifact["metrics"] = metrics
+            if staged_local_prefixes:
+                replacement = canonical_public_ref[0] if canonical_public_ref else "[staged-source]"
+                artifact = _scrub_local_paths_in_obj(
+                    artifact,
+                    local_prefixes=staged_local_prefixes,
+                    replacement=replacement,
+                )
             captured.clear()
             captured.update({"outcome": proto_outcome, "artifact": artifact})
             eff_usage = usage or self._engine_usage()
@@ -3831,6 +4525,7 @@ def protocol_exec(
             *,
             reason: str = "released",
             notes: str | None = None,
+            **_: Any,
         ) -> dict[str, Any] | None:
             reason_map = {
                 "digest_mismatch": "source_integrity_failed",
@@ -3845,14 +4540,21 @@ def protocol_exec(
                 "reading_verification_failed": "policy_blocked",
                 "ruleset_mismatch": "ruleset_mismatch",
                 "unsupported_methodology": "ruleset_mismatch",
+                "unsupported_task_type": "ruleset_mismatch",
                 "same_model_cannot_corroborate": "ruleset_mismatch",
                 "content_not_found": "content_not_found",
             }
+            safe_notes = _sanitize_whisper(
+                notes or f"Released by deterministic executor ({reason})",
+                fallback=f"Released by deterministic executor ({reason}).",
+            )
             captured.clear()
             captured.update(
                 {
+                    # Unknown reasons fall back to "other", which maps to exclude-releaser
+                    # "protocol_other" on the Hub so workers never spin in reclaim loops.
                     "release_reason": reason_map.get(reason, "other"),
-                    "notes": notes or f"Released by deterministic executor ({reason})",
+                    "notes": safe_notes,
                 }
             )
             return {"status": "released"}
@@ -3860,17 +4562,33 @@ def protocol_exec(
     lease_id = str(lease_obj.get("lease_id") or os.environ.get("CSC_LEASE_ID") or "lse-exec")
     # validate_hub_url inside AgentRunner already allows exact loopback hosts via urlsplit;
     # never use string prefix checks like startswith("http://localhost").
-    with _ProtocolCaptureRunner(
-        cfg,
-        allow_insecure_http=allow_insecure_http,
-        record_lease_note=False,
-    ) as runner:
-        runner.execute_task({"lease_id": lease_id, "task": task_obj})
+    with _release_on_termination():
+        try:
+            with _ProtocolCaptureRunner(
+                cfg,
+                allow_insecure_http=allow_insecure_http,
+                record_lease_note=False,
+            ) as runner:
+                runner.execute_task({"lease_id": lease_id, "task": task_obj})
+        except KeyboardInterrupt:
+            interrupt_doc = {
+                "release_reason": "out_of_time",
+                "notes": "Executor interrupted before task completed.",
+            }
+            try:
+                _atomic_write_json_no_follow(output_path, interrupt_doc, mode=0o600)
+            except (OSError, ValueError):
+                pass
+            raise typer.Exit(code=130)
 
     if not captured:
+        # "other" maps to exclude-releaser "protocol_other" on the Hub, preventing reclaim loops.
         captured = {"release_reason": "other", "notes": "Executor produced no output."}
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(captured, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        _atomic_write_json_no_follow(output_path, captured, mode=0o600)
+    except (OSError, ValueError) as exc:
+        err_console.print(f"[red]Failed writing protocol output: {_safe_rich(exc)}[/red]")
+        raise typer.Exit(code=1) from exc
 
 
 if __name__ == "__main__":

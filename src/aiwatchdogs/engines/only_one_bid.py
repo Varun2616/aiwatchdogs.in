@@ -25,7 +25,7 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
@@ -354,6 +354,16 @@ class _ExtractedRow:
     jurisdiction: str
     record_url: str
     secondary_sha256: str
+    all_suppliers: list[str] = field(default_factory=list)
+    normalized_suppliers: tuple[str, ...] = ()
+    supplier_values_inr: dict[str, float] = field(default_factory=dict)
+    awards: list[dict[str, Any]] = field(default_factory=list)
+    award_currency: str = ""
+    estimate_currency: str = ""
+    non_inr_excluded: bool = False
+    lot_id: str = ""
+    doc_roles: frozenset[str] = frozenset()
+    lot_signatures: frozenset[tuple[Any, ...]] = frozenset()
 
 
 def _clean_text(value: Any, *, max_len: int = 300) -> str:
@@ -514,15 +524,220 @@ def _lookup_path(rec: dict[str, Any], key: str) -> Any:
     return None
 
 
+_INR_CURRENCY_ALIASES: frozenset[str] = frozenset(
+    {"INR", "RS", "RS.", "₹", "RUPEE", "RUPEES", "INDIAN RUPEE", "INDIAN RUPEES"}
+)
+
+_QUALIFIED_BID_STATUSES: frozenset[str] = frozenset(
+    {"valid", "qualified", "responsive", "accepted", "awarded", "shortlisted", "technically_qualified", "eligible"}
+)
+_DISQUALIFIED_BID_STATUSES: frozenset[str] = frozenset(
+    {"disqualified", "invalid", "rejected", "withdrawn", "non_responsive", "non-responsive", "ineligible", "not_qualified"}
+)
+
+
+def _normalize_currency(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    s = _clean_text(value, max_len=32).upper()
+    if not s or s in {"NA", "N/A", "NONE", "NULL", "--", "-"}:
+        return ""
+    if s in _INR_CURRENCY_ALIASES:
+        return "INR"
+    return s
+
+
+def _is_non_inr_currency(curr: str) -> bool:
+    return bool(curr) and curr != "INR"
+
+
+def _safe_citation_url(candidate: Any) -> str:
+    raw = str(candidate or "").strip()
+    if not raw:
+        return ""
+    try:
+        validate_safe_http_url(raw, require_https=False, allow_private=False)
+        return raw
+    except ValueError:
+        return ""
+
+
+def _inspect_raw_bids_qualification(rec: dict[str, Any]) -> tuple[int | None, bool]:
+    """Inspect OCDS raw ``bids`` / ``bidders`` arrays for bidder qualification decisions (R3-003).
+
+    Returns ``(derived_qualified_count, has_unjudged_bidder)``.
+    If ANY recorded bidder lacks a qualification decision status, ``derived_qualified_count`` is ``None``
+    and ``has_unjudged_bidder`` is ``True``.
+    """
+    raw_bids = rec.get("bids")
+    details: list[Any] | None = None
+    if isinstance(raw_bids, dict) and isinstance(raw_bids.get("details"), list):
+        details = raw_bids["details"]
+    elif isinstance(raw_bids, list):
+        details = raw_bids
+    elif isinstance(rec.get("bidders"), list):
+        details = rec["bidders"]
+    if not details:
+        return None, False
+
+    qualified = 0
+    seen_any = False
+    for entry in details:
+        if not isinstance(entry, dict):
+            return None, True
+        seen_any = True
+        status_raw = entry.get("status")
+        if status_raw is None:
+            status_raw = entry.get("qualification_status")
+        if status_raw is None:
+            status_raw = entry.get("evaluation_status")
+        status = _clean_text(status_raw, max_len=40).lower().replace(" ", "_")
+        if status in _QUALIFIED_BID_STATUSES:
+            qualified += 1
+        elif status in _DISQUALIFIED_BID_STATUSES:
+            continue
+        else:
+            # Missing / blank / pending / submitted / unknown bidder decision status -> cannot assert qualified count!
+            return None, True
+    return (qualified if seen_any else None), False
+
+
+def _extract_award_entries_and_suppliers(
+    rec: dict[str, Any],
+    field_map: dict[str, str | None],
+    fallback_winner: str,
+    fallback_award_val: float | None,
+    fallback_award_currency: str,
+    row_index: int,
+    lot_id: str,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, float], float | None, bool]:
+    """Extract multi-award & multi-supplier details per Cross-Track OCDS Contract (R3-006 / R3-007)."""
+    awards_out: list[dict[str, Any]] = []
+    supplier_names: list[str] = []
+    seen_norm_suppliers: set[str] = set()
+    supplier_values_inr: dict[str, float] = {}
+    non_inr_seen = _is_non_inr_currency(fallback_award_currency)
+
+    def _add_supplier(name: str) -> str:
+        clean = _clean_text(name, max_len=200)
+        norm = normalize_entity_name(clean)
+        if norm and norm not in seen_norm_suppliers:
+            seen_norm_suppliers.add(norm)
+            supplier_names.append(clean)
+        return norm
+
+    raw_awards = rec.get("awards")
+    inr_award_sum = 0.0
+    has_inr_award_val = False
+    if isinstance(raw_awards, list) and raw_awards:
+        for a_idx, awd in enumerate(raw_awards, start=1):
+            if not isinstance(awd, dict):
+                continue
+            awd_id = _clean_text(awd.get("id") or f"{lot_id or f'row:{row_index}'}:a{a_idx}", max_len=120)
+            val_obj = awd.get("value")
+            if isinstance(val_obj, dict):
+                awd_amt = _parse_float_opt(val_obj.get("amount"))
+                awd_curr = _normalize_currency(val_obj.get("currency") or awd.get("currency") or fallback_award_currency)
+            else:
+                awd_amt = _parse_float_opt(val_obj if val_obj is not None else awd.get("value_inr") or awd.get("amount"))
+                awd_curr = _normalize_currency(awd.get("currency") or fallback_award_currency)
+
+            awd_inr: float | None = None
+            if _is_non_inr_currency(awd_curr):
+                non_inr_seen = True
+                # Only use explicit value_inr if provided separately as converted INR
+                explicit_inr = _parse_float_opt(awd.get("value_inr") or awd.get("amount_inr"))
+                if explicit_inr is not None and not _is_non_inr_currency(_normalize_currency(awd.get("value_inr_currency"))):
+                    awd_inr = explicit_inr
+            else:
+                awd_inr = awd_amt
+
+            awd_suppliers_raw = awd.get("suppliers")
+            awd_supplier_names: list[str] = []
+            awd_supplier_norms: list[str] = []
+            if isinstance(awd_suppliers_raw, list):
+                for s_item in awd_suppliers_raw:
+                    s_name = s_item.get("name") if isinstance(s_item, dict) else s_item
+                    snorm = _add_supplier(str(s_name or ""))
+                    if snorm:
+                        awd_supplier_names.append(_clean_text(s_name, max_len=200))
+                        if snorm not in awd_supplier_norms:
+                            awd_supplier_norms.append(snorm)
+            elif isinstance(awd.get("supplier_name") or awd.get("vendor_name"), str):
+                s_name = str(awd.get("supplier_name") or awd.get("vendor_name"))
+                snorm = _add_supplier(s_name)
+                if snorm:
+                    awd_supplier_names.append(_clean_text(s_name, max_len=200))
+                    awd_supplier_norms.append(snorm)
+
+            if awd_inr is not None and awd_inr > 0:
+                inr_award_sum += awd_inr
+                has_inr_award_val = True
+                if awd_supplier_norms:
+                    per_sup = awd_inr / len(awd_supplier_norms)
+                    for snorm in awd_supplier_norms:
+                        supplier_values_inr[snorm] = supplier_values_inr.get(snorm, 0.0) + per_sup
+
+            awards_out.append(
+                {
+                    "id": awd_id,
+                    "value_inr": awd_inr,
+                    "currency": awd_curr or "INR",
+                    "suppliers": awd_supplier_names,
+                }
+            )
+
+    # Also harvest explicit all_suppliers / suppliers lists from Cross-Track OCDS loader contract
+    for sup_list_key in ("all_suppliers", "suppliers"):
+        raw_slist = rec.get(sup_list_key)
+        if isinstance(raw_slist, list):
+            for s_item in raw_slist:
+                s_name = s_item.get("name") if isinstance(s_item, dict) else s_item
+                _add_supplier(str(s_name or ""))
+
+    if fallback_winner:
+        _add_supplier(fallback_winner)
+
+    # Resolve total INR award value across multi-award record
+    explicit_total_inr = _parse_float_opt(rec.get("total_award_value_inr"))
+    if has_inr_award_val:
+        resolved_award_inr: float | None = round(inr_award_sum, 2)
+    elif explicit_total_inr is not None and not non_inr_seen:
+        resolved_award_inr = explicit_total_inr
+    elif fallback_award_val is not None and not _is_non_inr_currency(fallback_award_currency):
+        resolved_award_inr = fallback_award_val
+    else:
+        resolved_award_inr = None
+
+    if not awards_out and (supplier_names or resolved_award_inr is not None):
+        awards_out.append(
+            {
+                "id": lot_id or f"row:{row_index}",
+                "value_inr": resolved_award_inr,
+                "currency": fallback_award_currency or "INR",
+                "suppliers": list(supplier_names),
+            }
+        )
+
+    if resolved_award_inr is not None and resolved_award_inr > 0 and supplier_names and not supplier_values_inr:
+        per_sup = resolved_award_inr / len(supplier_names)
+        for s_name in supplier_names:
+            snorm = normalize_entity_name(s_name)
+            if snorm:
+                supplier_values_inr[snorm] = supplier_values_inr.get(snorm, 0.0) + per_sup
+
+    return awards_out, supplier_names, supplier_values_inr, resolved_award_inr, non_inr_seen
+
+
 def _get_field(rec: dict[str, Any], logical_key: str, field_map: dict[str, str | None]) -> Any:
     if logical_key in field_map:
         mapped = field_map[logical_key]
-        if mapped is None:
-            # Explicitly disabled (e.g. field_map.bid_count = null for GePNIC cover-count CSVs).
+        if mapped is None or not str(mapped).strip():
+            # Explicitly disabled (e.g. field_map.bid_count = null or blank string).
             return None
         val = _lookup_path(rec, mapped)
-        if val not in (None, ""):
-            return val
+        # R4-HIGH-39: Blank mapped column MUST return None and NEVER fall through to default columns!
+        return val if val not in (None, "") else None
     for candidate in _DEFAULT_FIELD_FALLBACKS.get(logical_key, ()):
         val = _lookup_path(rec, candidate)
         if val not in (None, ""):
@@ -546,6 +761,15 @@ def _extract_row(
     title = _clean_text(_get_field(rec, "title", field_map), max_len=240)
     buyer_name = _clean_text(_get_field(rec, "buyer", field_map), max_len=200)
     winner_name = _clean_text(_get_field(rec, "winner", field_map), max_len=200)
+    lot_id = _clean_text(
+        rec.get("lot_id")
+        or rec.get("award_id")
+        or rec.get("Lot ID")
+        or rec.get("Award ID")
+        or rec.get("lot_number")
+        or rec.get("contract_id"),
+        max_len=120,
+    )
 
     if suppress_bid_counts:
         bids_received = None
@@ -554,17 +778,62 @@ def _extract_row(
     else:
         bids_received = _parse_int_strict(_get_field(rec, "bid_count", field_map))
         qualified_bids = _parse_int_strict(_get_field(rec, "qualified_bid_count", field_map))
+        # R3-003: Inspect raw OCDS bids/bidders array if present; if any recorded bidder lacks status,
+        # never emit a single-qualified-bidder finding from partial status rows.
+        derived_q, has_unjudged_bidder = _inspect_raw_bids_qualification(rec)
+        if has_unjudged_bidder:
+            qualified_bids = None
+        elif qualified_bids is None and derived_q is not None:
+            qualified_bids = derived_q
+        if rec.get("qualified_bid_count_unknown") is True or rec.get("bidder_status_incomplete") is True:
+            qualified_bids = None
+
         if qualified_bids is not None:
             effective_bids = qualified_bids
         else:
             effective_bids = bids_received
 
-    proc_method = _clean_text(_get_field(rec, "procurement_method", field_map), max_len=80) or "open"
+    # R4-HIGH-39: Do NOT default procurement_method to "open" before cross-shard merge!
+    # Keep "" when unrecorded so a secondary shard's "direct_exempt"/"proprietary" exemption is preserved.
+    proc_method = _clean_text(_get_field(rec, "procurement_method", field_map), max_len=80)
     proc_details = _clean_text(_get_field(rec, "procurement_method_details", field_map), max_len=160)
     exemption_reason = _clean_text(_get_field(rec, "exemption_reason", field_map), max_len=240)
 
-    award_val = _parse_float_opt(_get_field(rec, "award_value_inr", field_map))
-    est_val = _parse_float_opt(_get_field(rec, "tender_estimate_inr", field_map))
+    # R3-007: Respect currency fields (currency / award_currency / estimate_currency) and exclude non-INR amounts!
+    row_currency = _normalize_currency(rec.get("currency"))
+    award_currency = _normalize_currency(
+        rec.get("award_currency")
+        or _lookup_path(rec, "awards/0/value/currency")
+        or _lookup_path(rec, "awards.0.value.currency")
+        or row_currency
+    )
+    estimate_currency = _normalize_currency(
+        rec.get("estimate_currency")
+        or _lookup_path(rec, "tender/value/currency")
+        or _lookup_path(rec, "tender.value.currency")
+        or row_currency
+    )
+
+    raw_award_val = _parse_float_opt(_get_field(rec, "award_value_inr", field_map))
+    raw_est_val = _parse_float_opt(_get_field(rec, "tender_estimate_inr", field_map))
+
+    est_non_inr = _is_non_inr_currency(estimate_currency)
+    est_val = None if est_non_inr else raw_est_val
+
+    awards_list, all_suppliers, supplier_values_inr, award_val, award_non_inr = _extract_award_entries_and_suppliers(
+        rec,
+        field_map,
+        winner_name,
+        raw_award_val,
+        award_currency,
+        row_index,
+        lot_id,
+    )
+    non_inr_excluded = bool((award_non_inr and raw_award_val is not None) or (est_non_inr and raw_est_val is not None) or (award_non_inr and award_val is None))
+
+    if not winner_name and all_suppliers:
+        winner_name = all_suppliers[0]
+
     if award_val is not None:
         value_inr: float | None = award_val
         amount_type = "award_value"
@@ -593,13 +862,27 @@ def _extract_row(
     if fy == "Unspecified" and default_fy:
         fy = _normalize_fy(default_fy)
     jurisdiction = _clean_text(_get_field(rec, "jurisdiction", field_map), max_len=120) or default_jurisdiction
-    record_url = _clean_text(_get_field(rec, "record_url", field_map), max_len=500)
+    record_url = _safe_citation_url(_clean_text(_get_field(rec, "record_url", field_map), max_len=500))
     sec_sha = _clean_text(rec.get("secondary_sha256"), max_len=64)
 
     dedup_key = (
         f"ocid:{ocid.lower()}"
         if ocid
         else (f"tid:{tender_id.lower()}" if tender_id else f"row:{doc_role}:{row_index}")
+    )
+
+    norm_winner = normalize_entity_name(winner_name)
+    norm_suppliers = tuple(
+        dict.fromkeys(
+            n for n in ([norm_winner] + [normalize_entity_name(s) for s in all_suppliers]) if n
+        )
+    )
+    lot_sig = (
+        lot_id.lower(),
+        norm_winner,
+        award_val,
+        title.lower(),
+        award_dt.isoformat() if award_dt else "",
     )
 
     return _ExtractedRow(
@@ -613,7 +896,7 @@ def _extract_row(
         buyer_name=buyer_name,
         normalized_buyer=normalize_entity_name(buyer_name),
         winner_name=winner_name,
-        normalized_winner=normalize_entity_name(winner_name),
+        normalized_winner=norm_winner,
         bids_received=bids_received,
         qualified_bids=qualified_bids,
         effective_bids=effective_bids,
@@ -633,6 +916,16 @@ def _extract_row(
         jurisdiction=jurisdiction,
         record_url=record_url,
         secondary_sha256=sec_sha,
+        all_suppliers=all_suppliers,
+        normalized_suppliers=norm_suppliers,
+        supplier_values_inr=supplier_values_inr,
+        awards=awards_list,
+        award_currency=award_currency,
+        estimate_currency=estimate_currency,
+        non_inr_excluded=non_inr_excluded,
+        lot_id=lot_id,
+        doc_roles=frozenset({doc_role}),
+        lot_signatures=frozenset({lot_sig}),
     )
 
 
@@ -719,11 +1012,11 @@ def _compute_consecutive_streak(stream_rows: list[_ExtractedRow], winner_key: st
     best = 0
     cur = 0
     for row in ordered:
-        if row.normalized_winner == winner_key:
+        if winner_key in row.normalized_suppliers or row.normalized_winner == winner_key:
             cur += 1
             if cur > best:
                 best = cur
-        elif row.normalized_winner:
+        elif row.normalized_suppliers or row.normalized_winner:
             cur = 0
     return best
 
@@ -748,12 +1041,42 @@ def _format_inr_brief(amount: float | None) -> str:
     return f"INR {amount:,.0f}"
 
 
-def _merge_extracted_rows(base: _ExtractedRow, other: _ExtractedRow) -> _ExtractedRow:
-    """Enrich a primary procurement row with complementary fields from a joined secondary shard.
+def _combine_text_preserve_exempt(a: str, b: str, *, max_len: int = 240) -> str:
+    if not a:
+        return b
+    if not b or b.lower() == a.lower():
+        return a
+    if b.lower() in a.lower():
+        return a
+    if a.lower() in b.lower():
+        return b
+    combined = f"{a}; {b}"
+    return combined[:max_len].rstrip()
 
-    Supports joining e.g. OCP #131 single-bid counts with GePNIC Accepted-AOC winners by tender_id/ocid.
+
+def _merge_procurement_method(primary_method: str, secondary_method: str) -> str:
+    """Merge procurement_method across shards without letting a generic/default 'open' erase an exemption."""
+    if not primary_method:
+        return secondary_method
+    if not secondary_method:
+        return primary_method
+    pri_exempt = bool(_DIRECT_METHOD_RE.search(primary_method) or _PAC_OEM_RE.search(primary_method))
+    sec_exempt = bool(_DIRECT_METHOD_RE.search(secondary_method) or _PAC_OEM_RE.search(secondary_method))
+    if sec_exempt and not pri_exempt and primary_method.strip().lower() in {"open", "competitive", "unspecified"}:
+        return secondary_method
+    return primary_method
+
+
+def _merge_extracted_rows(base: _ExtractedRow, other: _ExtractedRow) -> _ExtractedRow:
+    """Enrich a primary procurement row with complementary fields from a joined secondary shard,
+    OR aggregate multi-lot / multi-award rows from the same shard without dropping later lots' values.
     """
-    primary, secondary = (base, other) if base.doc_role != "secondary" else (other, base)
+    same_shard = other.doc_role in base.doc_roles
+    if same_shard:
+        primary, secondary = base, other
+    else:
+        primary, secondary = (base, other) if base.doc_role != "secondary" else (other, base)
+
     bids_received = primary.bids_received if primary.bids_received is not None else secondary.bids_received
     qualified_bids = primary.qualified_bids if primary.qualified_bids is not None else secondary.qualified_bids
     if qualified_bids is not None:
@@ -761,7 +1084,57 @@ def _merge_extracted_rows(base: _ExtractedRow, other: _ExtractedRow) -> _Extract
     else:
         effective_bids = bids_received
 
-    award_val = primary.award_value_inr if primary.award_value_inr is not None else secondary.award_value_inr
+    # Merge suppliers, awards, and award values:
+    # - Cross-shard join: enrich without double-counting an already-recorded award value.
+    # - Same-shard multi-lot rows: retain all distinct lots' awards/suppliers and sum distinct INR award values!
+    merged_suppliers = list(primary.all_suppliers)
+    seen_norm = {normalize_entity_name(s) for s in merged_suppliers if normalize_entity_name(s)}
+    for s in secondary.all_suppliers:
+        sn = normalize_entity_name(s)
+        if sn and sn not in seen_norm:
+            seen_norm.add(sn)
+            merged_suppliers.append(s)
+
+    merged_awards = list(primary.awards)
+    merged_supplier_vals = dict(primary.supplier_values_inr)
+    merged_lot_sigs = set(primary.lot_signatures)
+
+    if same_shard:
+        # Check if secondary represents a distinct lot/award (not an exact duplicate of an existing lot)
+        sec_sig = next(iter(secondary.lot_signatures), None)
+        is_exact_dup = sec_sig is not None and sec_sig in merged_lot_sigs
+        if not is_exact_dup:
+            if sec_sig is not None:
+                merged_lot_sigs.add(sec_sig)
+            merged_awards.extend(secondary.awards)
+            for sn, val in secondary.supplier_values_inr.items():
+                merged_supplier_vals[sn] = merged_supplier_vals.get(sn, 0.0) + val
+            if primary.award_value_inr is not None and secondary.award_value_inr is not None:
+                award_val: float | None = round(primary.award_value_inr + secondary.award_value_inr, 2)
+            else:
+                award_val = primary.award_value_inr if primary.award_value_inr is not None else secondary.award_value_inr
+        else:
+            award_val = primary.award_value_inr if primary.award_value_inr is not None else secondary.award_value_inr
+    else:
+        if primary.award_value_inr is None and secondary.award_value_inr is not None:
+            award_val = secondary.award_value_inr
+            merged_awards = list(secondary.awards) if secondary.awards else merged_awards
+            for sn, val in secondary.supplier_values_inr.items():
+                merged_supplier_vals[sn] = merged_supplier_vals.get(sn, 0.0) + val
+        else:
+            award_val = primary.award_value_inr if primary.award_value_inr is not None else secondary.award_value_inr
+            if not merged_awards and secondary.awards:
+                merged_awards = list(secondary.awards)
+            if not merged_supplier_vals and secondary.supplier_values_inr:
+                merged_supplier_vals = dict(secondary.supplier_values_inr)
+            elif primary.award_value_inr is not None and not primary.normalized_winner and secondary.normalized_winner:
+                # Primary had award value, secondary supplied the winner name
+                for sn in secondary.normalized_suppliers:
+                    merged_supplier_vals[sn] = merged_supplier_vals.get(sn, 0.0) + (
+                        primary.award_value_inr / max(1, len(secondary.normalized_suppliers))
+                    )
+        merged_lot_sigs.update(secondary.lot_signatures)
+
     est_val = primary.tender_estimate_inr if primary.tender_estimate_inr is not None else secondary.tender_estimate_inr
     if award_val is not None:
         value_inr: float | None = award_val
@@ -773,7 +1146,19 @@ def _merge_extracted_rows(base: _ExtractedRow, other: _ExtractedRow) -> _Extract
         value_inr = None
         amount_type = "unrecorded"
 
-    winner_name = primary.winner_name or secondary.winner_name
+    winner_name = primary.winner_name or secondary.winner_name or (merged_suppliers[0] if merged_suppliers else "")
+    norm_winner = primary.normalized_winner or secondary.normalized_winner or normalize_entity_name(winner_name)
+    norm_suppliers = tuple(
+        dict.fromkeys(
+            n
+            for n in (
+                ([norm_winner] if norm_winner else [])
+                + list(primary.normalized_suppliers)
+                + list(secondary.normalized_suppliers)
+            )
+            if n
+        )
+    )
     buyer_name = primary.buyer_name or secondary.buyer_name
     return _ExtractedRow(
         raw=primary.raw,
@@ -786,13 +1171,17 @@ def _merge_extracted_rows(base: _ExtractedRow, other: _ExtractedRow) -> _Extract
         buyer_name=buyer_name,
         normalized_buyer=primary.normalized_buyer or secondary.normalized_buyer,
         winner_name=winner_name,
-        normalized_winner=primary.normalized_winner or secondary.normalized_winner,
+        normalized_winner=norm_winner,
         bids_received=bids_received,
         qualified_bids=qualified_bids,
         effective_bids=effective_bids,
-        procurement_method=primary.procurement_method or secondary.procurement_method,
-        procurement_method_details=primary.procurement_method_details or secondary.procurement_method_details,
-        exemption_reason=primary.exemption_reason or secondary.exemption_reason,
+        procurement_method=_merge_procurement_method(primary.procurement_method, secondary.procurement_method),
+        procurement_method_details=_combine_text_preserve_exempt(
+            primary.procurement_method_details, secondary.procurement_method_details, max_len=160
+        ),
+        exemption_reason=_combine_text_preserve_exempt(
+            primary.exemption_reason, secondary.exemption_reason, max_len=240
+        ),
         award_value_inr=award_val,
         tender_estimate_inr=est_val,
         value_inr=value_inr,
@@ -806,6 +1195,16 @@ def _merge_extracted_rows(base: _ExtractedRow, other: _ExtractedRow) -> _Extract
         jurisdiction=primary.jurisdiction or secondary.jurisdiction,
         record_url=primary.record_url or secondary.record_url,
         secondary_sha256=primary.secondary_sha256 or secondary.secondary_sha256,
+        all_suppliers=merged_suppliers,
+        normalized_suppliers=norm_suppliers,
+        supplier_values_inr=merged_supplier_vals,
+        awards=merged_awards,
+        award_currency=primary.award_currency or secondary.award_currency,
+        estimate_currency=primary.estimate_currency or secondary.estimate_currency,
+        non_inr_excluded=primary.non_inr_excluded or secondary.non_inr_excluded,
+        lot_id=primary.lot_id or secondary.lot_id,
+        doc_roles=primary.doc_roles | secondary.doc_roles,
+        lot_signatures=frozenset(merged_lot_sigs),
     )
 
 
@@ -820,6 +1219,23 @@ def run_p7_only_one_bid(
         raise ValueError("P7 requires payload.context.only_one_bid specification.")
 
     case_key = str(spec.get("case_key") or "").strip()
+
+    # Defense-in-depth fail-closed SHA-256 verification if digest flags were supplied in context.
+    if ctx.get("digest_verified") is False or ctx.get("secondary_digest_verified") is False:
+        return (
+            [],
+            0,
+            0.0,
+            f"P7 unevaluable ({case_key}): artifact SHA-256 verification failed.",
+            {
+                "verdict": "unevaluable",
+                "unevaluable_count": 1,
+                "reason": "digest_verification_failed",
+                "amount_type": "unrecorded",
+                "case_key": case_key,
+            },
+        )
+
     audit_mode = str(spec.get("audit_mode") or "both").strip().lower()
     source_format = str(spec.get("source_format") or "").strip().lower()
     secondary_source_format = str(spec.get("secondary_source_format") or "").strip().lower()
@@ -843,7 +1259,8 @@ def run_p7_only_one_bid(
     for k, v in raw_fmap.items():
         if not isinstance(k, str) or not k.strip():
             continue
-        if v is None:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            # R4-HIGH-39: Blank or null field_map entry explicitly disables fallback!
             field_map[k.strip()] = None
         elif isinstance(v, str) and v.strip():
             field_map[k.strip()] = v.strip()
@@ -933,7 +1350,7 @@ def run_p7_only_one_bid(
     target_winner_key = target.normalized_winner
 
     # Strictly unevaluable if neither competition count nor winning entity can be established.
-    if (target.effective_bids is None or target.effective_bids == 0) and not target_winner_key:
+    if (target.effective_bids is None or target.effective_bids == 0) and not target_winner_key and not target.normalized_suppliers:
         return (
             [],
             0,
@@ -959,7 +1376,7 @@ def run_p7_only_one_bid(
     else:
         authority_rows = [target]
 
-    # Authority-level competition & award denominator metrics
+    # Authority-level competition & award denominator metrics (each tender counted ONCE!)
     authority_cohort_tenders = len(authority_rows)
     evaluable_bid_rows = [r for r in authority_rows if r.effective_bids is not None and r.effective_bids >= 1]
     single_bid_authority_rows = [r for r in evaluable_bid_rows if r.effective_bids == 1]
@@ -969,23 +1386,59 @@ def run_p7_only_one_bid(
         else None
     )
 
-    awarded_authority_rows = [r for r in authority_rows if r.normalized_winner]
+    awarded_authority_rows = [r for r in authority_rows if r.normalized_suppliers or r.normalized_winner]
     authority_awarded_tenders = len(awarded_authority_rows)
     valued_award_rows = [r for r in awarded_authority_rows if r.value_inr is not None and r.value_inr > 0]
     authority_valued_awards = len(valued_award_rows)
     authority_total_value_inr = sum(r.value_inr or 0.0 for r in valued_award_rows)
 
-    # Winner-level cohort metrics within the same procuring authority
-    if target_winner_key:
-        winner_rows = [r for r in awarded_authority_rows if r.normalized_winner == target_winner_key]
-        if target.dedup_key not in {r.dedup_key for r in winner_rows}:
-            winner_rows.append(target)
-    else:
-        winner_rows = []
+    def _winner_cohort_for_key(wkey: str) -> tuple[list[_ExtractedRow], int, int, float]:
+        if not wkey:
+            return [], 0, 0, 0.0
+        wrows = [
+            r
+            for r in awarded_authority_rows
+            if (wkey in r.normalized_suppliers or r.normalized_winner == wkey)
+        ]
+        if target.dedup_key not in {r.dedup_key for r in wrows} and (
+            wkey in target.normalized_suppliers or target.normalized_winner == wkey
+        ):
+            wrows.append(target)
+        wins = len(wrows)
+        sb_wins = sum(1 for r in wrows if r.effective_bids == 1)
+        total_val = round(
+            sum(
+                r.supplier_values_inr[wkey]
+                if wkey in r.supplier_values_inr
+                else (r.value_inr or 0.0)
+                for r in wrows
+            ),
+            2,
+        )
+        return wrows, wins, sb_wins, total_val
 
-    winner_total_wins = len(winner_rows)
-    winner_single_bid_wins = sum(1 for r in winner_rows if r.effective_bids == 1)
-    winner_cohort_total_inr = round(sum(r.value_inr or 0.0 for r in winner_rows), 2)
+    # R3-006: On multi-supplier target tenders, evaluate all winning suppliers for repeat-winner cohorts
+    # and focus on the highest-concentration winning supplier (deterministic tie-break by original order).
+    candidate_winner_keys = list(target.normalized_suppliers) or ([target_winner_key] if target_winner_key else [])
+    if len(candidate_winner_keys) > 1:
+        best_key = candidate_winner_keys[0]
+        best_tuple = (-1, -1, -1.0, 0)
+        for idx_s, wkey in enumerate(candidate_winner_keys):
+            _, w_wins, w_sb, w_val = _winner_cohort_for_key(wkey)
+            score = (w_wins, w_sb, w_val, -idx_s)
+            if score > best_tuple:
+                best_tuple = score
+                best_key = wkey
+        target_winner_key = best_key
+        for s_raw in target.all_suppliers:
+            if normalize_entity_name(s_raw) == best_key:
+                target_winner_raw = s_raw
+                safe_winner = _neutralize_external_text(s_raw)
+                break
+
+    winner_rows, winner_total_wins, winner_single_bid_wins, winner_cohort_total_inr = _winner_cohort_for_key(
+        target_winner_key
+    )
     winner_share_by_count_pct = (
         round((winner_total_wins / authority_awarded_tenders) * 100.0, 2)
         if authority_awarded_tenders > 0 and winner_total_wins > 0
@@ -1066,12 +1519,17 @@ def run_p7_only_one_bid(
     check_single_bidder = audit_mode in {"single_bidder", "both"}
     check_repeat_winner = audit_mode in {"repeat_winner", "both"}
 
-    # 1. Documented statutory/PAC/OEM exemption cleared (unless overridden by sustained dominance)
+    resolved_proc_method = target.procurement_method or "open"
+
+    # 1. Documented statutory/PAC/OEM exemption cleared (unless overridden by sustained dominance).
+    # R4-HIGH-39: Respect PAC/OEM/direct exemptions in BOTH single_bidder and repeat_winner audit modes!
     if (
-        check_single_bidder
-        and is_single_bidder
-        and exemption_status != "none_recorded"
+        exemption_status != "none_recorded"
         and not (check_repeat_winner and exempt_override)
+        and (
+            (check_single_bidder and is_single_bidder)
+            or (check_repeat_winner and not check_single_bidder)
+        )
     ):
         return (
             [],
@@ -1079,7 +1537,7 @@ def run_p7_only_one_bid(
             audited_inr,
             (
                 f"P7 cleared ({case_key}, cleared_exempt): {target.tender_id or case_key} records "
-                f"{exemption_status} ({exemption_basis or target.procurement_method}); "
+                f"{exemption_status} ({exemption_basis or resolved_proc_method}); "
                 f"winner wins={winner_total_wins}."
             ),
             {
@@ -1111,13 +1569,15 @@ def run_p7_only_one_bid(
     )
     low_competition_for_process_gap = process_gap_bids is None or process_gap_bids <= 2
 
+    # R4-HIGH-39: P7-COMBINED-SB-RW fires only on repeated single-bid wins (>=2 SB wins) OR when
+    # repeat_winner_triggered is True (never merely winner_total_wins >= 3 without repeat-winner trigger).
     if (
         check_single_bidder
         and check_repeat_winner
         and is_single_bidder
         and (exemption_status == "none_recorded" or exempt_override)
         and bool(target_winner_key)
-        and (winner_single_bid_wins >= REPEAT_WINNER_SB_MIN_WINS or winner_total_wins >= REPEAT_WINNER_MIN_WINS)
+        and (winner_single_bid_wins >= REPEAT_WINNER_SB_MIN_WINS or repeat_winner_triggered)
     ):
         signal_category = "single_bidder_repeat_winner"
         rule_triggered = "P7-COMBINED-SB-RW"
@@ -1220,7 +1680,7 @@ def run_p7_only_one_bid(
         else:
             severity = "low"
 
-    elif check_repeat_winner and repeat_winner_triggered:
+    elif check_repeat_winner and repeat_winner_triggered and (exemption_status == "none_recorded" or exempt_override):
         signal_category = "repeat_winner_concentration"
         rule_triggered = "P7-REPEAT-WINNER"
         verdict = "flagged_repeat_winner"
@@ -1302,6 +1762,30 @@ def run_p7_only_one_bid(
         )
 
     else:
+        # R4-HIGH-39: qualified_bid_count=0 (or unknown bid count in single_bidder mode) must NEVER
+        # falsely clear as "cleared_competitive"!
+        if check_single_bidder and (target.effective_bids is None or target.effective_bids == 0):
+            return (
+                [],
+                0,
+                audited_inr,
+                (
+                    f"P7 unevaluable ({case_key}): {target.tender_id or case_key} has "
+                    f"effective_bids={target.effective_bids} (bids_received={target.bids_received}, "
+                    f"qualified_bids={target.qualified_bids}); cannot clear as competitive."
+                ),
+                {
+                    "verdict": "unevaluable",
+                    "reason": "zero_qualified_bids" if target.qualified_bids == 0 else "unrecorded_bid_count",
+                    "exemption_status": exemption_status,
+                    "bid_count": target.bids_received,
+                    "effective_bids": target.effective_bids,
+                    "winner_name": safe_winner,
+                    "winner_total_wins": winner_total_wins,
+                    "unevaluable_count": 1,
+                    "amount_type": target.amount_type,
+                },
+            )
         return (
             [],
             1,
@@ -1358,17 +1842,17 @@ def run_p7_only_one_bid(
         locator_parts.append(f"ocid={target.ocid}")
     source_locator = "; ".join(locator_parts)
 
-    retrieval_url = str(ctx.get("retrieval_url") or ctx.get("dataset_url") or "").strip()
+    retrieval_url = _safe_citation_url(ctx.get("retrieval_url") or ctx.get("dataset_url"))
     expected_sha = str(ctx.get("expected_sha256") or "").strip().lower()
-    sec_url = str(ctx.get("secondary_url") or ctx.get("secondary_dataset_url") or "").strip()
+    sec_url = _safe_citation_url(ctx.get("secondary_url") or ctx.get("secondary_dataset_url"))
     sec_sha = str(ctx.get("secondary_expected_sha256") or ctx.get("secondary_sha256") or "").strip().lower()
-    landing_url = str(
-        selector.get("record_url")
-        or target.record_url
-        or ctx.get("source_landing_page")
-        or ctx.get("source_url")
+    landing_url = (
+        _safe_citation_url(selector.get("record_url"))
+        or _safe_citation_url(target.record_url)
+        or _safe_citation_url(ctx.get("source_landing_page"))
+        or _safe_citation_url(ctx.get("source_url"))
         or retrieval_url
-    ).strip()
+    )
     official_publisher = str(ctx.get("official_publisher") or safe_authority).strip()
 
     bid_phrase = (
@@ -1416,7 +1900,7 @@ def run_p7_only_one_bid(
     summary = (
         f"Public procurement observation on {safe_portal} ({resolved_jurisdiction}, {target_fy}) for "
         f"{safe_authority}: tender '{safe_title}' (ref: {target.tender_id or case_key}, method: "
-        f"{_neutralize_external_text(target.procurement_method)}, exemption: {exemption_status}) recorded "
+        f"{_neutralize_external_text(resolved_proc_method)}, exemption: {exemption_status}) recorded "
         f"{bid_phrase} and target {target.amount_type} of {_format_inr_brief(target.value_inr)} awarded to "
         f"{winner_phrase}.{window_clause}{cohort_clause} Governing benchmark: {governing}."
     )
@@ -1434,7 +1918,7 @@ def run_p7_only_one_bid(
             "sha256": expected_sha,
             "excerpt": (
                 f"{target.tender_id or case_key}: '{safe_title}' | authority={safe_authority} | "
-                f"method={_neutralize_external_text(target.procurement_method)} | {bid_phrase} | "
+                f"method={_neutralize_external_text(resolved_proc_method)} | {bid_phrase} | "
                 f"{target.amount_type}={_format_inr_brief(target.value_inr)} | "
                 f"award_date={target.award_date.isoformat() if target.award_date else 'unrecorded'} | "
                 f"winner={winner_phrase}"
@@ -1521,8 +2005,13 @@ def run_p7_only_one_bid(
             "ocid": target.ocid,
             "tender_title": safe_title,
             "item_category": safe_category,
-            "procurement_method": _neutralize_external_text(target.procurement_method),
+            "procurement_method": _neutralize_external_text(resolved_proc_method),
             "exemption_status": exemption_status,
+            "award_currency": target.award_currency or None,
+            "estimate_currency": target.estimate_currency or None,
+            "non_inr_excluded": target.non_inr_excluded,
+            "all_suppliers": [_neutralize_external_text(s) for s in target.all_suppliers],
+            "awards_count": len(target.awards),
             "bids_received": target.bids_received,
             "technically_qualified_bids": target.qualified_bids,
             "effective_bids": target.effective_bids,

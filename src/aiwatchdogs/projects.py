@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from aiwatchdogs.core.safety import contains_pii, scan_forbidden_terms, validate_safe_http_url
 from aiwatchdogs.core.usage import DEFAULT_WORK_TYPE, MAX_TOKENS, PEER_ESTIMATE_BASIS, WORK_TYPES
@@ -36,9 +36,9 @@ from aiwatchdogs.core.usage import DEFAULT_WORK_TYPE, MAX_TOKENS, PEER_ESTIMATE_
 logger = logging.getLogger(__name__)
 
 PROJECT_ID_PREFIX = "project-"
-SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-PROJECT_CODE_RE = re.compile(r"^P[1-9][0-9]*$")
-TASK_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+SLUG_RE = re.compile(r"\A[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+PROJECT_CODE_RE = re.compile(r"\AP[1-9][0-9]*\Z")
+TASK_ID_RE = re.compile(r"\A[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 CANONICAL_PROJECT_CODES: dict[str, str] = {
     "police-finances": "P1",
     "gov-in-public-information": "P2",
@@ -70,9 +70,10 @@ CANONICAL_PROJECT_CODES: dict[str, str] = {
     "just-released": "P28",
     "ap-liquor-procurement": "P29",
 }
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-PINNED_GITHUB_RAW_PATH_RE = re.compile(r"^/[^/]+/[^/]+/[0-9a-f]{40}/.+$")
-ENLISTED_PR_URL_RE = re.compile(r"^https://github\.com/aiwatchdogsindia/aiwatchdogs\.in/pull/[1-9][0-9]*$")
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+PINNED_GITHUB_RAW_PATH_RE = re.compile(r"\A/[^/]+/[^/]+/[0-9a-f]{40}/.+\Z")
+ENLISTED_PR_URL_RE = re.compile(r"\Ahttps://github\.com/aiwatchdogsindia/aiwatchdogs\.in/pull/[1-9][0-9]*\Z")
+_COMMIT_SHA40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _HTML_ENTITY_IN_URL_RE = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|amp|apos|quot|lt|gt|nbsp|ndash|mdash);")
 
 # Reserved legacy seed mission slugs that community projects cannot collide with.
@@ -95,12 +96,17 @@ FORBIDDEN_CONTEXT_KEYS = frozenset(
         "allow_local_files",
         "use_cache",
         "secondary_path",
+        "secondary_dataset_url",
+        "secondary_sha256",
         "max_download_bytes",
         "max_decompressed_bytes",
         "max_compression_ratio",
         "max_zip_members",
         "max_parse_rows",
         "max_pdf_pages",
+        "max_pdf_chars",
+        "_archive_member",
+        "_extract_html_text",
     }
 )
 # Heuristic guard against catastrophic-backtracking regex patterns in P1 context.
@@ -112,26 +118,55 @@ _UNSAFE_REGEX_RE = re.compile(
 )
 _BRACE_QUANT_RE = re.compile(r"\{(\d*)(?:,(\d*))?\}")
 
+_ASCII_ALL_MASK = (1 << 128) - 1
 
-def _parse_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool, bool]:
+
+def _build_ascii_mask(chars: str) -> int:
+    m = 0
+    for c in chars:
+        o = ord(c)
+        if o < 128:
+            m |= 1 << o
+    return m
+
+
+_ASCII_DIGIT_MASK = _build_ascii_mask("0123456789")
+_ASCII_SPACE_MASK = _build_ascii_mask(" \t\n\r\f\v")
+_ASCII_WORD_MASK = _build_ascii_mask(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
+_ASCII_DOT_MASK = _ASCII_ALL_MASK & ~(1 << ord("\n"))
+_SHORTHAND_MASKS: dict[str, int] = {
+    "d": _ASCII_DIGIT_MASK,
+    "D": _ASCII_ALL_MASK & ~_ASCII_DIGIT_MASK,
+    "s": _ASCII_SPACE_MASK,
+    "S": _ASCII_ALL_MASK & ~_ASCII_SPACE_MASK,
+    "w": _ASCII_WORD_MASK,
+    "W": _ASCII_ALL_MASK & ~_ASCII_WORD_MASK,
+}
+_BROAD_CHARCLASS_POPCOUNT = 64
+_MAX_OPTIONAL_QUANTIFIERS = 10
+
+
+def _parse_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool, bool, bool]:
     """Parse a regex quantifier starting at ``pos``.
 
-    Returns ``(next_pos, is_quantifier, can_repeat_gt1, is_unbounded_or_large)``.
+    Returns ``(next_pos, is_quantifier, can_repeat_gt1, is_unbounded_or_large, is_optional_or_variable)``.
     """
     n = len(pattern)
     if pos >= n:
-        return pos, False, False, False
+        return pos, False, False, False, False
     ch = pattern[pos]
     if ch in {"*", "+"}:
         nxt = pos + 1
         if nxt < n and pattern[nxt] in {"?", "+"}:
             nxt += 1
-        return nxt, True, True, True
+        return nxt, True, True, True, ch == "*"
     if ch == "?":
         nxt = pos + 1
         if nxt < n and pattern[nxt] in {"?", "+"}:
             nxt += 1
-        return nxt, True, False, False
+        return nxt, True, False, False, True
     if ch == "{":
         m = _BRACE_QUANT_RE.match(pattern, pos)
         if m is not None and (m.group(1) or m.group(2)):
@@ -143,16 +178,71 @@ def _parse_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool, bo
                 nxt += 1
             if has_comma:
                 if not high_str:
-                    return nxt, True, True, True
+                    return nxt, True, True, True, low == 0
                 high = int(high_str)
-                return nxt, True, high >= 2, high > 10
-            return nxt, True, low >= 2, low > 10
-    return pos, False, False, False
+                return nxt, True, high >= 2, high > 10, (low < high)
+            return nxt, True, low >= 2, low > 10, False
+    return pos, False, False, False, False
+
+
+def _eval_charclass_mask(body: str, negated: bool) -> tuple[int, bool]:
+    """Compute a 128-bit ASCII bitmask and broadness flag for a regex ``[...]`` character class body."""
+    mask = 0
+    seen_shorthands: set[str] = set()
+    n = len(body)
+    j = 0
+    prev_cp: int | None = None
+    while j < n:
+        ch = body[j]
+        if ch == "\\" and j + 1 < n:
+            nxt = body[j + 1]
+            if nxt in _SHORTHAND_MASKS:
+                mask |= _SHORTHAND_MASKS[nxt]
+                seen_shorthands.add(nxt)
+                prev_cp = None
+            else:
+                cp = ord(nxt)
+                if cp < 128:
+                    mask |= 1 << cp
+                prev_cp = cp
+            j += 2
+            continue
+        if ch == "-" and prev_cp is not None and j + 1 < n:
+            end_ch = body[j + 1]
+            if end_ch == "\\" and j + 2 < n:
+                end_cp = ord(body[j + 2])
+                j += 3
+            else:
+                end_cp = ord(end_ch)
+                j += 2
+            if prev_cp <= end_cp:
+                lo = max(0, prev_cp)
+                hi = min(127, end_cp)
+                if lo <= hi:
+                    mask |= ((1 << (hi - lo + 1)) - 1) << lo
+            prev_cp = None
+            continue
+        cp = ord(ch)
+        if cp < 128:
+            mask |= 1 << cp
+        prev_cp = cp
+        j += 1
+    if negated:
+        mask = _ASCII_ALL_MASK & ~mask
+    has_complementary_pair = (
+        ("s" in seen_shorthands and "S" in seen_shorthands)
+        or ("w" in seen_shorthands and "W" in seen_shorthands)
+        or ("d" in seen_shorthands and "D" in seen_shorthands)
+    )
+    is_broad = negated or has_complementary_pair or mask.bit_count() >= _BROAD_CHARCLASS_POPCOUNT
+    return mask, is_broad
 
 
 def is_unsafe_regex(pattern: str) -> bool:
     """Reject ReDoS-prone regexes: nested quantifiers (incl. ``{m,n}``), alternation inside
-    repeating groups, backreferences, and multiple unbounded broad wildcards.
+    repeating groups, backreferences, exponential optional chains (``a?a?...``), parenthesized
+    broad wildcards (``(.)+(.)+``), multiple broad wildcards, and overlapping quantified
+    character-class chains (``[\\s\\S]+[\\w\\W]+[\\d\\D]+``).
     """
     if not isinstance(pattern, str):
         return True
@@ -161,10 +251,39 @@ def is_unsafe_regex(pattern: str) -> bool:
     in_charclass = False
     charclass_start = -1
     charclass_negated = False
-    # Stack frames: [has_inner_quantifier, has_inner_alternation]
-    group_stack: list[list[bool]] = []
+    # Stack frames: [has_inner_quantifier, has_inner_alternation, has_broad_atom, union_mask]
+    group_stack: list[list[Any]] = []
     last_atom_broad = False
+    last_atom_mask = 0
     broad_wildcard_count = 0
+    optional_quant_count = 0
+    # Adjacent unbounded/large quantified atom chain tracking for overlapping classes.
+    adj_overlap_mask = 0
+    adj_overlap_chain = 0
+
+    def _reset_adj_chain() -> None:
+        nonlocal adj_overlap_mask, adj_overlap_chain
+        adj_overlap_mask = 0
+        adj_overlap_chain = 0
+
+    def _record_large_quant_atom(atom_broad: bool, atom_mask: int) -> bool:
+        nonlocal broad_wildcard_count, adj_overlap_mask, adj_overlap_chain
+        if atom_broad:
+            broad_wildcard_count += 1
+            if broad_wildcard_count >= 2:
+                return True
+        if atom_mask != 0:
+            if adj_overlap_chain > 0 and (adj_overlap_mask & atom_mask):
+                adj_overlap_chain += 1
+                adj_overlap_mask |= atom_mask
+                if adj_overlap_chain >= 3:
+                    return True
+            else:
+                adj_overlap_chain = 1
+                adj_overlap_mask = atom_mask
+        else:
+            _reset_adj_chain()
+        return False
 
     while i < n:
         ch = pattern[i]
@@ -177,9 +296,21 @@ def is_unsafe_regex(pattern: str) -> bool:
                 i += 1
                 continue
             if ch == "]" and i > charclass_start + (2 if charclass_negated else 1):
+                body_start = charclass_start + (2 if charclass_negated else 1)
+                body = pattern[body_start:i]
+                mask, is_broad = _eval_charclass_mask(body, charclass_negated)
                 in_charclass = False
-                last_atom_broad = charclass_negated
+                last_atom_broad = is_broad
+                last_atom_mask = mask
+                if group_stack:
+                    if is_broad:
+                        group_stack[-1][2] = True
+                    group_stack[-1][3] |= mask
                 i += 1
+                # If NOT followed by a quantifier, this mandatory token breaks any adjacent overlap chain.
+                _, next_is_q, _, _, _ = _parse_regex_quantifier(pattern, i)
+                if not next_is_q:
+                    _reset_adj_chain()
                 continue
             i += 1
             continue
@@ -191,10 +322,31 @@ def is_unsafe_regex(pattern: str) -> bool:
                     return True
                 if nxt == "g" and i + 2 < n and pattern[i + 2] == "<":
                     return True
-                last_atom_broad = nxt in {"D", "S", "W"}
+                if nxt in _SHORTHAND_MASKS:
+                    mask = _SHORTHAND_MASKS[nxt]
+                    is_broad = nxt in {"D", "S", "W"}
+                elif nxt in {"b", "B", "A", "Z"}:
+                    mask = 0
+                    is_broad = False
+                else:
+                    cp = ord(nxt)
+                    mask = (1 << cp) if cp < 128 else 0
+                    is_broad = False
+                last_atom_broad = is_broad
+                last_atom_mask = mask
+                if group_stack:
+                    if is_broad:
+                        group_stack[-1][2] = True
+                    group_stack[-1][3] |= mask
                 i += 2
+                if nxt not in {"b", "B", "A", "Z"}:
+                    _, next_is_q, _, _, _ = _parse_regex_quantifier(pattern, i)
+                    if not next_is_q:
+                        _reset_adj_chain()
                 continue
             last_atom_broad = False
+            last_atom_mask = 0
+            _reset_adj_chain()
             i += 1
             continue
 
@@ -203,6 +355,7 @@ def is_unsafe_regex(pattern: str) -> bool:
             charclass_start = i
             charclass_negated = False
             last_atom_broad = False
+            last_atom_mask = 0
             i += 1
             continue
 
@@ -215,8 +368,9 @@ def is_unsafe_regex(pattern: str) -> bool:
                     return False
                 i = end_c + 1
                 continue
-            group_stack.append([False, False])
+            group_stack.append([False, False, False, 0])
             last_atom_broad = False
+            last_atom_mask = 0
             if i + 1 < n and pattern[i + 1] == "?":
                 # Skip group header prefix so '?' isn't parsed as a quantifier.
                 if pattern.startswith("(?P<", i):
@@ -239,16 +393,31 @@ def is_unsafe_regex(pattern: str) -> bool:
             continue
 
         if ch == ")":
-            has_q, has_alt = group_stack.pop() if group_stack else (False, False)
-            nxt, is_q, can_repeat, _ = _parse_regex_quantifier(pattern, i + 1)
+            has_q, has_alt, grp_broad, grp_mask = (
+                group_stack.pop() if group_stack else (False, False, False, 0)
+            )
+            nxt, is_q, can_repeat, is_large, is_opt = _parse_regex_quantifier(pattern, i + 1)
             if is_q and can_repeat and (has_q or has_alt):
                 return True
+            if is_q and is_opt:
+                optional_quant_count += 1
+                if optional_quant_count >= _MAX_OPTIONAL_QUANTIFIERS:
+                    return True
+            if is_q and is_large:
+                if _record_large_quant_atom(grp_broad, grp_mask):
+                    return True
+            elif not is_q:
+                _reset_adj_chain()
             if group_stack:
                 if has_q or is_q:
                     group_stack[-1][0] = True
                 if has_alt:
                     group_stack[-1][1] = True
+                if grp_broad:
+                    group_stack[-1][2] = True
+                group_stack[-1][3] |= grp_mask
             last_atom_broad = False
+            last_atom_mask = 0
             i = nxt
             continue
 
@@ -256,28 +425,55 @@ def is_unsafe_regex(pattern: str) -> bool:
             if group_stack:
                 group_stack[-1][1] = True
             last_atom_broad = False
+            last_atom_mask = 0
+            _reset_adj_chain()
             i += 1
             continue
 
         if ch == ".":
             last_atom_broad = True
+            last_atom_mask = _ASCII_DOT_MASK
+            if group_stack:
+                group_stack[-1][2] = True
+                group_stack[-1][3] |= _ASCII_DOT_MASK
             i += 1
+            _, next_is_q, _, _, _ = _parse_regex_quantifier(pattern, i)
+            if not next_is_q:
+                _reset_adj_chain()
             continue
 
-        nxt, is_q, _can_repeat, is_large = _parse_regex_quantifier(pattern, i)
+        nxt, is_q, _can_repeat, is_large, is_opt = _parse_regex_quantifier(pattern, i)
         if is_q:
             if group_stack:
                 group_stack[-1][0] = True
-            if last_atom_broad and is_large:
-                broad_wildcard_count += 1
-                if broad_wildcard_count >= 2:
+            if is_opt:
+                optional_quant_count += 1
+                if optional_quant_count >= _MAX_OPTIONAL_QUANTIFIERS:
+                    return True
+            if is_large:
+                if _record_large_quant_atom(last_atom_broad, last_atom_mask):
                     return True
             last_atom_broad = False
+            last_atom_mask = 0
             i = nxt
             continue
 
+        if ch in {"^", "$"}:
+            last_atom_broad = False
+            last_atom_mask = 0
+            i += 1
+            continue
+
+        cp = ord(ch)
+        lit_mask = (1 << cp) if cp < 128 else 0
         last_atom_broad = False
+        last_atom_mask = lit_mask
+        if group_stack:
+            group_stack[-1][3] |= lit_mask
         i += 1
+        _, next_is_q, _, _, _ = _parse_regex_quantifier(pattern, i)
+        if not next_is_q:
+            _reset_adj_chain()
 
     return False
 
@@ -302,7 +498,7 @@ VALID_QUANTITY_TYPES = {
 }
 REQUIRED_TOP_LEVEL = ("slug", "title", "summary", "posted_by", "pillar", "jurisdiction", "authority")
 MAX_FORMER_SLUGS = 10
-_COLUMN_NAME_RE = re.compile(r"[a-z_][a-z0-9_]*")
+_COLUMN_NAME_RE = re.compile(r"\A[a-z_][a-z0-9_]*\Z")
 MAX_PART_WINDOW_LINES = 12
 UNION_BUDGET_PROJECT_SLUG = "union-budget-unspent-funds"
 UNION_BUDGET_METHODOLOGY = "UB1"
@@ -339,7 +535,10 @@ class ProjectFile:
 
     @property
     def slug(self) -> str:
-        return str(self.data.get("slug", ""))
+        if not isinstance(self.data, dict):
+            return ""
+        raw = self.data.get("slug", "")
+        return str(raw) if isinstance(raw, str) else ""
 
 
 def default_projects_dir() -> Path:
@@ -371,9 +570,60 @@ def _known_methodologies() -> set[str]:
 
 
 def _is_hub_spawned_task_id(task_id: str) -> bool:
-    """Return True for tasks spawned dynamically by the Hub (2nd-model -r2 checks, swarm Stage 2/3 tasks)."""
+    """Return True for swarm-prefixed Hub-spawned task IDs (kept for legacy callers)."""
     tid = str(task_id or "")
-    return tid.startswith("tsk-sw-") or tid.endswith("-r2")
+    return tid.startswith("tsk-sw-")
+
+
+_HUB_SPAWNED_REF_KEYS = (
+    "second_model_for_task_id",
+    "corroborates_task_id",
+    "parent_task_id",
+    "discovered_by_task_id",
+)
+
+
+def _dict_has_hub_spawned_marker(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("hub_spawned"):
+        return True
+    for key in _HUB_SPAWNED_REF_KEYS:
+        if str(obj.get(key) or "").strip():
+            return True
+    return False
+
+
+def _is_hub_spawned_task(task_id: str, payload_json: Any = None) -> bool:
+    """Return True ONLY for dynamically Hub-spawned tasks (swarm Stage 2/3 ``tsk-sw-*`` or
+    second-reader tasks carrying parent/corroboration metadata in ``payload_json``).
+
+    Manifest tasks whose ID happens to end in ``-r2`` are NOT treated as hub-spawned unless
+    their payload carries explicit hub-spawned/parent-reference markers.
+    """
+    tid = str(task_id or "")
+    if tid.startswith("tsk-sw-"):
+        return True
+    payload_obj: Any = None
+    if isinstance(payload_json, dict):
+        payload_obj = payload_json
+    elif isinstance(payload_json, str) and payload_json.strip():
+        try:
+            payload_obj = json.loads(payload_json)
+        except (ValueError, TypeError):
+            payload_obj = None
+    if not isinstance(payload_obj, dict):
+        return False
+    if _dict_has_hub_spawned_marker(payload_obj):
+        return True
+    ctx = payload_obj.get("context")
+    if isinstance(ctx, dict):
+        if _dict_has_hub_spawned_marker(ctx):
+            return True
+        for sub_key in ("reading", "cross_check", "discovery"):
+            if _dict_has_hub_spawned_marker(ctx.get(sub_key)):
+                return True
+    return False
 
 
 # Every accusatory-term pattern needs one of these letter runs to match. Plain printable ASCII is
@@ -457,22 +707,59 @@ def _validate_url_clean(url: str, *, allow_fragment: bool = False) -> str | None
     return None
 
 
+def _decode_url_path_fully(path: str, max_passes: int = 4) -> str:
+    cur = path
+    for _ in range(max_passes):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def _validate_github_immutability(url: str) -> str | None:
-    """Return an error string if a GitHub raw URL is not pinned to a 40-char commit SHA."""
+    """Return an error string if a GitHub/Gist raw URL is not pinned to a 40-char commit SHA or contains traversal."""
     parsed = urlsplit(url)
-    host = (parsed.hostname or "").lower()
-    path = parsed.path or ""
-    if ".." in path.split("/"):
-        return "must not contain '..' path segments."
+    host = (parsed.hostname or "").lower().rstrip(".")
+    raw_path = parsed.path or ""
+    decoded_path = _decode_url_path_fully(raw_path)
+
+    for candidate in (raw_path, decoded_path):
+        norm = candidate.replace("\\", "/")
+        if ".." in norm.split("/"):
+            return "must not contain '..' path segments."
+    if "\\" in decoded_path:
+        return "must not contain backslash path segments."
+
     if host == "raw.github.com":
         return "must use raw.githubusercontent.com pinned to a 40-character commit SHA."
     if host == "raw.githubusercontent.com":
-        if not PINNED_GITHUB_RAW_PATH_RE.match(path):
+        if not PINNED_GITHUB_RAW_PATH_RE.match(raw_path) or not PINNED_GITHUB_RAW_PATH_RE.match(decoded_path):
             return "must pin a full 40-character commit SHA (lowercase hex), not a branch name."
-    if host in {"github.com", "www.github.com"} and "/raw/" in path.lower():
-        parts = [p for p in path.split("/") if p]
-        if len(parts) < 5 or not re.fullmatch(r"[0-9a-f]{40}", parts[3]):
-            return "must pin a full 40-character commit SHA (lowercase hex), not a mutable GitHub branch."
+    if host in {"github.com", "www.github.com"}:
+        low_dec = decoded_path.lower()
+        q_items = parse_qsl(parsed.query or "", keep_blank_values=True)
+        has_raw_query = any(
+            k.lower() == "raw" and v.strip().lower() not in {"0", "false"}
+            for k, v in q_items
+        )
+        if "/raw/" in low_dec or has_raw_query:
+            parts = [p for p in decoded_path.split("/") if p]
+            if (
+                len(parts) < 5
+                or parts[2].lower() not in {"raw", "blob"}
+                or not _COMMIT_SHA40_RE.match(parts[3])
+            ):
+                return "must pin a full 40-character commit SHA (lowercase hex), not a mutable GitHub branch."
+    if host == "gist.githubusercontent.com":
+        parts = [p for p in decoded_path.split("/") if p]
+        if len(parts) < 4 or parts[2].lower() != "raw" or not _COMMIT_SHA40_RE.match(parts[3]):
+            return "must pin a full 40-character commit SHA (lowercase hex) on gist.githubusercontent.com."
+    if host == "gist.github.com":
+        parts = [p for p in decoded_path.split("/") if p]
+        if len(parts) >= 3 and parts[2].lower() == "raw":
+            if len(parts) < 4 or not _COMMIT_SHA40_RE.match(parts[3]):
+                return "must pin a full 40-character commit SHA (lowercase hex) on gist.github.com."
     return None
 
 
@@ -566,7 +853,19 @@ def _validate_r1_context(ctx: Any, where: str, errors: list[str]) -> None:
                     errors.append(f"{where}.payload.context.reading.expected_grand_total['{col}'] must be finite.")
     pt_path = reading.get("page_texts_path")
     if pt_path is not None:
-        if not isinstance(pt_path, str) or not pt_path.strip() or ".." in pt_path or pt_path.startswith("/"):
+        cleaned_pt = pt_path.strip() if isinstance(pt_path, str) else ""
+        norm_pt = cleaned_pt.replace("\\", "/")
+        first_seg = norm_pt.split("/", 1)[0] if norm_pt else ""
+        if (
+            not isinstance(pt_path, str)
+            or not cleaned_pt
+            or pt_path != cleaned_pt
+            or "\x00" in cleaned_pt
+            or norm_pt.startswith("/")
+            or ".." in norm_pt.split("/")
+            or ".." in norm_pt
+            or ":" in first_seg
+        ):
             errors.append(f"{where}.payload.context.reading.page_texts_path must be a safe relative path under projects/.")
         pt_sha = reading.get("page_texts_sha256")
         if not isinstance(pt_sha, str) or not SHA256_RE.match(pt_sha):
@@ -674,7 +973,12 @@ def validate_project(data: Any, *, filename_stem: str | None = None) -> list[str
 
     project_code = data.get("project_code")
     if project_code not in (None, ""):
-        if not isinstance(project_code, str) or not PROJECT_CODE_RE.fullmatch(project_code.strip()):
+        if (
+            not isinstance(project_code, str)
+            or "\n" in project_code
+            or "\r" in project_code
+            or not PROJECT_CODE_RE.fullmatch(project_code.strip())
+        ):
             errors.append("'project_code' must be a sequential project code like P1, P2, P3.")
 
     formerly = data.get("formerly", [])
@@ -703,7 +1007,12 @@ def validate_project(data: Any, *, filename_stem: str | None = None) -> list[str
 
     enlisted_pr_url = data.get("enlisted_pr_url")
     if enlisted_pr_url not in (None, ""):
-        if not isinstance(enlisted_pr_url, str) or not ENLISTED_PR_URL_RE.match(enlisted_pr_url.strip()):
+        if (
+            not isinstance(enlisted_pr_url, str)
+            or "\n" in enlisted_pr_url
+            or "\r" in enlisted_pr_url
+            or not ENLISTED_PR_URL_RE.match(enlisted_pr_url.strip())
+        ):
             errors.append(
                 "'enlisted_pr_url' must be an official PR URL (https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/<number>)."
             )
@@ -938,6 +1247,74 @@ def validate_project(data: Any, *, filename_stem: str | None = None) -> list[str
                     errors.append(
                         f"{where}.payload.context must not override loader controls: {', '.join(forbidden_present)}."
                     )
+                # Validate and enforce SHA-256 pinning for context URL/digest overrides across ALL methodologies.
+                ctx_sec_url = ctx.get("secondary_url")
+                if ctx_sec_url not in (None, ""):
+                    if not _is_https(ctx_sec_url):
+                        errors.append(f"{where}.payload.context.secondary_url must be a public https:// link.")
+                    else:
+                        clean_err = _validate_url_clean(ctx_sec_url)
+                        if clean_err:
+                            errors.append(f"{where}.payload.context.secondary_url {clean_err}")
+                        gh_err = _validate_github_immutability(ctx_sec_url)
+                        if gh_err:
+                            errors.append(f"{where}.payload.context.secondary_url {gh_err}")
+                    if sec_url not in (None, "") and ctx_sec_url != sec_url:
+                        errors.append(
+                            f"{where}.payload.context.secondary_url must match payload.secondary_url when both are set."
+                        )
+                    ctx_sec_sha_val = ctx.get("secondary_expected_sha256")
+                    pl_sec_sha_val = payload.get("secondary_expected_sha256")
+                    eff_sec_sha = (
+                        ctx_sec_sha_val
+                        if ctx_sec_sha_val not in (None, "")
+                        else pl_sec_sha_val
+                    )
+                    if not isinstance(eff_sec_sha, str) or not SHA256_RE.match(eff_sec_sha):
+                        errors.append(
+                            f"{where}.payload.context.secondary_expected_sha256 must be a 64-character lowercase SHA-256 when secondary_url is set."
+                        )
+                ctx_sec_sha_only = ctx.get("secondary_expected_sha256")
+                if ctx_sec_sha_only not in (None, ""):
+                    if not isinstance(ctx_sec_sha_only, str) or not SHA256_RE.match(ctx_sec_sha_only):
+                        errors.append(
+                            f"{where}.payload.context.secondary_expected_sha256 must be a 64-character lowercase SHA-256."
+                        )
+                    elif (
+                        payload.get("secondary_expected_sha256") not in (None, "")
+                        and ctx_sec_sha_only != payload.get("secondary_expected_sha256")
+                    ):
+                        errors.append(
+                            f"{where}.payload.context.secondary_expected_sha256 must match payload.secondary_expected_sha256."
+                        )
+                ctx_exp_sha = ctx.get("expected_sha256")
+                if ctx_exp_sha not in (None, ""):
+                    if not isinstance(ctx_exp_sha, str) or not SHA256_RE.match(ctx_exp_sha):
+                        errors.append(
+                            f"{where}.payload.context.expected_sha256 must be a 64-character lowercase SHA-256."
+                        )
+                    elif sha not in (None, "") and ctx_exp_sha != sha:
+                        errors.append(
+                            f"{where}.payload.context.expected_sha256 must match payload.expected_sha256."
+                        )
+                ctx_ret_url = ctx.get("retrieval_url")
+                if ctx_ret_url not in (None, ""):
+                    if not _is_https(ctx_ret_url):
+                        errors.append(f"{where}.payload.context.retrieval_url must be a public https:// link.")
+                    else:
+                        clean_err = _validate_url_clean(ctx_ret_url)
+                        if clean_err:
+                            errors.append(f"{where}.payload.context.retrieval_url {clean_err}")
+                        gh_err = _validate_github_immutability(ctx_ret_url)
+                        if gh_err:
+                            errors.append(f"{where}.payload.context.retrieval_url {gh_err}")
+                    if url not in (None, "") and ctx_ret_url != url:
+                        errors.append(
+                            f"{where}.payload.context.retrieval_url must match payload.retrieval_url."
+                        )
+                ctx_landing = ctx.get("source_landing_page")
+                if ctx_landing not in (None, "") and not _is_https(ctx_landing):
+                    errors.append(f"{where}.payload.context.source_landing_page must be a public https:// link.")
                 if code == "P1":
                     _validate_p1_context(ctx, where, errors)
                 # Reading a second PDF page by page is how UB1 compares two budgets; no other check does.
@@ -1004,25 +1381,6 @@ def validate_project(data: Any, *, filename_stem: str | None = None) -> list[str
             errors.extend(validate_p9_context(ctx, where))
             p9_spec = ctx.get("auditing_government_exams") if isinstance(ctx, dict) else None
             ctx_sec_url = ctx.get("secondary_url") if isinstance(ctx, dict) else None
-            if ctx_sec_url not in (None, "") and sec_url in (None, ""):
-                if not _is_https(ctx_sec_url):
-                    errors.append(f"{where}.payload.context.secondary_url must be a public https:// link.")
-                else:
-                    clean_err = _validate_url_clean(ctx_sec_url)
-                    if clean_err:
-                        errors.append(f"{where}.payload.context.secondary_url {clean_err}")
-                    gh_err = _validate_github_immutability(ctx_sec_url)
-                    if gh_err:
-                        errors.append(f"{where}.payload.context.secondary_url {gh_err}")
-                ctx_sec_sha = (
-                    ctx.get("secondary_expected_sha256")
-                    if isinstance(ctx, dict) and ctx.get("secondary_expected_sha256") not in (None, "")
-                    else payload.get("secondary_expected_sha256")
-                )
-                if not isinstance(ctx_sec_sha, str) or not SHA256_RE.match(ctx_sec_sha):
-                    errors.append(
-                        f"{where}.payload.context.secondary_expected_sha256 must be a 64-character lowercase SHA-256 when secondary_url is set."
-                    )
             effective_sec_url = sec_url if sec_url not in (None, "") else ctx_sec_url
             if isinstance(tid, str) and isinstance(p9_spec, dict):
                 id_match = P9_TASK_ID_RE.fullmatch(tid)
@@ -1078,7 +1436,7 @@ def validate_project(data: Any, *, filename_stem: str | None = None) -> list[str
                     )
 
     # Neutral framing (BNS Sec 356) and no personal data, across all human-written text.
-    text_blobs = [
+    text_blobs: list[tuple[str, Any]] = [
         ("title", data.get("title", "")),
         ("summary", data.get("summary", "")),
         ("authority", data.get("authority", "")),
@@ -1087,10 +1445,60 @@ def validate_project(data: Any, *, filename_stem: str | None = None) -> list[str
     ]
     if isinstance(posted_by, dict):
         text_blobs.append(("posted_by.name", posted_by.get("name", "")))
+        text_blobs.append(("posted_by.handle", posted_by.get("handle", "")))
+    if isinstance(sources, list):
+        for i, src in enumerate(sources):
+            if isinstance(src, dict):
+                for sk, sv in src.items():
+                    if sk != "url" and isinstance(sv, str) and sv.strip():
+                        text_blobs.append((f"sources[{i}].{sk}", sv))
+
+    _URL_LIKE_CTX_KEYS = frozenset(
+        {"url", "retrieval_url", "dataset_url", "source_url", "source_landing_page", "secondary_url", "seed_urls"}
+    )
+
+    def _collect_context_blobs(
+        obj: Any,
+        prefix: str,
+        *,
+        in_ub_printed_matcher: bool = False,
+        depth: int = 0,
+    ) -> None:
+        if depth > 24:
+            return
+        if isinstance(obj, str):
+            if obj.strip():
+                text_blobs.append((prefix, obj))
+        elif isinstance(obj, dict):
+            for ck, cv in obj.items():
+                if not isinstance(ck, str) or ck in _URL_LIKE_CTX_KEYS:
+                    continue
+                # Verbatim official printed Union Budget head names under union_budget.lines[*].estimates/actuals
+                # must match the Ministry of Finance PDF text verbatim (e.g. "Losses due to Frauds",
+                # "International Corruption Hunters Alliance").
+                if in_ub_printed_matcher and ck == "name":
+                    continue
+                child_ub = in_ub_printed_matcher or (
+                    ck in {"estimates", "actuals"} and ".union_budget.lines[" in prefix
+                )
+                _collect_context_blobs(cv, f"{prefix}.{ck}", in_ub_printed_matcher=child_ub, depth=depth + 1)
+        elif isinstance(obj, list):
+            for idx_item, item_v in enumerate(obj):
+                _collect_context_blobs(
+                    item_v,
+                    f"{prefix}[{idx_item}]",
+                    in_ub_printed_matcher=in_ub_printed_matcher,
+                    depth=depth + 1,
+                )
+
     for i, task in enumerate(tasks):
         if isinstance(task, dict):
             text_blobs.append((f"tasks[{i}].title", task.get("title", "")))
             text_blobs.append((f"tasks[{i}].instructions", task.get("instructions", "")))
+            text_blobs.append((f"tasks[{i}].estimate_basis", task.get("estimate_basis", "")))
+            t_payload = task.get("payload")
+            if isinstance(t_payload, dict) and isinstance(t_payload.get("context"), dict):
+                _collect_context_blobs(t_payload["context"], f"tasks[{i}].payload.context")
     for i, item in enumerate(planned):
         if isinstance(item, dict):
             text_blobs.append((f"planned_tasks[{i}].title", item.get("title", "")))
@@ -1119,7 +1527,7 @@ def _project_paths(root: Path) -> list[Path]:
 
 def _validation_code_digest() -> str:
     """A digest of the code that decides whether a project file is valid."""
-    from aiwatchdogs.core import safety
+    from aiwatchdogs.core import safety, usage
     from aiwatchdogs.engines import (
         auditing_government_exams,
         innocent_but_locked_up,
@@ -1127,6 +1535,7 @@ def _validation_code_digest() -> str:
         one_teacher_five_grades,
         only_one_bid,
         parliaments_to_do_list,
+        registry,
         sovereign_lies,
         union_budget,
     )
@@ -1135,6 +1544,8 @@ def _validation_code_digest() -> str:
     for module in (
         inspect.getmodule(validate_project),
         safety,
+        usage,
+        registry,
         union_budget,
         one_road_two_bills,
         one_teacher_five_grades,
@@ -1236,38 +1647,89 @@ def _load_and_validate(root: Path) -> list[ProjectFile]:
         except (OSError, json.JSONDecodeError) as exc:
             files.append(ProjectFile(path=path, data={}, errors=[f"Invalid JSON: {exc}"]))
             continue
-        files.append(ProjectFile(path=path, data=data, errors=validate_project(data, filename_stem=path.stem)))
-    slugs: dict[str, Path] = {}
-    project_codes: dict[str, Path] = {}
-    task_ids: dict[str, Path] = {}
-    for pf in files:
-        if pf.slug in slugs:
-            pf.errors.append(f"Slug '{pf.slug}' is already used by {slugs[pf.slug].name}.")
-        else:
-            slugs[pf.slug] = pf.path
-        pcode = pf.data.get("project_code") if isinstance(pf.data, dict) else None
+        errs = validate_project(data, filename_stem=path.stem)
+        stored_data = data if isinstance(data, dict) else {}
+        files.append(ProjectFile(path=path, data=stored_data, errors=errs))
+
+    # Validate each file individually BEFORE reserving global slugs, project_codes, formerly,
+    # and task IDs so an invalid manifest can NEVER disqualify a valid project, and report BOTH
+    # owners whenever two individually valid projects conflict.
+    valid_files = [pf for pf in files if not pf.errors and isinstance(pf.data, dict)]
+    invalid_files = [pf for pf in files if pf.errors]
+
+    slug_owners: dict[str, list[ProjectFile]] = {}
+    code_owners: dict[str, list[ProjectFile]] = {}
+    former_owners: dict[str, list[ProjectFile]] = {}
+    task_id_owners: dict[str, list[ProjectFile]] = {}
+
+    for pf in valid_files:
+        if pf.slug:
+            slug_owners.setdefault(pf.slug, []).append(pf)
+        pcode = pf.data.get("project_code")
         if isinstance(pcode, str) and pcode.strip():
-            code_clean = pcode.strip()
-            if code_clean in project_codes and project_codes[code_clean] != pf.path:
-                pf.errors.append(f"project_code '{code_clean}' is already used by {project_codes[code_clean].name}.")
-            else:
-                project_codes[code_clean] = pf.path
-    former: dict[str, Path] = {}
-    for pf in files:
+            code_owners.setdefault(pcode.strip(), []).append(pf)
         for old in former_slugs(pf.data):
-            if old in slugs and slugs[old] != pf.path:
-                pf.errors.append(f"'formerly' entry '{old}' is the current slug of {slugs[old].name}.")
-            elif old in former and former[old] != pf.path:
-                pf.errors.append(f"'formerly' entry '{old}' is also claimed by {former[old].name}.")
-            else:
-                former[old] = pf.path
-    for pf in files:
-        for task in pf.data.get("tasks", []) if isinstance(pf.data.get("tasks"), list) else []:
-            tid = task.get("id") if isinstance(task, dict) else None
-            if isinstance(tid, str):
-                if tid in task_ids and task_ids[tid] != pf.path:
-                    pf.errors.append(f"Task id '{tid}' is already used by {task_ids[tid].name}.")
-                task_ids.setdefault(tid, pf.path)
+            former_owners.setdefault(old, []).append(pf)
+        tasks_list = pf.data.get("tasks", [])
+        if isinstance(tasks_list, list):
+            seen_in_file: set[str] = set()
+            for task in tasks_list:
+                tid = task.get("id") if isinstance(task, dict) else None
+                if isinstance(tid, str) and tid and tid not in seen_in_file:
+                    seen_in_file.add(tid)
+                    task_id_owners.setdefault(tid, []).append(pf)
+
+    for slug_val, owners in slug_owners.items():
+        if len(owners) > 1:
+            for pf in owners:
+                others = ", ".join(o.path.name for o in owners if o.path != pf.path)
+                pf.errors.append(f"Slug '{slug_val}' is already used by {others}.")
+
+    for code_val, owners in code_owners.items():
+        if len(owners) > 1:
+            for pf in owners:
+                others = ", ".join(o.path.name for o in owners if o.path != pf.path)
+                pf.errors.append(f"project_code '{code_val}' is already used by {others}.")
+
+    for old_slug, owners in former_owners.items():
+        if old_slug in slug_owners:
+            current_owners = slug_owners[old_slug]
+            for pf in owners:
+                others = ", ".join(o.path.name for o in current_owners if o.path != pf.path)
+                if others:
+                    pf.errors.append(f"'formerly' entry '{old_slug}' is the current slug of {others}.")
+        if len(owners) > 1:
+            for pf in owners:
+                others = ", ".join(o.path.name for o in owners if o.path != pf.path)
+                pf.errors.append(f"'formerly' entry '{old_slug}' is also claimed by {others}.")
+
+    for tid, owners in task_id_owners.items():
+        if len(owners) > 1:
+            for pf in owners:
+                others = ", ".join(o.path.name for o in owners if o.path != pf.path)
+                pf.errors.append(f"Task id '{tid}' is already used by {others}.")
+
+    # Report collisions with valid projects on invalid files ONLY (never tainting valid projects).
+    for pf in invalid_files:
+        if not isinstance(pf.data, dict) or not pf.data:
+            continue
+        if pf.slug and pf.slug in slug_owners:
+            others = ", ".join(o.path.name for o in slug_owners[pf.slug] if o.path != pf.path)
+            if others:
+                pf.errors.append(f"Slug '{pf.slug}' is already used by {others}.")
+        pcode = pf.data.get("project_code")
+        if isinstance(pcode, str) and pcode.strip() and pcode.strip() in code_owners:
+            others = ", ".join(o.path.name for o in code_owners[pcode.strip()] if o.path != pf.path)
+            if others:
+                pf.errors.append(f"project_code '{pcode.strip()}' is already used by {others}.")
+        tasks_list = pf.data.get("tasks", [])
+        if isinstance(tasks_list, list):
+            for task in tasks_list:
+                tid = task.get("id") if isinstance(task, dict) else None
+                if isinstance(tid, str) and tid in task_id_owners:
+                    others = ", ".join(o.path.name for o in task_id_owners[tid] if o.path != pf.path)
+                    if others:
+                        pf.errors.append(f"Task id '{tid}' is already used by {others}.")
     return files
 
 
@@ -1371,7 +1833,10 @@ def _read_header_fields(path: Path) -> dict[str, Any]:
                         return {k: merged.get(k) for k in _HEADER_KEYS}
         except (OSError, ValueError):
             pass
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
     return {k: data.get(k) for k in _HEADER_KEYS} if isinstance(data, dict) else {}
 
 
@@ -1384,7 +1849,7 @@ def list_active_project_headers(directory: Path | None = None) -> list[dict[str,
         for h in headers
         if isinstance(h, dict)
         and str(h.get("slug") or "").strip()
-        and str(h.get("status") or "active").strip().lower() not in {"archived", "needs_data"}
+        and str(h.get("status") or "active").strip().lower() == "active"
     ]
 
     def _sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
@@ -1445,13 +1910,16 @@ def _rename_project(conn: Any, old_slug: str, new_slug: str) -> bool:
     """Move a project's record from ``old_slug`` to ``new_slug``, keeping its tasks and findings.
 
     ``missions.id`` is referenced by tasks, findings and evidence artifacts, so the row is copied
-    under the new key, the children are repointed, and the old row is removed, all inside the
-    caller's transaction.
+    under the new key, the children are repointed (including ``project_slug``/``mission_slug``
+    inside ``tasks.payload_json`` so active leases are not reset on sync), and the old row is
+    removed, all inside the caller's transaction.
 
     The column list comes from the row itself. A catalogue lookup would depend on which schema
     the tables sit in (on PostgreSQL they need not be in ``current_schema()``), and this runs
     once, on the live database, at deploy.
     """
+    from aiwatchdogs.hub.database import dumps_json
+
     old_id, new_id = project_mission_id(old_slug), project_mission_id(new_slug)
     old_row = conn.execute("SELECT * FROM missions WHERE id = ?", (old_id,)).fetchone()
     if old_row is None:
@@ -1472,6 +1940,37 @@ def _rename_project(conn: Any, old_slug: str, new_slug: str) -> bool:
             f"UPDATE {table} SET mission_id = ?, mission_slug = ? WHERE mission_id = ?",
             (new_id, new_slug, old_id),
         )
+    # Keep project_slug / mission_slug inside tasks.payload_json aligned with new_slug so the
+    # sync pass right after rename does not see a spurious payload diff and reset active leases.
+    task_payload_rows = conn.execute(
+        "SELECT id, payload_json FROM tasks WHERE mission_id = ?",
+        (new_id,),
+    ).fetchall()
+    payload_updates: list[tuple[str, str]] = []
+    for trow in task_payload_rows:
+        raw_pj = trow["payload_json"]
+        if not isinstance(raw_pj, str) or not raw_pj.strip():
+            continue
+        try:
+            pobj = json.loads(raw_pj)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(pobj, dict):
+            continue
+        changed = False
+        if pobj.get("project_slug") == old_slug:
+            pobj["project_slug"] = new_slug
+            changed = True
+        if pobj.get("mission_slug") == old_slug:
+            pobj["mission_slug"] = new_slug
+            changed = True
+        if changed:
+            payload_updates.append((dumps_json(pobj), str(trow["id"])))
+    if payload_updates:
+        conn.executemany(
+            "UPDATE tasks SET payload_json = ? WHERE id = ?",
+            payload_updates,
+        )
     conn.execute("UPDATE evidence_artifacts SET mission_id = ? WHERE mission_id = ?", (new_id, old_id))
     conn.execute("UPDATE whispers SET mission_slug = ? WHERE mission_slug = ?", (new_slug, old_slug))
     conn.execute("DELETE FROM missions WHERE id = ?", (old_id,))
@@ -1482,15 +1981,24 @@ def project_task_id(task_id: str) -> str:
     return f"prj-{task_id}"
 
 
-SYNC_LOGIC_VERSION = 2
+SYNC_LOGIC_VERSION = 3
 
 
-def _fingerprint(files: list[ProjectFile]) -> int:
+def _fingerprint(
+    files: list[ProjectFile],
+    *,
+    invalid_present_ids: set[str] | None = None,
+) -> int:
     digest = hashlib.sha256()
     digest.update(f"sync-v{SYNC_LOGIC_VERSION}:".encode())
     for pf in files:
         digest.update(pf.path.name.encode())
         digest.update(json.dumps(pf.data, sort_keys=True).encode())
+    if invalid_present_ids:
+        digest.update(b":invalid-present:")
+        for mid in sorted(invalid_present_ids):
+            digest.update(mid.encode())
+            digest.update(b"\x00")
     return _fingerprint_int(digest.hexdigest())
 
 
@@ -1498,8 +2006,18 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _ub_line_keys(payload_obj: Any) -> set[tuple[str, str, str]]:
-    """Extract canonical (financial_year, demand_no, line_key) tuples from a UB1 payload."""
+def _ub_line_stage(ub: dict[str, Any], line: dict[str, Any]) -> str:
+    """Distinguish BE-vs-RE (``revised_vs_budget_estimate``) from Actuals-vs-BE (``actual_vs_budget_estimate``)."""
+    explicit = str(line.get("stage") or ub.get("stage") or ub.get("comparison") or "").strip().lower()
+    if explicit:
+        return explicit
+    if ub.get("actuals_document") is not None and line.get("actuals") is not None:
+        return "actual_vs_budget_estimate"
+    return "revised_vs_budget_estimate"
+
+
+def _ub_line_keys(payload_obj: Any) -> set[tuple[str, str, str, str]]:
+    """Extract canonical ``(financial_year, demand_no, line_key, stage)`` tuples from a UB1 payload."""
     if not isinstance(payload_obj, dict):
         return set()
     ctx = payload_obj.get("context")
@@ -1514,14 +2032,83 @@ def _ub_line_keys(payload_obj: Any) -> set[tuple[str, str, str]]:
     lines = ub.get("lines")
     if not isinstance(lines, list):
         return set()
-    keys: set[tuple[str, str, str]] = set()
+    keys: set[tuple[str, str, str, str]] = set()
     for line in lines:
         if not isinstance(line, dict):
             continue
         lkey = str(line.get("key") or "").strip()
         if lkey:
-            keys.add((fy, demand, lkey))
+            keys.add((fy, demand, lkey, _ub_line_stage(ub, line)))
     return keys
+
+
+def _filter_completed_ub_payload(
+    payload: dict[str, Any],
+    completed_ub_keys: set[tuple[str, str, str, str]],
+) -> tuple[dict[str, Any], bool]:
+    """Remove UB1 budget lines already completed at the same comparison stage.
+
+    Returns ``(updated_payload, has_remaining_lines)``.
+    """
+    if not completed_ub_keys:
+        return payload, True
+    new_keys = _ub_line_keys(payload)
+    if not new_keys or not (new_keys & completed_ub_keys):
+        return payload, True
+    ub_ctx = payload["context"]["union_budget"]
+    fy = str(ub_ctx.get("financial_year") or "").strip()
+    est_doc = ub_ctx.get("estimates_document")
+    demand = str(est_doc.get("demand_no") if isinstance(est_doc, dict) else "").strip()
+    remaining_lines = [
+        line
+        for line in ub_ctx.get("lines", [])
+        if not isinstance(line, dict)
+        or not str(line.get("key") or "").strip()
+        or (fy, demand, str(line.get("key") or "").strip(), _ub_line_stage(ub_ctx, line)) not in completed_ub_keys
+    ]
+    if not remaining_lines:
+        return payload, False
+    updated = dict(payload)
+    updated["context"] = dict(
+        payload["context"],
+        union_budget=dict(ub_ctx, lines=remaining_lines),
+    )
+    return updated, True
+
+
+def _invalid_present_mission_ids(files: list[ProjectFile]) -> set[str]:
+    """Return mission IDs for project files present on disk that failed validation (never archive them)."""
+    ids: set[str] = set()
+    for pf in files:
+        if not pf.errors:
+            continue
+        stem = pf.path.stem
+        if stem and SLUG_RE.match(stem):
+            ids.add(project_mission_id(stem))
+        if isinstance(pf.data, dict):
+            slug_val = pf.data.get("slug")
+            if isinstance(slug_val, str) and SLUG_RE.match(slug_val):
+                ids.add(project_mission_id(slug_val))
+            for old in former_slugs(pf.data):
+                ids.add(project_mission_id(old))
+    return ids
+
+
+def _recount_mission_tasks(conn: Any, mid: str) -> None:
+    cnt = conn.execute(
+        "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? "
+        "AND task_type != 'peer_verify' AND status != 'retired'",
+        (mid,),
+    ).fetchone()
+    done_cnt = conn.execute(
+        "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? "
+        "AND task_type != 'peer_verify' AND status = 'completed'",
+        (mid,),
+    ).fetchone()
+    conn.execute(
+        "UPDATE missions SET total_tasks = ?, completed_tasks = ? WHERE id = ?",
+        (int(cnt["c"]), int(done_cnt["c"]), mid),
+    )
 
 
 def _run_sync_in_tx(
@@ -1533,6 +2120,7 @@ def _run_sync_in_tx(
     fingerprint: int,
     allow_archive_all: bool,
     files_state: int | None = None,
+    invalid_present_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Apply all curated project upserts using bulk reads + batched executemany writes."""
     from aiwatchdogs.hub.database import dumps_json
@@ -1544,14 +2132,23 @@ def _run_sync_in_tx(
         return {"synced": 0, "skipped": skipped, "changed": False}
 
     now = _utc_now_iso()
+    is_pg = bool(getattr(db, "is_postgres", False))
+
+    # Phase 1: Rename legacy slugs and upsert all mission headers BEFORE inspecting task ownership
+    # across missions (so renames and cross-project task moves are order-independent).
+    active_valid_mids: set[str] = set()
+    manifest_owner_by_tid: dict[str, str] = {}
     for pf in valid:
         d = pf.data
         priority = d.get("priority", DEFAULT_PRIORITY)
         for old_slug in former_slugs(d):
             _rename_project(conn, old_slug, d["slug"])
         mid = project_mission_id(d["slug"])
+        active_valid_mids.add(mid)
         posted = d["posted_by"]
         tasks = d.get("tasks", [])
+        for t in tasks:
+            manifest_owner_by_tid[project_task_id(t["id"])] = mid
         methodology = str(d.get("methodology_code") or (tasks[0].get("methodology_code") if tasks else "") or "")
         qty = str(tasks[0].get("financial_quantity_type", "")) if tasks else ""
         status = d.get("status", "active")
@@ -1618,6 +2215,43 @@ def _run_sync_in_tx(
             ),
         )
 
+    # Detect existing task ID owners across ALL missions (chunked to stay well under SQLite's 999-var limit).
+    global_existing_by_tid: dict[str, dict[str, Any]] = {}
+    all_manifest_tids = list(manifest_owner_by_tid.keys())
+    for idx in range(0, len(all_manifest_tids), 200):
+        chunk = all_manifest_tids[idx : idx + 200]
+        ph = ",".join("?" for _ in chunk)
+        lock_clause = " FOR UPDATE" if is_pg else ""
+        rows_global = conn.execute(
+            f"SELECT id, mission_id, mission_slug, status, task_type, payload_json "
+            f"FROM tasks WHERE id IN ({ph}){lock_clause}",
+            tuple(chunk),
+        ).fetchall()
+        for grow in rows_global:
+            global_existing_by_tid[str(grow["id"])] = {
+                "id": str(grow["id"]),
+                "mission_id": str(grow["mission_id"]),
+                "mission_slug": str(grow["mission_slug"] or ""),
+                "status": str(grow["status"] or ""),
+                "task_type": str(grow["task_type"] or ""),
+                "payload_json": grow["payload_json"],
+            }
+
+    recount_extra_mids: set[str] = set()
+    task_conflicts: list[dict[str, Any]] = []
+
+    # Phase 2: Lock and sync each project's tasks.
+    for pf in valid:
+        d = pf.data
+        mid = project_mission_id(d["slug"])
+        tasks = d.get("tasks", [])
+        methodology = str(d.get("methodology_code") or (tasks[0].get("methodology_code") if tasks else "") or "")
+
+        # Acquire row locks BEFORE any task reads/mutations on Postgres.
+        if is_pg:
+            conn.execute("SELECT id FROM missions WHERE id = ? FOR UPDATE", (mid,))
+            conn.execute("SELECT id FROM tasks WHERE mission_id = ? FOR UPDATE", (mid,))
+
         # Bulk-load existing tasks for this mission in 1 query instead of N per-task SELECTs.
         existing_rows = conn.execute(
             """
@@ -1629,14 +2263,14 @@ def _run_sync_in_tx(
         ).fetchall()
         existing_by_id: dict[str, Any] = {}
         existing_pv_by_key: dict[str, list[tuple[Any, Any]]] = {}
-        completed_ub_keys: set[tuple[str, str, str]] = set()
+        completed_ub_keys: set[tuple[str, str, str, str]] = set()
         for erow in existing_rows:
             if erow["task_type"] == "peer_verify":
                 dkey = str(erow["dataset_key"] or "")
                 existing_pv_by_key.setdefault(dkey, []).append(
                     (erow["estimated_tokens"], erow["estimate_basis"])
                 )
-            elif _is_hub_spawned_task_id(str(erow["id"])):
+            elif _is_hub_spawned_task(str(erow["id"]), erow["payload_json"]):
                 continue
             else:
                 existing_by_id[str(erow["id"])] = erow
@@ -1651,9 +2285,11 @@ def _run_sync_in_tx(
         to_update_queued: list[tuple[Any, ...]] = []
         to_reset_claimed: list[tuple[Any, ...]] = []
         reset_claimed_ids: list[str] = []
+        to_update_leased_metadata: list[tuple[Any, ...]] = []
         to_update_estimates: list[tuple[Any, ...]] = []
         to_update_pv: list[tuple[Any, ...]] = []
         seen_pv_keys: set[str] = set()
+        keep_ids: set[str] = set()
 
         for task in tasks:
             tid = project_task_id(task["id"])
@@ -1685,28 +2321,108 @@ def _run_sync_in_tx(
             payload_str = dumps_json(payload)
 
             existing = existing_by_id.get(tid)
-            if existing is None:
-                if code == "UB1" and completed_ub_keys:
-                    new_keys = _ub_line_keys(payload)
-                    if new_keys and (new_keys & completed_ub_keys):
-                        ub_ctx = payload["context"]["union_budget"]
-                        fy = str(ub_ctx.get("financial_year") or "").strip()
-                        est_doc = ub_ctx.get("estimates_document")
-                        demand = str(est_doc.get("demand_no") if isinstance(est_doc, dict) else "").strip()
-                        remaining_lines = [
-                            line
-                            for line in ub_ctx.get("lines", [])
-                            if not isinstance(line, dict)
-                            or not str(line.get("key") or "").strip()
-                            or (fy, demand, str(line.get("key") or "").strip()) not in completed_ub_keys
-                        ]
-                        if not remaining_lines:
-                            continue
-                        payload["context"] = dict(
-                            payload["context"],
-                            union_budget=dict(ub_ctx, lines=remaining_lines),
+
+            # Detect tasks moved between project files (existing under another mission in DB).
+            if existing is None and tid in global_existing_by_tid and global_existing_by_tid[tid]["mission_id"] != mid:
+                foreign = global_existing_by_tid[tid]
+                owner_mid = foreign["mission_id"]
+                owner_slug = foreign["mission_slug"]
+                owner_status = foreign["status"]
+                owner_is_inactive = owner_mid not in active_valid_mids
+                eligible_transfer = (owner_status in ("queued", "retired")) or owner_is_inactive
+                if eligible_transfer:
+                    if owner_status == "completed":
+                        # Preserve completed audit history when adopting a task from an archived/removed project.
+                        conn.execute(
+                            "UPDATE tasks SET mission_id = ?, mission_slug = ?, work_type = ?, "
+                            "estimated_tokens = ?, estimate_basis = ?, updated_at = ? WHERE id = ?",
+                            (mid, d["slug"], work_type, est_tokens, est_basis, now, tid),
                         )
-                        payload_str = dumps_json(payload)
+                        conn.execute(
+                            "UPDATE findings SET mission_id = ?, mission_slug = ? WHERE task_id = ?",
+                            (mid, d["slug"], tid),
+                        )
+                    else:
+                        if code == "UB1" and completed_ub_keys:
+                            filtered_pl, has_rem = _filter_completed_ub_payload(payload, completed_ub_keys)
+                            if not has_rem:
+                                continue
+                            payload = filtered_pl
+                            payload_str = dumps_json(payload)
+                        conn.execute("UPDATE agents SET current_task_id = NULL WHERE current_task_id = ?", (tid,))
+                        conn.execute(
+                            """
+                            UPDATE tasks SET mission_id = ?, mission_slug = ?, methodology_code = ?,
+                                task_type = ?, title = ?, instructions = ?, payload_json = ?,
+                                dataset_key = ?, financial_quantity_type = ?, work_type = ?,
+                                estimated_tokens = ?, estimate_basis = ?, status = 'queued',
+                                claimed_by_agent_id = NULL, claimed_by_handle = NULL, lease_id = NULL,
+                                claim_request_id = NULL, lease_started_at = NULL, lease_expires_at = NULL,
+                                available_at = NULL, retry_count = 0, progress_pct = 0,
+                                output_json = NULL, settlement_idempotency_key = NULL,
+                                settlement_response_json = NULL, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                mid,
+                                d["slug"],
+                                code,
+                                task_type,
+                                task["title"],
+                                task["instructions"],
+                                payload_str,
+                                task["dataset_key"],
+                                task["financial_quantity_type"],
+                                work_type,
+                                est_tokens,
+                                est_basis,
+                                now,
+                                tid,
+                            ),
+                        )
+                    foreign["mission_id"] = mid
+                    foreign["mission_slug"] = d["slug"]
+                    recount_extra_mids.add(owner_mid)
+                    keep_ids.add(tid)
+                else:
+                    msg = (
+                        f"Task '{tid}' listed in project '{d['slug']}' is already owned by active "
+                        f"project '{owner_slug}' with status '{owner_status}' and was not transferred."
+                    )
+                    logger.warning(msg)
+                    task_conflicts.append(
+                        {
+                            "task_id": tid,
+                            "target_project": d["slug"],
+                            "owner_project": owner_slug,
+                            "owner_status": owner_status,
+                            "message": msg,
+                        }
+                    )
+                dkey = str(task["dataset_key"])
+                if dkey not in seen_pv_keys and dkey in existing_pv_by_key:
+                    seen_pv_keys.add(dkey)
+                    if any(tok != est_tokens or basis != PEER_ESTIMATE_BASIS for tok, basis in existing_pv_by_key[dkey]):
+                        to_update_pv.append((est_tokens, PEER_ESTIMATE_BASIS, mid, dkey))
+                continue
+
+            # Filter already-completed UB1 lines (at matching comparison stage) for BOTH new inserts
+            # AND queued/unfinished updates so sync never restores an already-audited budget line.
+            if (
+                code == "UB1"
+                and completed_ub_keys
+                and (existing is None or existing["status"] not in ("completed", "retired"))
+            ):
+                filtered_pl, has_remaining = _filter_completed_ub_payload(payload, completed_ub_keys)
+                if not has_remaining:
+                    # Omit from keep_ids so any existing queued copy whose lines are all completed is retired.
+                    continue
+                payload = filtered_pl
+                payload_str = dumps_json(payload)
+
+            keep_ids.add(tid)
+
+            if existing is None:
                 to_insert.append(
                     (
                         tid,
@@ -1763,7 +2479,15 @@ def _run_sync_in_tx(
                 ):
                     to_update_estimates.append((work_type, est_tokens, est_basis, tid))
             else:
-                if existing["payload_json"] != payload_str:
+                # Active claimed / parked task: reset lease on payload or execution-contract change;
+                # otherwise update instructions/title/estimates in place without breaking active lease integrity.
+                if (
+                    existing["payload_json"] != payload_str
+                    or existing["methodology_code"] != code
+                    or existing["task_type"] != task_type
+                    or existing["dataset_key"] != task["dataset_key"]
+                    or existing["financial_quantity_type"] != task["financial_quantity_type"]
+                ):
                     reset_claimed_ids.append(tid)
                     to_reset_claimed.append(
                         (
@@ -1782,11 +2506,23 @@ def _run_sync_in_tx(
                         )
                     )
                 elif (
-                    existing["work_type"] != work_type
+                    existing["title"] != task["title"]
+                    or existing["instructions"] != task["instructions"]
+                    or existing["work_type"] != work_type
                     or existing["estimated_tokens"] != est_tokens
                     or existing["estimate_basis"] != est_basis
                 ):
-                    to_update_estimates.append((work_type, est_tokens, est_basis, tid))
+                    to_update_leased_metadata.append(
+                        (
+                            task["title"],
+                            task["instructions"],
+                            work_type,
+                            est_tokens,
+                            est_basis,
+                            now,
+                            tid,
+                        )
+                    )
 
             dkey = str(task["dataset_key"])
             if dkey not in seen_pv_keys and dkey in existing_pv_by_key:
@@ -1831,10 +2567,21 @@ def _run_sync_in_tx(
                     dataset_key = ?, financial_quantity_type = ?, work_type = ?, estimated_tokens = ?,
                     estimate_basis = ?, status = 'queued', claimed_by_agent_id = NULL,
                     claimed_by_handle = NULL, lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL,
-                    lease_expires_at = NULL, available_at = NULL, retry_count = 0, progress_pct = 0, updated_at = ?
+                    lease_expires_at = NULL, available_at = NULL, retry_count = 0, progress_pct = 0,
+                    output_json = NULL, settlement_idempotency_key = NULL, settlement_response_json = NULL,
+                    updated_at = ?
                 WHERE id = ? AND status NOT IN ('completed', 'retired')
                 """,
                 to_reset_claimed,
+            )
+        if to_update_leased_metadata:
+            conn.executemany(
+                """
+                UPDATE tasks SET title = ?, instructions = ?, work_type = ?, estimated_tokens = ?,
+                    estimate_basis = ?, updated_at = ?
+                WHERE id = ? AND status NOT IN ('completed', 'retired')
+                """,
+                to_update_leased_metadata,
             )
         if to_update_estimates:
             conn.executemany(
@@ -1848,22 +2595,21 @@ def _run_sync_in_tx(
                 to_update_pv,
             )
 
-        if getattr(db, "is_postgres", False):
-            conn.execute("SELECT id FROM missions WHERE id = ? FOR UPDATE", (mid,))
         # Retire all superseded non-completed primary tasks (including active claimed/parked leases
         # whose underlying manifests were removed/replaced), while strictly preserving completed
-        # work, peer_verify history, and any task referenced by findings.
-        current_task_ids = [project_task_id(t["id"]) for t in tasks]
+        # work, peer_verify history, Hub-spawned tasks, tasks claimed by another active manifest,
+        # and any task referenced by findings.
         existing_unfinished = conn.execute(
-            "SELECT id FROM tasks WHERE mission_id = ? AND status != 'completed' "
+            "SELECT id, payload_json FROM tasks WHERE mission_id = ? AND status != 'completed' "
             "AND status != 'retired' AND completed_at IS NULL AND task_type != 'peer_verify'",
             (mid,),
         ).fetchall()
-        keep_ids = set(current_task_ids)
         obsolete_ids = [
             str(r["id"])
             for r in existing_unfinished
-            if str(r["id"]) not in keep_ids and not _is_hub_spawned_task_id(str(r["id"]))
+            if str(r["id"]) not in keep_ids
+            and not _is_hub_spawned_task(str(r["id"]), r["payload_json"])
+            and manifest_owner_by_tid.get(str(r["id"])) in (None, mid)
         ]
         for idx in range(0, len(obsolete_ids), 200):
             chunk = obsolete_ids[idx : idx + 200]
@@ -1903,30 +2649,30 @@ def _run_sync_in_tx(
                     f"AND id IN ({dph})",
                     (mid, *deletable),
                 )
-        cnt = conn.execute(
-            "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? "
-            "AND task_type != 'peer_verify' AND status != 'retired'",
-            (mid,),
-        ).fetchone()
-        done_cnt = conn.execute(
-            "SELECT COUNT(*) AS c FROM tasks WHERE mission_id = ? "
-            "AND task_type != 'peer_verify' AND status = 'completed'",
-            (mid,),
-        ).fetchone()
-        conn.execute(
-            "UPDATE missions SET total_tasks = ?, completed_tasks = ? WHERE id = ?",
-            (int(cnt["c"]), int(done_cnt["c"]), mid),
-        )
+        _recount_mission_tasks(conn, mid)
 
-    # A project whose file was removed from the repository is archived (its record stays).
-    active_ids = [project_mission_id(pf.data["slug"]) for pf in valid]
-    if active_ids:
-        placeholders = ",".join("?" for _ in active_ids)
-        conn.execute(
-            f"UPDATE missions SET status = 'archived' "
-            f"WHERE is_community_project = 1 AND id NOT IN ({placeholders})",
-            active_ids,
-        )
+    for extra_mid in sorted(recount_extra_mids - active_valid_mids):
+        _recount_mission_tasks(conn, extra_mid)
+
+    # A project whose file was genuinely REMOVED from the repository is archived (its record stays).
+    # Files that exist on disk but failed validation are NEVER archived, preserving their last working copy.
+    preserved_ids = set(active_valid_mids) | set(invalid_present_ids or ())
+    if preserved_ids:
+        existing_live_mids = [
+            str(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM missions WHERE is_community_project = 1 AND status != 'archived'"
+            ).fetchall()
+        ]
+        to_archive = [m_id for m_id in existing_live_mids if m_id not in preserved_ids]
+        for idx in range(0, len(to_archive), 200):
+            chunk = to_archive[idx : idx + 200]
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"UPDATE missions SET status = 'archived' "
+                f"WHERE is_community_project = 1 AND id IN ({ph})",
+                tuple(chunk),
+            )
     elif allow_archive_all:
         conn.execute("UPDATE missions SET status = 'archived' WHERE is_community_project = 1")
 
@@ -1938,7 +2684,11 @@ def _run_sync_in_tx(
         (SYNC_STATE_KEY, fingerprint, now),
     )
     _record_files_state(conn, files_state if not skipped else None, now)
-    return {"synced": len(valid), "skipped": skipped, "changed": True}
+    result: dict[str, Any] = {"synced": len(valid), "skipped": skipped, "changed": True}
+    if task_conflicts:
+        result["task_conflicts"] = task_conflicts
+        result["warning"] = "; ".join(c["message"] for c in task_conflicts)
+    return result
 
 
 def _record_files_state(conn: Any, files_state: int | None, now: str) -> None:
@@ -1953,6 +2703,15 @@ def _record_files_state(conn: Any, files_state: int | None, now: str) -> None:
         """,
         (FILES_STATE_KEY, files_state, now),
     )
+
+
+def _acquire_pg_sync_lock(conn: Any, lock_key: int) -> bool:
+    lock_row = conn.execute(f"SELECT pg_try_advisory_xact_lock({lock_key}) AS acquired").fetchone()
+    if isinstance(lock_row, dict):
+        return bool(lock_row.get("acquired"))
+    if lock_row is not None:
+        return bool(lock_row[0])
+    return False
 
 
 def sync_projects(
@@ -1983,15 +2742,24 @@ def sync_projects(
     files = load_project_files(root)
     valid = [pf for pf in files if not pf.errors]
     skipped = [{"file": pf.path.name, "errors": pf.errors} for pf in files if pf.errors]
-    fingerprint = _fingerprint(valid)
+    invalid_present_ids = _invalid_present_mission_ids(files)
+    fingerprint = _fingerprint(valid, invalid_present_ids=invalid_present_ids)
+    is_pg = bool(getattr(db, "is_postgres", False))
 
     with db.read() as conn:
         row = conn.execute("SELECT version FROM seed_state WHERE key = ?", (SYNC_STATE_KEY,)).fetchone()
         unchanged = row is not None and int(row["version"]) == fingerprint
     if unchanged:
         if not skipped:
-            with db.transaction() as conn:
-                _record_files_state(conn, files_state, _utc_now_iso())
+            # Record files_state strictly inside the advisory lock on Postgres to avoid racing another sync.
+            with db.transaction(statement_timeout_ms=30_000, lock_timeout_ms=15_000) as conn:
+                if not is_pg or _acquire_pg_sync_lock(conn, PG_PROJECT_SYNC_ADVISORY_LOCK_KEY):
+                    locked_row = conn.execute(
+                        "SELECT version FROM seed_state WHERE key = ?",
+                        (SYNC_STATE_KEY,),
+                    ).fetchone()
+                    if locked_row is not None and int(locked_row["version"]) == fingerprint:
+                        _record_files_state(conn, files_state, _utc_now_iso())
         return {"synced": 0, "skipped": skipped, "changed": False}
 
     with db.read() as conn:
@@ -2007,21 +2775,11 @@ def sync_projects(
                     "warning": "Refusing to archive active community projects when 0 valid project files were loaded.",
                 }
 
-    is_pg = bool(getattr(db, "is_postgres", False))
     deadline = time.monotonic() + max(0.0, float(lock_wait_seconds))
     while True:
         with db.transaction(statement_timeout_ms=30_000, lock_timeout_ms=15_000) as conn:
             if is_pg:
-                lock_row = conn.execute(
-                    f"SELECT pg_try_advisory_xact_lock({PG_PROJECT_SYNC_ADVISORY_LOCK_KEY}) AS acquired"
-                ).fetchone()
-                if isinstance(lock_row, dict):
-                    acquired = bool(lock_row.get("acquired"))
-                elif lock_row is not None:
-                    acquired = bool(lock_row[0])
-                else:
-                    acquired = False
-                if acquired:
+                if _acquire_pg_sync_lock(conn, PG_PROJECT_SYNC_ADVISORY_LOCK_KEY):
                     return _run_sync_in_tx(
                         conn,
                         db=db,
@@ -2030,6 +2788,7 @@ def sync_projects(
                         fingerprint=fingerprint,
                         allow_archive_all=allow_archive_all,
                         files_state=files_state,
+                        invalid_present_ids=invalid_present_ids,
                     )
             else:
                 return _run_sync_in_tx(
@@ -2040,6 +2799,7 @@ def sync_projects(
                     fingerprint=fingerprint,
                     allow_archive_all=allow_archive_all,
                     files_state=files_state,
+                    invalid_present_ids=invalid_present_ids,
                 )
 
         # Another cold-start instance currently holds the sync lock; wait outside any transaction.

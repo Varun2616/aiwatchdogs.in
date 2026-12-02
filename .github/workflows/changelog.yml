@@ -31,6 +31,13 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.CHANGELOG_BOT_TOKEN || secrets.GITHUB_TOKEN }}
 
+      - name: Capture initial remote changelog branch SHA before syncing
+        id: branch-lease
+        run: |
+          BRANCH="chore/auto-changelog-sync"
+          EXPECTED_SHA="$(git ls-remote --heads origin "$BRANCH" | awk '{print $1}')"
+          echo "expected_sha=${EXPECTED_SHA}" >> "$GITHUB_OUTPUT"
+
       - name: Sync changelog.json from merged GitHub PRs (batched every 10 PRs on push; immediate on manual dispatch)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -45,6 +52,7 @@ jobs:
       - name: Open or update changelog sync PR if changed
         env:
           GH_TOKEN: ${{ secrets.CHANGELOG_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          EXPECTED_SHA: ${{ steps.branch-lease.outputs.expected_sha }}
         run: |
           if git diff --quiet src/aiwatchdogs/hub/changelog.json web/src/lib/changelog.json; then
             echo "Changelog is already up to date with main."
@@ -58,8 +66,12 @@ jobs:
           git checkout -B "$BRANCH"
           git add src/aiwatchdogs/hub/changelog.json web/src/lib/changelog.json
           git commit -m "chore(changelog): sync merged PRs"
-          git fetch origin "$BRANCH" 2>/dev/null || true
-          git push --force-with-lease origin "$BRANCH"
+          # Enforce lease against the remote SHA captured BEFORE syncing (never fetch right before push).
+          if [ -n "$EXPECTED_SHA" ]; then
+            git push --force-with-lease="refs/heads/${BRANCH}:${EXPECTED_SHA}" origin "$BRANCH"
+          else
+            git push --force-with-lease="refs/heads/${BRANCH}:" origin "$BRANCH"
+          fi
 
           EXISTING_PR=$(gh pr list --state open --head "$BRANCH" --base main --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING_PR" ]; then

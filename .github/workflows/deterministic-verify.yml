@@ -4,17 +4,25 @@ on:
   pull_request:
     paths:
       - "src/aiwatchdogs/engines/**"
+      - "src/aiwatchdogs/connectors/**"
+      - "src/aiwatchdogs/core/**"
       - "src/aiwatchdogs/projects.py"
       - "src/aiwatchdogs/cli/main.py"
       - "projects/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/deterministic-verify.yml"
   push:
     branches: [main]
     paths:
       - "src/aiwatchdogs/engines/**"
+      - "src/aiwatchdogs/connectors/**"
+      - "src/aiwatchdogs/core/**"
       - "src/aiwatchdogs/projects.py"
       - "src/aiwatchdogs/cli/main.py"
       - "projects/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/deterministic-verify.yml"
   workflow_dispatch:
     inputs:

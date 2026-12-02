@@ -48,7 +48,8 @@ _NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9\s]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _HEADER_OR_FOOTER_RE = re.compile(
     r"^(?:\d{1,3}|Table\s+\d+\.\d+.*|India/State.*|Total\s+number.*|Number\s+of\s+.*|"
-    r"Enrolment\s+of\s+.*|Source:.*|\(1\).*)$",
+    r"Enrolment\s+of\s+.*|Schools\s+with\s+.*|Teachers\s+in\s+.*|Enrolments\s+in\s+.*|"
+    r"Source:.*|\(1\).*)$",
     re.IGNORECASE,
 )
 
@@ -157,26 +158,30 @@ class UdiseStateMetrics:
 
 
 def _merge_wrapped_table_lines(text: str, min_cols: int) -> list[str]:
-    """Collapse multi-line wrapped State/UT names in extracted UDISE+ PDF table pages."""
+    """Collapse multi-line wrapped State/UT names (2 or more lines) in extracted UDISE+ PDF table pages."""
     raw_lines = [_MULTI_SPACE_RE.sub(" ", ln).strip() for ln in str(text or "").splitlines()]
     lines = [ln for ln in raw_lines if ln]
     merged: list[str] = []
-    trailing_nums_re = re.compile(rf"(?:\s+\d+){{{min_cols},}}$")
+    trailing_nums_re = re.compile(rf"(?:^|\s)\d+(?:\s+\d+){{{max(0, min_cols - 1)},}}$")
     i = 0
     while i < len(lines):
         cur = lines[i]
-        is_header = bool(_HEADER_OR_FOOTER_RE.match(cur))
-        has_nums = bool(re.search(r"\d", cur))
-        if (
-            not is_header
-            and not has_nums
-            and i + 1 < len(lines)
-            and not _HEADER_OR_FOOTER_RE.match(lines[i + 1])
-            and trailing_nums_re.search(lines[i + 1])
-        ):
-            merged.append(f"{cur} {lines[i + 1]}")
-            i += 2
-            continue
+        if not _HEADER_OR_FOOTER_RE.match(cur) and not re.search(r"\d", cur):
+            # Walk across up to 4 continuation lines (handling 2-, 3-, 4-, or 5-line wrapped names
+            # such as Dadra & Nagar Haveli and Daman & Diu) terminating on a data row.
+            j = i + 1
+            max_j = min(len(lines), i + 5)
+            while j < max_j and not _HEADER_OR_FOOTER_RE.match(lines[j]) and not re.search(r"\d", lines[j]):
+                j += 1
+            if (
+                j < max_j
+                and not _HEADER_OR_FOOTER_RE.match(lines[j])
+                and not re.match(r"^India\s+\d", lines[j])
+                and trailing_nums_re.search(lines[j])
+            ):
+                merged.append(" ".join(lines[i : j + 1]))
+                i = j + 1
+                continue
         merged.append(cur)
         i += 1
     return merged
@@ -243,6 +248,20 @@ def _pages_map(records: list[dict[str, Any]]) -> dict[int, str]:
     return out
 
 
+def _safe_page_num(raw: Any, default: int) -> int:
+    """Safely coerce a ``table_pages`` entry to a positive integer page number, falling back to ``default``."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return raw if raw >= 1 else default
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isdigit():
+            val = int(s)
+            return val if val >= 1 else default
+    return default
+
+
 def extract_state_metrics_from_pages(
     pages: dict[int, str],
     *,
@@ -252,30 +271,30 @@ def extract_state_metrics_from_pages(
     state_key: str | None = None,
 ) -> UdiseStateMetrics | None:
     """Extract and cross-check all 4 UDISE+ tables for one State/UT."""
-    tpages = table_pages or {}
+    tpages = table_pages if isinstance(table_pages, dict) else {}
     key = state_key or canonical_state_key(state_name)
 
     p22, t22 = _find_table_page(
         pages,
-        preferred_page=int(tpages.get("table_2_2") or 32),
+        preferred_page=_safe_page_num(tpages.get("table_2_2"), 32),
         table_prefix="Table 2.2",
         required_phrase="Single Teacher",
     )
     p33, t33 = _find_table_page(
         pages,
-        preferred_page=int(tpages.get("table_3_3") or 42),
+        preferred_page=_safe_page_num(tpages.get("table_3_3"), 42),
         table_prefix="Table 3.3",
         required_phrase="Government",
     )
     p43, t43 = _find_table_page(
         pages,
-        preferred_page=int(tpages.get("table_4_3") or 54),
+        preferred_page=_safe_page_num(tpages.get("table_4_3"), 54),
         table_prefix="Table 4.3",
         required_phrase="Government",
     )
     p52, t52 = _find_table_page(
         pages,
-        preferred_page=int(tpages.get("table_5_2") or 86),
+        preferred_page=_safe_page_num(tpages.get("table_5_2"), 86),
         table_prefix="Table 5.2",
         required_phrase="Government",
     )

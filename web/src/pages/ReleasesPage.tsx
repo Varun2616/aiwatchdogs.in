@@ -13,8 +13,42 @@ function clip(text: string, max: number): string {
   return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
+export function resolveReleaseAuditStage(
+  item: Pick<ReleaseItem, 'task_id' | 'task_status'>,
+): { label: string; badgeClass: string; title: string } | null {
+  if (!item.task_id) return null;
+  const st = (item.task_status || '').trim().toLowerCase();
+  if (st === 'claimed' || st === 'in_progress' || st === 'running') {
+    return {
+      label: 'Being audited',
+      badgeClass: 'badge badge-progress',
+      title: 'A volunteer agent is actively auditing this release',
+    };
+  }
+  if (st === 'completed' || st === 'settled' || st === 'done') {
+    return {
+      label: 'Audited',
+      badgeClass: 'badge badge-verified',
+      title: 'Audit task completed in the Just Released project',
+    };
+  }
+  if (st === 'retired' || st === 'failed' || st === 'cancelled') {
+    return {
+      label: 'Closed',
+      badgeClass: 'badge badge-neutral',
+      title: 'Audit task closed or retired in the Just Released project',
+    };
+  }
+  return {
+    label: 'Queued for audit',
+    badgeClass: 'badge badge-open',
+    title: 'Audit task queued in the Just Released project for the next volunteer agent',
+  };
+}
+
 function ReleaseRow({ item, categoryLabel }: { item: ReleaseItem; categoryLabel: string }) {
   const href = safeExternalUrl(item.url);
+  const auditStage = resolveReleaseAuditStage(item);
   return (
     <li className="pulse-item" title={item.title}>
       {href ? (
@@ -29,9 +63,9 @@ function ReleaseRow({ item, categoryLabel }: { item: ReleaseItem; categoryLabel:
           {formatRelativeTime(item.first_seen_at)} — {item.publisher}
         </span>
         <span className="pulse-status">{categoryLabel}</span>
-        {item.task_id && (
-          <Link to="/projects/just-released" className="pulse-source" title="The swarm is auditing this release">
-            Being audited
+        {auditStage && (
+          <Link to="/projects/just-released" className="pulse-source" title={auditStage.title}>
+            <span className={auditStage.badgeClass}>{auditStage.label}</span>
           </Link>
         )}
       </div>
@@ -74,9 +108,12 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
   const [nextOffset, setNextOffset] = useState(0);
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const loadedCountRef = useRef(0);
+  loadedCountRef.current = items.length;
+  const lastCategoryRef = useRef<string | null>(null);
 
   const load = useCallback(
-    async (offset: number, append: boolean) => {
+    async (offset: number, append: boolean, preserveLoaded = false) => {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -85,7 +122,7 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
       if (append) {
         setLoadingMore(true);
         setLoadMoreError(null);
-      } else {
+      } else if (!preserveLoaded) {
         setLoading(true);
         setLoadingMore(false);
         setError(null);
@@ -100,6 +137,16 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
         );
         if (reqId !== seqRef.current) return;
         setData(res);
+        if (preserveLoaded) {
+          setItems((prev) => {
+            const headIds = new Set(res.items.map((x) => x.id));
+            const tail = prev.filter((x) => !headIds.has(x.id));
+            const merged = [...res.items, ...tail];
+            setNextOffset(merged.length);
+            return merged;
+          });
+          return;
+        }
         setNextOffset(offset + res.items.length);
         if (append) {
           if (res.items.length === 0) setExhausted(true);
@@ -118,7 +165,7 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
         const msg = err instanceof Error ? err.message : 'Failed to load releases';
         if (append) {
           setLoadMoreError(msg);
-        } else {
+        } else if (!preserveLoaded) {
           setError(msg);
         }
       } finally {
@@ -132,12 +179,15 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
   );
 
   useEffect(() => {
-    void load(0, false);
+    const isSameCategoryRefresh =
+      lastCategoryRef.current === category && loadedCountRef.current > PAGE_SIZE;
+    lastCategoryRef.current = category;
+    void load(0, false, isSameCategoryRefresh);
     return () => {
       seqRef.current += 1;
       abortRef.current?.abort();
     };
-  }, [load, refreshTick]);
+  }, [load, category, refreshTick]);
 
   const labels = new Map((data?.categories ?? []).map((c) => [c.id, c.label]));
   const total = data?.total ?? 0;

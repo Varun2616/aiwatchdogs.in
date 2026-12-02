@@ -28,6 +28,8 @@ export interface VoteBusyEventDetail {
 }
 
 let memoryVoterId: string | null = null;
+const memoryMyVotes: Record<string, VoteValue> = {};
+export const VOTE_TALLY_TTL_MS = 60_000;
 
 function randomId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -58,10 +60,13 @@ export function getVoterId(): string {
 function readMyVotes(): Record<string, VoteValue> {
   try {
     const parsed = JSON.parse(window.localStorage.getItem(MY_VOTES_KEY) || '{}');
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ...memoryMyVotes, ...parsed };
+    }
   } catch {
-    return {};
+    // Storage blocked: fall back to the in-memory session map.
   }
+  return { ...memoryMyVotes };
 }
 
 /** The vote this browser gave a finding: 1, -1, or 0 for none. */
@@ -71,26 +76,65 @@ export function getMyVote(findingId: string | number): VoteValue {
 }
 
 export function setMyVote(findingId: string | number, vote: VoteValue): void {
+  const key = String(findingId);
+  if (vote === 0) delete memoryMyVotes[key];
+  else memoryMyVotes[key] = vote;
   try {
     const votes = readMyVotes();
-    if (vote === 0) delete votes[String(findingId)];
-    else votes[String(findingId)] = vote;
+    if (vote === 0) delete votes[key];
+    else votes[key] = vote;
     window.localStorage.setItem(MY_VOTES_KEY, JSON.stringify(votes));
   } catch {
-    // Storage blocked: the vote still counts on the hub, the buttons just forget it on reload.
+    // Storage blocked: the vote is still tracked in memory for this session and counted on the hub.
   }
 }
 
-// Totals the hub returned for votes cast on this page load. Finding lists and dossiers can be
-// served from a shared cache for up to a minute, so these win over older totals in a response.
-const sessionTallies = new Map<string, VoteTally>();
-
-export function rememberTally(findingId: string | number, tally: VoteTally): void {
-  sessionTallies.set(String(findingId), tally);
+interface RememberedVoteTally {
+  tally: VoteTally;
+  recordedAt: number;
 }
 
-export function latestTally(findingId: string | number): VoteTally | undefined {
-  return sessionTallies.get(String(findingId));
+// Totals the hub returned for votes cast on this page load. Finding lists and dossiers can be
+// served from a shared cache for up to a minute, so these temporarily win over older totals until
+// the cache window expires or strictly newer server totals arrive.
+const sessionTallies = new Map<string, RememberedVoteTally>();
+
+export function rememberTally(
+  findingId: string | number,
+  tally: VoteTally,
+  nowMs: number = Date.now(),
+): void {
+  sessionTallies.set(String(findingId), { tally, recordedAt: nowMs });
+}
+
+export function latestTally(
+  findingId: string | number,
+  serverTally?: VoteTally,
+  nowMs: number = Date.now(),
+): VoteTally | undefined {
+  const key = String(findingId);
+  const entry = sessionTallies.get(key);
+  if (!entry) return undefined;
+  if (nowMs - entry.recordedAt >= VOTE_TALLY_TTL_MS) {
+    sessionTallies.delete(key);
+    return undefined;
+  }
+  if (
+    serverTally &&
+    (serverTally.upvotes > entry.tally.upvotes || serverTally.downvotes > entry.tally.downvotes)
+  ) {
+    sessionTallies.delete(key);
+    return undefined;
+  }
+  return entry.tally;
+}
+
+export function clearSessionTally(findingId?: string | number): void {
+  if (findingId === undefined) {
+    sessionTallies.clear();
+  } else {
+    sessionTallies.delete(String(findingId));
+  }
 }
 
 // Per-finding in-flight vote lock so duplicate VoteButtons instances (e.g. card + drawer)

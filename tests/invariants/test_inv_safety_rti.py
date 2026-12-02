@@ -67,7 +67,7 @@ def test_P3_scrub_idempotent() -> None:
     assert scrub_pii(once)[0] == once
 
 
-@pytest.mark.xfail(strict=True, reason="N1/N2/N3: invisible Mn chars, homoglyphs, composed accents and inflections bypass the linter")
+# Formerly xfail (N1/N2/N3: invisible Mn chars, homoglyphs, composed accents and inflections); fixed.
 @pytest.mark.parametrize("word", ["sc️am", "sca͏m", "ѕcam", "ścam", "scamming", "corrupts", "embezzler"])
 def test_N_neutrality_obfuscation(word: str) -> None:
     assert not lint_neutrality(f"Department {word} record", "Summary text", ["benign"]).passed
@@ -87,19 +87,19 @@ def test_R1_rti_word_limit_and_human_filing(fields: dict, exposure: float) -> No
         assert "Online Filing Portal: https://rtionline.gov.in" not in out["body_text"]
 
 
-@pytest.mark.xfail(strict=True, reason="R2: unprefixed state jurisdiction for a state missing from _STATE_ALIASES routes to the central portal")
+# Formerly xfail (R2: unprefixed state jurisdiction missing from _STATE_ALIASES); fixed.
 def test_R2_state_authority_never_central() -> None:
     r = resolve_rti_jurisdiction({"jurisdiction": "Uttarakhand",
                                   "suggested_authority": "Public Works Department, Government of Uttarakhand"})
     assert r["jurisdiction_level"] == "state"
 
 
-@pytest.mark.xfail(strict=True, reason="M3: lakh figure rounds to 100.00 lakh instead of switching to crore")
+# Formerly xfail (M3: lakh figure rounding to 100.00 lakh instead of switching to crore); fixed.
 def test_M3_format_inr_unit_consistency() -> None:
     assert _format_inr(9_999_999.99) != "INR 100.00 lakh"
 
 
-@pytest.mark.xfail(strict=True, reason="J2: '$' anchors accept a trailing newline in task ids and SHA-256 digests")
+# Formerly xfail (J2: '$' anchors accepted a trailing newline in task ids and SHA-256 digests); fixed.
 def test_J2_manifest_regex_anchors() -> None:
     assert not TASK_ID_RE.match("task-1\n") and not SHA256_RE.match("a" * 64 + "\n")
 

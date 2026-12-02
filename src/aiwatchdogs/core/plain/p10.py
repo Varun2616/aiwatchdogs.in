@@ -52,9 +52,10 @@ def _directs_release(direction: str) -> bool:
 
 
 _PRISON_DEBRIS = re.compile(
-    r"\s+(?:page|respondent|advocate|and|to|through|who|is|where|vide|dated|th)\b.*$|(?<=\w)[,\s-]+district\b.*$",
+    r"\s+(?:page|respondent|advocate|to|through|who|is|where|vide|dated|th)\b.*$|(?<=\w)[,\s-]+district\b.*$",
     re.IGNORECASE,
 )
+_PRISON_TRAILING_AND = re.compile(r"\s+and\b.*$", re.IGNORECASE)
 _OTHER_CASE = re.compile(r"any other case|other case/s|other criminal case", re.IGNORECASE)
 
 _CASE_KINDS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -125,6 +126,13 @@ def _prison(raw: str) -> str:
     if not name or _GENERIC_PRISON.match(name) or not _PRISON_WORD.search(name):
         return ""
     name = _PRISON_DEBRIS.sub("", name).rstrip(" -,/")
+    # Only strip a trailing "and ..." clause when the prefix already names a prison/jail
+    # (e.g. "Central Prison, Rongyek and to the Jail Authority"), never breaking "State and Central Jail".
+    and_match = _PRISON_TRAILING_AND.search(name)
+    if and_match and _PRISON_WORD.search(name[: and_match.start()]):
+        name = name[: and_match.start()].rstrip(" -,/")
+    if not _PRISON_WORD.search(name):
+        return ""
     if name.isupper():
         name = name.title()
     name = _REPEAT_TWO.sub(r"\1", name)
@@ -402,9 +410,11 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
     is_court = "court" in court_name.lower() and "commission" not in court_name.lower()
     if order_type == "institutional_compliance_review" and not (portal == "court_portal" and is_court):
         headline, brief = _document(m, finding, rule)
-        if scan_forbidden_terms(headline):
+        if scan_forbidden_terms(headline) or _CAUTION.search(headline):
             headline = "Official record on custody and release"
-        return headline[:1].upper() + headline[1:], "" if scan_forbidden_terms(brief) else brief
+        if scan_forbidden_terms(brief) or _CAUTION.search(brief):
+            brief = ""
+        return headline[:1].upper() + headline[1:], brief
     else:
         court = _court(court_name) if is_court else ""
         prison = _prison(_text(m.get("prison_name")))

@@ -35,7 +35,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from aiwatchdogs.core.safety import scrub_pii, validate_safe_http_url
-from aiwatchdogs.hub.database import dumps_json
+from aiwatchdogs.hub.database import _ensure_column, dumps_json, loads_json
 
 RELEASE_CATEGORIES: dict[str, str] = {
     "press": "Press releases",
@@ -481,19 +481,29 @@ def scan_feeds(
     per_feed_deadline_s: float = PER_FEED_DEADLINE_SECONDS,
     total_deadline_s: float = SCAN_TOTAL_DEADLINE_SECONDS,
 ) -> list[FeedResult]:
-    """Fetch every feed in parallel within a strict per-feed and total wall-clock budget."""
+    """Fetch every feed in parallel within a strict per-feed and total wall-clock budget.
+
+    When no custom ``client`` is supplied, each worker owns and closes its own ``httpx.Client``
+    so a timed-out worker thread is never left streaming on a client closed by the main thread.
+    """
     import httpx
 
-    own_client = client is None
-    if own_client:
-        client = httpx.Client(timeout=httpx.Timeout(FETCH_TIMEOUT_SECONDS), follow_redirects=False)
     now_mono = time.monotonic()
     total_deadline = now_mono + max(0.05, float(total_deadline_s))
     feed_deadline = min(now_mono + max(0.05, float(per_feed_deadline_s)), total_deadline)
     pool = ThreadPoolExecutor(max_workers=max(1, len(feeds)))
     any_timed_out = False
+
+    def _run_one(feed: ReleaseFeed) -> FeedResult:
+        if client is not None:
+            return scan_feed(feed, client, deadline=feed_deadline)
+        with httpx.Client(
+            timeout=httpx.Timeout(FETCH_TIMEOUT_SECONDS), follow_redirects=False
+        ) as worker_client:
+            return scan_feed(feed, worker_client, deadline=feed_deadline)
+
     try:
-        futures = [(f, pool.submit(scan_feed, f, client, deadline=feed_deadline)) for f in feeds]
+        futures = [(f, pool.submit(_run_one, f)) for f in feeds]
         results: list[FeedResult] = []
         for feed, fut in futures:
             remaining = max(0.0, total_deadline - time.monotonic())
@@ -506,8 +516,6 @@ def scan_feeds(
         return results
     finally:
         pool.shutdown(wait=not any_timed_out, cancel_futures=True)
-        if own_client:
-            client.close()
 
 
 def utc_now() -> str:
@@ -535,7 +543,12 @@ def store_results(
             prev = conn.execute(
                 "SELECT last_ok_at, total_items FROM release_feed_status WHERE feed_id = ?", (res.feed_id,)
             ).fetchone()
-            first_ok = prev is None or not prev["last_ok_at"]
+            prev_total = int(prev["total_items"] or 0) if prev is not None else 0
+            # A feed is bootstrapped ONLY once at least one recognizable item has been recorded.
+            # An empty HTTP 200 maintenance page or Hindi-only first scan MUST NOT establish the
+            # baseline and cause a later normal scan to flood the back catalogue as 'new'.
+            bootstrapped = prev is not None and bool(prev["last_ok_at"]) and prev_total > 0
+            first_ok = not bootstrapped
             new_count = 0
             if not res.error and not res.skipped:
                 for item in res.items:
@@ -552,15 +565,21 @@ def store_results(
                                 {"id": item.id, "feed_id": item.feed_id, "category": item.category,
                                  "title": item.title, "url": item.url, "publisher": item.publisher}
                             )
-            total = int(prev["total_items"] or 0) if prev is not None else 0
-            ok_at = stamp if not res.error and not res.skipped else (prev["last_ok_at"] if prev is not None else None)
+            new_total = prev_total + new_count
+            if not res.error and not res.skipped:
+                if bootstrapped or len(res.items) > 0 or new_total > 0:
+                    ok_at = stamp
+                else:
+                    ok_at = prev["last_ok_at"] if prev is not None else None
+            else:
+                ok_at = prev["last_ok_at"] if prev is not None else None
             conn.execute(
                 "INSERT INTO release_feed_status (feed_id, last_checked_at, last_ok_at, last_error, "
                 "last_new_count, total_items) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (feed_id) DO UPDATE SET "
                 "last_checked_at = excluded.last_checked_at, last_ok_at = excluded.last_ok_at, "
                 "last_error = excluded.last_error, last_new_count = excluded.last_new_count, "
                 "total_items = excluded.total_items",
-                (res.feed_id, stamp, ok_at, res.error, new_count, total + new_count),
+                (res.feed_id, stamp, ok_at, res.error, new_count, new_total),
             )
             summary["feeds"][res.feed_id] = {
                 "fetched": len(res.items),
@@ -627,6 +646,28 @@ def reconcile_release_languages(conn: Any) -> dict[str, int]:
 # ----------------------------------------------------------------------------- alerts
 
 
+MAX_ALERT_RETRY_ATTEMPTS = 5
+_ALERT_DEST_COLUMN: dict[str, str] = {
+    "discord": "discord_notified_at",
+    "telegram": "telegram_notified_at",
+}
+
+
+def _ensure_alert_delivery_columns(conn: Any, *, is_postgres: bool) -> None:
+    """Idempotently ensure per-destination alert delivery columns exist on release_items."""
+    cache: dict[str, set[str]] = {}
+    _ensure_column(conn, "release_items", "discord_notified_at", "TEXT", is_postgres=is_postgres, column_cache=cache)
+    _ensure_column(conn, "release_items", "telegram_notified_at", "TEXT", is_postgres=is_postgres, column_cache=cache)
+    _ensure_column(
+        conn,
+        "release_items",
+        "alert_delivery_json",
+        "TEXT NOT NULL DEFAULT '{}'",
+        is_postgres=is_postgres,
+        column_cache=cache,
+    )
+
+
 def _alert_lines(items: list[dict[str, Any]], limit: int = 10) -> list[str]:
     lines = [f"• [{RELEASE_CATEGORIES.get(i['category'], i['category'])}] {i['title']} — {i['url']}" for i in items[:limit]]
     if len(items) > limit:
@@ -634,25 +675,181 @@ def _alert_lines(items: list[dict[str, Any]], limit: int = 10) -> list[str]:
     return lines
 
 
-def send_alerts(items: list[dict[str, Any]], *, client: Any = None) -> dict[str, str]:
+def _format_alert_text(items: list[dict[str, Any]]) -> str:
+    n = len(items)
+    header = f"{n} new government release{'s' if n != 1 else ''} sent to the swarm for audit"
+    return header + "\n" + "\n".join(_alert_lines(items))
+
+
+def _item_release_id(item: dict[str, Any]) -> str | None:
+    rid = item.get("release_id") or item.get("id")
+    cleaned = str(rid or "").strip()
+    return cleaned or None
+
+
+def _load_pending_alert_items_for_dest(
+    conn: Any,
+    destination: str,
+    *,
+    window_start: str,
+    max_attempts: int = MAX_ALERT_RETRY_ATTEMPTS,
+) -> list[dict[str, Any]]:
+    col = _ALERT_DEST_COLUMN[destination]
+    rows = conn.execute(
+        f"SELECT id, task_id, category, title, url, publisher, alert_delivery_json "
+        f"FROM release_items "
+        f"WHERE status = 'queued' AND task_id IS NOT NULL AND queued_at >= ? AND {col} IS NULL "
+        f"ORDER BY queued_at ASC, id ASC LIMIT 50",
+        (window_start,),
+    ).fetchall()
+    pending: list[dict[str, Any]] = []
+    for r in rows:
+        state = loads_json(r["alert_delivery_json"], {})
+        dest_state = state.get(destination) if isinstance(state, dict) else None
+        attempts = int(dest_state.get("attempts", 0)) if isinstance(dest_state, dict) else 0
+        if attempts >= max_attempts:
+            continue
+        pending.append(
+            {
+                "release_id": r["id"],
+                "task_id": r["task_id"],
+                "category": r["category"],
+                "title": r["title"],
+                "url": r["url"],
+                "publisher": r["publisher"],
+            }
+        )
+    return pending
+
+
+def _record_alert_delivery(
+    conn: Any,
+    items: list[dict[str, Any]],
+    destination: str,
+    *,
+    result: str,
+    stamp: str,
+) -> None:
+    col = _ALERT_DEST_COLUMN[destination]
+    rids = [rid for rid in (_item_release_id(i) for i in items) if rid]
+    if not rids:
+        return
+    succeeded = result == "ok"
+    for rid in rids:
+        row = conn.execute(
+            "SELECT alert_delivery_json FROM release_items WHERE id = ?",
+            (rid,),
+        ).fetchone()
+        if row is None:
+            continue
+        state = loads_json(row["alert_delivery_json"], {})
+        if not isinstance(state, dict):
+            state = {}
+        prev = state.get(destination) if isinstance(state.get(destination), dict) else {}
+        attempts = int(prev.get("attempts", 0)) + 1
+        state[destination] = {
+            "status": "ok" if succeeded else "failed",
+            "attempts": attempts,
+            "last_attempt_at": stamp,
+            "notified_at": stamp if succeeded else prev.get("notified_at"),
+            "last_error": None if succeeded else result,
+        }
+        if succeeded:
+            conn.execute(
+                f"UPDATE release_items SET {col} = ?, alert_delivery_json = ? WHERE id = ?",
+                (stamp, dumps_json(state), rid),
+            )
+        else:
+            conn.execute(
+                "UPDATE release_items SET alert_delivery_json = ? WHERE id = ?",
+                (dumps_json(state), rid),
+            )
+
+
+def _merge_dest_items(
+    passed: list[dict[str, Any]],
+    pending: list[dict[str, Any]],
+    already_delivered_ids: set[str],
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in (*pending, *passed):
+        rid = _item_release_id(item)
+        if rid:
+            if rid in already_delivered_ids or rid in seen:
+                continue
+            seen.add(rid)
+        merged.append(item)
+    return merged
+
+
+def send_alerts(
+    items: list[dict[str, Any]],
+    *,
+    client: Any = None,
+    db: Any = None,
+    now: str | None = None,
+    max_attempts: int = MAX_ALERT_RETRY_ATTEMPTS,
+) -> dict[str, str]:
     """Post a digest of releases just sent to the swarm for audit (Discord and/or Telegram, when configured).
 
     Only releases that became audit tasks are posted, so routine press notes never reach the channel.
+    When ``db`` is provided, per-destination delivery state is persisted on ``release_items`` and
+    previously failed/pending deliveries within the active window are retried per destination without
+    re-posting to destinations that already succeeded.
     """
-    if not items:
+    if not items and db is None:
         return {}
+
+    discord = os.environ.get("AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK", "").strip()
+    token = os.environ.get("AIWATCHDOGS_RELEASES_TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("AIWATCHDOGS_RELEASES_TELEGRAM_CHAT_ID", "").strip()
+    has_discord = bool(discord)
+    has_telegram = bool(token and chat_id)
+    if not has_discord and not has_telegram:
+        return {}
+
+    stamp = now or utc_now()
+    window_start = _iso(datetime.fromisoformat(stamp.replace("Z", "+00:00")) - timedelta(days=PENDING_WINDOW_DAYS)) or ""
+
+    dest_items: dict[str, list[dict[str, Any]]] = {
+        "discord": list(items) if has_discord else [],
+        "telegram": list(items) if has_telegram else [],
+    }
+    if db is not None:
+        is_pg = bool(getattr(db, "is_postgres", False))
+        with db.transaction() as conn:
+            _ensure_alert_delivery_columns(conn, is_postgres=is_pg)
+            passed_rids = [rid for rid in (_item_release_id(i) for i in items) if rid]
+            for dest, enabled in (("discord", has_discord), ("telegram", has_telegram)):
+                if not enabled:
+                    continue
+                col = _ALERT_DEST_COLUMN[dest]
+                already_done: set[str] = set()
+                if passed_rids:
+                    ph = ",".join("?" for _ in passed_rids)
+                    for r in conn.execute(
+                        f"SELECT id FROM release_items WHERE id IN ({ph}) AND {col} IS NOT NULL",
+                        tuple(passed_rids),
+                    ).fetchall():
+                        already_done.add(str(r["id"]))
+                pending = _load_pending_alert_items_for_dest(
+                    conn, dest, window_start=window_start, max_attempts=max_attempts
+                )
+                dest_items[dest] = _merge_dest_items(items, pending, already_done)
+
+    if not dest_items["discord"] and not dest_items["telegram"]:
+        return {}
+
     import httpx
 
-    n = len(items)
-    header = f"{n} new government release{'s' if n != 1 else ''} sent to the swarm for audit"
-    text = header + "\n" + "\n".join(_alert_lines(items))
     out: dict[str, str] = {}
     own = client is None
     if own:
         client = httpx.Client(timeout=httpx.Timeout(10.0), follow_redirects=False)
     try:
-        discord = os.environ.get("AIWATCHDOGS_RELEASES_DISCORD_WEBHOOK", "").strip()
-        if discord:
+        if has_discord and dest_items["discord"]:
+            text = _format_alert_text(dest_items["discord"])
             try:
                 url = validate_safe_http_url(discord, require_https=True, allow_private=False)
                 if (urlsplit(url).hostname or "") not in ("discord.com", "discordapp.com"):
@@ -661,9 +858,8 @@ def send_alerts(items: list[dict[str, Any]], *, client: Any = None) -> dict[str,
                 out["discord"] = "ok" if resp.status_code < 300 else f"HTTP {resp.status_code}"
             except Exception as exc:
                 out["discord"] = f"error: {type(exc).__name__}"
-        token = os.environ.get("AIWATCHDOGS_RELEASES_TELEGRAM_BOT_TOKEN", "").strip()
-        chat_id = os.environ.get("AIWATCHDOGS_RELEASES_TELEGRAM_CHAT_ID", "").strip()
-        if token and chat_id:
+        if has_telegram and dest_items["telegram"]:
+            text = _format_alert_text(dest_items["telegram"])
             try:
                 resp = client.post(
                     f"https://api.telegram.org/bot{token}/sendMessage",
@@ -675,7 +871,24 @@ def send_alerts(items: list[dict[str, Any]], *, client: Any = None) -> dict[str,
     finally:
         if own:
             client.close()
+
+    if db is not None and out:
+        with db.transaction() as conn:
+            for dest, res_str in out.items():
+                if dest in _ALERT_DEST_COLUMN and dest_items.get(dest):
+                    _record_alert_delivery(conn, dest_items[dest], dest, result=res_str, stamp=stamp)
     return out
+
+
+def retry_pending_alerts(
+    db: Any,
+    *,
+    client: Any = None,
+    now: str | None = None,
+    max_attempts: int = MAX_ALERT_RETRY_ATTEMPTS,
+) -> dict[str, str]:
+    """Retry any pending/failed per-destination release alerts stored on ``release_items``."""
+    return send_alerts([], client=client, db=db, now=now, max_attempts=max_attempts)
 
 
 # ----------------------------------------------------------------------------- auto-audit (part B)
@@ -873,10 +1086,14 @@ def queue_release_tasks(db: Any, *, now: str | None = None) -> dict[str, Any]:
             return out
         ph = ",".join("?" for _ in cats)
         lock_suffix = " FOR UPDATE SKIP LOCKED" if is_pg else ""
+        # Skip release items whose target task ID already exists in ``tasks`` so pre-existing
+        # orphaned task IDs cannot consume daily LIMIT budget slots for 7 days.
         rows = conn.execute(
-            "SELECT id, feed_id, category, title, url, publisher, first_seen_at FROM release_items "
-            f"WHERE status = 'new' AND task_id IS NULL AND category IN ({ph}) AND first_seen_at >= ? "
-            f"ORDER BY first_seen_at DESC, id ASC LIMIT ?{lock_suffix}",
+            "SELECT ri.id, ri.feed_id, ri.category, ri.title, ri.url, ri.publisher, ri.first_seen_at "
+            "FROM release_items ri "
+            f"WHERE ri.status = 'new' AND ri.task_id IS NULL AND ri.category IN ({ph}) AND ri.first_seen_at >= ? "
+            "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = ('tsk-sw-rel-' || ri.id)) "
+            f"ORDER BY ri.first_seen_at DESC, ri.id ASC LIMIT ?{lock_suffix}",
             (*cats, window_start, budget),
         ).fetchall()
         created = 0
@@ -927,20 +1144,22 @@ def list_releases(
 ) -> dict[str, Any]:
     eff_limit = max(1, min(int(limit), 200))
     eff_offset = max(0, min(int(offset), 50_000))
-    clauses: list[str] = ["status != ?"]
+    clauses: list[str] = ["ri.status != ?"]
     params: list[Any] = [NON_ENGLISH_STATUS]
     if category and category in RELEASE_CATEGORIES:
-        clauses.append("category = ?")
+        clauses.append("ri.category = ?")
         params.append(category)
     if feed_id and feed_id in FEEDS_BY_ID:
-        clauses.append("feed_id = ?")
+        clauses.append("ri.feed_id = ?")
         params.append(feed_id)
     where = f"WHERE {' AND '.join(clauses)}"
     with db.read() as conn:
-        total = int(conn.execute(f"SELECT COUNT(*) AS n FROM release_items {where}", tuple(params)).fetchone()["n"])
+        total = int(conn.execute(f"SELECT COUNT(*) AS n FROM release_items ri {where}", tuple(params)).fetchone()["n"])
         rows = conn.execute(
-            "SELECT id, feed_id, category, title, url, publisher, published_at, first_seen_at, status, task_id "
-            f"FROM release_items {where} ORDER BY first_seen_at DESC, COALESCE(published_at, '') DESC, id ASC "
+            "SELECT ri.id, ri.feed_id, ri.category, ri.title, ri.url, ri.publisher, ri.published_at, "
+            "ri.first_seen_at, ri.status, ri.task_id, t.status AS task_status "
+            f"FROM release_items ri LEFT JOIN tasks t ON t.id = ri.task_id {where} "
+            "ORDER BY ri.first_seen_at DESC, COALESCE(ri.published_at, '') DESC, ri.id ASC "
             "LIMIT ? OFFSET ?",
             (*params, eff_limit, eff_offset),
         ).fetchall()

@@ -218,13 +218,141 @@ def _extract_fiscal_year_span(
     return f"{ordered[0]} to {ordered[-1]}", ordered[0], ordered[-1], ordered
 
 
+_M1_COMPETITIVE_METHODS: frozenset[str] = frozenset(
+    {
+        "open",
+        "open tender",
+        "open_tender",
+        "open competitive",
+        "open bidding",
+        "competitive",
+        "selective",
+        "limited",
+        "limited tender",
+        "limited_tender",
+        "e-tender",
+        "etender",
+        "e-procurement",
+        "two-stage",
+        "two stage",
+        "rfb",
+        "rfp",
+        "rfq",
+        "ncb",
+        "icb",
+        "lcb",
+        "eot",
+        "public tender",
+        "advertised",
+        "advertised tender",
+        "national competitive bidding",
+        "international competitive bidding",
+    }
+)
+
+_M1_EXEMPT_NONCOMPETITIVE_METHODS: frozenset[str] = frozenset(
+    {
+        "direct",
+        "direct_exempt",
+        "direct award",
+        "direct_award",
+        "direct contracting",
+        "direct procurement",
+        "direct selection",
+        "proprietary",
+        "pac",
+        "oem",
+        "sole source",
+        "sole_source",
+        "single source",
+        "single_source",
+        "single tender",
+        "single_tender",
+        "nomination",
+        "emergency",
+    }
+)
+
+_GENERIC_JURISDICTIONS: frozenset[str] = frozenset({"", "union of india", "india", "unspecified", "union", "central"})
+
+
+def _classify_m1_procurement_method(rec: dict[str, Any]) -> str:
+    """Return 'competitive', 'non_competitive', or 'unknown' for M1 denominator discipline (R3-104)."""
+    has_method_key = "procurement_method" in rec or "tender/procurementMethod" in rec
+    raw_val = rec.get("procurement_method")
+    if raw_val in (None, ""):
+        raw_val = rec.get("tender/procurementMethod")
+    if raw_val in (None, ""):
+        return "unknown" if has_method_key else "competitive"
+    method = _norm_key(raw_val, "")
+    if method in _M1_COMPETITIVE_METHODS:
+        return "competitive"
+    if method in _M1_EXEMPT_NONCOMPETITIVE_METHODS:
+        return "non_competitive"
+    return "unknown"
+
+
+def _canonical_display_label(counts: dict[str, int], fallback: str) -> str:
+    """Select deterministic display label by highest count, preferring mixed/cased forms over all-lowercase."""
+    if not counts:
+        return fallback
+    return min(
+        counts.items(),
+        key=lambda kv: (-kv[1], 0 if any(ch.isupper() for ch in kv[0]) else 1, kv[0]),
+    )[0]
+
+
+def _resolve_group_jurisdiction(rows: list[dict[str, Any]], default: str = "Union of India") -> str:
+    """Resolve group jurisdiction across ALL rows without row-0 bias (R4-HIGH-39 / R4-LOW-11)."""
+    specific_counts: dict[str, int] = defaultdict(int)
+    generic_counts: dict[str, int] = defaultdict(int)
+    for rec in rows:
+        jur = _norm_str(rec.get("jurisdiction"))
+        if not jur:
+            continue
+        if jur.lower() in _GENERIC_JURISDICTIONS:
+            generic_counts[jur] += 1
+        else:
+            specific_counts[jur] += 1
+    if specific_counts:
+        return _canonical_display_label(specific_counts, default)
+    if generic_counts:
+        return _canonical_display_label(generic_counts, default)
+    return default
+
+
+def _extract_m3_award_value(rec: dict[str, Any]) -> float:
+    """Extract M3 award value recognizing award_amount_inr/awarded_value_inr/contract_value_inr even when has_award is absent."""
+    if rec.get("has_award") is False:
+        return 0.0
+    if rec.get("has_award") is True:
+        return _first_num(
+            rec,
+            "award_amount_inr",
+            "awarded_value_inr",
+            "award_value_inr",
+            "contract_value_inr",
+            "awards/0/value/amount",
+        )
+    return _first_num(
+        rec,
+        "award_amount_inr",
+        "awarded_value_inr",
+        "award_value_inr",
+        "contract_value_inr",
+        "awards/0/value/amount",
+        "value_inr",
+        "l1_bid_inr",
+    )
+
+
 def _extract_typed_value(rec: dict[str, Any]) -> tuple[float, str]:
     """Extract monetary amount alongside its explicit semantic type (award_value vs tender_estimate)."""
     has_award_flag = rec.get("has_award")
 
     # 1. Explicit award values (ONLY when not flagged has_award=False)
     if has_award_flag is not False:
-        for key in ("awarded_value_inr", "award_amount_inr", "awards/0/value/amount"):
+        for key in ("awarded_value_inr", "award_amount_inr", "contract_value_inr", "awards/0/value/amount"):
             val = _to_float_opt(rec.get(key))
             if val is not None and val > 0:
                 return val, "award_value"
@@ -441,31 +569,45 @@ def run_m1_single_bidder(
     total_audited = 0.0
     all_amount_types: list[str] = []
     by_buyer: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    buyer_label_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
     for idx, rec in enumerate(records):
         val, vtype = _extract_typed_value(rec)
         total_audited += max(0.0, val)
         all_amount_types.append(vtype)
-        buyer = _norm_str(
+        buyer_raw = _norm_str(
             rec.get("buyer_name") or rec.get("buyer/name") or rec.get("entity_name") or rec.get("department"),
             "Unspecified Public Buyer",
         )
-        by_buyer[buyer].append((idx, rec))
+        buyer_key = _norm_key(buyer_raw, "unspecified public buyer")
+        by_buyer[buyer_key].append((idx, rec))
+        buyer_label_counts[buyer_key][buyer_raw] += 1
 
     leads: list[AuditLeadCandidate] = []
     cleared_count = 0
     unevaluable_count = 0
     unevaluable_buyer_groups = 0
 
-    for buyer, indexed_rows in sorted(by_buyer.items()):
-        competitive = [
-            (idx, r)
-            for idx, r in indexed_rows
-            if _norm_key(r.get("procurement_method") or r.get("tender/procurementMethod"), "open")
-            not in {"proprietary", "direct_exempt"}
-        ]
+    for buyer_key, indexed_rows in sorted(by_buyer.items()):
+        buyer = _canonical_display_label(buyer_label_counts[buyer_key], "Unspecified Public Buyer")
+        competitive: list[tuple[int, dict[str, Any]]] = []
+        non_competitive_count = 0
+        unknown_method_count = 0
+        for idx, r in indexed_rows:
+            mclass = _classify_m1_procurement_method(r)
+            if mclass == "competitive":
+                competitive.append((idx, r))
+            elif mclass == "non_competitive":
+                non_competitive_count += 1
+            else:
+                unknown_method_count += 1
+
         if not competitive:
-            cleared_count += len(indexed_rows)
+            if non_competitive_count > 0:
+                cleared_count += non_competitive_count
+            if unknown_method_count > 0:
+                unevaluable_count += unknown_method_count
+                unevaluable_buyer_groups += 1
             continue
 
         positive_bid_count = 0
@@ -475,6 +617,7 @@ def run_m1_single_bidder(
         single_bid_rows: list[tuple[int, dict[str, Any]]] = []
         short_window_single_rows: list[tuple[int, dict[str, Any]]] = []
         vendor_single_rows: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+        vendor_label_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
         for idx, rec in competitive:
             bid_count = _first_int_opt(
@@ -495,15 +638,17 @@ def run_m1_single_bidder(
             window_days = _extract_bid_window_days(rec)
             if bid_count == 1:
                 single_bid_rows.append((idx, rec))
-                vendor = _norm_str(
+                vendor_raw = _norm_str(
                     rec.get("vendor_name")
                     or rec.get("supplier_name")
                     or rec.get("awardee")
                     or rec.get("awards/0/suppliers/0/name"),
                     "",
                 )
-                if vendor and vendor.lower() != "unspecified vendor":
-                    vendor_single_rows[vendor].append((idx, rec))
+                vendor_key = _norm_key(vendor_raw, "")
+                if vendor_key and vendor_key != "unspecified vendor":
+                    vendor_single_rows[vendor_key].append((idx, rec))
+                    vendor_label_counts[vendor_key][vendor_raw] += 1
                 if window_days is not None and window_days < short_window_limit:
                     short_window_single_rows.append((idx, rec))
             else:
@@ -511,13 +656,16 @@ def run_m1_single_bidder(
 
         # Buyer groups with zero positive bidder counts are explicitly UNEVALUABLE, never cleared!
         if positive_bid_count == 0:
-            unevaluable_count += len(indexed_rows)
+            unevaluable_count += len(competitive) + unknown_method_count
+            cleared_count += non_competitive_count
             unevaluable_buyer_groups += 1
             continue
 
         single_share = len(single_bid_rows) / positive_bid_count
         repeat_vendors = {
-            v: rows for v, rows in vendor_single_rows.items() if len(rows) >= 3
+            _canonical_display_label(vendor_label_counts[vk], vk): rows
+            for vk, rows in vendor_single_rows.items()
+            if len(rows) >= 3
         }
 
         share_triggered = positive_bid_count >= min_tenders and single_share > single_bid_share_threshold
@@ -525,14 +673,14 @@ def run_m1_single_bidder(
         short_window_triggered = len(short_window_single_rows) >= 2
 
         if not (share_triggered or repeat_triggered or short_window_triggered):
-            cleared_count += len(indexed_rows)
+            cleared_count += len(competitive) + non_competitive_count
+            unevaluable_count += unknown_method_count
             continue
 
         typed_single = [_extract_typed_value(r) for _, r in single_bid_rows]
         exposure_inr = sum(v for v, _ in typed_single)
         lead_amount_type = _summarize_amount_type([t for _, t in typed_single])
-        sample_rec = single_bid_rows[0][1] if single_bid_rows else competitive[0][1]
-        jurisdiction = _norm_str(sample_rec.get("jurisdiction"), "Union of India")
+        jurisdiction = _resolve_group_jurisdiction([r for _, r in indexed_rows])
         fy_display, fy_start, fy_end, fy_list = _extract_fiscal_year_span([r for _, r in competitive])
         safe_buyer = _neutralize_external_text(buyer)
         coverage_pct = round((positive_bid_count / len(competitive)) * 100.0, 2)
@@ -652,6 +800,7 @@ def run_m1_single_bidder(
         {
             "unevaluable_count": unevaluable_count,
             "unevaluable_buyer_groups": unevaluable_buyer_groups,
+            "omitted_leads": max(0, total_detected - len(top_leads)),
             "amount_type": overall_amount_type,
         },
     )
@@ -686,22 +835,28 @@ def run_m2_split_tendering(
         tuple[str, str],
         list[tuple[int, dict[str, Any], float, str, date | None, date | None, date | None]],
     ] = defaultdict(list)
+    m2_buyer_labels: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    m2_cat_labels: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
     for idx, rec in enumerate(records):
         val, val_type = _extract_typed_value(rec)
         total_audited += max(0.0, val)
         all_amount_types.append(val_type)
-        buyer = _norm_str(
+        buyer_raw = _norm_str(
             rec.get("buyer_name") or rec.get("buyer/name") or rec.get("entity_name") or rec.get("department"),
             "Unspecified Public Buyer",
         )
-        category = _norm_str(
+        cat_raw = _norm_str(
             rec.get("item_category")
             or rec.get("tenderclassification/description")
             or rec.get("tender/classification/description")
             or rec.get("category"),
             "General Goods & Services",
         )
+        buyer_key = _norm_key(buyer_raw, "unspecified public buyer")
+        cat_key = _norm_key(cat_raw, "general goods & services")
+        m2_buyer_labels[buyer_key][buyer_raw] += 1
+        m2_cat_labels[cat_key][cat_raw] += 1
         # Strictly separate order/award dates from tender publication, bid opening, and OCDS release dates.
         order_dt = _parse_date(
             rec.get("award_date")
@@ -720,7 +875,7 @@ def run_m2_split_tendering(
             rec.get("bid_opening_date")
             or rec.get("tender/bidOpening/date")
         )
-        grouped[(buyer, category)].append(
+        grouped[(buyer_key, cat_key)].append(
             (idx, rec, val, val_type, order_dt, tender_pub_dt, bid_open_dt)
         )
 
@@ -728,8 +883,10 @@ def run_m2_split_tendering(
     flagged_record_indices: set[int] = set()
     unevaluable_indices: set[int] = set()
 
-    for (buyer, category), group_rows in sorted(grouped.items()):
-        sample_jur = _norm_str(group_rows[0][1].get("jurisdiction"), "Union of India")
+    for (buyer_key, cat_key), group_rows in sorted(grouped.items()):
+        buyer = _canonical_display_label(m2_buyer_labels[buyer_key], "Unspecified Public Buyer")
+        category = _canonical_display_label(m2_cat_labels[cat_key], "General Goods & Services")
+        sample_jur = _resolve_group_jurisdiction([item[1] for item in group_rows])
         jur_lower = sample_jur.strip().lower()
         is_central_group = jur_lower in {"", "union", "union of india", "central", "india", "government of india"}
 
@@ -915,11 +1072,12 @@ def run_m2_split_tendering(
                         obs_span_days = (max(pub_dates) - min(pub_dates)).days if len(pub_dates) >= 2 else None
 
                 if not obs_cluster:
-                    # Undated tender estimates in price band: retain as non-temporal price-band observation ONLY;
-                    # NEVER assign span_days=0 or make a same-day order / splitting claim!
-                    u_sum = sum(x[2] for x in track_b_hugging)
-                    if len(track_b_hugging) >= min_cluster_count and u_sum > threshold_inr:
-                        obs_cluster = track_b_hugging
+                    # R4-HIGH-39: Only genuinely UNDATED tender estimates may enter the undated fallback!
+                    # Never sweep >=3 dated tenders spaced >60 days apart into date_basis='unrecorded'.
+                    undated_tenders = [h for h in track_b_hugging if h[4] is None and h[5] is None]
+                    u_sum = sum(x[2] for x in undated_tenders)
+                    if len(undated_tenders) >= min_cluster_count and u_sum > threshold_inr:
+                        obs_cluster = undated_tenders
                         obs_sum = u_sum
                         obs_date_basis = "unrecorded"
                         obs_span_days = None
@@ -1060,6 +1218,7 @@ def run_m2_split_tendering(
         summary_text,
         {
             "unevaluable_count": len(unevaluable_indices),
+            "omitted_leads": max(0, total_detected - len(top_leads)),
             "amount_type": overall_amount_type,
         },
     )
@@ -1082,80 +1241,85 @@ def run_m3_vendor_concentration(
     total_audited = 0.0
     grouped_awarded: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
     grouped_excluded: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    m3_buyer_labels: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    m3_cat_labels: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     unawarded_cleared = 0
 
     for idx, rec in enumerate(records):
-        buyer = _norm_str(
+        buyer_raw = _norm_str(
             rec.get("buyer_name") or rec.get("buyer/name") or rec.get("entity_name") or rec.get("department"),
             "Unspecified Public Buyer",
         )
-        category = _norm_str(
+        cat_raw = _norm_str(
             rec.get("item_category")
             or rec.get("tenderclassification/description")
             or rec.get("tender/classification/description")
             or rec.get("category"),
             "General Procurement",
         )
-        vendor = _norm_str(
+        buyer_key = _norm_key(buyer_raw, "unspecified public buyer")
+        cat_key = _norm_key(cat_raw, "general procurement")
+        m3_buyer_labels[buyer_key][buyer_raw] += 1
+        m3_cat_labels[cat_key][cat_raw] += 1
+        vendor_raw = _norm_str(
             rec.get("vendor_name")
             or rec.get("supplier_name")
             or rec.get("awardee")
             or rec.get("awards/0/suppliers/0/name"),
             "",
         )
-        val = 0.0
-        if rec.get("has_award") is True:
-            val = _first_num(rec, "award_amount_inr", "award_value_inr")
-        elif rec.get("has_award") is False:
-            val = 0.0
-        else:
-            val = _first_num(rec, "award_value_inr", "awards/0/value/amount", "value_inr", "l1_bid_inr")
+        val = _extract_m3_award_value(rec)
         total_audited += max(0.0, val)
-        if not vendor or val <= 0:
+        if not vendor_raw or val <= 0:
             unawarded_cleared += 1
-            grouped_excluded[(buyer, category)].append((idx, rec))
+            grouped_excluded[(buyer_key, cat_key)].append((idx, rec))
             continue
 
-        grouped_awarded[(buyer, category)].append((idx, rec))
+        grouped_awarded[(buyer_key, cat_key)].append((idx, rec))
 
     leads: list[AuditLeadCandidate] = []
     cleared_count = unawarded_cleared
 
-    for (buyer, category), rows in sorted(grouped_awarded.items()):
+    for (buyer_key, cat_key), rows in sorted(grouped_awarded.items()):
+        buyer = _canonical_display_label(m3_buyer_labels[buyer_key], "Unspecified Public Buyer")
+        category = _canonical_display_label(m3_cat_labels[cat_key], "General Procurement")
         vendor_totals: dict[str, float] = defaultdict(float)
         vendor_counts: dict[str, int] = defaultdict(int)
+        vendor_labels: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         group_value = 0.0
 
         spread_values: list[float] = []
         narrow_spread_rows: list[tuple[int, dict[str, Any], float]] = []
 
         for idx, rec in rows:
-            val = (
-                _first_num(rec, "award_amount_inr", "award_value_inr")
-                if rec.get("has_award") is True
-                else _first_num(rec, "award_value_inr", "awards/0/value/amount", "value_inr", "l1_bid_inr")
-            )
-            vendor = _norm_str(
+            val = _extract_m3_award_value(rec)
+            vendor_raw = _norm_str(
                 rec.get("vendor_name")
                 or rec.get("supplier_name")
                 or rec.get("awardee")
                 or rec.get("awards/0/suppliers/0/name"),
                 "",
             )
-            if val > 0 and vendor:
-                vendor_totals[vendor] += val
-                vendor_counts[vendor] += 1
+            vendor_key = _norm_key(vendor_raw, "")
+            if val > 0 and vendor_key:
+                vendor_totals[vendor_key] += val
+                vendor_counts[vendor_key] += 1
+                vendor_labels[vendor_key][vendor_raw] += 1
                 group_value += val
 
-            l1 = _to_float(rec.get("l1_bid_inr", val))
-            l2 = _to_float(rec.get("l2_bid_inr", 0))
-            if rec.get("bid_spread_pct") is not None and str(rec.get("bid_spread_pct")).strip() != "":
-                spread_pct = _to_float(rec.get("bid_spread_pct"))
-                if spread_pct > 0:
-                    spread_values.append(spread_pct)
-                    if spread_pct <= 3.0:
-                        narrow_spread_rows.append((idx, rec, spread_pct))
-            elif l1 > 0 and l2 > l1:
+            # R4-HIGH-39 & R3-107: Guard l1_bid_inr: None and include exact 0.0% / L1 == L2 spreads!
+            l1_opt = _to_float_opt(rec.get("l1_bid_inr"))
+            l1 = l1_opt if (l1_opt is not None and l1_opt > 0) else (val if val > 0 else None)
+            l2 = _to_float_opt(rec.get("l2_bid_inr"))
+            raw_spread = _to_float_opt(rec.get("bid_spread_pct"))
+            if raw_spread is None:
+                raw_spread = _to_float_opt(rec.get("l1_l2_spread_pct"))
+            if raw_spread is not None:
+                if raw_spread >= 0.0:
+                    spread_values.append(raw_spread)
+                    if raw_spread <= 3.0:
+                        narrow_spread_rows.append((idx, rec, raw_spread))
+            elif l1 is not None and l2 is not None and l1 > 0 and l2 >= l1:
                 spread_pct = ((l2 - l1) / l1) * 100.0
                 spread_values.append(spread_pct)
                 if spread_pct <= 3.0:
@@ -1165,9 +1329,10 @@ def run_m3_vendor_concentration(
             cleared_count += len(rows)
             continue
 
-        shares = {v: amt / group_value for v, amt in vendor_totals.items()}
+        shares = {vk: amt / group_value for vk, amt in vendor_totals.items()}
         hhi = sum(s * s for s in shares.values())
-        top_vendor, top_share = max(shares.items(), key=lambda kv: (kv[1], kv[0]))
+        top_vendor_key, top_share = max(shares.items(), key=lambda kv: (kv[1], kv[0]))
+        top_vendor = _canonical_display_label(vendor_labels[top_vendor_key], top_vendor_key)
         narrow_ratio = (len(narrow_spread_rows) / len(spread_values)) if spread_values else 0.0
 
         hhi_triggered = len(rows) >= min_group_tenders and hhi > hhi_threshold
@@ -1193,7 +1358,7 @@ def run_m3_vendor_concentration(
                 f"narrow_l2_l1_spread={len(narrow_spread_rows)}/{len(spread_values)} tenders (avg {avg_spread:.2f}%)"
             )
 
-        excluded_rows = grouped_excluded.get((buyer, category), [])
+        excluded_rows = grouped_excluded.get((buyer_key, cat_key), [])
         total_group_rows = len(rows) + len(excluded_rows)
         excluded_row_share_pct = round((len(excluded_rows) / total_group_rows) * 100.0, 2) if total_group_rows else 0.0
         excluded_est_value = sum(_extract_proc_value(r) for _, r in excluded_rows)
@@ -1204,10 +1369,9 @@ def run_m3_vendor_concentration(
             else 0.0
         )
 
-        sample_rec = rows[0][1]
-        jurisdiction = _norm_str(sample_rec.get("jurisdiction"), "Union of India")
+        jurisdiction = _resolve_group_jurisdiction([r for _, r in rows] + [r for _, r in excluded_rows])
         fy_display, fy_start, fy_end, fy_list = _extract_fiscal_year_span([r for _, r in rows])
-        exposure_inr = vendor_totals[top_vendor] if (hhi_triggered or share_triggered) else group_value
+        exposure_inr = vendor_totals[top_vendor_key] if (hhi_triggered or share_triggered) else group_value
         safe_buyer = _neutralize_external_text(buyer)
         safe_cat = _neutralize_external_text(category)
         safe_vendor = _neutralize_external_text(top_vendor)
@@ -1218,8 +1382,8 @@ def run_m3_vendor_concentration(
                 idx,
                 (
                     f"Contract {rec.get('tender_id') or rec.get('contract_id') or rec.get('ocid')}: "
-                    f"vendor={rec.get('vendor_name') or rec.get('awards/0/suppliers/0/name')}, "
-                    f"award_value=INR {_first_num(rec, 'award_amount_inr', 'award_value_inr') if rec.get('has_award') is True else _first_num(rec, 'award_value_inr', 'awards/0/value/amount', 'value_inr', 'l1_bid_inr'):,.0f}"
+                    f"vendor={rec.get('vendor_name') or rec.get('supplier_name') or rec.get('awardee') or rec.get('awards/0/suppliers/0/name')}, "
+                    f"award_value=INR {_extract_m3_award_value(rec):,.0f}"
                 ),
             )
             for idx, rec in rows[:5]
@@ -1244,8 +1408,8 @@ def run_m3_vendor_concentration(
             f"({jurisdiction}, {fy_display}): across {len(rows)} awarded contracts with identified suppliers "
             f"totaling INR {group_value:,.0f} (excluding {len(excluded_rows)} unawarded/unidentified row(s), "
             f"{excluded_row_share_pct:.1f}% of {total_group_rows} group rows), {hhi_status_clause}, while "
-            f"top supplier {safe_vendor} held {top_share * 100:.2f}% ({vendor_counts[top_vendor]} contracts, "
-            f"INR {vendor_totals[top_vendor]:,.0f}). Fired threshold(s): {', '.join(thresholds_triggered)} "
+            f"top supplier {safe_vendor} held {top_share * 100:.2f}% ({vendor_counts[top_vendor_key]} contracts, "
+            f"INR {vendor_totals[top_vendor_key]:,.0f}). Fired threshold(s): {', '.join(thresholds_triggered)} "
             f"({'; '.join(rules_hit)}). Concentration warrants review of market structure, specifications, "
             f"and procurement context."
         )
@@ -1282,7 +1446,7 @@ def run_m3_vendor_concentration(
                     "top_supplier_share_triggered": share_triggered,
                     "narrow_spread_triggered": narrow_triggered,
                     "thresholds_triggered": thresholds_triggered,
-                    "top_vendor_value_inr": round(vendor_totals[top_vendor], 2),
+                    "top_vendor_value_inr": round(vendor_totals[top_vendor_key], 2),
                     "narrow_spread_count": len(narrow_spread_rows),
                     "narrow_spread_ratio_pct": round(narrow_ratio * 100.0, 2),
                     "group_total_value_inr": round(group_value, 2),
@@ -1320,6 +1484,7 @@ def run_m3_vendor_concentration(
         {
             "unevaluable_count": 0,
             "excluded_unawarded_count": unawarded_cleared,
+            "omitted_leads": max(0, total_detected - len(top_leads)),
             "amount_type": "award_value",
         },
     )
@@ -1347,7 +1512,7 @@ def run_m4_unit_price_outliers(
     def _get_award_val(rec: dict[str, Any], unit_price: float, qty: float) -> tuple[float, bool]:
         if rec.get("has_award") is False:
             return 0.0, False
-        for key in ("awarded_value_inr", "award_amount_inr", "awards/0/value/amount"):
+        for key in ("awarded_value_inr", "award_amount_inr", "contract_value_inr", "awards/0/value/amount"):
             val = _to_float_opt(rec.get(key))
             if val is not None and val > 0:
                 return val, True
@@ -1415,20 +1580,25 @@ def run_m4_unit_price_outliers(
         if unit_price > 0:
             benchmark = _to_float(rec.get("benchmark_unit_price_inr", 0))
             med_val, mad_calc, peer_n = sku_stats.get(key, (0.0, 0.0, 0))
-            ref_median = med_val if peer_n >= 4 else (benchmark if benchmark > 0 else med_val)
+            # R4-MED-38: Require peer_n >= 4 for peer-median outliers; never mix an external benchmark
+            # with a peer MAD computed around a different center.
+            use_peer_group = peer_n >= 4 and med_val > 0
+            use_external_benchmark = (not use_peer_group) and benchmark > 0
+            ref_median = med_val if use_peer_group else (benchmark if use_external_benchmark else 0.0)
             if ref_median > 0:
                 med_price = ref_median
-                mad_val = mad_calc
+                mad_val = mad_calc if use_peer_group else 0.0
                 price_ratio = unit_price / ref_median
-                if mad_val > 0:
+                if use_peer_group and mad_val > 0:
                     mad_multiple = (unit_price - ref_median) / mad_val
-                if (peer_n >= 4 and mad_val > 0 and mad_multiple > mad_cutoff and price_ratio > 1.35) or (
+                if (use_peer_group and mad_val > 0 and mad_multiple > mad_cutoff and price_ratio > 1.35) or (
                     price_ratio > median_ratio_cutoff
                 ):
                     price_outlier = True
                     excess_price_inr = max(0.0, (unit_price - ref_median) * qty)
 
-        # Check 4B: Post-award cost variation (final/revised contract value vs awarded value)
+        # Check 4B: Post-award cost variation (final/revised contract value vs EXPLICIT awarded value)
+        # R4-MED-38: Require has_explicit_award so synthetic unit_price*qty never triggers false escalation!
         escalation_flag = False
         escalation_pct = 0.0
         escalation_inr = 0.0
@@ -1437,7 +1607,7 @@ def run_m4_unit_price_outliers(
         is_final_cost_overrun = False
         lead_amount_type = "unit_price"
 
-        if has_final_val and awarded > 0 and final_val > awarded:
+        if has_final_val and has_explicit_award and awarded > 0 and final_val > awarded:
             escalation_inr = final_val - awarded
             escalation_pct = (escalation_inr / awarded) * 100.0
             if escalation_pct > escalation_cutoff_pct:
@@ -1609,6 +1779,7 @@ def run_m4_unit_price_outliers(
         summary_text,
         {
             "unevaluable_count": 0,
+            "omitted_leads": max(0, total_detected - len(top_leads)),
             "amount_type": "award_vs_tender_estimate",
         },
     )

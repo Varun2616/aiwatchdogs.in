@@ -85,7 +85,14 @@ export function HomePage({
 
   const baseVerifiedLeads = disp?.verified_leads ?? stats?.findings_verified ?? 0;
   const basePeerReviewLeads = disp?.peer_review ?? stats?.findings_peer_review ?? 0;
-  const verifiedLeads = Math.max(baseVerifiedLeads, swarmLive?.progress?.findings_verified ?? 0);
+  // Pick decrementable counts from the newest valid snapshot rather than Math.max so
+  // retracted or quarantined findings are never resurrected by an older cache.
+  const verifiedLeads =
+    swarmLive?.progress?.findings_verified != null && swarmIsFresher
+      ? swarmLive.progress.findings_verified
+      : head
+        ? baseVerifiedLeads
+        : (swarmLive?.progress?.findings_verified ?? 0);
   const peerReviewLeads =
     swarmLive?.progress != null && swarmIsFresher
       ? swarmLive.progress.findings_in_review
@@ -94,10 +101,14 @@ export function HomePage({
         : (swarmLive?.progress?.findings_in_review ?? 0);
   const clearedRecords = disp?.cleared_records ?? stats?.findings_cleared ?? 0;
 
-  const effectiveTasksCompleted = Math.max(
-    stats?.tasks_completed ?? 0,
-    swarmLive?.progress?.tasks_completed ?? swarmLive?.tasks_completed_total ?? 0,
-  );
+  const swarmTasksCompleted =
+    swarmLive?.progress?.tasks_completed ?? swarmLive?.tasks_completed_total;
+  const effectiveTasksCompleted =
+    swarmTasksCompleted != null && swarmIsFresher
+      ? swarmTasksCompleted
+      : head
+        ? (stats?.tasks_completed ?? 0)
+        : (swarmTasksCompleted ?? 0);
 
   const liveWindowSeconds = swarmLive?.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
   const resolvedWorkingNow =
@@ -215,15 +226,14 @@ export function HomePage({
       swarmLive?.active_leases_count ??
       resolvedWorkingNow;
     const swarmTotal = swarmLive?.progress?.tasks_total ?? 0;
+    const headTotal = stats
+      ? (stats.tasks_completed ?? 0) + inProgress + (stats.tasks_queued ?? 0)
+      : 0;
     const tasksTotal =
       swarmTotal > 0 && swarmIsFresher
         ? Math.max(swarmTotal, effectiveTasksCompleted + inProgress)
         : stats
-          ? Math.max(
-              swarmTotal,
-              (stats.tasks_completed ?? 0) + inProgress + (stats.tasks_queued ?? 0),
-              effectiveTasksCompleted + inProgress,
-            )
+          ? Math.max(headTotal, effectiveTasksCompleted + inProgress)
           : Math.max(swarmTotal, effectiveTasksCompleted + inProgress);
     return {
       tasks_total: tasksTotal,

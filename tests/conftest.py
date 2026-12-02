@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import warnings
 from pathlib import Path
 
@@ -27,6 +28,16 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "production_missions: run with production mission behaviour (M1–M8 archived, real projects/ loaded)",
     )
+
+
+@pytest.fixture(autouse=True)
+def _stabilize_rich_terminal_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep Rich/Click CLI output deterministic under CI and TERM=dumb shells."""
+    monkeypatch.setenv("COLUMNS", "120")
+    monkeypatch.setenv("LINES", "40")
+    term = (os.environ.get("TERM") or "").strip().lower()
+    if not term or term == "dumb":
+        monkeypatch.setenv("TERM", "xterm-256color")
 
 
 @pytest.fixture(autouse=True)

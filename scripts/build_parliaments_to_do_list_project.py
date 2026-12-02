@@ -26,9 +26,7 @@ import json
 import re
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -38,8 +36,13 @@ from typing import Any
 from pypdf import PdfReader
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.append(str(REPO_ROOT / "src"))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _safe_http import ResponseTooLargeError, SafeHttpStatusError, safe_get_bytes  # noqa: E402
 
 from aiwatchdogs.connectors.loader import USER_AGENT, load_dataset  # noqa: E402
 from aiwatchdogs.core.safety import (  # noqa: E402
@@ -202,21 +205,23 @@ def safe_url(url: str) -> str:
     return validate_safe_http_url(rebuilt, require_https=True, allow_private=False)
 
 
-def http_get_bytes(url: str, *, retries: int = 3, timeout: int = 30) -> bytes:
-    last_err: Exception | None = None
-    for attempt in range(retries):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if resp.status != 200:
-                    raise RuntimeError(f"HTTP {resp.status} for {url}")
-                return resp.read()
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
-            last_err = exc
-            if isinstance(exc, urllib.error.HTTPError) and exc.code in {400, 404}:
-                raise
-            time.sleep(0.5 * (attempt + 1))
-    raise RuntimeError(f"Failed GET {url}: {last_err}")
+def http_get_bytes(
+    url: str,
+    *,
+    retries: int = 3,
+    timeout: int = 30,
+    max_bytes: int = 50 * 1024 * 1024,
+) -> bytes:
+    """Fetch a public HTTPS URL via the shared SSRF/redirect/size-safe HTTP helper."""
+    return safe_get_bytes(
+        url,
+        headers={"User-Agent": USER_AGENT},
+        timeout=float(timeout),
+        max_bytes=max_bytes,
+        retries=retries,
+        retry_backoff=0.5,
+        require_https=True,
+    )
 
 
 def clean_subject_for_title(subject: str, max_len: int = 72) -> str:
@@ -512,16 +517,14 @@ def build_candidate_pool(
             key=lambda x: (x["promise_date"], x["task_id"]),
         )
 
-        # Interleave buckets: LS-Pending, RS-Pending, LS-Fulfilled, RS-FIMP(irUrl), Dropped
-        buckets = [b_ls_pend_mix, b_rs_pend, b_ls_fimp, b_rs_fimp, b_drop]
+        # Interleave buckets round-robin without skipping when an earlier bucket drains:
+        # LS-Pending, RS-Pending, LS-Fulfilled, RS-FIMP(irUrl), Dropped
+        buckets = [b for b in (b_ls_pend_mix, b_rs_pend, b_ls_fimp, b_rs_fimp, b_drop) if b]
         q: list[dict[str, Any]] = []
-        idx = 0
-        while any(buckets):
-            b = buckets[idx % len(buckets)]
-            if b:
+        while buckets:
+            for b in buckets:
                 q.append(b.pop(0))
             buckets = [x for x in buckets if x]
-            idx += 1
         ministry_queues[mkey] = q
 
     # Round-robin across all ministries until exhausted
@@ -630,11 +633,20 @@ def _fetch_and_verify_candidate(cand: dict[str, Any], cache_dir: Path) -> dict[s
                 if pdf_file.exists():
                     raw_pdf = pdf_file.read_bytes()
                 else:
-                    raw_pdf = http_get_bytes(candidate_pdf_url, retries=2, timeout=30)
-                    if len(raw_pdf) > MAX_SECONDARY_PDF_BYTES or not raw_pdf.startswith(b"%PDF"):
+                    try:
+                        raw_pdf = http_get_bytes(
+                            candidate_pdf_url,
+                            retries=2,
+                            timeout=30,
+                            max_bytes=MAX_SECONDARY_PDF_BYTES,
+                        )
+                    except ResponseTooLargeError:
+                        skip_marker.write_text(f"oversized_gt:{MAX_SECONDARY_PDF_BYTES}", encoding="utf-8")
+                        raw_pdf = b""
+                    if raw_pdf and (len(raw_pdf) > MAX_SECONDARY_PDF_BYTES or not raw_pdf.startswith(b"%PDF")):
                         skip_marker.write_text(f"oversized_or_not_pdf:{len(raw_pdf)}", encoding="utf-8")
                         raw_pdf = b""
-                    else:
+                    elif raw_pdf:
                         pdf_file.write_bytes(raw_pdf)
                 if raw_pdf and raw_pdf.startswith(b"%PDF") and len(raw_pdf) <= MAX_SECONDARY_PDF_BYTES:
                     reader = PdfReader(io.BytesIO(raw_pdf))

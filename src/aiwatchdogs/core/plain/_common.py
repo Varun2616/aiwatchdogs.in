@@ -25,9 +25,13 @@ def clean(value: Any) -> str:
 
 def clip(text: str, limit: int) -> str:
     """Cut at a word boundary and end with an ellipsis when the text is longer than limit."""
+    if limit <= 0:
+        return ""
     text = clean(text)
     if len(text) <= limit:
         return text
+    if limit == 1:
+        return text[:1]
     cut = text[: limit - 1]
     space = cut.rfind(" ")
     if space >= limit * 0.6:
@@ -36,6 +40,8 @@ def clip(text: str, limit: int) -> str:
 
 
 def metrics(finding: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(finding, dict):
+        return {}
     value = finding.get("anomaly_metrics")
     return value if isinstance(value, dict) else {}
 
@@ -56,6 +62,7 @@ def fmt_num(value: Any, digits: int = 1) -> str:
     n = num(value)
     if n is None:
         return ""
+    digits = max(0, digits)
     rounded = round(n, digits)
     sign = "-" if rounded < 0 else ""
     whole, _, frac = f"{abs(rounded):.{digits}f}".partition(".")
@@ -80,7 +87,7 @@ def fmt_inr(rupees: Any) -> str:
     if n >= 1e7:
         crore = n / 1e7
         return f"₹{fmt_num(crore, 2 if crore < 100 else 0)} crore"
-    if n >= 1e5:
+    if n >= 1e5 or round(n) >= 100_000:
         if round(n / 1e5, 1) >= 100:
             return "₹1 crore"
         return f"₹{fmt_num(n / 1e5, 1)} lakh"
@@ -92,7 +99,8 @@ def fmt_crore(crore: Any) -> str:
     n = num(crore)
     if n is None:
         return ""
-    return f"₹{fmt_num(n, 2 if abs(n) < 100 else 0)} crore"
+    sign = "-" if n < 0 else ""
+    return f"{sign}₹{fmt_num(abs(n), 2 if abs(n) < 100 else 0)} crore"
 
 
 def fmt_pct(value: Any) -> str:
@@ -139,6 +147,8 @@ def fmt_days(value: Any) -> str:
 
 def place(finding: dict[str, Any]) -> str:
     """Jurisdiction as a reader would say it: 'State:Assam' -> 'Assam', Union -> 'Union government'."""
+    if not isinstance(finding, dict):
+        return ""
     raw = clean(metrics(finding).get("state_or_ut") or finding.get("jurisdiction"))
     if ":" in raw:
         raw = clean(raw.split(":", 1)[1])
@@ -149,6 +159,8 @@ def place(finding: dict[str, Any]) -> str:
 
 def fiscal_year(finding: dict[str, Any]) -> str:
     """'FY2024-25' -> '2024-25'."""
+    if not isinstance(finding, dict):
+        return ""
     raw = clean(finding.get("fiscal_year"))
     return raw[2:] if raw.upper().startswith("FY") else raw
 
@@ -168,6 +180,8 @@ _TITLE_PREFIXES = re.compile(
 
 def generic(finding: dict[str, Any]) -> tuple[str, str]:
     """Fallback for check types without a dedicated writer: trim boilerplate from the stored text."""
+    if not isinstance(finding, dict):
+        return "Public record observation", ""
     title = _TITLE_PREFIXES.sub("", clean(finding.get("title"))) or clean(finding.get("title"))
     summary = first_sentence(finding.get("summary"))
     return title or "Public record observation", summary

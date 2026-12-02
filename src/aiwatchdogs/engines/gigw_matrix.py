@@ -53,7 +53,7 @@ W1_CHECK_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
     ("website_policies_link", "Website policies link", "lifecycle", "GIGW 3.0", "Homepage links to Website Policies (Copyright, Hyperlinking, Privacy, CAP/CRP/CMAP, Terms & Conditions)."),
     ("privacy_policy_link", "Privacy policy", "lifecycle", "GIGW 3.0", "Published Privacy Policy link or section on homepage / Website Policies page."),
     ("terms_copyright_link", "Terms & copyright policy", "lifecycle", "GIGW 3.0", "Published Terms & Conditions and/or Copyright Policy link or section."),
-    ("external_link_notice", "External link indication", "lifecycle", "GIGW 3.0", "Hyperlinking policy or external-link indicator (target='_blank' / external warning) on non-government links."),
+    ("external_link_notice", "External link indication", "lifecycle", "GIGW 3.0", "Hyperlinking policy or user-perceivable external-link notice/label on non-government links."),
     ("no_under_construction", "No under-construction stubs", "lifecycle", "GIGW 3.0", "Sampled pages are free from 'under construction' / 'coming soon' placeholder text."),
     ("bilingual_unicode", "Bilingual & Unicode", "lifecycle", "GIGW 3.0", "UTF-8/Unicode encoding declared and Hindi/regional language switcher or bilingual text present."),
     ("img_alt_text", "Image alt attributes (1.1.1)", "accessibility", "GIGW 3.0", "All <img> elements on homepage carry an alt attribute."),
@@ -75,7 +75,7 @@ W1_CHECK_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
     ("acts_tenders_link", "Acts, Rules, Tenders & Schemes", "rti_act", "RTI Act 2005", "Public governance disclosure links: Acts/Rules/Manuals, Tenders/Procurement, Budget/Annual Reports, Schemes, or Open Data."),
     ("gov_email_domain", "Official @gov.in / @nic.in email", "statutory_security_data", "GoI Statutory & Policy", "Observed public email uses official @gov.in / @nic.in government domain rather than commercial webmail (domain class only, zero email strings stored)."),
     ("accessibility_link", "Accessibility / Screen Reader link", "statutory_rights_governance", "GoI Statutory & Policy", "Screen Reader Access or Accessibility Statement link per RPwD Rule 15(1)(c)(i) and GIGW."),
-    ("hindi_english_bilingual", "Hindi & English bilingual (OLA)", "statutory_rights_governance", "GoI Statutory & Policy", "UTF-8 homepage provides both English and Hindi (Devanagari script or explicit Hindi switcher) for Official Languages Act Sec 3(3) checks."),
+    ("hindi_english_bilingual", "Hindi & English bilingual (OLA)", "statutory_rights_governance", "GoI Statutory & Policy", "UTF-8 homepage provides both English and identifiable Hindi (lang='hi' or explicit Hindi switcher) for Official Languages Act Sec 3(3) checks."),
     ("stqc_cqw_badge", "STQC CQW / GIGW badge", "statutory_security_data", "GoI Statutory & Policy", "Explicit STQC Certified Quality Website (CQW) or GIGW conformity certification badge/statement on homepage."),
     ("no_legacy_plugins", "No Flash / Silverlight / ActiveX", "statutory_security_data", "GoI Statutory & Policy", "Homepage markup is free of deprecated proprietary browser plugins (<applet>, Flash .swf, Silverlight, ActiveX clsid)."),
     ("open_data_link", "Open Data / machine-readable link", "statutory_security_data", "GoI Statutory & Policy", "Homepage links to data.gov.in, an Open Data / Datasets section, or machine-readable .csv/.json/.xml/.ods datasets (NDSAP)."),
@@ -140,7 +140,7 @@ RTI_SEC24_EXEMPT_BASE_DOMAINS: frozenset[str] = frozenset(
 
 def is_rti_sec24_exempt(domain: str) -> bool:
     """Return True if *domain* matches a verified RTI Act Section 24 / Second Schedule host."""
-    host = domain.strip().lower().removeprefix("www.")
+    host = domain.strip().rstrip(".").lower().removeprefix("www.")
     if not host:
         return False
     return any(host == base or host.endswith("." + base) for base in RTI_SEC24_EXEMPT_BASE_DOMAINS)
@@ -213,7 +213,7 @@ def host_matches_applicability(
 ) -> bool:
     """Return True iff *domain* falls within the statutory/policy scope named by *applicability*."""
     scope = (applicability or "all_gov_in_websites").strip().lower()
-    host = domain.strip().lower().removeprefix("www.")
+    host = domain.strip().rstrip(".").lower().removeprefix("www.")
     if not host:
         return False
     if scope == "all_gov_in_websites":

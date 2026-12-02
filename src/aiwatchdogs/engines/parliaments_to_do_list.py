@@ -16,6 +16,7 @@ Implementation Report PDFs), deterministically verifies each formal assurance, a
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -490,50 +491,115 @@ def _norm_ref(val: Any) -> str:
     return _MULTI_SPACE_RE.sub("", str(val or "")).strip().upper()
 
 
+def _norm_qtype(val: Any) -> str:
+    s = _MULTI_SPACE_RE.sub(" ", str(val or "")).strip().upper()
+    if not s:
+        return ""
+    if s in {"SQ", "STARRED", "STARRED QUESTION", "S"} or s.startswith("STARRED"):
+        return "SQ"
+    if s in {"USQ", "UNSTARRED", "UNSTARRED QUESTION", "U", "US"} or s.startswith("UNSTARRED"):
+        return "USQ"
+    return s
+
+
+def _safe_http_url(raw: Any) -> str | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        validate_safe_http_url(s, require_https=False, allow_private=False)
+        return s
+    except ValueError:
+        return None
+
+
 def _select_matching_assurance_rows(
     primary_rows: list[dict[str, Any]],
     spec: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Deterministically match the task's target assurance row(s) inside a Digital Sansad JSON response."""
+    """Deterministically match the task's target assurance row(s) inside a Digital Sansad JSON response.
+
+    R3-004 & R4-MED-36:
+    1. Prefer exact assurance ID matches (``oassuNo`` / ``assuNo``) strictly BEFORE any fallback.
+    2. Never let supplemental rows from another assurance supply the target's status.
+    3. Enforce House, Lok Sabha number (when provided), and SQ/USQ question type consistency so
+       cross-Lok-Sabha or SQ-vs-USQ wrong-row fallbacks never occur.
+    """
     if not primary_rows:
         return None, []
 
     house_code = str(spec.get("house_code") or "").strip().upper()
     target_ref = _norm_ref(spec.get("assurance_ref"))
     target_oassu = _norm_ref(spec.get("oassu_no") or target_ref.removeprefix("RS-"))
+    target_ls = _extract_int_opt(spec.get("loksabha")) if house_code != "RS" else 0
     target_session = str(spec.get("session") or "").strip()
     target_qno = str(spec.get("question_no") or "").strip()
-    target_qtype = str(spec.get("question_type") or "").strip().upper()
+    target_qtype = _norm_qtype(spec.get("question_type"))
     target_member = _MULTI_SPACE_RE.sub(" ", str(spec.get("member") or "")).strip().lower()
 
-    matched: list[dict[str, Any]] = []
+    exact_matches: list[dict[str, Any]] = []
+    fallback_matches: list[dict[str, Any]] = []
+
     for row in primary_rows:
-        if house_code == "RS" or ("oassuNo" in row and "assuNo" not in row):
+        is_rs_row = "oassuNo" in row and "assuNo" not in row
+        is_ls_row = "assuNo" in row and "oassuNo" not in row
+
+        if house_code == "RS" or (not house_code and is_rs_row):
+            if is_ls_row:
+                continue
             row_oassu = _norm_ref(row.get("oassuNo"))
             row_sess = str(row.get("session") or "").strip()
             row_qno = str(row.get("qno") or "").strip()
-            if target_oassu and row_oassu and row_oassu == target_oassu:
-                matched.append(row)
-            elif target_ref and row_oassu and f"RS-{row_oassu}" == target_ref:
-                matched.append(row)
-            elif target_session and target_qno and row_sess == target_session and row_qno == target_qno:
-                matched.append(row)
-        else:
-            row_assu = _norm_ref(row.get("assuNo"))
-            row_sess = str(row.get("session") or "").strip()
-            row_qno = str(row.get("qno") or "").strip()
-            row_qtype = str(row.get("qtype") or "").strip().upper()
-            if target_ref and row_assu and row_assu == target_ref:
-                matched.append(row)
-            elif (
-                target_session
+            row_qtype = _norm_qtype(row.get("qtype") or row.get("questionType"))
+
+            if (target_oassu and row_oassu and row_oassu == target_oassu) or (
+                target_ref and row_oassu and f"RS-{row_oassu}" == target_ref
+            ):
+                exact_matches.append(row)
+                continue
+
+            # Fallback only when row does NOT carry a conflicting explicit oassuNo
+            has_conflicting_id = bool(row_oassu and (target_oassu or target_ref))
+            if (
+                not has_conflicting_id
+                and target_session
                 and target_qno
                 and row_sess == target_session
                 and row_qno == target_qno
-                and (not target_qtype or not row_qtype or row_qtype == target_qtype)
+                and (not target_qtype or (bool(row_qtype) and row_qtype == target_qtype))
             ):
-                matched.append(row)
+                fallback_matches.append(row)
+        else:
+            if is_rs_row:
+                continue
+            row_assu = _norm_ref(row.get("assuNo"))
+            row_ls = _extract_int_opt(row.get("loksabha"))
+            row_sess = str(row.get("session") or "").strip()
+            row_qno = str(row.get("qno") or "").strip()
+            row_qtype = _norm_qtype(row.get("qtype") or row.get("questionType"))
 
+            if target_ls > 0 and row_ls > 0 and row_ls != target_ls:
+                continue
+
+            if target_ref and row_assu and row_assu == target_ref:
+                exact_matches.append(row)
+                continue
+
+            # Fallback only when row does NOT carry a conflicting explicit assuNo,
+            # matches Lok Sabha (no cross-LS fallback), and matches SQ/USQ (no SQ/USQ cross-fallback).
+            has_conflicting_id = bool(row_assu and target_ref)
+            if (
+                not has_conflicting_id
+                and target_session
+                and target_qno
+                and row_sess == target_session
+                and row_qno == target_qno
+                and (not target_ls or row_ls == 0 or row_ls == target_ls)
+                and (not target_qtype or (bool(row_qtype) and row_qtype == target_qtype))
+            ):
+                fallback_matches.append(row)
+
+    matched = exact_matches if exact_matches else fallback_matches
     if not matched:
         return None, []
 
@@ -602,6 +668,7 @@ class AssuranceAssessment:
     signal_category: str
     rule_triggered: str
     severity: str
+    chronology_error: str | None = None
 
 
 def evaluate_assurance(
@@ -665,8 +732,14 @@ def _extract_int_opt(val: Any) -> int:
     if val is None or isinstance(val, bool) or str(val).strip() == "":
         return 0
     try:
-        return max(0, int(float(str(val).strip())))
+        parsed = float(str(val).strip())
     except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(parsed):
+        return 0
+    try:
+        return max(0, int(parsed))
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -710,7 +783,16 @@ def assess_assurance_records(
     promise_date_iso = promise_dt.isoformat() if promise_dt else str(spec.get("promise_date") or "").strip()
     as_of_dt = parse_parliament_date(as_of_date_iso) if as_of_date_iso else None
     resolved_as_of_iso = as_of_dt.isoformat() if as_of_dt is not None else None
-    days_elapsed = max(0, (as_of_dt - promise_dt).days) if (promise_dt is not None and as_of_dt is not None) else None
+    chronology_error: str | None = None
+    if promise_dt is not None and as_of_dt is not None:
+        raw_elapsed = (as_of_dt - promise_dt).days
+        if raw_elapsed < 0:
+            days_elapsed: int | None = None
+            chronology_error = "as_of_date_precedes_promise_date"
+        else:
+            days_elapsed = raw_elapsed
+    else:
+        days_elapsed = None
     fiscal_year = _indian_fy_from_date(promise_dt, fallback_session=session)
 
     raw_status = clean_parliament_text(row.get("status") or spec.get("raw_status") or "", max_len=60)
@@ -761,13 +843,22 @@ def assess_assurance_records(
     )
     remarks_clean = clean_parliament_text(row.get("remarks"), max_len=280) or None
     imp_record_no, imp_laid_date = parse_ls_imp_record_no(row.get("impRecordNo"))
-    raw_ir_url = str(row.get("irUrl") or "").strip()
-    ir_url = raw_ir_url if raw_ir_url.startswith("https://") else None
+    ir_url = _safe_http_url(row.get("irUrl"))
 
     # 3. What the follow-up actually answered
     followup_date: date | None = None
     fulfillment_days: int | None = None
     followup_text_status = "no_implementation_statement"
+
+    def _compute_fulfillment_days(fdt: date | None) -> int | None:
+        nonlocal chronology_error
+        if fdt is None or promise_dt is None:
+            return None
+        delta = (fdt - promise_dt).days
+        if delta < 0:
+            chronology_error = chronology_error or "followup_date_precedes_promise_date"
+            return None
+        return delta
 
     if recorded_status == "pending":
         followup_text_status = "no_implementation_statement"
@@ -787,8 +878,7 @@ def assess_assurance_records(
         )
     elif recorded_status == "partly_implemented":
         followup_date = imp_laid_date or parse_remarks_date(remarks_clean) or ir_extracted_date
-        if followup_date is not None and promise_dt is not None:
-            fulfillment_days = max(0, (followup_date - promise_dt).days)
+        fulfillment_days = _compute_fulfillment_days(followup_date)
         if secondary_role == "implementation_report_pdf" and ir_text_status == "readable_ir_pdf" and ir_excerpt:
             followup_text_status = "readable_ir_pdf"
             followup_answer = (
@@ -820,8 +910,7 @@ def assess_assurance_records(
     elif recorded_status == "dropped":
         followup_text_status = "dropped_by_committee"
         followup_date = parse_remarks_date(remarks_clean)
-        if followup_date is not None and promise_dt is not None:
-            fulfillment_days = max(0, (followup_date - promise_dt).days)
+        fulfillment_days = _compute_fulfillment_days(followup_date)
         remark_clause = f" ({remarks_clean})" if remarks_clean else ""
         followup_answer = (
             f"Assurance was closed as {raw_status or 'DROPPED'} without a laid Implementation Statement{remark_clause}."
@@ -834,8 +923,7 @@ def assess_assurance_records(
             if explicit_rs_date is not None:
                 break
         followup_date = imp_laid_date or explicit_rs_date or ir_extracted_date or parse_remarks_date(remarks_clean)
-        if followup_date is not None and promise_dt is not None:
-            fulfillment_days = max(0, (followup_date - promise_dt).days)
+        fulfillment_days = _compute_fulfillment_days(followup_date)
 
         if secondary_role == "implementation_report_pdf" and secondary_pages:
             if ir_text_status == "readable_ir_pdf" and ir_excerpt:
@@ -937,6 +1025,7 @@ def assess_assurance_records(
             signal_category=signal_category,
             rule_triggered=rule_triggered,
             severity=severity,
+            chronology_error=chronology_error,
         ),
         sec_sha_from_recs,
     )
@@ -952,11 +1041,13 @@ def run_p6_parliamentary_assurances(
     as_of_dt = parse_parliament_date(ctx.get("as_of_date")) or parse_parliament_date(spec.get("as_of_date"))
     as_of_iso: str | None = as_of_dt.isoformat() if as_of_dt is not None else None
 
-    retrieval_url = str(ctx.get("retrieval_url") or ctx.get("dataset_url") or "").strip()
-    secondary_url = str(ctx.get("secondary_url") or ctx.get("secondary_dataset_url") or "").strip()
-    portal_url = str(
-        spec.get("portal_url") or ctx.get("source_landing_page") or "https://sansad.in"
-    ).strip()
+    retrieval_url = _safe_http_url(ctx.get("retrieval_url") or ctx.get("dataset_url")) or ""
+    secondary_url = _safe_http_url(ctx.get("secondary_url") or ctx.get("secondary_dataset_url")) or ""
+    portal_url = (
+        _safe_http_url(spec.get("portal_url"))
+        or _safe_http_url(ctx.get("source_landing_page"))
+        or "https://sansad.in"
+    )
     expected_sha = str(ctx.get("expected_sha256") or "").strip().lower() or None
     expected_sec_sha = (
         str(ctx.get("secondary_expected_sha256") or ctx.get("secondary_sha256") or "").strip().lower() or None
@@ -971,6 +1062,18 @@ def run_p6_parliamentary_assurances(
         "amount_type": "parliamentary_assurances",
         "unevaluable_count": 0,
     }
+
+    if ctx.get("digest_verified") is False or ctx.get("secondary_digest_verified") is False:
+        meta["unevaluable_count"] = 1
+        meta["verdict"] = "unevaluable"
+        meta["reason"] = "digest_verification_failed"
+        return (
+            [],
+            0,
+            0.0,
+            "P6 unevaluable: artifact SHA-256 verification failed.",
+            meta,
+        )
 
     if not records or not spec or not spec.get("assurance_ref"):
         meta["unevaluable_count"] = 1
@@ -993,16 +1096,61 @@ def run_p6_parliamentary_assurances(
             meta,
         )
 
-    if assessment.recorded_status == "pending" and assessment.as_of_date_iso is None:
+    # R4-MED-36: Do NOT silently clamp negative durations to 0 — fail closed as unevaluable/incompatible!
+    if assessment.chronology_error:
         meta["unevaluable_count"] = 1
-        meta["reason"] = "missing_as_of_date"
+        meta["verdict"] = "unevaluable"
+        meta["reason"] = assessment.chronology_error
         return (
             [],
             0,
             0.0,
             (
-                f"P6 unevaluable ({assessment.assurance_ref}): explicit as_of_date is required to evaluate "
-                f"elapsed days on a pending assurance deterministically."
+                f"P6 unevaluable ({assessment.assurance_ref}): incompatible dates detected "
+                f"({assessment.chronology_error}; promise_date={assessment.promise_date_iso}, "
+                f"followup_date={assessment.followup_date_iso}, as_of_date={assessment.as_of_date_iso})."
+            ),
+            meta,
+        )
+
+    if assessment.recorded_status == "pending" and (assessment.as_of_date_iso is None or assessment.days_elapsed is None):
+        meta["unevaluable_count"] = 1
+        meta["verdict"] = "unevaluable"
+        meta["reason"] = "missing_as_of_date" if assessment.as_of_date_iso is None else "missing_promise_date"
+        return (
+            [],
+            0,
+            0.0,
+            (
+                f"P6 unevaluable ({assessment.assurance_ref}): explicit as_of_date and valid promise_date "
+                f"are required to evaluate elapsed days on a pending assurance deterministically."
+            ),
+            meta,
+        )
+
+    # R4-MED-36: Do NOT falsely clear when Implementation Report PDF is unloaded or status is unrecognized!
+    if not assessment.flagged and (
+        assessment.followup_text_status in {"ir_url_unloaded", "unknown_status"}
+        or (
+            assessment.recorded_status == "fully_implemented"
+            and assessment.secondary_role == "implementation_report_pdf"
+            and assessment.secondary_pdf_pages == 0
+        )
+    ):
+        meta["unevaluable_count"] = 1
+        meta["verdict"] = "unevaluable"
+        meta["reason"] = (
+            "ir_pdf_unloaded"
+            if assessment.followup_text_status == "ir_url_unloaded" or assessment.secondary_role == "implementation_report_pdf"
+            else "unknown_status"
+        )
+        return (
+            [],
+            0,
+            0.0,
+            (
+                f"P6 unevaluable ({assessment.assurance_ref}): cannot clear assurance because "
+                f"follow-up verification is incomplete ({meta['reason']})."
             ),
             meta,
         )

@@ -284,10 +284,44 @@ def _needs_who(label: str, who: str, authority: str) -> bool:
 
 
 def _balanced(text: str) -> str:
-    """Drop a trailing bracket that never closes (names cut short at the source)."""
+    """Drop unbalanced brackets (names cut short at the source) without mangling valid pairs."""
     if text.count("(") > text.count(")"):
         text = text[: text.rfind("(")]
+    elif text.count(")") > text.count("("):
+        # Remove stray closing parens that have no matching opener.
+        depth = 0
+        kept: list[str] = []
+        for ch in text:
+            if ch == "(":
+                depth += 1
+                kept.append(ch)
+            elif ch == ")":
+                if depth > 0:
+                    depth -= 1
+                    kept.append(ch)
+            else:
+                kept.append(ch)
+        text = "".join(kept)
     return clean(text)
+
+
+def _unwrap_outer_parens(text: str) -> str:
+    """Strip a single enclosing pair of parens only when index 0 matches the final character.
+
+    Preserves multi-group strings such as ``(Prelims) and (Mains)``.
+    """
+    if len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+        depth = 0
+        for idx, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(text) - 1:
+                    return text
+        if depth == 0:
+            return text[1:-1]
+    return text
 
 
 def _shorter(desc: str) -> list[str]:
@@ -624,7 +658,14 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
 
     special = _special(m, exam, stage, dtype)
     if special and special[0]:
-        return _cap(special[0]).rstrip("."), special[1] or brief
+        sp_head = _cap(special[0]).rstrip(".")
+        sp_brief = special[1] or brief
+        if not (scan_forbidden_terms(sp_head) or _CAUTION.search(sp_head)):
+            if scan_forbidden_terms(sp_brief) or _CAUTION.search(sp_brief):
+                sp_brief = _template_brief(m, dtype, days, authority, corrigendum)
+                if scan_forbidden_terms(sp_brief) or _CAUTION.search(sp_brief):
+                    sp_brief = ""
+            return sp_head, sp_brief
 
     who = _who(authority)
     label = _label(exam, authority, who)
@@ -666,9 +707,7 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
         subjects = [_join(lead, n) for n in names] + names if label else [who]
         subjects = list(dict.fromkeys(x for x in subjects if x))
         if cycle:
-            rest = cycle.group(2).strip(" —–-")
-            if rest.startswith("(") and rest.endswith(")"):
-                rest = rest[1:-1]
+            rest = _unwrap_outer_parens(cycle.group(2).strip(" —–-"))
             descs = _shorter(_sentence_case(_fresh(_tidy(rest), label))) if rest else []
             cycle_name = "" if cycle.group(1).split(" ")[-1][:4] in label else cycle.group(1)
             span = f" by {fmt_days(days)}" if days else ""
@@ -700,4 +739,8 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
             headline = _cap(_verb_headline(who, generic_core, False, dtype, days, templated))
     if not headline:
         return "", ""
+    if scan_forbidden_terms(brief) or _CAUTION.search(brief):
+        brief = _template_brief(m, dtype, days, authority, corrigendum)
+        if scan_forbidden_terms(brief) or _CAUTION.search(brief):
+            brief = ""
     return headline.rstrip("."), brief

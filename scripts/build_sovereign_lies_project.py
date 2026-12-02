@@ -42,7 +42,9 @@ import json
 import logging
 import math
 import multiprocessing
+import os
 import re
+import secrets
 import sys
 import time
 import unicodedata
@@ -53,11 +55,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
-import httpx
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.append(str(REPO_ROOT / "src"))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _safe_http import safe_fetch_bytes  # noqa: E402
 
 from aiwatchdogs.core.safety import (  # noqa: E402
     contains_pii,
@@ -1435,29 +1440,44 @@ def _fetch_one_url(
     last_err: Exception | None = None
     for attempt in range(3):
         try:
-            with httpx.Client(headers=headers, follow_redirects=True, timeout=35.0) as client:
-                r1 = client.get(clean_u)
-                if r1.status_code != 200:
-                    raise RuntimeError(f"HTTP {r1.status_code} for {clean_u}")
-                raw1 = r1.content
-                if len(raw1) < 40:
-                    raise RuntimeError(f"Body too small ({len(raw1)}B) for {clean_u}")
-                sha1 = hashlib.sha256(raw1).hexdigest()
-                if expected_sha and sha1 != expected_sha:
+            r1 = safe_fetch_bytes(
+                clean_u,
+                headers=headers,
+                timeout=35.0,
+                retries=1,
+                retry_backoff=0.0,
+                require_https=True,
+            )
+            raw1 = r1.content
+            if len(raw1) < 40:
+                raise RuntimeError(f"Body too small ({len(raw1)}B) for {clean_u}")
+            sha1 = hashlib.sha256(raw1).hexdigest()
+            if expected_sha and sha1 != expected_sha:
+                raise RuntimeError(
+                    f"SHA-256 mismatch for {clean_u}: expected {expected_sha}, got {sha1}"
+                )
+            if double_check:
+                r2 = safe_fetch_bytes(
+                    clean_u,
+                    headers=headers,
+                    timeout=35.0,
+                    retries=1,
+                    retry_backoff=0.0,
+                    require_https=True,
+                )
+                sha2 = hashlib.sha256(r2.content).hexdigest()
+                if sha2 != sha1:
                     raise RuntimeError(
-                        f"SHA-256 mismatch for {clean_u}: expected {expected_sha}, got {sha1}"
+                        f"Byte-stability drift on {clean_u}: {sha1[:12]} != {sha2[:12]}"
                     )
-                if double_check:
-                    r2 = client.get(clean_u)
-                    if r2.status_code != 200:
-                        raise RuntimeError(f"Second GET HTTP {r2.status_code} for {clean_u}")
-                    sha2 = hashlib.sha256(r2.content).hexdigest()
-                    if sha2 != sha1:
-                        raise RuntimeError(
-                            f"Byte-stability drift on {clean_u}: {sha1[:12]} != {sha2[:12]}"
-                        )
-                fp.write_bytes(raw1)
-                return clean_u, sha1, len(raw1), fp
+            tmp_fp = fp.with_name(f".{fp.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+            try:
+                tmp_fp.write_bytes(raw1)
+                os.replace(tmp_fp, fp)
+            finally:
+                if tmp_fp.exists():
+                    tmp_fp.unlink(missing_ok=True)
+            return clean_u, sha1, len(raw1), fp
         except Exception as exc:
             last_err = exc
             time.sleep(0.7 * (attempt + 1))
@@ -1493,20 +1513,24 @@ def _parse_blob_worker(args: tuple[str, str, str, str]) -> tuple[str, str, str, 
         expected_sha256=sha,
     )
     pages = len(ds.records) if ds.format == "pdf" else 1
-    pc_file.write_text(
-        json.dumps(
-            {
-                "url": url,
-                "sha256": ds.sha256,
-                "fmt": ds.format,
-                "byte_size": ds.byte_size,
-                "pages": pages,
-                "records": ds.records,
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+    payload_txt = json.dumps(
+        {
+            "url": url,
+            "sha256": ds.sha256,
+            "fmt": ds.format,
+            "byte_size": ds.byte_size,
+            "pages": pages,
+            "records": ds.records,
+        },
+        ensure_ascii=False,
     )
+    tmp_pc = pc_file.with_name(f".{pc_file.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    try:
+        tmp_pc.write_text(payload_txt, encoding="utf-8")
+        os.replace(tmp_pc, pc_file)
+    finally:
+        if tmp_pc.exists():
+            tmp_pc.unlink(missing_ok=True)
     return url, ds.sha256, ds.format, ds.byte_size, pages, ds.records
 
 

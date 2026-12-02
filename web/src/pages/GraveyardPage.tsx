@@ -108,9 +108,12 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const loadedCountRef = useRef(0);
+  loadedCountRef.current = entries.length;
+  const lastFilterKeyRef = useRef('');
 
   const loadPage = useCallback(
-    async (offset: number, append: boolean) => {
+    async (offset: number, append: boolean, preserveLoaded = false) => {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -119,7 +122,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
       if (append) {
         setLoadingMore(true);
         setLoadMoreError(null);
-      } else {
+      } else if (!preserveLoaded) {
         setLoading(true);
         setLoadingMore(false);
         setError(null);
@@ -132,6 +135,20 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
           { signal: controller.signal },
         );
         if (reqId !== requestSeqRef.current) return;
+        if (preserveLoaded) {
+          // Refresh the head page without collapsing already loaded pagination pages.
+          setEntries((prev) => {
+            const byId = new Map(res.entries.map((x) => [x.id, x]));
+            const headIds = new Set(res.entries.map((x) => x.id));
+            const tail = prev.filter((x) => !headIds.has(x.id));
+            const merged = [...res.entries.map((x) => byId.get(x.id)!), ...tail];
+            setNextOffset(merged.length);
+            return merged;
+          });
+          setTotal(res.total);
+          if (res.projects.length > 0) setProjects(res.projects);
+          return;
+        }
         setNextOffset(offset + res.entries.length);
         setEntries((prev) => {
           if (!append) return res.entries;
@@ -149,7 +166,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
         const msg = err instanceof Error ? err.message : 'Failed to load the graveyard';
         if (append) {
           setLoadMoreError(msg);
-        } else {
+        } else if (!preserveLoaded) {
           setError(msg);
         }
       } finally {
@@ -163,12 +180,16 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
   );
 
   useEffect(() => {
-    void loadPage(0, false);
+    const filterKey = `${cause}|${project}`;
+    const isSameFilterRefresh =
+      lastFilterKeyRef.current === filterKey && loadedCountRef.current > PAGE_SIZE;
+    lastFilterKeyRef.current = filterKey;
+    void loadPage(0, false, isSameFilterRefresh);
     return () => {
       requestSeqRef.current += 1;
       abortRef.current?.abort();
     };
-  }, [loadPage, refreshTick]);
+  }, [loadPage, cause, project, refreshTick]);
 
   const filtered = Boolean(cause || project);
 

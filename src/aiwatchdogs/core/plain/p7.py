@@ -95,7 +95,9 @@ _BODY_NOUNS: tuple[tuple[str, str], ...] = (
 # one-person firm, and people are never named.
 _COMPANY_END = re.compile(r"\b(?:ltd|limited|llp|inc)\.?$", re.IGNORECASE)
 _PERSON_MARK = re.compile(
-    r"\b(?:prop|proprietor|jv|shri|sri|smt|mr|mrs|md|late|s/o|w/o|d/o|c/o)\b|[,/()\[\]]", re.IGNORECASE
+    r"\b(?:prop|proprietor|sole\s+proprietor(?:ship)?|opc|one\s+person\s+company|"
+    r"jv|shri|sri|smt|kumari|mr|mrs|ms|md|late|s/o|w/o|d/o|c/o)\b|[,/()\[\]]",
+    re.IGNORECASE,
 )
 _LOWER_WORDS = {"and", "of", "the", "for", "in", "at", "to", "on", "under", "by", "with", "cum"}
 _TITLE_WORDS = {"LTD": "Ltd", "PVT": "Pvt", "CO": "Co", "INC": "Inc"}
@@ -511,16 +513,22 @@ def _wins(m: dict[str, Any]) -> int | None:
     return wins if wins is not None and wins >= 2 else None
 
 
+def _pct_share(value: Any) -> float | None:
+    """Valid percentage share strictly within (0, 100]; guards against corrupted/unbounded values like 500%."""
+    n = num(value)
+    return n if n is not None and 0 < n <= 100.0 else None
+
+
 def _award_total(finding: dict[str, Any], m: dict[str, Any], wins: int) -> int | None:
     """All awards the records list for the same buyer chain, the base of the count share.
 
     The engine stores the share but prints its base only in the summary, so the base is read from there
     and kept only when it reproduces the stored share.
     """
-    share = num(m.get("winner_share_by_count_pct"))
+    share = _pct_share(m.get("winner_share_by_count_pct"))
     summary = finding.get("summary")
     found = _AWARD_TOTAL.search(summary) if isinstance(summary, str) else None
-    if share is None or share <= 0 or found is None:
+    if share is None or found is None:
         return None
     total = _int(found.group(1).replace(",", ""))
     if total is None or total < wins or abs(round(wins / total * 100.0, 2) - share) > 0.011:
@@ -597,8 +605,8 @@ def _repeat_winner(
     authority = body.name
     full = _with_state(authority, state)
     triggers = _triggers(m)
-    count_share = num(m.get("winner_share_by_count_pct"))
-    value_share = num(m.get("winner_share_by_value_pct"))
+    count_share = _pct_share(m.get("winner_share_by_count_pct"))
+    value_share = _pct_share(m.get("winner_share_by_value_pct"))
     total = _award_total(finding, m, wins)
     noun = _noun(body)
     notable = bool(triggers & {"P7-HIGH-AWARD-COUNT-SHARE", "P7-HIGH-AWARD-VALUE-SHARE"}) or (
@@ -656,8 +664,8 @@ def _repeat_winner(
 
 
 def _rate_sentence(m: dict[str, Any], body: _Body) -> str:
-    rate = num(m.get("authority_single_bid_rate_pct"))
-    if "P7-HIGH-AUTHORITY-SB-RATE" not in _triggers(m) or not rate or not 0 < rate <= 100:
+    rate = _pct_share(m.get("authority_single_bid_rate_pct"))
+    if "P7-HIGH-AUTHORITY-SB-RATE" not in _triggers(m) or rate is None:
         return ""
     return f"Among the {_noun(body)}'s tenders with a bid count, {fmt_pct(rate)} had {_single_valid_wording(m)}."
 

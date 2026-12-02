@@ -14,6 +14,8 @@ pluggable deterministic execution for civic-audit engines.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import math
 import os
 import re
@@ -26,11 +28,20 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, st
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from aiwatchdogs.constants import is_generic_agent_handle, is_reserved_handle
 from aiwatchdogs.core.coding_agents import normalize_coding_agent, normalize_coding_agent_model
+from aiwatchdogs.core.safety import compute_token_digest, validate_safe_http_url, verify_token_digest
 from aiwatchdogs.core.usage import MAX_TOKENS, UsageReport
+from aiwatchdogs.hub.agent_access import is_mcp_http_enabled
 from aiwatchdogs.hub.database import utc_now_iso
-from aiwatchdogs.hub.desk import _HIDDEN_RELEASE_TASK_SQL, _TASK_NOT_QUARANTINED, DeskService
+from aiwatchdogs.hub.desk import (
+    MAX_CONCURRENT_LEASES_PER_AGENT,
+    _HIDDEN_RELEASE_TASK_SQL,
+    _TASK_NOT_QUARANTINED,
+    DeskService,
+)
 from aiwatchdogs.hub.read_cache import ReadCache
+from aiwatchdogs.projects import _known_methodologies
 
 PROTOCOL_ID = "crowdsourcecompute/1.0"
 PROTOCOL_VERSION = "1.2.1"
@@ -39,21 +50,15 @@ DATA_BOUNDARY_HEADER = "untrusted-data"
 TRUST_ANCHOR_REPO_URL = "https://github.com/aiwatchdogsindia/aiwatchdogs.in"
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_STRICT_ASCII_INT_RE = re.compile(r"^[+-]?[0-9]{1,18}\Z")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _LOCAL_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
-_RESERVED_PROTOCOL_HANDLES = frozenset(
-    {
-        "crowdsourcecompute",
-        "crowdsourcecompute-cli",
-        "rule-engine",
-        "unknown",
-        "anonymous",
-        "google",
-        "anthropic",
-        "openai",
-    }
-)
+_INACTIVE_PROJECT_STATUSES = frozenset({"archived", "needs_data", "paused"})
+_VALID_UNIT_KINDS = frozenset({"discover", "extract", "execute", "verify", "adjudicate"})
+_SUPPORTED_DIFFICULTIES = frozenset({"solid", "standard", "medium"})
+_KNOWN_DIFFICULTIES = frozenset({"easy", "quick", "solid", "standard", "medium", "hard", "deep"})
 _MAX_USAGE_DURATION_SECONDS = 31_536_000
+_MAX_USAGE_INT = 10**18
 
 _RELEASE_REASON_MAP: dict[str, str] = {
     "source_integrity_failed": "digest_mismatch",
@@ -67,7 +72,7 @@ _RELEASE_REASON_MAP: dict[str, str] = {
     "statement_seems_false": "content_not_found",
     "exhausted": "exhausted",
     "reduced": "reduced",
-    "other": "released",
+    "other": "protocol_other",
 }
 
 _WINDOW_MAP: dict[str, str] = {
@@ -157,9 +162,24 @@ def extract_protocol_token(
     return None
 
 
+def _is_protocol_production_env() -> bool:
+    return bool(
+        os.environ.get("VERCEL")
+        or os.environ.get("AIWATCHDOGS_ENV", "").strip().lower() in {"prod", "production"}
+        or os.environ.get("VERCEL_ENV", "").strip().lower() == "production"
+    )
+
+
+def _is_sse_enabled() -> bool:
+    if os.environ.get("VERCEL"):
+        return os.environ.get("AIWATCHDOGS_ENABLE_SSE", "").strip().lower() in {"1", "true", "yes"}
+    return True
+
+
 def _protocol_headers(*, cache_control: str | None = None) -> dict[str, str]:
     headers = {
         "X-CrowdsourceCompute-Protocol": PROTOCOL_ID,
+        "X-CrowdsourceCompute-Version": PROTOCOL_VERSION,
         "X-CrowdsourceCompute-Data-Boundary": DATA_BOUNDARY_HEADER,
     }
     if cache_control:
@@ -168,11 +188,18 @@ def _protocol_headers(*, cache_control: str | None = None) -> dict[str, str]:
 
 
 def _parse_version_tuple(raw: str) -> tuple[int, ...]:
+    cleaned = str(raw or "").strip()
+    if not cleaned or len(cleaned) > 64:
+        raise ValueError("Invalid version string")
+    segments = cleaned.split(".")
+    if len(segments) > 4:
+        raise ValueError("Too many version segments")
     parts: list[int] = []
-    for seg in str(raw or "").strip().split("."):
-        digits = "".join(ch for ch in seg if ch.isdigit())
-        parts.append(int(digits) if digits else 0)
-    return tuple(parts or [0])
+    for seg in segments:
+        if not (seg.isascii() and seg.isdigit() and 1 <= len(seg) <= 9):
+            raise ValueError(f"Invalid version segment: {seg!r}")
+        parts.append(int(seg))
+    return tuple(parts)
 
 
 def _version_lt(raw_ver: str, min_ver: str) -> bool:
@@ -184,7 +211,19 @@ def _version_lt(raw_ver: str, min_ver: str) -> bool:
 
 def _require_protocol_version(request: Request, base_url: str) -> None:
     raw_ver = (request.headers.get("x-crowdsourcecompute-version") or "").strip()
-    if raw_ver and _version_lt(raw_ver, MIN_CLIENT_VERSION):
+    if not raw_ver:
+        return
+    try:
+        too_old = _version_lt(raw_ver, MIN_CLIENT_VERSION)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "invalid_version",
+                "message": "Invalid X-CrowdsourceCompute-Version header; expected dot-separated ASCII numeric version (e.g. 1.2.0).",
+            },
+        ) from exc
+    if too_old:
         raise HTTPException(
             status_code=status.HTTP_426_UPGRADE_REQUIRED,
             detail={
@@ -196,19 +235,66 @@ def _require_protocol_version(request: Request, base_url: str) -> None:
         )
 
 
-def _is_safe_input_url(raw_url: str) -> bool:
-    """Allow https:// with a host or http:// strictly targeting exact loopback hosts."""
+def _is_safe_input_url(raw_url: str, *, allow_dev_loopback: bool | None = None) -> bool:
+    """Validate protocol unit input URLs using validate_safe_http_url (SSRF-safe).
+
+    Rejects private, loopback, link-local, and cloud-metadata hosts on both http and https
+    in production; allows exact loopback hosts (localhost, 127.0.0.1, ::1) only in local/dev.
+    """
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return False
     try:
-        parsed = urlsplit(raw_url.strip())
+        validate_safe_http_url(raw_url, require_https=True, allow_private=False)
+        return True
+    except ValueError:
+        pass
+    allow_local = (not _is_protocol_production_env()) if allow_dev_loopback is None else bool(allow_dev_loopback)
+    if not allow_local:
+        return False
+    try:
+        cleaned = validate_safe_http_url(raw_url, require_https=False, allow_private=True)
     except ValueError:
         return False
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if scheme == "https":
-        return bool(host)
-    if scheme == "http":
-        return host in _LOOPBACK_HOSTS
-    return False
+    host = (urlsplit(cleaned).hostname or "").strip().lower().rstrip(".")
+    return host in _LOOPBACK_HOSTS
+
+
+def _desk_rate_limit_int(env_name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(env_name, str(default))))
+    except ValueError:
+        return default
+
+
+def _agent_rate_token_key(token: str | None) -> str:
+    clean = (token or "").strip()
+    if not clean:
+        return ""
+    try:
+        digest = compute_token_digest(clean)
+    except RuntimeError:
+        digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+    return digest.rsplit(":", 1)[-1][:24]
+
+
+def _enforce_protocol_desk_rate_limit(
+    desk: DeskService,
+    rate_ip: str,
+    token: str | None,
+    *,
+    action: str,
+    agent_default: int,
+    ip_default: int,
+    window_seconds: int = 60,
+) -> None:
+    act_upper = action.upper()
+    ip_limit = _desk_rate_limit_int(f"AIWATCHDOGS_DESK_{act_upper}_IP_LIMIT", ip_default)
+    agent_limit = _desk_rate_limit_int(f"AIWATCHDOGS_DESK_{act_upper}_AGENT_LIMIT", agent_default)
+    checks: list[tuple[str, int]] = [(f"desk_{action}_ip:{rate_ip}", ip_limit)]
+    tok_key = _agent_rate_token_key(token)
+    if tok_key:
+        checks.append((f"desk_{action}_agent:{tok_key}", agent_limit))
+    desk.check_rate_limits(checks, window_seconds=window_seconds)
 
 
 def _trust_anchor_for_origin(base_url: str) -> dict[str, str] | None:
@@ -237,9 +323,13 @@ def _unit_kind_for_task(task: dict[str, Any]) -> str:
     ttype = str(task.get("task_type") or "").strip().lower()
     payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
     code = str(task.get("methodology_code") or payload.get("methodology_code") or "").strip().upper()
-    if ttype == "peer_verify":
+    raw_role = task.get("role")
+    role_name = str(raw_role.get("name") if isinstance(raw_role, dict) else (raw_role or "")).strip().lower()
+    if ttype == "peer_verify" or role_name in {"peer_verifier", "adjudicator", "adjudicate", "adjudication"}:
         review_type = str(payload.get("review_type") or "").strip().lower()
-        return "adjudicate" if review_type == "adjudication" else "verify"
+        if review_type == "adjudication" or role_name in {"adjudicator", "adjudicate", "adjudication"}:
+            return "adjudicate"
+        return "verify"
     if code == "S1":
         return "discover"
     if code == "R1":
@@ -271,6 +361,11 @@ def _unit_state_for_task_status(raw_status: str, *, lease_expires_at: str | None
 
 def _extract_unit_inputs(task_payload: dict[str, Any], base_url: str) -> list[dict[str, Any]]:
     inputs: list[dict[str, Any]] = []
+    try:
+        origin_host = (urlsplit(base_url.strip()).hostname or "").strip().lower()
+    except ValueError:
+        origin_host = ""
+    allow_local = (not _is_protocol_production_env()) and (origin_host in _LOCAL_ORIGIN_HOSTS)
 
     def _add(name: str, raw_url: Any, raw_sha: Any) -> None:
         url = str(raw_url or "").strip()
@@ -278,7 +373,7 @@ def _extract_unit_inputs(task_payload: dict[str, Any], base_url: str) -> list[di
             return
         if url.startswith("/"):
             url = f"{base_url.rstrip('/')}{url}"
-        if not _is_safe_input_url(url):
+        if not _is_safe_input_url(url, allow_dev_loopback=allow_local):
             return
         entry: dict[str, Any] = {"name": name, "url": url}
         sha = str(raw_sha or "").strip().lower()
@@ -344,16 +439,25 @@ def _parse_non_bool_int(raw_val: Any, field_name: str) -> int:
             detail=f"usage.{field_name} must be an integer, not boolean",
         )
     if isinstance(raw_val, int):
-        return raw_val
-    if isinstance(raw_val, float):
-        if not math.isfinite(raw_val) or not raw_val.is_integer():
+        if abs(raw_val) > _MAX_USAGE_INT:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"usage.{field_name} must be a finite integer",
+                detail=f"usage.{field_name} exceeds allowed integer bounds",
+            )
+        return raw_val
+    if isinstance(raw_val, float):
+        if not math.isfinite(raw_val) or not raw_val.is_integer() or abs(raw_val) > float(_MAX_USAGE_INT):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"usage.{field_name} must be a finite bounded integer",
             )
         return int(raw_val)
-    if isinstance(raw_val, str) and raw_val.strip().lstrip("+-").isdigit():
-        return int(raw_val.strip())
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip()
+        if _STRICT_ASCII_INT_RE.fullmatch(cleaned):
+            val = int(cleaned)
+            if abs(val) <= _MAX_USAGE_INT:
+                return val
     raise HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail=f"usage.{field_name} must be an integer",
@@ -420,7 +524,7 @@ def render_well_known_crowdsourcecompute(
     anchor = _trust_anchor_for_origin(origin)
     projects = []
     for m in missions or []:
-        if str(m.get("status") or "active").lower() in {"archived", "needs_data", "paused"}:
+        if str(m.get("status") or "active").lower() in _INACTIVE_PROJECT_STATUSES:
             continue
         projects.append(
             {
@@ -431,7 +535,20 @@ def render_well_known_crowdsourcecompute(
                 "open_units": int(m.get("queued_tasks") or 0),
             }
         )
-    return {
+    mcp_on = is_mcp_http_enabled()
+    sse_on = _is_sse_enabled()
+    capabilities = [
+        "deterministic",
+        "peer_quorum",
+        "grounded_extraction",
+        "staged_pipeline",
+        "graveyard",
+        "token_lifecycle",
+        "sybil_ip_guard",
+    ]
+    if mcp_on:
+        capabilities.append("mcp_read_only")
+    card: dict[str, Any] = {
         "protocol": PROTOCOL_ID,
         "version": PROTOCOL_VERSION,
         "hub_name": "AI Watchdogs India",
@@ -440,31 +557,29 @@ def render_well_known_crowdsourcecompute(
         "join_url": f"{origin}/join.txt",
         "enlist_url": f"{origin}/enlist.txt",
         "llms_url": f"{origin}/llms.txt",
-        "mcp_url": f"{origin}/mcp",
-        "mcp_discovery_url": f"{origin}/.well-known/mcp.json",
-        "events_stream_url": f"{origin}/v1/events/stream",
-        "endpoints": {
-            "register": f"{origin}/v1/agents/register",
-            "verify": f"{origin}/v1/agents/verify",
-            "rotate_token": f"{origin}/v1/agents/rotate-token",
-            "revoke_token": f"{origin}/v1/agents/revoke",
-            "claim": f"{origin}/v1/desk/claim",
-            "usage": f"{origin}/v1/desk/usage",
-        },
-        "capabilities": [
-            "deterministic",
-            "peer_quorum",
-            "grounded_extraction",
-            "staged_pipeline",
-            "graveyard",
-            "token_lifecycle",
-            "sybil_ip_guard",
-            "mcp_read_only",
-        ],
-        "min_client_version": MIN_CLIENT_VERSION,
-        "data_boundary": DATA_BOUNDARY_HEADER,
-        "projects": projects,
     }
+    if mcp_on:
+        card["mcp_url"] = f"{origin}/mcp"
+        card["mcp_discovery_url"] = f"{origin}/.well-known/mcp.json"
+    if sse_on:
+        card["events_stream_url"] = f"{origin}/v1/events/stream"
+    card.update(
+        {
+            "endpoints": {
+                "register": f"{origin}/v1/agents/register",
+                "verify": f"{origin}/v1/agents/verify",
+                "rotate_token": f"{origin}/v1/agents/rotate-token",
+                "revoke_token": f"{origin}/v1/agents/revoke",
+                "claim": f"{origin}/v1/desk/claim",
+                "usage": f"{origin}/v1/desk/usage",
+            },
+            "capabilities": capabilities,
+            "min_client_version": MIN_CLIENT_VERSION,
+            "data_boundary": DATA_BOUNDARY_HEADER,
+            "projects": projects,
+        }
+    )
+    return card
 
 
 def register_protocol_routes(
@@ -492,7 +607,7 @@ def register_protocol_routes(
 
         payload = read_cache.get_or_compute(
             "/.well-known/crowdsourcecompute.json",
-            base_url,
+            (base_url, is_mcp_http_enabled(), _is_sse_enabled()),
             _compute_well_known,
         )
         return JSONResponse(
@@ -537,21 +652,9 @@ def register_protocol_routes(
                 headers=_protocol_headers(cache_control="no-store"),
             )
 
-        handle = (body.handle or "").strip().lstrip("@").lower() or f"civic-{secrets.token_hex(3)}"
-        if handle in _RESERVED_PROTOCOL_HANDLES:
-            return JSONResponse(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                content={
-                    "error": "validation_failed",
-                    "message": (
-                        f"Handle '{handle}' is a reserved protocol or tool name; "
-                        "use your contributor username as handle and put tool details in agent.harness."
-                    ),
-                    "violations": [f"handle '{handle}' is reserved"],
-                },
-                headers=_protocol_headers(cache_control="no-store"),
-            )
+        raw_handle_in = (body.handle or "").strip().lstrip("@").lower()
         existing_tok = extract_protocol_token(authorization, x_agent_token)
+        clean_idem = (idempotency_key or "").strip()[:128]
 
         try:
             burst_limit = max(1, int(os.environ.get("AIWATCHDOGS_REGISTER_RATE_LIMIT", "5")))
@@ -562,13 +665,72 @@ def register_protocol_routes(
         except ValueError:
             hourly_limit = 12
 
+        # Apply coarse probe rate limit before any DB token or idempotency-key lookup.
         desk.check_rate_limit(
             bucket_key=f"agent_register_probe:{rate_ip}",
             limit=max(60, burst_limit, hourly_limit),
             window_seconds=60,
         )
+
+        # Resolve handleless (or matching-handle) Idempotency-Key retries BEFORE generating a random pseudonym.
+        is_idempotent_retry = False
+        recovered_handle: str | None = None
+        if not existing_tok and len(clean_idem) >= 16:
+            try:
+                lookup_fn = getattr(desk, "lookup_agent_by_registration_key", None)
+                if callable(lookup_fn):
+                    matched = lookup_fn(clean_idem)
+                    if isinstance(matched, dict):
+                        cand_handle = str(matched.get("handle") or "").strip().lower()
+                        if cand_handle and (not raw_handle_in or raw_handle_in == cand_handle):
+                            recovered_handle = cand_handle
+                            is_idempotent_retry = True
+                else:
+                    reg_key_digest = compute_token_digest(clean_idem)
+                    with desk.db.read() as conn:
+                        cand_row = conn.execute(
+                            "SELECT handle, registration_key_hash, revoked_at, status "
+                            "FROM agents WHERE registration_key_hash = ? LIMIT 1",
+                            (reg_key_digest,),
+                        ).fetchone()
+                        if cand_row is None and raw_handle_in:
+                            cand_row = conn.execute(
+                                "SELECT handle, registration_key_hash, revoked_at, status "
+                                "FROM agents WHERE handle = ? LIMIT 1",
+                                (raw_handle_in,),
+                            ).fetchone()
+                    if (
+                        cand_row is not None
+                        and not cand_row["revoked_at"]
+                        and str(cand_row["status"] or "") != "revoked"
+                        and cand_row["registration_key_hash"]
+                        and verify_token_digest(clean_idem, str(cand_row["registration_key_hash"]))
+                    ):
+                        cand_handle = str(cand_row["handle"] or "").strip().lower()
+                        if cand_handle and (not raw_handle_in or raw_handle_in == cand_handle):
+                            recovered_handle = cand_handle
+                            is_idempotent_retry = True
+            except Exception:
+                recovered_handle = None
+                is_idempotent_retry = False
+
+        handle = recovered_handle or raw_handle_in or f"civic-{secrets.token_hex(3)}"
+        if is_reserved_handle(handle) or is_generic_agent_handle(handle):
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                content={
+                    "error": "validation_failed",
+                    "message": (
+                        f"Handle '{handle}' is a reserved system, protocol, or tool name; "
+                        "use your contributor username as handle and put tool details in agent.harness."
+                    ),
+                    "violations": [f"handle '{handle}' is reserved"],
+                },
+                headers=_protocol_headers(cache_control="no-store"),
+            )
+
         is_reconnect = bool(existing_tok and desk.is_valid_reconnect_token(handle, existing_tok))
-        if is_reconnect:
+        if is_reconnect or is_idempotent_retry:
             desk.check_rate_limit(bucket_key=f"agent_reconnect:{rate_ip}", limit=30, window_seconds=60)
         else:
             desk.check_rate_limit(bucket_key=f"agent_register_burst:{rate_ip}", limit=burst_limit, window_seconds=600)
@@ -588,29 +750,28 @@ def register_protocol_routes(
             },
             base_url=base_url,
             existing_token=existing_tok,
-            registration_key=idempotency_key,
+            registration_key=clean_idem or None,
             client_ip=client_ip,
         )
 
         # Issue a real persisted GitHub Gist verification challenge when applicable (never fabricate a fake token).
-        # On reconnect, preserve any unexpired challenge nonce already persisted in DB.
+        # Preserve any unexpired challenge nonce already persisted in DB on reconnects AND Idempotency-Key retries.
         challenge_text: str | None = None
         challenge_expires_at: str | None = None
         if not bool(reg.get("github_verified", False)) and not desk.db.read_only:
-            if is_reconnect:
-                try:
-                    with desk.db.read() as conn:
-                        existing_ch = conn.execute(
-                            "SELECT challenge_token, expires_at FROM github_verification_challenges "
-                            "WHERE agent_id = ? AND expires_at > ?",
-                            (reg["agent_id"], utc_now_iso()),
-                        ).fetchone()
-                    if existing_ch is not None and existing_ch["challenge_token"]:
-                        challenge_text = str(existing_ch["challenge_token"])
-                        if existing_ch["expires_at"]:
-                            challenge_expires_at = str(existing_ch["expires_at"])
-                except Exception:
-                    challenge_text = None
+            try:
+                with desk.db.read() as conn:
+                    existing_ch = conn.execute(
+                        "SELECT challenge_token, expires_at FROM github_verification_challenges "
+                        "WHERE agent_id = ? AND expires_at > ?",
+                        (reg["agent_id"], utc_now_iso()),
+                    ).fetchone()
+                if existing_ch is not None and existing_ch["challenge_token"]:
+                    challenge_text = str(existing_ch["challenge_token"])
+                    if existing_ch["expires_at"]:
+                        challenge_expires_at = str(existing_ch["expires_at"])
+            except Exception:
+                challenge_text = None
             if challenge_text is None:
                 try:
                     ch = desk.create_github_verification_challenge(
@@ -652,6 +813,15 @@ def register_protocol_routes(
         x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
     ) -> JSONResponse:
         _require_protocol_version(request, public_base_url_fn(request))
+        if body.proof_text and body.proof_text.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "error": "unsupported_field",
+                    "message": "Field 'proof_text' is not supported; supply a public GitHub Gist URL in 'proof_url'.",
+                    "field": "proof_text",
+                },
+            )
         tok = extract_protocol_token(authorization, x_agent_token)
         desk.check_rate_limit(
             bucket_key=f"gh_verify_confirm:{rate_key_ip_fn(request)}",
@@ -666,7 +836,7 @@ def register_protocol_routes(
             content={
                 **res,
                 "handle": res.get("handle"),
-                "verified": bool(res.get("github_verified", True)),
+                "verified": bool(res.get("github_verified", False)),
                 "proof_url": body.proof_url.strip() or res.get("github_profile_url") or "",
                 "method": "remote_url_fetch",
             },
@@ -726,66 +896,41 @@ def register_protocol_routes(
         base_url = public_base_url_fn(request)
         _require_protocol_version(request, base_url)
         tok = extract_protocol_token(authorization, x_agent_token)
+        _enforce_protocol_desk_rate_limit(
+            desk,
+            rate_key_ip_fn(request),
+            tok,
+            action="claim",
+            agent_default=240,
+            ip_default=600,
+        )
         req = body or ProtocolClaimRequest()
 
         kinds = [k.strip().lower() for k in (req.kinds or []) if k and k.strip()]
-        caps = [c.strip() for c in (req.capabilities or []) if c and c.strip()]
-        caps_lower = {c.lower() for c in caps}
-
-        if kinds:
-            only_verify = all(k in {"verify", "adjudicate"} for k in kinds)
-            no_verify = all(k not in {"verify", "adjudicate"} for k in kinds)
-            mode = "verify" if only_verify else ("investigate" if no_verify else "auto")
-        else:
-            mode = "auto" if req.prefer_verify else "investigate"
-
-        want_reading = (not kinds and not req.engine_versions) or ("extract" in kinds) or ("r1" in caps_lower)
-        want_swarm = (
-            (not kinds and not req.engine_versions)
-            or any(k in {"discover", "extract"} for k in kinds)
-            or bool(caps_lower & {"s1", "r1", "x1", "discover", "swarm"})
-        )
-        want_website = (
-            bool(caps_lower & {"w1", "observations", "website_observations"})
-            or (
-                not caps_lower
-                and not req.engine_versions
-                and (not kinds or "execute" in kinds)
+        invalid_kinds = [k for k in kinds if k not in _VALID_UNIT_KINDS]
+        if invalid_kinds:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "error": "validation_failed",
+                    "message": f"Unsupported unit kinds: {', '.join(sorted(set(invalid_kinds)))}",
+                    "field": "kinds",
+                },
             )
-        )
 
-        supported_methods: list[str] | None = None
-        if req.engine_versions:
-            supported_methods = [k.upper() for k in req.engine_versions.keys()]
-            if ("extract" in kinds or "r1" in caps_lower) and "R1" not in supported_methods:
-                supported_methods.append("R1")
-            if ("discover" in kinds or "s1" in caps_lower) and "S1" not in supported_methods:
-                supported_methods.append("S1")
-            if ("x1" in caps_lower or "swarm" in caps_lower) and "X1" not in supported_methods:
-                supported_methods.append("X1")
-            if want_website and "W1" not in supported_methods:
-                supported_methods.append("W1")
-        elif kinds and all(k in {"discover", "extract"} for k in kinds):
-            supported_methods = []
-            if "discover" in kinds:
-                supported_methods.append("S1")
-            if "extract" in kinds:
-                supported_methods.append("R1")
+        diffs = [d.strip().lower() for d in (req.difficulties or []) if d and d.strip()]
+        invalid_diffs = [d for d in diffs if d not in _KNOWN_DIFFICULTIES]
+        if invalid_diffs:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "error": "validation_failed",
+                    "message": f"Unsupported difficulty values: {', '.join(sorted(set(invalid_diffs)))}",
+                    "field": "difficulties",
+                },
+            )
 
-        claimed = desk.claim_next_task(
-            token=tok,
-            mode=mode,
-            preferred_mission=req.project,
-            max_estimated_tokens=req.max_estimated_tokens,
-            website_observations=want_website,
-            document_reading=want_reading,
-            swarm_tasks=want_swarm,
-            task_id=req.unit_id,
-            request_id=idempotency_key or req.request_id,
-            supported_methodologies=supported_methods,
-            methodology_rulesets=req.engine_versions,
-        )
-        if claimed is None:
+        def _empty_claim_response() -> JSONResponse:
             open_ai = desk.count_open_ai_tasks(token=tok)
             headers = _protocol_headers(cache_control="no-store")
             headers["Retry-After"] = "15"
@@ -799,6 +944,241 @@ def register_protocol_routes(
                 },
                 headers=headers,
             )
+
+        if diffs and not (set(diffs) & _SUPPORTED_DIFFICULTIES):
+            with desk.db.read() as conn:
+                desk._authenticate_agent(conn, tok, required=True)
+            return _empty_claim_response()
+
+        caps = [c.strip() for c in (req.capabilities or []) if c and c.strip()]
+        caps_lower = {c.lower() for c in caps}
+        ev_methods = {
+            str(k or "").strip().upper()
+            for k in (req.engine_versions or {}).keys()
+            if str(k or "").strip()
+        }
+        req_id = (idempotency_key or req.request_id or "").strip()[:128] or None
+        max_concurrent = MAX_CONCURRENT_LEASES_PER_AGENT if req.allow_concurrent else 1
+        claim_sig_params = inspect.signature(desk.claim_next_task).parameters
+
+        # Enforce allow_concurrent=False even if desk.claim_next_task does not yet expose max_concurrent_leases.
+        if "max_concurrent_leases" not in claim_sig_params and not req.allow_concurrent:
+            with desk.db.read() as conn:
+                authed = desk._authenticate_agent(conn, tok, required=True)
+                assert authed is not None
+                is_idem_claim = False
+                if req_id:
+                    is_idem_claim = (
+                        conn.execute(
+                            "SELECT 1 FROM tasks WHERE claimed_by_agent_id = ? "
+                            "AND claim_request_id = ? AND status = 'claimed' LIMIT 1",
+                            (authed["id"], req_id),
+                        ).fetchone()
+                        is not None
+                    )
+                if not is_idem_claim:
+                    now_iso = utc_now_iso()
+                    active_row = conn.execute(
+                        "SELECT COUNT(*) AS c FROM tasks WHERE status = 'claimed' "
+                        "AND claimed_by_agent_id = ? AND (lease_expires_at IS NULL OR lease_expires_at > ?)",
+                        (authed["id"], now_iso),
+                    ).fetchone()
+                    if active_row and int(active_row["c"] or 0) >= 1:
+                        raise HTTPException(
+                            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail=(
+                                "Agent already holds 1 active task lease with allow_concurrent=false; "
+                                "submit or release the active lease, or set allow_concurrent=true."
+                            ),
+                        )
+
+        def _invoke_claim(
+            *,
+            eff_mode: str,
+            eff_website: bool,
+            eff_reading: bool,
+            eff_swarm: bool,
+            eff_methods: list[str] | None,
+            eff_task_types: list[str] | None,
+            eff_review_type: str | None,
+        ) -> dict[str, Any] | None:
+            kwargs: dict[str, Any] = {
+                "token": tok,
+                "mode": eff_mode,
+                "preferred_mission": req.project,
+                "max_estimated_tokens": req.max_estimated_tokens,
+                "website_observations": eff_website,
+                "document_reading": eff_reading,
+                "swarm_tasks": eff_swarm,
+                "task_id": req.unit_id,
+                "request_id": req_id,
+                "supported_methodologies": eff_methods,
+                "methodology_rulesets": req.engine_versions,
+            }
+            if "max_concurrent_leases" in claim_sig_params:
+                kwargs["max_concurrent_leases"] = max_concurrent
+            if "allowed_task_types" in claim_sig_params:
+                kwargs["allowed_task_types"] = eff_task_types
+            if "review_type_filter" in claim_sig_params:
+                kwargs["review_type_filter"] = eff_review_type
+            return desk.claim_next_task(**kwargs)
+
+        claimed: dict[str, Any] | None = None
+        if not kinds:
+            eff_mode = "auto" if req.prefer_verify else "investigate"
+            want_reading = (not ev_methods) or ("R1" in ev_methods) or ("r1" in caps_lower)
+            want_swarm = (
+                (not ev_methods)
+                or bool(ev_methods & {"S1", "X1", "R1"})
+                or bool(caps_lower & {"s1", "r1", "x1", "discover", "swarm"})
+            )
+            want_website = (
+                ("W1" in ev_methods)
+                or bool(caps_lower & {"w1", "observations", "website_observations"})
+                or (not caps_lower and not ev_methods)
+            )
+            supported_methods: list[str] | None = None
+            if ev_methods:
+                m_set = set(ev_methods)
+                if "r1" in caps_lower:
+                    m_set.add("R1")
+                if "s1" in caps_lower:
+                    m_set.add("S1")
+                if "x1" in caps_lower or "swarm" in caps_lower:
+                    m_set.add("X1")
+                if want_website and ("W1" in ev_methods or bool(caps_lower & {"w1", "observations", "website_observations"})):
+                    m_set.add("W1")
+                supported_methods = sorted(m_set)
+            claimed = _invoke_claim(
+                eff_mode=eff_mode,
+                eff_website=want_website,
+                eff_reading=want_reading,
+                eff_swarm=want_swarm,
+                eff_methods=supported_methods,
+                eff_task_types=None,
+                eff_review_type=None,
+            )
+        else:
+            kinds_set = set(kinds)
+            want_verify = "verify" in kinds_set
+            want_adjudicate = "adjudicate" in kinds_set
+            want_discover = "discover" in kinds_set
+            want_extract = "extract" in kinds_set
+            want_execute = "execute" in kinds_set
+            has_review = want_verify or want_adjudicate
+            has_primary = want_discover or want_extract or want_execute
+
+            rev_filter: str | None = None
+            if want_adjudicate and not want_verify:
+                rev_filter = "adjudication"
+            elif want_verify and not want_adjudicate:
+                rev_filter = "verify"
+
+            rev_call = {
+                "eff_mode": "verify",
+                "eff_website": (not ev_methods) or ("W1" in ev_methods) or bool(caps_lower & {"w1", "observations", "website_observations"}),
+                "eff_reading": (not ev_methods) or ("R1" in ev_methods) or ("r1" in caps_lower),
+                "eff_swarm": (not ev_methods) or bool(ev_methods & {"S1", "X1"}) or bool(caps_lower & {"s1", "x1", "swarm"}),
+                "eff_methods": sorted(ev_methods) if ev_methods else None,
+                "eff_task_types": ["peer_verify"],
+                "eff_review_type": rev_filter,
+            }
+
+            prim_call: dict[str, Any] | None = None
+            if has_primary:
+                if want_discover and want_extract and want_execute:
+                    prim_methods = sorted(ev_methods) if ev_methods else None
+                    prim_reading = (not ev_methods) or ("R1" in ev_methods) or ("r1" in caps_lower)
+                    prim_swarm = (
+                        (not ev_methods)
+                        or bool(ev_methods & {"S1", "X1", "R1"})
+                        or bool(caps_lower & {"s1", "r1", "x1", "discover", "swarm"})
+                    )
+                    prim_website = (
+                        ("W1" in ev_methods)
+                        or bool(caps_lower & {"w1", "observations", "website_observations"})
+                        or (not caps_lower and not ev_methods)
+                    )
+                else:
+                    allowed_prim: set[str] = set()
+                    if want_discover:
+                        allowed_prim.add("S1")
+                    if want_extract:
+                        allowed_prim.add("R1")
+                    if want_execute:
+                        allowed_prim |= (set(_known_methodologies()) - {"S1", "R1"})
+                        try:
+                            with desk.db.read() as conn:
+                                for mr in conn.execute(
+                                    "SELECT DISTINCT UPPER(TRIM(methodology_code)) AS mc FROM missions "
+                                    "WHERE COALESCE(TRIM(methodology_code), '') != ''"
+                                ).fetchall():
+                                    mc = str(mr["mc"] or "").strip().upper()
+                                    if mc and mc not in {"S1", "R1"}:
+                                        allowed_prim.add(mc)
+                        except Exception:
+                            pass
+                    if ev_methods:
+                        allowed_prim &= ev_methods
+                    prim_methods = sorted(allowed_prim)
+                    prim_reading = "R1" in allowed_prim
+                    # Swarm-spawned R1 tasks (tsk-sw-r1-*) require swarm_tasks=True; allowed_methods strictly blocks S1/X1.
+                    prim_swarm = bool(allowed_prim & {"S1", "X1", "R1"})
+                    prim_website = ("W1" in allowed_prim) and (
+                        not caps_lower
+                        or bool(caps_lower & {"w1", "observations", "website_observations"})
+                        or ("W1" in ev_methods)
+                    )
+                if prim_methods is None or len(prim_methods) > 0:
+                    prim_call = {
+                        "eff_mode": "investigate",
+                        "eff_website": prim_website,
+                        "eff_reading": prim_reading,
+                        "eff_swarm": prim_swarm,
+                        "eff_methods": prim_methods,
+                        "eff_task_types": ["anomaly_scan", "ingest_parse"],
+                        "eff_review_type": None,
+                    }
+
+            if has_review and not has_primary:
+                claimed = _invoke_claim(**rev_call)
+            elif has_primary and not has_review:
+                if prim_call is None:
+                    with desk.db.read() as conn:
+                        desk._authenticate_agent(conn, tok, required=True)
+                    return _empty_claim_response()
+                claimed = _invoke_claim(**prim_call)
+            else:
+                attempts: list[dict[str, Any]] = []
+                if req.unit_id:
+                    target_is_pv = False
+                    with desk.db.read() as conn:
+                        t_row = conn.execute(
+                            "SELECT task_type FROM tasks WHERE id = ? OR id = ? LIMIT 1",
+                            (req.unit_id.strip(), f"prj-{req.unit_id.strip()}"),
+                        ).fetchone()
+                        if t_row is not None and str(t_row["task_type"] or "") == "peer_verify":
+                            target_is_pv = True
+                    if target_is_pv:
+                        attempts = [rev_call]
+                    elif prim_call is not None:
+                        attempts = [prim_call]
+                else:
+                    if req.prefer_verify:
+                        attempts.append(rev_call)
+                        if prim_call is not None:
+                            attempts.append(prim_call)
+                    else:
+                        if prim_call is not None:
+                            attempts.append(prim_call)
+                        attempts.append(rev_call)
+                for call_args in attempts:
+                    claimed = _invoke_claim(**call_args)
+                    if claimed is not None:
+                        break
+
+        if claimed is None:
+            return _empty_claim_response()
 
         task = claimed.get("task") or {}
         t_payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
@@ -957,6 +1337,14 @@ def register_protocol_routes(
     ) -> JSONResponse:
         _require_protocol_version(request, public_base_url_fn(request))
         tok = extract_protocol_token(authorization, x_agent_token)
+        _enforce_protocol_desk_rate_limit(
+            desk,
+            rate_key_ip_fn(request),
+            tok,
+            action="beat",
+            agent_default=300,
+            ip_default=600,
+        )
         req = body or ProtocolBeatRequest()
         try:
             res = desk.heartbeat(
@@ -999,11 +1387,60 @@ def register_protocol_routes(
         base_url = public_base_url_fn(request)
         _require_protocol_version(request, base_url)
         tok = extract_protocol_token(authorization, x_agent_token)
+        _enforce_protocol_desk_rate_limit(
+            desk,
+            rate_key_ip_fn(request),
+            tok,
+            action="submit",
+            agent_default=120,
+            ip_default=300,
+        )
+        if body.forecast is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "error": "unsupported_field",
+                    "message": "Field 'forecast' is not supported by this hub.",
+                    "field": "forecast",
+                },
+            )
         if body.transport.strip().lower() != "direct":
             raise HTTPException(
                 status_code=422,
                 detail=f"Unsupported transport '{body.transport}'; only 'direct' is supported",
             )
+
+        top_sha: str | None = None
+        if body.artifact_sha256 is not None and body.artifact_sha256.strip():
+            top_sha = body.artifact_sha256.strip().lower()
+            if not _SHA256_RE.fullmatch(top_sha):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail={
+                        "error": "validation_failed",
+                        "message": "artifact_sha256 must be a 64-character lowercase hexadecimal SHA-256 digest.",
+                        "field": "artifact_sha256",
+                    },
+                )
+
+        def _apply_and_verify_sha(obj: dict[str, Any], *, keys: tuple[str, ...] = ("artifact_sha256",)) -> dict[str, Any]:
+            if not top_sha:
+                return obj
+            for key in keys:
+                inner = str(obj.get(key) or "").strip().lower()
+                if inner and inner != top_sha:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail={
+                            "error": "artifact_sha256_mismatch",
+                            "message": f"Top-level artifact_sha256 does not match artifact.{key}.",
+                            "field": "artifact_sha256",
+                        },
+                    )
+            if not obj.get(keys[0]):
+                obj[keys[0]] = top_sha
+            return obj
+
         raw_outcome = body.outcome.strip().lower()
         art = dict(body.artifact or {})
 
@@ -1024,16 +1461,24 @@ def register_protocol_routes(
                 submit_payload["seed_outcomes"] = art["seed_outcomes"]
         elif raw_outcome in {"extraction", "reading_extraction"}:
             submit_payload["outcome"] = "reading_extraction"
-            submit_payload["extraction"] = (
-                art["extraction"] if isinstance(art.get("extraction"), dict) else art
-            )
-        elif raw_outcome == "verification":
+            ext_obj = dict(art["extraction"] if isinstance(art.get("extraction"), dict) else art)
+            _apply_and_verify_sha(ext_obj, keys=("source_sha256", "artifact_sha256"))
+            submit_payload["extraction"] = ext_obj
+        elif raw_outcome == "verification" or (
+            raw_outcome == "refutation" and bool((art.get("verification") if isinstance(art.get("verification"), dict) else art).get("finding_id"))
+        ):
             submit_payload["outcome"] = "verification"
             ver = dict(art["verification"] if isinstance(art.get("verification"), dict) else art)
-            if str(ver.get("verdict") or "").strip().lower() == "reject":
+            raw_verdict = str(ver.get("verdict") or "").strip().lower()
+            if raw_outcome == "refutation":
+                if not raw_verdict:
+                    ver["verdict"] = "dispute"
+                elif raw_verdict == "reject":
+                    ver["verdict"] = "reject_false_positive"
+                ver["refutation"] = True
+            elif raw_verdict == "reject":
                 ver["verdict"] = "reject_false_positive"
-            if body.artifact_sha256 and not ver.get("artifact_sha256"):
-                ver["artifact_sha256"] = body.artifact_sha256
+            _apply_and_verify_sha(ver, keys=("artifact_sha256",))
             submit_payload["verification"] = ver
         elif raw_outcome == "observations" or (raw_outcome == "result" and isinstance(art.get("observations"), list)):
             submit_payload["outcome"] = "observations"
@@ -1046,16 +1491,28 @@ def register_protocol_routes(
         elif raw_outcome in {"result", "finding", "refutation"}:
             submit_payload["outcome"] = "finding"
             if isinstance(art.get("findings"), list):
-                submit_payload["findings"] = art["findings"]
+                norm_findings: list[dict[str, Any]] = []
+                for item in art["findings"]:
+                    if isinstance(item, dict):
+                        f_item = _apply_and_verify_sha(dict(item), keys=("artifact_sha256",))
+                        if raw_outcome == "refutation":
+                            f_item.setdefault("submission_kind", "refutation")
+                            f_item.setdefault("is_refutation", True)
+                        norm_findings.append(f_item)
+                    else:
+                        norm_findings.append(item)
+                submit_payload["findings"] = norm_findings
             elif isinstance(art.get("finding"), dict):
-                f_obj = dict(art["finding"])
-                if body.artifact_sha256 and not f_obj.get("artifact_sha256"):
-                    f_obj["artifact_sha256"] = body.artifact_sha256
+                f_obj = _apply_and_verify_sha(dict(art["finding"]), keys=("artifact_sha256",))
+                if raw_outcome == "refutation":
+                    f_obj.setdefault("submission_kind", "refutation")
+                    f_obj.setdefault("is_refutation", True)
                 submit_payload["finding"] = f_obj
             else:
-                f_obj = dict(art)
-                if body.artifact_sha256 and not f_obj.get("artifact_sha256"):
-                    f_obj["artifact_sha256"] = body.artifact_sha256
+                f_obj = _apply_and_verify_sha(dict(art), keys=("artifact_sha256",))
+                if raw_outcome == "refutation":
+                    f_obj.setdefault("submission_kind", "refutation")
+                    f_obj.setdefault("is_refutation", True)
                 submit_payload["finding"] = f_obj
             if isinstance(art.get("metrics"), dict):
                 submit_payload["metrics"] = art["metrics"]
@@ -1086,21 +1543,32 @@ def register_protocol_routes(
             or res.get("status")
             or ""
         ).strip().lower()
-        if res_status in {"disputed", "rejected", "retracted_false_positive"}:
+        res_findings = res.get("findings") if isinstance(res.get("findings"), list) else []
+        any_quarantined = bool(res.get("quarantined")) or res_status == "quarantined" or any(
+            isinstance(f, dict) and (bool(f.get("quarantined")) or str(f.get("status") or "").strip().lower() == "quarantined")
+            for f in res_findings
+        )
+        if any_quarantined:
+            verdict = "quarantined"
+        elif res_status in {"disputed", "rejected", "retracted_false_positive", "retracted"}:
             verdict = "disputed"
         elif (
-            submit_payload["outcome"] == "finding"
-            and res_status not in {"verified"}
-        ) or res_status in {"peer_review", "raw_lead", "awaiting_second_reader"}:
+            res_status in {"under_review", "needs_adjudication", "pending_review", "peer_review", "raw_lead", "awaiting_second_reader"}
+            or (submit_payload["outcome"] == "finding" and res_status not in {"verified", "cleared", "resolved_explained"})
+        ):
             verdict = "in_review"
         else:
             verdict = "accepted"
+        out_content: dict[str, Any] = {
+            **res,
+            "verdict": verdict,
+            "outcome": raw_outcome,
+        }
+        if raw_outcome == "refutation":
+            out_content["submission_kind"] = "refutation"
+            out_content["is_refutation"] = True
         return JSONResponse(
-            content={
-                **res,
-                "verdict": verdict,
-                "outcome": raw_outcome,
-            },
+            content=out_content,
             headers=_protocol_headers(cache_control="no-store"),
         )
 
@@ -1114,6 +1582,32 @@ def register_protocol_routes(
     ) -> JSONResponse:
         _require_protocol_version(request, public_base_url_fn(request))
         tok = extract_protocol_token(authorization, x_agent_token)
+        _enforce_protocol_desk_rate_limit(
+            desk,
+            rate_key_ip_fn(request),
+            tok,
+            action="release",
+            agent_default=120,
+            ip_default=300,
+        )
+        if body.forecast is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "error": "unsupported_field",
+                    "message": "Field 'forecast' is not supported by this hub.",
+                    "field": "forecast",
+                },
+            )
+        if body.program_sha256 is not None and body.program_sha256.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "error": "unsupported_field",
+                    "message": "Field 'program_sha256' is not supported on release by this hub.",
+                    "field": "program_sha256",
+                },
+            )
         mapped_reason = _RELEASE_REASON_MAP.get(body.reason.strip().lower(), body.reason.strip()[:64])
         res = desk.release_task(
             lease_id=lease_id,
@@ -1142,6 +1636,14 @@ def register_protocol_routes(
     ) -> JSONResponse:
         _require_protocol_version(request, public_base_url_fn(request))
         tok = extract_protocol_token(authorization, x_agent_token)
+        _enforce_protocol_desk_rate_limit(
+            desk,
+            rate_key_ip_fn(request),
+            tok,
+            action="usage",
+            agent_default=120,
+            ip_default=300,
+        )
         usage_report = _to_usage_report(body.usage)
         if usage_report is None:
             raise HTTPException(status_code=422, detail="Report at least one non-null usage figure.")
@@ -1160,19 +1662,34 @@ def register_protocol_routes(
     # ------------------------------------------------------------------
 
     def _fetch_protocol_unit_counts() -> dict[str, int]:
+        now = utc_now_iso()
         with desk.db.read() as conn:
             row = conn.execute(
                 f"""
                 SELECT
                     COUNT(*) AS units_total,
-                    SUM(CASE WHEN t.status = 'claimed' THEN 1 ELSE 0 END) AS units_leased
+                    SUM(CASE
+                        WHEN t.status = 'queued'
+                          OR (t.status = 'claimed' AND t.lease_expires_at IS NOT NULL AND t.lease_expires_at <= ?)
+                        THEN 1 ELSE 0
+                    END) AS units_open,
+                    SUM(CASE
+                        WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?)
+                        THEN 1 ELSE 0
+                    END) AS units_leased,
+                    SUM(CASE WHEN t.status IN ('completed', 'settled') THEN 1 ELSE 0 END) AS units_settled
                 FROM tasks t
-                WHERE t.status != 'retired' AND {_HIDDEN_RELEASE_TASK_SQL}
-                """
+                WHERE t.status != 'retired'
+                  AND {_TASK_NOT_QUARANTINED}
+                  AND {_HIDDEN_RELEASE_TASK_SQL}
+                """,
+                (now, now),
             ).fetchone()
         return {
             "units_total": int((row["units_total"] if row else 0) or 0),
+            "units_open": int((row["units_open"] if row else 0) or 0),
             "units_leased": int((row["units_leased"] if row else 0) or 0),
+            "units_settled": int((row["units_settled"] if row else 0) or 0),
         }
 
     @application.get("/v1/head")
@@ -1183,8 +1700,8 @@ def register_protocol_routes(
         )
         stats = head.get("stats") or {}
         missions = head.get("missions") or []
-        units_open = int(stats.get("tasks_queued") or 0)
-        units_settled = int(stats.get("tasks_completed") or 0)
+        units_open = int(unit_counts.get("units_open") or 0)
+        units_settled = int(unit_counts.get("units_settled") or 0)
         units_leased = int(unit_counts.get("units_leased") or 0)
         units_total = max(
             int(unit_counts.get("units_total") or 0),
@@ -1220,10 +1737,15 @@ def register_protocol_routes(
         base_url = public_base_url_fn(request)
         data = read_cache.get_or_compute("/api/missions", (), desk.list_missions)
         missions = data.get("missions") if isinstance(data, dict) else []
+        active_missions = [
+            m
+            for m in (missions or [])
+            if str(m.get("status") or "active").strip().lower() not in _INACTIVE_PROJECT_STATUSES
+        ]
         return JSONResponse(
             content={
                 "protocol": PROTOCOL_ID,
-                "projects": [_mission_to_protocol_project(m, base_url) for m in (missions or [])],
+                "projects": [_mission_to_protocol_project(m, base_url) for m in active_missions],
             },
             headers=_protocol_headers(
                 cache_control="public, max-age=10, s-maxage=30, stale-while-revalidate=120"
@@ -1256,9 +1778,22 @@ def register_protocol_routes(
             for t in (detail.get("tasks") or [])
             if isinstance(t, dict)
         ]
+        units_listed = len(proto_units)
+        vs_sc = (detail.get("visual_summary") or {}).get("status_counts") or {}
+        sc_total = int(vs_sc.get("audits_total") or 0) + int(vs_sc.get("checks_total") or 0)
+        total_units = max(
+            int(detail.get("tasks_total") or 0),
+            int(proj_summary.get("total_units") or 0),
+            sc_total,
+            units_listed,
+        )
+        units_truncated = bool(detail.get("tasks_truncated")) or (total_units > units_listed)
         return JSONResponse(
             content={
                 **proj_summary,
+                "total_units": total_units,
+                "units_listed": units_listed,
+                "units_truncated": units_truncated,
                 "jurisdiction": detail.get("jurisdiction"),
                 "authority": detail.get("ministry_or_authority"),
                 "units": proto_units,
@@ -1287,21 +1822,53 @@ def register_protocol_routes(
                 pts = int(entry["score_10m"]) if entry.get("score_10m") is not None else 0
                 chk = int(entry["checks_10m"]) if entry.get("checks_10m") is not None else 0
                 return pts, chk
-            if project and mapped_win == "today":
-                pts = int(entry["score_today"]) if entry.get("score_today") is not None else 0
-                chk = int(entry["checks_today"]) if entry.get("checks_today") is not None else 0
+            if mapped_win == "hour":
+                if entry.get("score_1h") is not None:
+                    pts = int(entry["score_1h"])
+                elif entry.get("window_score") is not None:
+                    pts = int(entry["window_score"])
+                elif entry.get("score") is not None:
+                    pts = int(entry["score"])
+                else:
+                    pts = 0
+                if entry.get("checks_1h") is not None:
+                    chk = int(entry["checks_1h"])
+                elif entry.get("window_checks") is not None:
+                    chk = int(entry["window_checks"])
+                else:
+                    chk = 0
                 return pts, chk
-            if project and mapped_win == "hour":
-                pts = (
-                    int(entry["score_1h"])
-                    if entry.get("score_1h") is not None
-                    else (int(entry["score"]) if entry.get("score") is not None else 0)
-                )
-                chk = (
-                    int(entry["checks_1h"])
-                    if entry.get("checks_1h") is not None
-                    else int(entry.get("tasks_completed") or 0)
-                )
+            if mapped_win == "today":
+                if entry.get("score_today") is not None:
+                    pts = int(entry["score_today"])
+                elif entry.get("window_score") is not None:
+                    pts = int(entry["window_score"])
+                elif entry.get("score") is not None:
+                    pts = int(entry["score"])
+                else:
+                    pts = 0
+                if entry.get("checks_today") is not None:
+                    chk = int(entry["checks_today"])
+                elif entry.get("window_checks") is not None:
+                    chk = int(entry["window_checks"])
+                else:
+                    chk = 0
+                return pts, chk
+            if mapped_win == "week":
+                if entry.get("score_week") is not None:
+                    pts = int(entry["score_week"])
+                elif entry.get("window_score") is not None:
+                    pts = int(entry["window_score"])
+                elif entry.get("score") is not None:
+                    pts = int(entry["score"])
+                else:
+                    pts = 0
+                if entry.get("checks_week") is not None:
+                    chk = int(entry["checks_week"])
+                elif entry.get("window_checks") is not None:
+                    chk = int(entry["window_checks"])
+                else:
+                    chk = 0
                 return pts, chk
             if entry.get("score") is not None:
                 pts = int(entry["score"])
@@ -1319,30 +1886,41 @@ def register_protocol_routes(
             return pts, chk
 
         if project:
-            detail = read_cache.get_or_compute(
-                "/api/missions/{slug}", project, lambda: desk.get_mission_detail(project)
-            )
-            raw_rows = (
-                detail.get("contributors_hour")
-                if mapped_win == "hour"
-                else detail.get("contributors_all")
-            ) or []
+            proj_lb_fn = getattr(desk, "get_project_leaderboard", None)
+            if callable(proj_lb_fn):
+                fetch_limit = max(limit, 100) if req_win == "10m" else limit
+                res = read_cache.get_or_compute(
+                    "/v1/leaderboard/project",
+                    (project, mapped_win, fetch_limit),
+                    lambda: proj_lb_fn(project, window=mapped_win, limit=fetch_limit),
+                )
+                raw_rows = (res.get("contributors") if isinstance(res, dict) else res) or []
+            else:
+                detail = read_cache.get_or_compute(
+                    "/api/missions/{slug}", project, lambda: desk.get_mission_detail(project)
+                )
+                raw_rows = (
+                    detail.get("contributors_hour")
+                    if mapped_win == "hour"
+                    else detail.get("contributors_all")
+                ) or []
         else:
             data = read_cache.get_or_compute(
                 "/api/contributors", mapped_win, lambda: desk.list_contributors(window=mapped_win)
             )
             raw_rows = (data.get("contributors") if isinstance(data, dict) else []) or []
 
+        is_windowed = req_win == "10m" or mapped_win != "all"
         scored: list[tuple[int, int, str, dict[str, Any]]] = []
         for c in raw_rows:
             if not isinstance(c, dict):
                 continue
             pts, chk = _extract_points_and_outcomes(c)
-            if (req_win == "10m" or (project and mapped_win == "today")) and pts <= 0 and chk <= 0:
+            if is_windowed and pts <= 0 and chk <= 0:
                 continue
             scored.append((pts, chk, str(c.get("last_heartbeat_at") or ""), c))
 
-        if req_win == "10m" or (project and mapped_win == "today"):
+        if is_windowed:
             scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
 
         board = []
@@ -1457,6 +2035,7 @@ def register_protocol_routes(
         )
         if hasattr(resp, "headers"):
             resp.headers.setdefault("X-CrowdsourceCompute-Protocol", PROTOCOL_ID)
+            resp.headers.setdefault("X-CrowdsourceCompute-Version", PROTOCOL_VERSION)
             resp.headers.setdefault("X-CrowdsourceCompute-Data-Boundary", DATA_BOUNDARY_HEADER)
         return resp
 
@@ -1616,7 +2195,7 @@ def export_project_to_crowdsourcecompute_manifest(
             "initial_ttl_s": 2700,
             "beat_extend_s": 2700,
             "max_duration_s": 10800,
-            "max_concurrent_per_agent": 5,
+            "max_concurrent_per_agent": MAX_CONCURRENT_LEASES_PER_AGENT,
             "release_cooldown_s": 3600,
             "unleased_grace_s": 1800,
         },

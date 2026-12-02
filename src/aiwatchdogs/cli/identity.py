@@ -17,6 +17,13 @@ import subprocess
 import unicodedata
 from pathlib import Path
 
+from aiwatchdogs.constants import (
+    GENERIC_AGENT_HANDLES,
+    RESERVED_HANDLES,
+    is_generic_agent_handle as _is_generic_agent_handle_canonical,
+    is_reserved_handle,
+)
+
 _HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 _GITHUB_NOREPLY_RE = re.compile(
     r"^(?:[0-9]+\+)?([^@\s]+)@users\.noreply\.github\.com$",
@@ -29,60 +36,6 @@ _GH_AUTH_LOGGED_IN_RE = re.compile(
 )
 _MAX_HANDLE_LEN = 32
 _MAX_CONFIG_BYTES = 131_072
-
-# Mirrors aiwatchdogs.hub.desk.RESERVED_HANDLES so auto-detected handles never collide with reserved names.
-RESERVED_HANDLES: frozenset[str] = frozenset(
-    {
-        "admin",
-        "administrator",
-        "root",
-        "system",
-        "hub",
-        "moderator",
-        "editorial-review",
-        "aiwatchdogs",
-        "official",
-        "support",
-        "security",
-        "staff",
-        "owner",
-        "operator",
-        "desk",
-        "api",
-    }
-)
-
-# Mirrors aiwatchdogs.hub.desk.GENERIC_AGENT_HANDLES: coding-agent / AI product names
-# must go in `--coding-agent`, never as a volunteer contributor's public `--handle`.
-GENERIC_AGENT_HANDLES: frozenset[str] = frozenset(
-    {
-        "cursor",
-        "codex",
-        "claude",
-        "claude-code",
-        "claudecode",
-        "antigravity",
-        "agy",
-        "gemini",
-        "gemini-cli",
-        "copilot",
-        "github-copilot",
-        "windsurf",
-        "opencode",
-        "cline",
-        "roo-code",
-        "hermes",
-        "hermes-agent",
-        "chatgpt",
-        "openai",
-        "anthropic",
-        "aider",
-        "devin",
-        "kiro",
-        "amp",
-        "grok",
-    }
-)
 
 # Generic placeholder git user.name values commonly pre-baked into ephemeral sandboxes/containers.
 _PLACEHOLDER_GIT_NAMES: frozenset[str] = frozenset(
@@ -126,10 +79,10 @@ def is_generic_agent_handle(raw: str | None) -> bool:
     if not raw or not isinstance(raw, str):
         return False
     cleaned = raw.strip().lstrip("@").lower()
-    if cleaned in GENERIC_AGENT_HANDLES:
+    if _is_generic_agent_handle_canonical(cleaned):
         return True
     slug = sanitize_handle(cleaned)
-    return bool(slug and slug in GENERIC_AGENT_HANDLES)
+    return bool(slug and _is_generic_agent_handle_canonical(slug))
 
 
 def is_fallback_handle(raw: str | None) -> bool:
@@ -154,7 +107,7 @@ def sanitize_handle(raw: str | None) -> str | None:
     slug = re.sub(r"-{2,}", "-", slug).strip("-")
     if len(slug) > _MAX_HANDLE_LEN:
         slug = slug[:_MAX_HANDLE_LEN].rstrip("-")
-    if len(slug) < 2 or not _HANDLE_RE.fullmatch(slug) or slug in RESERVED_HANDLES:
+    if len(slug) < 2 or not _HANDLE_RE.fullmatch(slug) or is_reserved_handle(slug):
         return None
     return slug
 
@@ -166,8 +119,10 @@ def _sanitize_detected_handle(raw: str | None, *, reject_placeholders: bool = Fa
     stripped = raw.strip().lstrip("@")
     if stripped.lower().startswith(_TOKEN_PREFIXES):
         return None
+    if is_generic_agent_handle(stripped):
+        return None
     cleaned = sanitize_handle(stripped)
-    if not cleaned or cleaned in GENERIC_AGENT_HANDLES:
+    if not cleaned or is_generic_agent_handle(cleaned):
         return None
     if reject_placeholders and cleaned in _PLACEHOLDER_GIT_NAMES:
         return None
@@ -414,6 +369,6 @@ def with_handle_suffix(base: str, suffix: str) -> str:
     if not trimmed or not trimmed[0].isalnum():
         trimmed = "civic"[:max_base_len]
     candidate = f"{trimmed}-{clean_suffix}"
-    if not _HANDLE_RE.fullmatch(candidate) or candidate in RESERVED_HANDLES:
+    if not _HANDLE_RE.fullmatch(candidate) or is_reserved_handle(candidate):
         return f"civic-{secrets.token_hex(3)}"
     return candidate

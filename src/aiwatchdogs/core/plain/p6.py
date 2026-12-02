@@ -101,7 +101,7 @@ def _ministry(finding: dict[str, Any], m: dict[str, Any]) -> str:
 
 def _count(value: Any) -> int | None:
     n = num(value)
-    return int(n) if n is not None and n > 0 else None
+    return int(n) if n is not None and 1 <= n <= 1_000_000 and n == int(n) else None
 
 
 def _times(n: int) -> str:

@@ -35,6 +35,7 @@ DEFAULT_WEB_PATH = REPO_ROOT / "web" / "src" / "lib" / "changelog.json"
 DEFAULT_REPO = "aiwatchdogsindia/aiwatchdogs.in"
 SCHEMA_VERSION = 1
 
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _CONVENTIONAL_PREFIX_RE = re.compile(
     r"^(?:feat|fix|chore|docs|style|refactor|perf|test|build|ci|security|project)(?:\([^)]+\))?!?:\s*",
@@ -154,6 +155,14 @@ def extract_pr_bullets(body: str | None, fallback_title: str, *, max_items: int 
     return items
 
 
+def validate_repo_slug(repo: str) -> str:
+    """Validate that *repo* is a safe ``owner/name`` GitHub slug (no path traversal or query injection)."""
+    cleaned = str(repo or "").strip()
+    if not _REPO_SLUG_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid GitHub repository slug {repo!r}; expected 'owner/repo'.")
+    return cleaned
+
+
 def _extract_pr_number_list(text: str) -> set[int]:
     numbers: set[int] = set()
     for match in _PR_REF_RE.finditer(text):
@@ -163,25 +172,19 @@ def _extract_pr_number_list(text: str) -> set[int]:
     return numbers
 
 
-def reverted_pr_numbers(pr_obj: dict[str, Any]) -> set[int]:
-    """For a revert PR, extract the reverted PR number(s) plus the revert PR itself.
-
-    Narrows extraction to trailing ``(#N)`` / ``(#N, #M)`` / ``(#N-#M)`` suffixes, explicit
-    unquoted ``Revert #N`` / ``Reverts owner/repo#N`` targets, and GitHub's
-    ``Reverts owner/repo#N`` body lines so arbitrary issue references inside quoted titles
-    (e.g. ``Revert "Fix #50" (#160)``) are never misclassified as reverted PRs.
-    """
+def _reverted_targets_and_flag(pr_obj: dict[str, Any]) -> tuple[bool, set[int]]:
+    """Return ``(is_revert_pr, target_pr_numbers_excluding_self)`` using strict revert matching."""
     title = str(pr_obj.get("title") or "")
+    body = str(pr_obj.get("body") or "")
     if not _REVERT_TITLE_RE.match(title):
-        return set()
-    numbers: set[int] = set()
+        return False, set()
+
     revert_number = pr_obj.get("number")
     has_revert_num = isinstance(revert_number, int) and not isinstance(revert_number, bool)
 
     # Strip a squash-merge self-suffix like `Revert "Add foo (#49)" (#160)` when `#160` is the
     # revert PR's own number, so the quoted reverted PR `(#49)` becomes the trailing suffix.
     effective_title = title
-    stripped_self_suffix = False
     if has_revert_num:
         stripped_self = re.sub(
             rf"\s*\(\s*#{revert_number}\s*\)\s*$",
@@ -190,27 +193,46 @@ def reverted_pr_numbers(pr_obj: dict[str, Any]) -> set[int]:
         )
         if stripped_self != effective_title and stripped_self.strip():
             effective_title = stripped_self
-            stripped_self_suffix = True
 
     explicit_match = _EXPLICIT_REVERT_REF_RE.match(effective_title)
+    strict_title = bool(_STRICT_REVERT_TITLE_RE.match(title))
+    body_reverts = [int(m.group(1)) for m in _BODY_REVERTS_RE.finditer(body)]
+    body_commit_revert = bool(_BODY_REVERTS_COMMIT_RE.search(body))
+
+    # Require genuine revert syntax so non-revert PR titles like `Revert button on editor (#204)`
+    # are never misclassified as revert PRs.
+    if not (strict_title or explicit_match or body_reverts or body_commit_revert):
+        return False, set()
+
+    targets: set[int] = set()
     if explicit_match:
-        numbers.update(_extract_pr_number_list(explicit_match.group(1)))
+        targets.update(_extract_pr_number_list(explicit_match.group(1)))
 
     trailing_match = _TRAILING_PR_PAREN_RE.search(effective_title)
     if trailing_match:
-        numbers.update(_extract_pr_number_list(trailing_match.group(1)))
+        targets.update(_extract_pr_number_list(trailing_match.group(1)))
 
-    body = str(pr_obj.get("body") or "")
-    for body_match in _BODY_REVERTS_RE.finditer(body):
-        numbers.add(int(body_match.group(1)))
+    targets.update(body_reverts)
+    if has_revert_num:
+        targets.discard(revert_number)
+    return True, targets
 
-    is_confirmed_revert = (
-        bool(numbers)
-        or stripped_self_suffix
-        or bool(_STRICT_REVERT_TITLE_RE.match(title))
-        or bool(_BODY_REVERTS_COMMIT_RE.search(body))
-    )
-    if is_confirmed_revert and has_revert_num:
+
+def reverted_pr_numbers(pr_obj: dict[str, Any]) -> set[int]:
+    """For a revert PR, extract the reverted PR number(s) plus the revert PR itself.
+
+    Narrows extraction to strict revert titles (``Revert "..."``, ``revert: ...``, ``Revert #N``),
+    trailing ``(#N)`` / ``(#N, #M)`` / ``(#N-#M)`` suffixes on confirmed reverts, and GitHub's
+    ``Reverts owner/repo#N`` / ``This reverts commit ...`` body lines so non-revert PR titles
+    (e.g. ``Revert button on finding editor (#204)``) and arbitrary issue references inside quoted
+    titles (e.g. ``Revert "Fix #50" (#160)``) are never misclassified.
+    """
+    is_rev, targets = _reverted_targets_and_flag(pr_obj)
+    if not is_rev:
+        return set()
+    numbers = set(targets)
+    revert_number = pr_obj.get("number")
+    if isinstance(revert_number, int) and not isinstance(revert_number, bool):
         numbers.add(revert_number)
     return numbers
 
@@ -296,30 +318,73 @@ def normalize_document(doc: dict[str, Any], *, repository: str = DEFAULT_REPO) -
 
 
 def merge_github_prs(doc: dict[str, Any], prs: list[dict[str, Any]], *, repository: str = DEFAULT_REPO) -> dict[str, Any]:
-    """Merge closed/merged GitHub PR records into *doc*, preserving curated copy on existing PRs."""
-    excluded = _excluded_prs(doc)
-    for pr_obj in prs:
-        if isinstance(pr_obj, dict) and pr_obj.get("merged_at"):
-            excluded |= reverted_pr_numbers(pr_obj)
-    normalized = normalize_document({**doc, "excludedPrs": sorted(excluded)}, repository=repository)
-    repo = normalized["repository"]
-    by_pr: dict[int, dict[str, Any]] = {int(e["pr"]): dict(e) for e in normalized["entries"]}
+    """Merge closed/merged GitHub PR records into *doc*, preserving curated copy on existing PRs.
 
+    Processes revert history in merge order so reverting a revert PR restores the original
+    feature PR back into the live changelog while keeping both revert housekeeping PRs excluded.
+    """
+    excluded = _excluded_prs(doc)
+    merged_prs: list[dict[str, Any]] = []
     for pr_obj in prs:
-        if not isinstance(pr_obj, dict):
-            continue
-        merged_at = pr_obj.get("merged_at")
-        if not merged_at:
+        if not isinstance(pr_obj, dict) or not pr_obj.get("merged_at"):
             continue
         base = pr_obj.get("base")
         if isinstance(base, dict) and base.get("ref") and base.get("ref") != "main":
             continue
+        merged_prs.append(pr_obj)
+
+    # Sort chronologically by merge time (oldest -> newest) so revert stacks evaluate in order.
+    merged_prs.sort(
+        key=lambda p: (
+            normalize_utc_iso(str(p.get("merged_at") or "")),
+            int(p["number"]) if isinstance(p.get("number"), int) and not isinstance(p.get("number"), bool) else 0,
+        )
+    )
+
+    revert_targets_by_pr: dict[int, set[int]] = {}
+    reverted_parity: dict[int, bool] = {}
+
+    def _toggle_root_targets(target_num: int, visited: set[int]) -> None:
+        if target_num in visited:
+            return
+        visited.add(target_num)
+        if target_num in revert_targets_by_pr:
+            # Reverting a revert PR toggles the underlying PR(s) it previously reverted.
+            for inner in revert_targets_by_pr[target_num]:
+                _toggle_root_targets(inner, visited)
+        else:
+            reverted_parity[target_num] = not reverted_parity.get(target_num, False)
+
+    for pr_obj in merged_prs:
+        is_rev, targets = _reverted_targets_and_flag(pr_obj)
+        if not is_rev:
+            continue
+        num = pr_obj.get("number")
+        if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+            excluded.add(num)
+            revert_targets_by_pr[num] = set(targets)
+        for target in sorted(targets):
+            _toggle_root_targets(target, set())
+
+    for pr_num, is_currently_reverted in reverted_parity.items():
+        if pr_num in SUPPRESSED_PR_NUMBERS:
+            excluded.add(pr_num)
+        elif is_currently_reverted:
+            excluded.add(pr_num)
+        else:
+            excluded.discard(pr_num)
+
+    normalized = normalize_document({**doc, "excludedPrs": sorted(excluded)}, repository=repository)
+    repo = normalized["repository"]
+    by_pr: dict[int, dict[str, Any]] = {int(e["pr"]): dict(e) for e in normalized["entries"]}
+
+    for pr_obj in merged_prs:
         if is_automated_changelog_pr(pr_obj):
             continue
         num = pr_obj.get("number")
         if isinstance(num, bool) or not isinstance(num, int) or num <= 0 or num in excluded:
             continue
-        norm_ts = normalize_utc_iso(str(merged_at))
+        norm_ts = normalize_utc_iso(str(pr_obj["merged_at"]))
         pr_url = str(pr_obj.get("html_url") or f"https://github.com/{repo}/pull/{num}")
 
         if num in by_pr:
@@ -347,6 +412,7 @@ def merge_github_prs(doc: dict[str, Any], prs: list[dict[str, Any]], *, reposito
 
 def fetch_merged_prs_from_github(repository: str, *, token: str | None = None, max_pages: int = 5) -> list[dict[str, Any]]:
     """Fetch closed PRs targeting ``main`` via the GitHub REST API (stdlib urllib)."""
+    repository = validate_repo_slug(repository)
     prs: list[dict[str, Any]] = []
     headers = {
         "Accept": "application/vnd.github+json",
@@ -496,6 +562,10 @@ def main(argv: list[str] | None = None) -> int:
         help="With --from-github, only write updates once at least this many new merged PRs have accumulated (default: 1).",
     )
     args = parser.parse_args(argv)
+    try:
+        repo_slug = validate_repo_slug(args.repo)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.check:
         errors = validate_changelog_files(args.backend_path, args.web_path)
@@ -510,8 +580,8 @@ def main(argv: list[str] | None = None) -> int:
     existing = json.loads(args.backend_path.read_text(encoding="utf-8"))
     if args.from_github:
         token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or None
-        prs = fetch_merged_prs_from_github(args.repo, token=token)
-        updated = merge_github_prs(existing, prs, repository=args.repo)
+        prs = fetch_merged_prs_from_github(repo_slug, token=token)
+        updated = merge_github_prs(existing, prs, repository=repo_slug)
         new_pr_count = count_new_pr_entries(existing, updated)
         removed = removed_pr_entries(existing, updated)
         min_new = max(1, int(args.min_new_prs))
@@ -522,7 +592,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
     else:
-        updated = normalize_document(existing, repository=args.repo)
+        updated = normalize_document(existing, repository=repo_slug)
 
     rendered = serialize_changelog(updated)
     args.backend_path.parent.mkdir(parents=True, exist_ok=True)

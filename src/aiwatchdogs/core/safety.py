@@ -51,17 +51,43 @@ _VERHOEFF_INV: tuple[int, ...] = (0, 4, 3, 2, 1, 5, 6, 7, 8, 9)
 
 # Separators commonly found in Indian PDF/CSV exports (ASCII space, hyphen, Unicode dashes).
 _DASH_SEP_RE = re.compile(r"[\s\-\u2010-\u2015]")
+_AADHAAR_STRIP_SEP_RE = re.compile(r"[\s\-\u2010-\u2015./_,]")
 _SEP = r"[\s\-\u2010-\u2015]"
 
 # Candidate 12-digit Aadhaar (UIDAI numbers always begin with digits 2-9).
-# Digit-only boundaries ensure labelled values (e.g. "Aadhaar234567890123", "aadhaar_234567890123",
-# "आधार234567890123") are still caught; whole cryptographic hex digests are excluded separately.
-# Between groups: up to 4 horizontal spaces (any Unicode space), one line break, or a dash with optional
-# spaces around it. Matching runs on _aadhaar_view(), where non-ASCII digits are read as ASCII and invisible
-# format characters (soft hyphen, zero-width space/joiners, word joiner, BOM) are dropped.
-_AADHAAR_SEP = r"(?:[^\S\n]{1,4}|\n|[^\S\n]{0,2}[\-\u2010-\u2015][^\S\n]{0,2})"
+# Supports:
+# - Contiguous 12-digit, 4-4-4, 8-4, 4-8 with spaces/newlines/dashes (handles NUL/soft-hyphen stripping)
+# - Symmetric alternate 4-4-4 (dot/slash/underscore/comma), 3-3-3-3, 6-6, and Indian comma-grouped formats
+# Matching runs on normalized views where non-ASCII decimal digits and fullwidth forms are mapped to ASCII
+# and invisible Cf/Mn characters are dropped.
+_AADHAAR_SPACE_DASH_SEP = r"(?:[^\S\n]{1,4}|\n|[^\S\n]{0,2}[\-\u2010-\u2015][^\S\n]{0,2})"
+_AADHAAR_ALT_SEP = r"(?:[^\S\n]{0,2}[./_][^\S\n]{0,2})"
+_AADHAAR_3333_SEP = r"(?:[^\S\n]{1,4}|\n|[^\S\n]{0,2}[\-\u2010-\u2015./_][^\S\n]{0,2})"
+_AADHAAR_66_SEP = r"(?:[^\S\n]{1,4}|\n|[^\S\n]{0,2}[\-\u2010-\u2015./_][^\S\n]{0,2})"
 _AADHAAR_CANDIDATE_RE = re.compile(
-    rf"(?<![0-9])([2-9][0-9]{{3}}{_AADHAAR_SEP}?[0-9]{{4}}{_AADHAAR_SEP}?[0-9]{{4}})(?![0-9])"
+    rf"(?<![0-9])("
+    rf"[2-9][0-9]{{3}}{_AADHAAR_SPACE_DASH_SEP}?[0-9]{{4}}{_AADHAAR_SPACE_DASH_SEP}?[0-9]{{4}}"
+    rf"|[2-9][0-9]{{3}}{_AADHAAR_ALT_SEP}[0-9]{{4}}{_AADHAAR_ALT_SEP}[0-9]{{4}}"
+    rf"|[2-9][0-9]{{2}}{_AADHAAR_3333_SEP}[0-9]{{3}}{_AADHAAR_3333_SEP}[0-9]{{3}}{_AADHAAR_3333_SEP}[0-9]{{3}}"
+    rf"|[2-9][0-9]{{5}}{_AADHAAR_66_SEP}[0-9]{{6}}"
+    rf"|(?<!,)(?:[2-9][0-9]{{3}},[0-9]{{4}},[0-9]{{4}}"
+    rf"|[2-9][0-9]{{2}},[0-9]{{3}},[0-9]{{3}},[0-9]{{3}}"
+    rf"|[2-9],[0-9]{{2}},[0-9]{{2}},[0-9]{{2}},[0-9]{{2}},[0-9]{{3}})(?!,\d)"
+    rf")(?![0-9])"
+)
+_AADHAAR_NONSPACE_SEPS = "-\u2010\u2011\u2012\u2013\u2014\u2015./_,"
+_AADHAAR_NONSPACE_SEP_RE = re.compile(r"[-\u2010-\u2015./_,]")
+_WHITESPACE_RE = re.compile(r"\s")
+
+# Dates and timestamps excluded from statistical-table number counts so e.g.
+# "01/04/2024 98765 43210" cannot falsely trigger the tabular exemption.
+_DATE_OR_TIME_RE = re.compile(
+    r"(?<![0-9])(?:"
+    r"(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])"
+    r"(?:[T\s](?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"|(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|1[0-2])[-/.](?:(?:19|20)\d{2}|\d{2})"
+    r"|(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?"
+    r")(?![0-9])"
 )
 
 # Whole cryptographic hex digests (MD5 32, SHA-1 40, SHA-224 56, SHA-256 64, SHA-384 96, SHA-512 128)
@@ -70,11 +96,23 @@ _HEX_DIGEST_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,128}(?![0-9A-Fa-f])
 _HEX_DIGEST_LENGTHS = frozenset({32, 40, 56, 64, 96, 128})
 _HAS_HEX_ALPHA_RE = re.compile(r"[A-Fa-f]")
 
-# Standalone 10-character Indian PAN (case-insensitive; excludes embedded 15-char GSTIN / 21-char CIN).
-_PAN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}[0-9]{4}[A-Za-z](?![A-Za-z0-9])")
+# Standalone 10-character Indian PAN: strictly uppercase with valid 4th-char holder code
+# (or textbook dummy ABCDE prefix) so mixed-case project codes like "Works2024A", "Phase2023C",
+# "Order2025B" are never corrupted; case-insensitive matching is allowed only after an explicit PAN cue.
+_PAN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Z]{3}[ABCFGHLJPT][A-Z]|ABCDE)[0-9]{4}[A-Z](?![A-Za-z0-9])"
+)
+_PAN_CONTEXT_RE = re.compile(
+    r"(?i)(\b(?:pan|पैन)(?:\s*(?:no\.?|number|card|#))?\s*[:#=\-\u2010-\u2015]?\s*)([A-Za-z]{5}[0-9]{4}[A-Za-z])(?![A-Za-z0-9])"
+)
+_PAN_STRICT_KEY_RE = re.compile(r"^[A-Za-z]{5}[0-9]{4}[A-Za-z]$")
 
-# Indian Financial System Code (IFSC): 4 letters + '0' + 6 alphanumerics (case-insensitive).
-_IFSC_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{4}0[A-Za-z0-9]{6}(?![A-Za-z0-9])")
+# Indian Financial System Code (IFSC): strictly uppercase [A-Z]{4}0[A-Z0-9]{6} when bare so
+# mixed-case strings like "Work0012345" are never corrupted; case-insensitive after an explicit IFSC cue.
+_IFSC_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])")
+_IFSC_CONTEXT_RE = re.compile(
+    r"(?i)(\b(?:ifsc|आईएफएससी)(?:\s*(?:code|no\.?|number|#))?\s*[:#=\-\u2010-\u2015]?\s*)([A-Za-z]{4}0[A-Za-z0-9]{6})(?![A-Za-z0-9])"
+)
 
 # Bank account numbers (9-18 digits, optionally dash/space grouped) in explicit banking context.
 _BANK_ACCT_CONTEXT_RE = re.compile(
@@ -85,29 +123,138 @@ _BANK_ACCT_CONTEXT_RE = re.compile(
 _POST_IFSC_ACCT_RE = re.compile(
     rf"(\[REDACTED_IFSC\][\s\S]{{0,60}}?)(\b\d(?:{_SEP}?\d){{8,17}}\b)"
 )
-
-# Indian mobile numbers:
-# 1) Explicit +91 / 91 prefix or leading 0 with optional spacing/hyphen/Unicode dash.
-# Numbers glued to letters are not phone numbers: keeps digit runs inside hex digests intact.
-_PHONE_PREFIXED_RE = re.compile(
-    rf"(?<![\w])(?:\+?91{_SEP}?|0)([6-9]\d{{4}}{_SEP}?\d{{5}}|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}})(?![\w])"
+_FISCAL_YEAR_PREFIX_RE = re.compile(r"^(?:19|20)\d{2}[\-\u2010-\u2015](?:\d{2}|\d{4})(?:\s|$)")
+_CURRENCY_UNIT_SUFFIX_RE = re.compile(
+    r"^\s*(?:crore|cr\.?|lakh|lakhs|thousand|inr|rs\.?|rupees|usd|%|percent)\b",
+    re.IGNORECASE,
 )
-# 2) Bare 10-digit mobile numbers starting with 6-9 (filtered to avoid round fiscal rupee amounts
-# and decimal fractions like 0.9876543210, while catching Mob.9876543210 / Ph.9811223344).
+_FINANCIAL_PREFIX_RE = re.compile(
+    r"(?:₹|inr|rs\.?|rupees|usd|\$|amount|value|budget|spend|crore|lakh|cost|"
+    r"allocated|allocation|sanctioned|outlay|expenditure|revenue|estimate|disbursed|"
+    r"released|grant|worth|total|sum|payable|paid|fund(?:s|ed|ing)?)"
+    r"(?:\s*(?:of|is|was|=|:|\-|₹|rs\.?|inr))*\s*$",
+    re.IGNORECASE,
+)
+
+# Payment cards (Luhn-validated 13-19 digits): formatted 4-4-4-4 / 4-6-5 with standard IINs,
+# or 13-19 digits following an explicit card/payment cue.
+_CARD_FORMATTED_RE = re.compile(
+    r"(?<![0-9A-Za-z])("
+    r"(?:4\d{3}|5[1-5]\d{2}|2[2-7]\d{2}|6(?:011|5\d{2}|0[6-8]\d)|8[12]\d{2}|35\d{2}|3[068]\d{2})(?:[\s\-]\d{4}){3}"
+    r"|3[47]\d{2}[\s\-]\d{6}[\s\-]\d{5}"
+    r")(?![0-9A-Za-z])"
+)
+_CARD_CONTEXT_RE = re.compile(
+    rf"(?i)(\b(?:credit\s*card|debit\s*card|payment\s*card|card\s*(?:no\.?|number|#)|rupay|visa|mastercard|amex)"
+    rf"\s*[:#=\-\u2010-\u2015]?\s*)(\d(?:{_SEP}?\d){{12,18}})(?!\d)"
+)
+_CARD_CONTEXT_CUE_RE = re.compile(
+    r"\b(?:credit\s*card|debit\s*card|payment\s*card|card\s*(?:no\.?|number|#)|rupay|visa|mastercard|amex)\b",
+    re.IGNORECASE,
+)
+
+# Indian Passport (with context cue to avoid matching tender/reference IDs).
+_PASSPORT_CONTEXT_RE = re.compile(
+    r"(?i)(\bpassport(?:\s*(?:no\.?|number|id|#))?\s*(?:is\s+)?[:#=\-\u2010-\u2015]?\s*)"
+    r"([A-PR-WYa-pr-wy][1-9]\d\s?\d{4}[1-9])(?![A-Za-z0-9])"
+)
+
+# Indian Voter EPIC ID (with context cue).
+_VOTER_EPIC_CONTEXT_RE = re.compile(
+    r"(?i)(\b(?:epic|voter(?:\s*id)?|elector(?:al)?\s*(?:photo\s*)?(?:id|card))(?:\s*(?:no\.?|number|#))?"
+    r"\s*(?:is\s+)?[:#=\-\u2010-\u2015]?\s*)([A-Za-z]{3}\d{7})(?![A-Za-z0-9])"
+)
+
+# Indian Driving Licence (Sarathi format: 2-letter state code + 2-digit RTO + optional space/dash + year + 7 digits).
+_DRIVING_LICENCE_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z]{2}\d{2}[\s\-]?(?:19|20)\d{2}\d{7})(?![A-Za-z0-9])"
+)
+_DRIVING_LICENCE_CONTEXT_RE = re.compile(
+    r"(?i)(\b(?:driving\s*licen[cs]e|dl(?:\s*(?:no\.?|number|#)))\s*[:#=\-\u2010-\u2015]?\s*)"
+    r"([A-Za-z]{2}\d{2}[\s\-]?(?:19|20)\d{2}\d{7})(?![A-Za-z0-9])"
+)
+
+# UPI Virtual Payment Addresses (known PSP handles without trailing dot, or any handle after UPI/VPA cue).
+_UPI_PSP_HANDLES = (
+    "upi|ybl|ibl|axl|paytm|okhdfcbank|okicici|okaxis|oksbi|apl|yapl|rapl|"
+    "icici|sbi|hdfcbank|axisbank|kotak|indus|federal|barodampay|pnb|cnrb|"
+    "unionbank|boi|idbi|aubank|fbl|jio|airtel|postbank|idfcbank|rbl|yesbank|"
+    "hsbc|citi|waaxis|wahdfcbank|waicici|wasbi|freecharge|mobikwik|amazonpay|"
+    "gpay|phonepe|bharatpe|cred|slice|jupiteraxis|naviaxis|pingpay|kmbl|kbl|"
+    "sib|tjsb|kvb|cub|bandhan|equitas|ujjivan|esaf|mahb|uboi|indianbank|iob|"
+    "centralbank|cbin|ucobank|psb|jkbank|karb|dcb|csb|dbs|nsdl|finobank|"
+    "imobile|myicici|abfspay|timecosmos|superyes|fam|ptyes|ptaxis|pthdfc|ptsbi"
+)
+_UPI_RE = re.compile(
+    rf"(?<![A-Za-z0-9._-])([A-Za-z0-9._-]{{2,64}})@(?:{_UPI_PSP_HANDLES})(?![A-Za-z0-9.-])",
+    re.IGNORECASE,
+)
+_UPI_CONTEXT_RE = re.compile(
+    r"(?i)(\b(?:upi|vpa)(?:\s*(?:id|handle|address))?\s*[:#=\-\u2010-\u2015]?\s*)"
+    r"([A-Za-z0-9._-]{2,64}@[A-Za-z0-9]{2,32})(?![A-Za-z0-9.-])"
+)
+
+# Indian mobile & STD landline numbers:
+_PHONE_DOT_SEP = r"[\s\-\u2010-\u2015.]"
+# 1) Explicit +91 / (+91) / 91 prefix or leading 0 with spacing/hyphen/Unicode dash/dot.
+_PHONE_PREFIXED_RE = re.compile(
+    rf"(?<![\w])(?:\(\+?91\){_PHONE_DOT_SEP}?|\+?91{_PHONE_DOT_SEP}?|0)"
+    rf"([6-9]\d{{4}}{_PHONE_DOT_SEP}?\d{{5}}|[6-9]\d{{2}}{_PHONE_DOT_SEP}\d{{3}}{_PHONE_DOT_SEP}\d{{4}}"
+    rf"|[6-9]\d{{3}}{_PHONE_DOT_SEP}\d{{3}}{_PHONE_DOT_SEP}\d{{3}})(?![\w])"
+)
+# 2) Indian STD landlines: e.g. 011-23456789, (011) 23456789, +91-11-23456789, (+91) 022-2654-3210, 0361-2234567.
+_PHONE_STD_LANDLINE_RE = re.compile(
+    rf"(?<![\w])("
+    rf"(?:\(\+?91\)|\+91){_PHONE_DOT_SEP}?\(?0?[1-8]\d{{1,3}}\)?{_PHONE_DOT_SEP}\d{{3,4}}(?:{_PHONE_DOT_SEP}?\d{{3,4}})?"
+    rf"|\(0[1-8]\d{{1,3}}\)[\s\-\u2010-\u2015.]*\d{{3,4}}(?:[\s\-\u2010-\u2015.]?\d{{3,4}})?"
+    rf"|0[1-8]\d{{1,3}}[\-\u2010-\u2015]\d{{3,4}}(?:[\-\u2010-\u2015]?\d{{3,4}})?"
+    rf"|0[1-8]\d{{1,3}}[ \t]\d{{6,8}}"
+    rf")(?![\w])"
+)
+# 3) Bare 10-digit mobile numbers starting with 6-9 (filtered to avoid fiscal rupee amounts,
+# decimal fractions, and tender/order/reference IDs, while catching Mob.9876543210 / Ph.9811223344).
 _PHONE_BARE_RE = re.compile(r"(?<![\w₹])(?<!\d\.)([6-9]\d{9})(?![\w])")
 _PHONE_BARE_SPLIT_RE = re.compile(
-    rf"(?<![\w])([6-9]\d{{4}}{_SEP}\d{{5}}|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}})(?![\w])"
+    rf"(?<![\w])("
+    rf"[6-9]\d{{4}}{_SEP}\d{{5}}"
+    rf"|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}}"
+    rf"|[6-9]\d{{3}}{_SEP}\d{{3}}{_SEP}\d{{3}}"
+    rf"|[6-9]\d{{2}}\.\d{{3}}\.\d{{4}}"
+    rf"|[6-9]\d{{3}}\.\d{{3}}\.\d{{3}}"
+    rf"|[6-9]\d{{4}}\.\d{{5}}"
+    rf")(?![\w])"
 )
-# 3) Phone numbers with an explicit contact/phone label glued directly onto the digits
+# 4) Phone numbers with an explicit contact/phone label glued directly onto the digits
 # (e.g. Mob9876543210, Phone9876543210, contact_9876543210, tel__9876543210) while keeping
 # unrelated alphanumeric IDs, hex digests, and round fiscal figures untouched.
 _PHONE_GLUED_LABEL_RE = re.compile(
     rf"(?i)(\b(?:phone|mobile|mob|tel|telephone|ph|cell|contact|call|helpline|whatsapp)"
     rf"(?:_*no\.?|_*num(?:ber)?)?_*)"
-    rf"((?:\+?91{_SEP}?|0)?(?:[6-9]\d{{4}}{_SEP}?\d{{5}}|[6-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{4}}))(?![\w])"
+    rf"((?:\(\+?91\){_PHONE_DOT_SEP}?|\+?91{_PHONE_DOT_SEP}?|0)?"
+    rf"(?:[6-9]\d{{4}}{_PHONE_DOT_SEP}?\d{{5}}|[6-9]\d{{2}}{_PHONE_DOT_SEP}\d{{3}}{_PHONE_DOT_SEP}\d{{4}}"
+    rf"|[6-9]\d{{3}}{_PHONE_DOT_SEP}\d{{3}}{_PHONE_DOT_SEP}\d{{3}}))(?![\w])"
 )
 _PHONE_CONTEXT_CUE_RE = re.compile(
-    r"\b(?:phone|mobile|mob|tel|telephone|contact|call|helpline|whatsapp)\b",
+    r"\b(?:phone|mobile|mob|tel|telephone|fax|contact|call|helpline|whatsapp)\b",
+    re.IGNORECASE,
+)
+_PHONE_PREFIX_CUE_RE = re.compile(
+    r"\b(?:phone|mobile|mob|tel|telephone|cell|contact|call|helpline|whatsapp)"
+    r"(?:\s*(?:no\.?|number|#))?\s*[:=\-\u2010-\u2015]?\s*$",
+    re.IGNORECASE,
+)
+_BARE_PHONE_NON_PHONE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"(?:₹|inr|rs\.?|rupees|usd|\$|amount|value|budget|spend|crore|lakh|cost|"
+    r"allocated|allocation|sanctioned|outlay|expenditure|revenue|estimate|disbursed|"
+    r"released|grant|worth|total|sum|payable|paid|fund(?:s|ed|ing)?)"
+    r"(?:\s*(?:of|is|was|=|:|\-|₹|rs\.?|inr))*"
+    r"|\b(?:tender|order|ref(?:erence)?|contract|work|case|voucher|challan|bill|invoice|"
+    r"receipt|file|memo|docket|nit|ifb|po|wo|boq|gem|ocid|sanction|notification|gazette|"
+    r"advt|advertisement|scheme|project|grant|document|record|row|para|paragraph|item|lot|"
+    r"serial|sr\.?|sl\.?|batch|transaction|txn|utr|rrn|arn|crn|cin|din|tan|tin|grn)"
+    r"(?:\s*(?:id|no\.?|number|code|ref\.?|#))?"
+    r")\s*[:=#\-\u2010-\u2015]?\s*$",
     re.IGNORECASE,
 )
 _AADHAAR_CONTEXT_CUE_RE = re.compile(r"\b(?:aadhaar|aadhar|uidai)\b|आधार", re.IGNORECASE)
@@ -120,9 +267,9 @@ def _is_statistical_table_digits(
     matched: str,
     cue_re: re.Pattern[str],
 ) -> bool:
-    """Recognize numeric table rows, including a four-cell police budget total."""
+    """Recognize numeric table rows, excluding the candidate match itself and date/time tokens."""
     if not any(ch.isspace() for ch in matched) or any(
-        ch in "-\u2010\u2011\u2012\u2013\u2014\u2015" for ch in matched
+        ch in _AADHAAR_NONSPACE_SEPS for ch in matched
     ):
         return False
     line_start = text.rfind("\n", 0, start) + 1
@@ -140,8 +287,19 @@ def _is_statistical_table_digits(
         r"(?:[ \t]+\d[\d,.]*){3}[ \t]*", line, re.IGNORECASE
     ):
         return True
-    adjacent_col = bool(re.search(r"\b\d+\s+$", before_on_line) or re.match(r"^\s+\d+\b", after_on_line))
-    return adjacent_col and len(re.findall(r"\b\d+\b", line)) >= 5
+    # Exclude dates/timestamps and the candidate match span itself when counting surrounding columns.
+    before_masked = _DATE_OR_TIME_RE.sub(" <DT> ", before_on_line)
+    after_masked = _DATE_OR_TIME_RE.sub(" <DT> ", after_on_line)
+    number_before = bool(re.search(r"(?<![A-Za-z0-9/<])\d+\s+$", before_masked))
+    number_after = bool(re.match(r"^\s+\d+(?![A-Za-z0-9/>])", after_masked))
+    if not (number_before or number_after):
+        return False
+    surrounding_numbers = len(_NUMBER_TOKEN_RE.findall(before_masked)) + len(_NUMBER_TOKEN_RE.findall(after_masked))
+    # A 3-group candidate (e.g. "601 131 8265") flanked on BOTH sides in a >=6-column stats row
+    # has >= 3 surrounding numbers; a 2-group or one-sided candidate requires >= 4 surrounding numbers.
+    if number_before and number_after and len(matched.split()) >= 3:
+        return surrounding_numbers >= 3
+    return surrounding_numbers >= 4
 
 # Email addresses — linear-time anchored pattern (prevents O(N^2) backtracking ReDoS while
 # still matching sentence-ending emails such as "Contact rahul.sharma@gmail.com.").
@@ -178,6 +336,22 @@ _SENSITIVE_PHONE_KEYS = frozenset(
 )
 _SENSITIVE_AADHAAR_KEYS = frozenset({"aadhaar", "aadhar", "aadhaar_no", "aadhaar_number", "uidai"})
 _SENSITIVE_PAN_KEYS = frozenset({"pan", "pan_no", "pan_number", "personal_pan"})
+_SENSITIVE_PASSPORT_KEYS = frozenset({"passport", "passport_no", "passport_number"})
+_SENSITIVE_VOTER_KEYS = frozenset({"epic", "epic_no", "voter_id", "voter_id_no", "voter_id_number"})
+_SENSITIVE_DL_KEYS = frozenset({"driving_licence", "driving_license", "dl_no", "dl_number"})
+_SENSITIVE_CARD_KEYS = frozenset({"card_no", "card_number", "credit_card", "debit_card", "payment_card"})
+_SENSITIVE_UPI_KEYS = frozenset({"upi", "upi_id", "vpa"})
+_ALL_SENSITIVE_FIELD_KEYS = (
+    _SENSITIVE_BANK_ACCT_KEYS
+    | _SENSITIVE_PHONE_KEYS
+    | _SENSITIVE_AADHAAR_KEYS
+    | _SENSITIVE_PAN_KEYS
+    | _SENSITIVE_PASSPORT_KEYS
+    | _SENSITIVE_VOTER_KEYS
+    | _SENSITIVE_DL_KEYS
+    | _SENSITIVE_CARD_KEYS
+    | _SENSITIVE_UPI_KEYS
+)
 
 # Clearly non-PII numeric/financial/statistical keys whose integer values are never misclassified as phone/Aadhaar.
 _NON_PII_NUMERIC_KEYS = frozenset(
@@ -327,22 +501,97 @@ _OFFICIAL_ROLE_LOCAL_PARTS = frozenset(
     }
 )
 
+# Official statutory acts and public anti-corruption / vigilance agency names exempted
+# from BNS Sec 356 accusatory-term linting so lawful citations never falsely trigger.
+_NEUTRAL_STATUTORY_EXEMPTIONS_RE = re.compile(
+    r"\b(?:"
+    r"prevention\s+of\s+corruption(?:\s+\(amendment\))?\s+act(?:,?\s*\d{4})?"
+    r"|serious\s+fraud\s+investigation\s+office"
+    r"|anti[\s\-]+corruption\s+(?:bureau|branch|wing|unit|cell|commission|department|directorate|vigilance|ombudsman)"
+    r"|central\s+vigilance\s+commission"
+    r"|economic\s+offences?\s+wing"
+    r"|vigilance\s+and\s+anti[\s\-]+corruption(?:\s+(?:bureau|directorate))?"
+    r"|directorate\s+of\s+vigilance\s+and\s+anti[\s\-]+corruption"
+    r"|special\s+court\s+for\s+(?:prevention\s+of\s+)?corruption"
+    r"|state\s+anti[\s\-]+corruption\s+bureau"
+    r"|fraud\s+risk\s+management"
+    r"|anti[\s\-]+fraud\s+(?:cell|unit|wing|policy|guidelines|framework|mechanism)"
+    r"|anti[\s\-]+theft"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# UTS#39 skeleton subset mapping Cyrillic, Greek, and Latin confusable homoglyphs to ASCII.
+_CONFUSABLE_HOMOGLYPH_TABLE = str.maketrans(
+    {
+        # Cyrillic lowercase & uppercase
+        "\u0430": "a", "\u0410": "A",  # а / А
+        "\u0432": "b", "\u0412": "B",  # в / В
+        "\u0441": "c", "\u0421": "C",  # с / С
+        "\u0501": "d", "\u0500": "D",  # ԁ / Ԁ
+        "\u0435": "e", "\u0415": "E",  # е / Е
+        "\u0451": "e", "\u0401": "E",  # ё / Ё
+        "\u04bb": "h", "\u04ba": "H",  # һ / Һ
+        "\u043d": "h", "\u041d": "H",  # н / Н
+        "\u0456": "i", "\u0406": "I",  # і / І
+        "\u0457": "i", "\u0407": "I",  # ї / Ї
+        "\u0458": "j", "\u0408": "J",  # ј / Ј
+        "\u043a": "k", "\u041a": "K",  # к / К
+        "\u04cf": "l", "\u04c0": "I",  # ӏ / Ӏ
+        "\u043c": "m", "\u041c": "M",  # м / М
+        "\u043e": "o", "\u041e": "O",  # о / О
+        "\u0440": "p", "\u0420": "P",  # р / Р
+        "\u0455": "s", "\u0405": "S",  # ѕ / Ѕ
+        "\u0442": "t", "\u0422": "T",  # т / Т
+        "\u0443": "y", "\u0423": "Y",  # у / У
+        "\u0445": "x", "\u0425": "X",  # х / Х
+        "\u0475": "v", "\u0474": "V",  # ѵ / Ѵ
+        "\u051d": "w", "\u051c": "W",  # ԝ / Ԝ
+        # Greek lowercase & uppercase
+        "\u03b1": "a", "\u0391": "A",  # α / Α
+        "\u03b2": "b", "\u0392": "B",  # β / Β
+        "\u03b5": "e", "\u0395": "E",  # ε / Ε
+        "\u03b6": "z", "\u0396": "Z",  # ζ / Ζ
+        "\u03b7": "n", "\u0397": "H",  # η / Η
+        "\u03b9": "i", "\u0399": "I",  # ι / Ι
+        "\u03ba": "k", "\u039a": "K",  # κ / Κ
+        "\u03bc": "m", "\u039c": "M",  # μ / Μ
+        "\u03bd": "n", "\u039d": "N",  # ν / Ν
+        "\u03bf": "o", "\u039f": "O",  # ο / Ο
+        "\u03c1": "p", "\u03a1": "P",  # ρ / Ρ
+        "\u03c2": "s", "\u03f2": "c", "\u03f9": "C",  # ς / ϲ / Ϲ
+        "\u03c4": "t", "\u03a4": "T",  # τ / Τ
+        "\u03c5": "u", "\u03a5": "Y",  # υ / Υ
+        "\u03c7": "x", "\u03a7": "X",  # χ / Χ
+        # Latin confusables not decomposed by NFKD
+        "\u0131": "i",  # dotless ı
+        "\u017f": "s",  # long ſ
+        "\u00f8": "o", "\u00d8": "O",
+        "\u0111": "d", "\u0110": "D",
+        "\u0142": "l", "\u0141": "L",
+        "\u0261": "g",
+    }
+)
+_INTRAWORD_PUNCT_SPLIT_RE = re.compile(r"(?<=[A-Za-z])[.\-_*·•]+(?=[A-Za-z])")
+
 # Defamatory / accusatory patterns prohibited under BNS Sec 356 journalistic neutrality rules.
 # Uses letter-only lookarounds (?<![a-z])/(?![a-z]) so digit/underscore compounds (e.g. fraud2025, mega_scam)
-# cannot evade matching after NFKC normalization and invisible-character stripping.
+# cannot evade matching after NFKD normalization, Mn/Cf stripping, homoglyph mapping, and split collapsing.
 _FORBIDDEN_TERM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("scam", re.compile(r"(?<![a-z])scam(?:s|med|mer|mers)?(?![a-z])", re.IGNORECASE)),
-    ("corrupt", re.compile(r"(?<![a-z])corrupt(?:ed|ing|ly)?(?![a-z])", re.IGNORECASE)),
+    ("scam", re.compile(r"(?<![a-z])scam(?:s|med|ming|mer|mers)?(?![a-z])", re.IGNORECASE)),
+    ("corrupt", re.compile(r"(?<![a-z])corrupt(?:s|ed|ing|ly|ive)?(?![a-z])", re.IGNORECASE)),
     ("corruption", re.compile(r"(?<![a-z])corruption(?![a-z])", re.IGNORECASE)),
-    ("bribe", re.compile(r"(?<![a-z])brib(?:e|es|ed|ing|ery)(?![a-z])", re.IGNORECASE)),
+    ("bribe", re.compile(r"(?<![a-z])brib(?:e|es|ed|ing|er|ers|ery)(?![a-z])", re.IGNORECASE)),
     ("fraud", re.compile(r"(?<![a-z])fraud(?:s|ulent|ulently|ster|sters)?(?![a-z])", re.IGNORECASE)),
     ("kickback", re.compile(r"(?<![a-z])kickback(?:s)?(?![a-z])", re.IGNORECASE)),
     ("guilty", re.compile(r"(?<![a-z])guilty(?![a-z])", re.IGNORECASE)),
-    ("stolen", re.compile(r"(?<![a-z])stolen(?![a-z])", re.IGNORECASE)),
-    ("rigged", re.compile(r"(?<![a-z])rigged(?![a-z])", re.IGNORECASE)),
-    ("crook", re.compile(r"(?<![a-z])crook(?:s|ed)?(?![a-z])", re.IGNORECASE)),
+    ("stolen", re.compile(r"(?<![a-z])(?:stol(?:e|en)|steal(?:s|ing)?|theft(?:s)?)(?![a-z])", re.IGNORECASE)),
+    ("rigged", re.compile(r"(?<![a-z])rigg(?:ed|ing)(?![a-z])", re.IGNORECASE)),
+    ("crook", re.compile(r"(?<![a-z])crook(?:s|ed|edly)?(?![a-z])", re.IGNORECASE)),
     ("loot", re.compile(r"(?<![a-z])loot(?:s|ed|ing|er|ers)?(?![a-z])", re.IGNORECASE)),
-    ("embezzl", re.compile(r"(?<![a-z])embezzl(?:e|es|ed|ing|ement)(?![a-z])", re.IGNORECASE)),
+    ("embezzl", re.compile(r"(?<![a-z])embezzl(?:e|es|ed|ing|er|ers|ement|ements)(?![a-z])", re.IGNORECASE)),
+    ("siphon", re.compile(r"(?<![a-z])siphon(?:ed|ing)(?![a-z])", re.IGNORECASE)),
+    ("collusion", re.compile(r"(?<![a-z])(?:collud(?:e|es|ed|ing)|collusi(?:on|ve|vely))(?![a-z])", re.IGNORECASE)),
 )
 
 # Blocked hostnames & suffixes for SSRF / safe public URL validation.
@@ -408,10 +657,14 @@ def validate_safe_http_url(
     if scheme not in allowed_schemes:
         expected = "https://" if require_https else "http:// or https://"
         raise ValueError(f"URL must use {expected} (got {scheme or 'missing scheme'}).")
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         raise ValueError("URL must not embed username/password credentials.")
 
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    raw_host = parsed.hostname or ""
+    if "%" in raw_host or ("[" in parsed.netloc and "%" in parsed.netloc.split("]", 1)[0]):
+        raise ValueError("URL must not contain an IPv6 zone identifier.")
+
+    host = raw_host.strip().lower().rstrip(".")
     if not host:
         raise ValueError("URL must include a valid hostname.")
     try:
@@ -539,18 +792,34 @@ def parse_bounded_int(
 
 
 def _normalize_for_lint(text: str) -> str:
-    """Apply NFKC normalization, strip invisible Cf/Cc characters, and normalize underscores."""
-    normalized = unicodedata.normalize("NFKC", text or "")
+    """Apply NFKD normalization, strip Mn/Cf/Cc characters, map homoglyphs, and exempt official statutory names."""
+    normalized = unicodedata.normalize("NFKD", text or "")
     stripped = "".join(
-        ch for ch in normalized if unicodedata.category(ch) not in {"Cf", "Cc"} or ch in ("\n", "\t", " ")
+        ch
+        for ch in normalized
+        if unicodedata.category(ch) not in {"Mn", "Cf", "Cc"} or ch in ("\n", "\t", " ")
     )
-    return stripped.replace("_", " ")
+    mapped = stripped.translate(_CONFUSABLE_HOMOGLYPH_TABLE)
+    return _NEUTRAL_STATUTORY_EXEMPTIONS_RE.sub(" ", mapped)
+
+
+def _to_ascii_digits(text: str, *, sep_re: re.Pattern[str] = _DASH_SEP_RE) -> str | None:
+    """Translate Unicode Nd decimal digits to ASCII, strip separators, and reject non-ASCII digits (e.g. No ², ₄)."""
+    if not isinstance(text, str) or not text:
+        return None
+    if not text.isascii():
+        digit_table, _ = _unicode_digit_tables()
+        text = text.translate(digit_table)
+    digits = sep_re.sub("", text)
+    if not digits or not (digits.isascii() and digits.isdigit()):
+        return None
+    return digits
 
 
 def verhoeff_validate(number: str) -> bool:
-    """Return True if a digit string passes the Verhoeff checksum algorithm."""
-    digits = _DASH_SEP_RE.sub("", number)
-    if not digits.isdigit() or not digits:
+    """Return True if a decimal digit string passes the Verhoeff checksum algorithm."""
+    digits = _to_ascii_digits(number)
+    if digits is None:
         return False
     checksum = 0
     for idx, ch in enumerate(reversed(digits)):
@@ -560,8 +829,8 @@ def verhoeff_validate(number: str) -> bool:
 
 def verhoeff_generate_check_digit(partial_digits: str) -> str:
     """Compute the Verhoeff check digit for a partial numeric string."""
-    digits = _DASH_SEP_RE.sub("", partial_digits)
-    if not digits.isdigit() or not digits:
+    digits = _to_ascii_digits(partial_digits)
+    if digits is None:
         raise ValueError("partial_digits must contain only numeric digits")
     checksum = 0
     for idx, ch in enumerate(reversed(digits)):
@@ -569,9 +838,25 @@ def verhoeff_generate_check_digit(partial_digits: str) -> str:
     return str(_VERHOEFF_INV[checksum])
 
 
+def luhn_validate(number: str) -> bool:
+    """Return True if a 13-19 digit ASCII payment-card number passes the Luhn mod-10 checksum."""
+    digits = _to_ascii_digits(number)
+    if digits is None or not (13 <= len(digits) <= 19) or len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
 def _is_valid_aadhaar(candidate: str) -> bool:
-    digits = _DASH_SEP_RE.sub("", candidate)
-    if len(digits) != 12 or not digits.isdigit():
+    digits = _to_ascii_digits(candidate, sep_re=_AADHAAR_STRIP_SEP_RE)
+    if digits is None or len(digits) != 12:
         return False
     if digits[0] in ("0", "1"):
         return False
@@ -593,19 +878,41 @@ _DASH_CHARS = "-\u2010\u2011\u2012\u2013\u2014\u2015"
 
 
 def _unicode_digit_tables() -> tuple[dict[int, str], re.Pattern[str]]:
-    """Non-ASCII decimal digit -> ASCII digit table, and a pattern for invisible format characters (built once)."""
+    """Non-ASCII Nd digits + fullwidth ASCII -> ASCII table, and Cf/Mn invisible-char regex (built once)."""
     global _DIGIT_TRANSLATION, _FORMAT_CHAR_RE
     if _DIGIT_TRANSLATION is None or _FORMAT_CHAR_RE is None:
         digits: dict[int, str] = {}
-        formats: list[str] = []
+        drop_points: list[int] = []
+        # Fullwidth ASCII forms (U+FF01..U+FF5E: ＠, ．, ＋, －, ＿, Ａ-Ｚ, ａ-ｚ, ０-９) map 1-to-1 to ASCII.
+        for code_point in range(0xFF01, 0xFF5F):
+            digits[code_point] = chr(code_point - 0xFEE0)
         for code_point in range(0x80, sys.maxunicode + 1):
             ch = chr(code_point)
             category = unicodedata.category(ch)
             if category == "Nd":
                 digits[code_point] = str(unicodedata.decimal(ch))
-            elif category == "Cf":
-                formats.append(re.escape(ch))
-        _FORMAT_CHAR_RE = re.compile("[" + "".join(formats) + "]")
+            elif category in {"Cf", "Mn"}:
+                drop_points.append(code_point)
+        # Compress contiguous code-point runs into character ranges for compact, fast regex compilation.
+        ranges: list[str] = []
+        if drop_points:
+            run_start = run_end = drop_points[0]
+            for cp in drop_points[1:]:
+                if cp == run_end + 1:
+                    run_end = cp
+                else:
+                    ranges.append(
+                        re.escape(chr(run_start))
+                        if run_start == run_end
+                        else f"{re.escape(chr(run_start))}-{re.escape(chr(run_end))}"
+                    )
+                    run_start = run_end = cp
+            ranges.append(
+                re.escape(chr(run_start))
+                if run_start == run_end
+                else f"{re.escape(chr(run_start))}-{re.escape(chr(run_end))}"
+            )
+        _FORMAT_CHAR_RE = re.compile("[" + "".join(ranges) + "]")
         _DIGIT_TRANSLATION = digits
     return _DIGIT_TRANSLATION, _FORMAT_CHAR_RE
 
@@ -760,22 +1067,46 @@ def _aadhaar_spans(text: str, skip_spans: list[tuple[int, int]]) -> tuple[list[t
     """Spans of ``text`` holding valid Aadhaar numbers to redact, and whether any was kept as a table column.
 
     Matching runs on two views of the text with the same positions as ``text`` where possible: one with
-    non-ASCII digits read as ASCII (invisible format characters still separate numbers, as before), and one
-    that also drops those characters, so "2345\u00ad6789\u00ad0124" and "234567\u200b890124" are caught while
-    "1\u200b2345 6789 0124" still is. The numeric-table exemption is decided once, against neighbouring numbers
-    that are not themselves Aadhaar candidates, so the result does not depend on the order of redactions.
+    non-ASCII digits/fullwidth forms read as ASCII (invisible format/combining characters still separate
+    numbers, as before), and one that also drops Cf/Mn characters. The numeric-table exemption excludes
+    tokens inside Aadhaar candidates and date/time spans so the result is order-independent and immune to
+    self-counting bypasses.
     """
     keep, dropped = _build_normalized_views(text)
 
     if dropped is None and _AADHAAR_CANDIDATE_RE.search(keep) is None:
         return [], False  # nearly every string: no 12-digit candidate at all
 
+    cue_present = bool(_AADHAAR_CONTEXT_CUE_RE.search(keep)) or (
+        dropped is not None and bool(_AADHAAR_CONTEXT_CUE_RE.search(dropped[0]))
+    )
+
     found: set[tuple[int, int]] = set()
 
     def _collect(view: str, to_orig: Any) -> None:
         for m in _AADHAAR_CANDIDATE_RE.finditer(view):
-            if not _is_valid_aadhaar(m.group(1)):
+            matched_str = m.group(1)
+            # URL percent-escapes like "%20" immediately before digits (e.g. "LDCE,%202022_311224.pdf")
+            # contribute hex escape digits rather than leading Aadhaar digits.
+            if m.start(1) > 0 and view[m.start(1) - 1] == "%":
                 continue
+            if not _is_valid_aadhaar(matched_str):
+                continue
+            if not cue_present:
+                # Single-dot 6.6 looks like a decimal number unless an Aadhaar cue is present.
+                if matched_str.count(".") == 1 and re.fullmatch(r"\d{6}\.\d{6}", matched_str):
+                    continue
+                # Preserve valid IPv4 literals (4 dot-separated octets 0-255) when no Aadhaar cue is present.
+                if matched_str.count(".") == 3:
+                    parts = matched_str.split(".")
+                    if len(parts) == 4 and all(p.isascii() and p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+                        continue
+                # Preserve comma-grouped currency / financial figures when no Aadhaar cue is present.
+                if "," in matched_str:
+                    prefix = view[max(0, m.start(1) - 36) : m.start(1)]
+                    suffix = view[m.end(1) : m.end(1) + 24]
+                    if _FINANCIAL_PREFIX_RE.search(prefix) or _CURRENCY_UNIT_SUFFIX_RE.search(suffix):
+                        continue
             start, end = to_orig(*m.span(1))
             if any(s0 <= start and end <= s1 for s0, s1 in skip_spans):
                 continue
@@ -788,28 +1119,29 @@ def _aadhaar_spans(text: str, skip_spans: list[tuple[int, int]]) -> tuple[list[t
     if not found:
         return [], False
     candidates = sorted(found)
-    cue_present = bool(_AADHAAR_CONTEXT_CUE_RE.search(keep)) or (
-        dropped is not None and bool(_AADHAAR_CONTEXT_CUE_RE.search(dropped[0]))
-    )
     if cue_present:  # an Aadhaar label anywhere (e.g. a column header) means no row is a plain statistics row
         return candidates, False
 
     tokens = [(m.start(), m.end()) for m in _NUMBER_TOKEN_RE.finditer(keep)]
     token_starts = [t[0] for t in tokens]
-    owned = [False] * len(tokens)
+    excluded = [False] * len(tokens)
     for start, end in candidates:
         for i in range(bisect_left(token_starts, start), bisect_left(token_starts, end)):
-            owned[i] = True
+            excluded[i] = True
+    for dm in _DATE_OR_TIME_RE.finditer(keep):
+        d_start, d_end = dm.span()
+        for i in range(bisect_left(token_starts, d_start), bisect_left(token_starts, d_end)):
+            excluded[i] = True
     plain_prefix = [0]
-    for is_owned in owned:
-        plain_prefix.append(plain_prefix[-1] + (0 if is_owned else 1))
+    for is_excluded in excluded:
+        plain_prefix.append(plain_prefix[-1] + (0 if is_excluded else 1))
     newlines = [m.start() for m in re.finditer("\n", keep)]
 
     redact: list[tuple[int, int]] = []
     kept_any = False
     for start, end in candidates:
         span_text = keep[start:end]
-        if not any(ch.isspace() for ch in span_text) or any(ch in _DASH_CHARS for ch in span_text):
+        if _WHITESPACE_RE.search(span_text) is None or _AADHAAR_NONSPACE_SEP_RE.search(span_text) is not None:
             redact.append((start, end))
             continue
         nl = bisect_left(newlines, start)
@@ -820,20 +1152,23 @@ def _aadhaar_spans(text: str, skip_spans: list[tuple[int, int]]) -> tuple[list[t
         last = bisect_left(token_starts, line_end)
         own_first = bisect_left(token_starts, start)
         own_last = bisect_left(token_starts, end)
-        numbers_on_line = (plain_prefix[last] - plain_prefix[first]) + (own_last - own_first)
+        # Count ONLY surrounding non-candidate, non-date numeric tokens on the line.
+        surrounding_numbers = plain_prefix[last] - plain_prefix[first]
         before = own_first - 1
         after = own_last
         number_before = (
             before >= first
-            and not owned[before]
+            and not excluded[before]
             and keep[tokens[before][1] : start].isspace()
         )
         number_after = (
             after < last
-            and not owned[after]
+            and not excluded[after]
             and keep[end : tokens[after][0]].isspace()
         )
-        if number_before and number_after and numbers_on_line >= 5:
+        if (number_before and number_after and surrounding_numbers >= 4) or (
+            (number_before or number_after) and surrounding_numbers >= 5
+        ):
             kept_any = True
             continue
         redact.append((start, end))
@@ -844,11 +1179,14 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
     """Scrub personal Indian PII from text per DPDP Act 2023 & Aadhaar Act 2016.
 
     Redacts:
-    - 12-digit Aadhaar numbers validated by the Verhoeff checksum
-    - Standalone 10-character PAN numbers (preserving 15-char GSTINs and 21-char CINs)
+    - Luhn-validated 13-19 digit payment card numbers
+    - 12-digit Aadhaar numbers validated by the Verhoeff checksum (standard & alternate groupings)
+    - Standalone 10-character Indian PAN numbers (preserving 15-char GSTINs, 21-char CINs, and mixed-case words)
     - Indian bank IFSC codes and associated bank account numbers
-    - Indian mobile phone numbers
-    - Personal email addresses (preserving generic .gov.in/.nic.in CPIO/RTI role mailboxes)
+    - Personal email addresses including fullwidth '＠' (preserving generic .gov.in/.nic.in CPIO/RTI role mailboxes)
+    - UPI Virtual Payment Addresses (VPAs)
+    - Indian Passports, Voter EPIC IDs (contextual), and Driving Licences
+    - Indian mobile numbers and STD landlines (preserving financial amounts and reference IDs)
 
     Returns ``(redacted_text, redaction_categories)``.
     """
@@ -861,6 +1199,8 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
             return text, []
 
     cleaned, redactions, kept_table_numbers = _scrub_pii_once(text)
+    if not kept_table_numbers or cleaned == text:
+        return cleaned, redactions
     # A number kept as a table column can be exposed once its neighbour is redacted (e.g. a phone number
     # beside an Aadhaar number), so repeat until nothing changes: scrubbing twice must equal scrubbing once.
     # Aadhaar decisions are order-independent within a pass, so this rarely needs more than one extra pass;
@@ -877,17 +1217,92 @@ def scrub_pii(text: str) -> tuple[str, list[str]]:
     return cleaned, redactions
 
 
+def _is_plausible_bank_account(match: re.Match[str], view: str) -> bool:
+    candidate = match.group(2)
+    if _FISCAL_YEAR_PREFIX_RE.match(candidate):
+        return False
+    if _DATE_OR_TIME_RE.search(candidate):
+        return False
+    if any(ch.isspace() for ch in candidate):
+        suffix = view[match.end(2) : match.end(2) + 24]
+        if _CURRENCY_UNIT_SUFFIX_RE.search(suffix):
+            return False
+    return True
+
+
+_OFFICIAL_SWITCHBOARD_INSTITUTION_RE = re.compile(
+    r"\b(?:supreme\s+court\s+of\s+india|high\s+court|legal\s+services\s+authority|"
+    r"auditor\s+general\s+of\s+india|ministry\s+of\s+|government\s+of\s+india|"
+    r"www\.[a-z0-9.-]+\.(?:gov|nic)\.in)\b",
+    re.IGNORECASE,
+)
+
+
 def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
     """One redaction pass; the flag says whether any number was kept only because it looked like a table column."""
     redactions: list[str] = []
     cleaned = text
     kept_table_numbers = False
 
-    hex_digest_spans = [
-        (m.start(), m.end())
-        for m in _HEX_DIGEST_RE.finditer(cleaned)
-        if len(m.group(0)) in _HEX_DIGEST_LENGTHS and _HAS_HEX_ALPHA_RE.search(m.group(0))
-    ]
+    def _compute_hex_digest_spans(src: str) -> list[tuple[int, int]]:
+        return [
+            (m.start(), m.end())
+            for m in _HEX_DIGEST_RE.finditer(src)
+            if len(m.group(0)) in _HEX_DIGEST_LENGTHS and _HAS_HEX_ALPHA_RE.search(m.group(0))
+        ]
+
+    hex_digest_spans = _compute_hex_digest_spans(cleaned)
+
+    # 0. Luhn-validated payment card numbers (before Aadhaar so 16-digit cards are not split as 12-digit Aadhaar)
+    def _is_valid_formatted_card(match: re.Match[str], view: str) -> bool:
+        nonlocal kept_table_numbers
+        s, e = match.span(1)
+        if any(s0 <= s and e <= s1 for s0, s1 in hex_digest_spans):
+            return False
+        raw_card = match.group(1)
+        if not luhn_validate(raw_card):
+            return False
+        prefix = view[max(0, s - 36) : s]
+        suffix = view[e : e + 24]
+        if _FINANCIAL_PREFIX_RE.search(prefix) or _CURRENCY_UNIT_SUFFIX_RE.search(suffix):
+            return False
+        if _is_statistical_table_digits(view, s, e, raw_card, _CARD_CONTEXT_CUE_RE):
+            kept_table_numbers = True
+            return False
+        return True
+
+    def _is_valid_context_card(match: re.Match[str], _view: str = "") -> bool:
+        return luhn_validate(match.group(2))
+
+    card_hit = False
+    if cleaned.isascii():
+        def _replace_ctx_card(match: re.Match[str]) -> str:
+            nonlocal card_hit
+            if not _is_valid_context_card(match, cleaned):
+                return match.group(0)
+            card_hit = True
+            return f"{match.group(1)}[REDACTED_CARD]"
+
+        def _replace_fmt_card(match: re.Match[str]) -> str:
+            nonlocal card_hit
+            if not _is_valid_formatted_card(match, cleaned):
+                return match.group(0)
+            card_hit = True
+            return "[REDACTED_CARD]"
+
+        cleaned = _CARD_CONTEXT_RE.sub(_replace_ctx_card, cleaned)
+        cleaned = _CARD_FORMATTED_RE.sub(_replace_fmt_card, cleaned)
+    else:
+        cleaned, c_hit_1 = _replace_spans_with_views(
+            cleaned, _CARD_CONTEXT_RE, "[REDACTED_CARD]", group=2, predicate=_is_valid_context_card
+        )
+        cleaned, c_hit_2 = _replace_spans_with_views(
+            cleaned, _CARD_FORMATTED_RE, "[REDACTED_CARD]", group=1, predicate=_is_valid_formatted_card
+        )
+        card_hit = c_hit_1 or c_hit_2
+    if card_hit:
+        _record_redaction(redactions, "payment_card")
+        hex_digest_spans = _compute_hex_digest_spans(cleaned)
 
     # 1. Aadhaar (12-digit Verhoeff-validated), skipping substrings inside whole hex digests
     if cleaned.isascii() and _AADHAAR_CANDIDATE_RE.search(cleaned) is None:
@@ -908,33 +1323,47 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
         pieces.append(cleaned[last:])
         cleaned = "".join(pieces)
 
-    # 2. Standalone PAN (case-insensitive; Unicode Nd digits & Cf chars normalized when non-ASCII)
+    # 2. Standalone PAN (strict uppercase when bare; case-insensitive after explicit PAN cue)
     if cleaned.isascii():
+        def _replace_pan_ctx(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "pan")
+            return f"{match.group(1)}[REDACTED_PAN]"
+
         def _replace_pan(match: re.Match[str]) -> str:
             _record_redaction(redactions, "pan")
             return "[REDACTED_PAN]"
 
+        cleaned = _PAN_CONTEXT_RE.sub(_replace_pan_ctx, cleaned)
         cleaned = _PAN_RE.sub(_replace_pan, cleaned)
     else:
+        cleaned, pan_hit_ctx = _replace_spans_with_views(cleaned, _PAN_CONTEXT_RE, "[REDACTED_PAN]", group=2)
         cleaned, pan_hit = _replace_spans_with_views(cleaned, _PAN_RE, "[REDACTED_PAN]")
-        if pan_hit:
+        if pan_hit_ctx or pan_hit:
             _record_redaction(redactions, "pan")
 
-    # 3. Bank IFSC codes (case-insensitive; Unicode Nd digits & Cf chars normalized when non-ASCII)
+    # 3. Bank IFSC codes (strict uppercase when bare; case-insensitive after explicit IFSC cue)
     if cleaned.isascii():
+        def _replace_ifsc_ctx(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "ifsc")
+            return f"{match.group(1)}[REDACTED_IFSC]"
+
         def _replace_ifsc(match: re.Match[str]) -> str:
             _record_redaction(redactions, "ifsc")
             return "[REDACTED_IFSC]"
 
+        cleaned = _IFSC_CONTEXT_RE.sub(_replace_ifsc_ctx, cleaned)
         cleaned = _IFSC_RE.sub(_replace_ifsc, cleaned)
     else:
+        cleaned, ifsc_hit_ctx = _replace_spans_with_views(cleaned, _IFSC_CONTEXT_RE, "[REDACTED_IFSC]", group=2)
         cleaned, ifsc_hit = _replace_spans_with_views(cleaned, _IFSC_RE, "[REDACTED_IFSC]")
-        if ifsc_hit:
+        if ifsc_hit_ctx or ifsc_hit:
             _record_redaction(redactions, "ifsc")
 
-    # 4. Bank account numbers (in explicit banking context or adjacent to IFSC)
+    # 4. Bank account numbers (in explicit banking context or adjacent to IFSC; never fiscal-year/currency strings)
     if cleaned.isascii():
         def _replace_bank_acct(match: re.Match[str]) -> str:
+            if not _is_plausible_bank_account(match, cleaned):
+                return match.group(0)
             _record_redaction(redactions, "bank_account")
             return f"{match.group(1)}[REDACTED_BANK_ACCOUNT]"
 
@@ -942,21 +1371,21 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
         cleaned = _POST_IFSC_ACCT_RE.sub(_replace_bank_acct, cleaned)
     else:
         cleaned, acct_hit_1 = _replace_spans_with_views(
-            cleaned, _BANK_ACCT_CONTEXT_RE, "[REDACTED_BANK_ACCOUNT]", group=2
+            cleaned, _BANK_ACCT_CONTEXT_RE, "[REDACTED_BANK_ACCOUNT]", group=2, predicate=_is_plausible_bank_account
         )
         cleaned, acct_hit_2 = _replace_spans_with_views(
-            cleaned, _POST_IFSC_ACCT_RE, "[REDACTED_BANK_ACCOUNT]", group=2
+            cleaned, _POST_IFSC_ACCT_RE, "[REDACTED_BANK_ACCOUNT]", group=2, predicate=_is_plausible_bank_account
         )
         if acct_hit_1 or acct_hit_2:
             _record_redaction(redactions, "bank_account")
 
-    # 5. Personal email addresses (short-circuit if '@' absent)
-    if "@" in cleaned:
+    # 5. Personal email addresses & UPI VPAs (short-circuit if neither '@' nor fullwidth '＠' present)
+    if "@" in cleaned or "\uff20" in cleaned:
         def _is_personal_email(match: re.Match[str], _view: str = "") -> bool:
             local = match.group(1).lower()
             domain = match.group(2).lower()
             return not (
-                (domain.endswith(".gov.in") or domain.endswith(".nic.in"))
+                (domain in {"gov.in", "nic.in"} or domain.endswith((".gov.in", ".nic.in")))
                 and local in _OFFICIAL_ROLE_LOCAL_PARTS
             )
 
@@ -975,9 +1404,101 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
             if email_hit:
                 _record_redaction(redactions, "email")
 
-    # 6. Indian mobile numbers
+        # 5b. UPI VPAs (after emails so dotted domains stay emails; before phones so 9876543210@ybl -> [REDACTED_UPI])
+        if "@" in cleaned or "\uff20" in cleaned:
+            if cleaned.isascii():
+                def _replace_upi_ctx(match: re.Match[str]) -> str:
+                    _record_redaction(redactions, "upi")
+                    return f"{match.group(1)}[REDACTED_UPI]"
+
+                def _replace_upi(match: re.Match[str]) -> str:
+                    _record_redaction(redactions, "upi")
+                    return "[REDACTED_UPI]"
+
+                cleaned = _UPI_CONTEXT_RE.sub(_replace_upi_ctx, cleaned)
+                cleaned = _UPI_RE.sub(_replace_upi, cleaned)
+            else:
+                cleaned, upi_hit_1 = _replace_spans_with_views(cleaned, _UPI_CONTEXT_RE, "[REDACTED_UPI]", group=2)
+                cleaned, upi_hit_2 = _replace_spans_with_views(cleaned, _UPI_RE, "[REDACTED_UPI]")
+                if upi_hit_1 or upi_hit_2:
+                    _record_redaction(redactions, "upi")
+
+    # 6. Indian Passport (contextual), Voter EPIC (contextual), and Driving Licence
+    if cleaned.isascii():
+        def _replace_passport(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "passport")
+            return f"{match.group(1)}[REDACTED_PASSPORT]"
+
+        def _replace_voter(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "voter_id")
+            return f"{match.group(1)}[REDACTED_VOTER_ID]"
+
+        def _replace_dl_ctx(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "driving_licence")
+            return f"{match.group(1)}[REDACTED_DRIVING_LICENCE]"
+
+        def _replace_dl(match: re.Match[str]) -> str:
+            _record_redaction(redactions, "driving_licence")
+            return "[REDACTED_DRIVING_LICENCE]"
+
+        cleaned = _PASSPORT_CONTEXT_RE.sub(_replace_passport, cleaned)
+        cleaned = _VOTER_EPIC_CONTEXT_RE.sub(_replace_voter, cleaned)
+        cleaned = _DRIVING_LICENCE_CONTEXT_RE.sub(_replace_dl_ctx, cleaned)
+        cleaned = _DRIVING_LICENCE_RE.sub(_replace_dl, cleaned)
+    else:
+        cleaned, pp_hit = _replace_spans_with_views(cleaned, _PASSPORT_CONTEXT_RE, "[REDACTED_PASSPORT]", group=2)
+        if pp_hit:
+            _record_redaction(redactions, "passport")
+        cleaned, epic_hit = _replace_spans_with_views(cleaned, _VOTER_EPIC_CONTEXT_RE, "[REDACTED_VOTER_ID]", group=2)
+        if epic_hit:
+            _record_redaction(redactions, "voter_id")
+        cleaned, dl_hit_1 = _replace_spans_with_views(
+            cleaned, _DRIVING_LICENCE_CONTEXT_RE, "[REDACTED_DRIVING_LICENCE]", group=2
+        )
+        cleaned, dl_hit_2 = _replace_spans_with_views(cleaned, _DRIVING_LICENCE_RE, "[REDACTED_DRIVING_LICENCE]")
+        if dl_hit_1 or dl_hit_2:
+            _record_redaction(redactions, "driving_licence")
+
+    # 7. Indian mobile numbers & STD landlines
+    def _is_std_landline(match: re.Match[str], view: str) -> bool:
+        raw = match.group(1)
+        digits = re.sub(r"\D+", "", raw)
+        if raw.startswith(("(+91", "+91")):
+            digits = digits[2:]
+            if digits.startswith("0"):
+                digits = digits[1:]
+        elif digits.startswith("0"):
+            digits = digits[1:]
+        if len(digits) != 10:
+            return False
+        start = match.start(1)
+        line_start = view.rfind("\n", 0, start) + 1
+        line_end = view.find("\n", match.end(1))
+        line = view[line_start : len(view) if line_end == -1 else line_end]
+        # Preserve official statutory/judicial office switchboard numbers published alongside (Fax)
+        # in public government headers (analogous to official .gov.in/.nic.in role mailboxes).
+        if "(fax)" in line.lower() and _OFFICIAL_SWITCHBOARD_INSTITUTION_RE.search(line):
+            return False
+        prefix_window = view[max(0, start - 36) : start]
+        has_phone_cue = bool(_PHONE_PREFIX_CUE_RE.search(prefix_window))
+        # Space-only STD numbers without parens/+91 require a phone cue on the line so numeric tables stay intact.
+        if not raw.startswith(("(", "+")) and "-" not in raw and not any(ch in _DASH_CHARS for ch in raw):
+            if not _PHONE_CONTEXT_CUE_RE.search(line):
+                return False
+        if not has_phone_cue and _BARE_PHONE_NON_PHONE_PREFIX_RE.search(prefix_window):
+            return False
+        return True
+
     def _is_bare_split_phone(match: re.Match[str], view: str) -> bool:
         nonlocal kept_table_numbers
+        raw = match.group(1)
+        start = match.start(1)
+        prefix_window = view[max(0, start - 36) : start]
+        has_phone_cue = bool(_PHONE_PREFIX_CUE_RE.search(prefix_window))
+        if raw.count(".") == 1 and not has_phone_cue:
+            suffix = view[match.end(1) : match.end(1) + 24]
+            if _BARE_PHONE_NON_PHONE_PREFIX_RE.search(prefix_window) or _CURRENCY_UNIT_SUFFIX_RE.search(suffix):
+                return False
         if _is_statistical_table_digits(view, match.start(), match.end(), match.group(0), _PHONE_CONTEXT_CUE_RE):
             kept_table_numbers = True
             return False
@@ -986,12 +1507,17 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
     def _is_bare_phone(match: re.Match[str], view: str) -> bool:
         digits = match.group(1)
         start = match.start()
-        prefix_window = view[max(0, start - 24) : start].lower()
-        # Avoid false-positive redaction of large round fiscal amounts (e.g. ₹750,00,00,000 -> 7500000000).
-        if digits.endswith("00000") or re.search(
-            r"(?:inr|rs\.?|rupees|amount|value|budget|spend|crore|lakh|cost)\s*[:=\-]?\s*$",
-            prefix_window,
-        ):
+        prefix_window = view[max(0, start - 36) : start]
+        has_phone_cue = bool(_PHONE_PREFIX_CUE_RE.search(prefix_window))
+        if has_phone_cue:
+            return True
+        # Avoid false-positive redaction of large round fiscal amounts, currency figures, and tender/order IDs.
+        if digits.endswith("00000"):
+            return False
+        if _BARE_PHONE_NON_PHONE_PREFIX_RE.search(prefix_window):
+            return False
+        suffix = view[match.end() : match.end() + 24]
+        if _CURRENCY_UNIT_SUFFIX_RE.search(suffix):
             return False
         return True
 
@@ -1014,6 +1540,12 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
             _record_redaction(redactions, "phone")
             return "[REDACTED_PHONE]"
 
+        def _replace_std_phone(match: re.Match[str]) -> str:
+            if not _is_std_landline(match, cleaned):
+                return match.group(0)
+            _record_redaction(redactions, "phone")
+            return "[REDACTED_PHONE]"
+
         def _replace_bare_split_phone(match: re.Match[str]) -> str:
             if not _is_bare_split_phone(match, cleaned):
                 return match.group(0)
@@ -1028,6 +1560,7 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
 
         cleaned = _PHONE_GLUED_LABEL_RE.sub(_replace_glued_phone, cleaned)
         cleaned = _PHONE_PREFIXED_RE.sub(_replace_prefixed_phone, cleaned)
+        cleaned = _PHONE_STD_LANDLINE_RE.sub(_replace_std_phone, cleaned)
         cleaned = _PHONE_BARE_SPLIT_RE.sub(_replace_bare_split_phone, cleaned)
         cleaned = _PHONE_BARE_RE.sub(_replace_bare_phone, cleaned)
     else:
@@ -1035,34 +1568,49 @@ def _scrub_pii_once(text: str) -> tuple[str, list[str], bool]:
             cleaned, _PHONE_GLUED_LABEL_RE, "[REDACTED_PHONE]", group=2, predicate=_is_glued_phone
         )
         cleaned, phone_hit_1 = _replace_spans_with_views(cleaned, _PHONE_PREFIXED_RE, "[REDACTED_PHONE]")
+        cleaned, phone_hit_std = _replace_spans_with_views(
+            cleaned, _PHONE_STD_LANDLINE_RE, "[REDACTED_PHONE]", group=1, predicate=_is_std_landline
+        )
         cleaned, phone_hit_2 = _replace_spans_with_views(
             cleaned, _PHONE_BARE_SPLIT_RE, "[REDACTED_PHONE]", predicate=_is_bare_split_phone
         )
         cleaned, phone_hit_3 = _replace_spans_with_views(
             cleaned, _PHONE_BARE_RE, "[REDACTED_PHONE]", predicate=_is_bare_phone
         )
-        if phone_hit_0 or phone_hit_1 or phone_hit_2 or phone_hit_3:
+        if phone_hit_0 or phone_hit_1 or phone_hit_std or phone_hit_2 or phone_hit_3:
             _record_redaction(redactions, "phone")
 
     return cleaned, redactions, kept_table_numbers
+
+
+def _normalize_sensitive_key(key: str) -> str:
+    clean_key = _normalize_pii_scalar(key)
+    return re.sub(r"[^a-z0-9]+", "_", clean_key.lower()).strip("_")
 
 
 def scrub_sensitive_field_value(key: str, val: Any, redactions: list[str]) -> tuple[bool, Any]:
     """Key-aware redaction for structured CSV/JSON/XLSX records whose labels are dictionary keys."""
     if not isinstance(key, str) or val is None or isinstance(val, bool):
         return False, val
-    clean_key = _normalize_pii_scalar(key)
-    norm_key = re.sub(r"[^a-z0-9]+", "_", clean_key.lower()).strip("_")
+    norm_key = _normalize_sensitive_key(key)
+    if norm_key not in _ALL_SENSITIVE_FIELD_KEYS:
+        return False, val
+    if isinstance(val, (list, tuple, set)):
+        return False, val
     if norm_key in _SENSITIVE_BANK_ACCT_KEYS:
         raw = _normalize_pii_scalar(val)
-        digits = _DASH_SEP_RE.sub("", raw)
-        if digits.isdigit() and 9 <= len(digits) <= 18:
+        digits = _to_ascii_digits(raw)
+        if digits is not None and 9 <= len(digits) <= 18:
             _record_redaction(redactions, "bank_account")
             return True, "[REDACTED_BANK_ACCOUNT]"
     if norm_key in _SENSITIVE_PHONE_KEYS:
         raw = _normalize_pii_scalar(val)
-        digits = _DASH_SEP_RE.sub("", raw.lstrip("+"))
-        if digits.isdigit() and (len(digits) == 10 or (len(digits) == 12 and digits.startswith("91"))):
+        digits = _to_ascii_digits(re.sub(r"[()+.]", "", raw))
+        if digits is not None and (
+            len(digits) == 10
+            or (len(digits) == 11 and digits.startswith("0"))
+            or (len(digits) == 12 and digits.startswith("91"))
+        ):
             _record_redaction(redactions, "phone")
             return True, "[REDACTED_PHONE]"
     if norm_key in _SENSITIVE_AADHAAR_KEYS:
@@ -1072,24 +1620,54 @@ def scrub_sensitive_field_value(key: str, val: Any, redactions: list[str]) -> tu
             return True, "[REDACTED_AADHAAR]"
     if norm_key in _SENSITIVE_PAN_KEYS:
         raw = _normalize_pii_scalar(val)
-        if _PAN_RE.fullmatch(raw):
+        if _PAN_STRICT_KEY_RE.fullmatch(raw):
             _record_redaction(redactions, "pan")
             return True, "[REDACTED_PAN]"
+    if norm_key in _SENSITIVE_PASSPORT_KEYS:
+        raw = _normalize_pii_scalar(val)
+        if re.fullmatch(r"[A-PR-WYa-pr-wy][1-9]\d\s?\d{4}[1-9]", raw):
+            _record_redaction(redactions, "passport")
+            return True, "[REDACTED_PASSPORT]"
+    if norm_key in _SENSITIVE_VOTER_KEYS:
+        raw = _normalize_pii_scalar(val)
+        if re.fullmatch(r"[A-Za-z]{3}\d{7}", raw):
+            _record_redaction(redactions, "voter_id")
+            return True, "[REDACTED_VOTER_ID]"
+    if norm_key in _SENSITIVE_DL_KEYS:
+        raw = _normalize_pii_scalar(val)
+        if re.fullmatch(r"[A-Za-z]{2}\d{2}[\s\-]?(?:19|20)\d{2}\d{7}", raw):
+            _record_redaction(redactions, "driving_licence")
+            return True, "[REDACTED_DRIVING_LICENCE]"
+    if norm_key in _SENSITIVE_CARD_KEYS:
+        raw = _normalize_pii_scalar(val)
+        if luhn_validate(raw):
+            _record_redaction(redactions, "payment_card")
+            return True, "[REDACTED_CARD]"
+    if norm_key in _SENSITIVE_UPI_KEYS:
+        raw = _normalize_pii_scalar(val)
+        if re.fullmatch(r"[A-Za-z0-9._-]{2,64}@[A-Za-z0-9]{2,32}", raw):
+            _record_redaction(redactions, "upi")
+            return True, "[REDACTED_UPI]"
     return False, val
 
 
 def scrub_pii_in_obj(value: Any, *, max_depth: int = 32) -> tuple[Any, list[str]]:
-    """Recursively scrub PII from strings and sensitive integers inside nested dicts, lists, tuples, and sets.
+    """Recursively scrub PII from strings, integers, and integer-valued floats inside nested containers.
 
     Both string values and string dictionary keys containing personal PII are redacted,
-    and key-aware banking/identity fields are scrubbed even without inline text prefixes.
+    and key-aware banking/identity fields (including list/tuple/set values under sensitive keys)
+    are scrubbed even without inline text prefixes.
     Bounded by ``max_depth`` to prevent runaway recursion on untrusted payloads.
     """
     redactions: list[str] = []
 
-    def _walk(item: Any, depth: int, *, allow_raw_int: bool = False) -> Any:
+    def _walk(item: Any, depth: int, *, allow_raw_int: bool = False, sensitive_key: str | None = None) -> Any:
         if depth > max_depth:
             return "[TRUNCATED_DEPTH]"
+        if sensitive_key is not None and not isinstance(item, (dict, list, tuple, set)):
+            matched, redacted_v = scrub_sensitive_field_value(sensitive_key, item, redactions)
+            if matched:
+                return redacted_v
         if isinstance(item, str):
             cleaned, tags = scrub_pii(item)
             for tag in tags:
@@ -1101,17 +1679,33 @@ def scrub_pii_in_obj(value: Any, *, max_depth: int = 32) -> tuple[Any, list[str]
                 if matched:
                     return redacted_int
             return item
+        if isinstance(item, float) and math.isfinite(item) and item.is_integer():
+            if not allow_raw_int:
+                matched, redacted_num = _scrub_pii_int(int(item), redactions)
+                if matched:
+                    return redacted_num
+            return item
         if isinstance(item, list):
-            return [_walk(v, depth + 1, allow_raw_int=allow_raw_int) for v in item]
+            return [
+                _walk(v, depth + 1, allow_raw_int=allow_raw_int, sensitive_key=sensitive_key)
+                for v in item
+            ]
         if isinstance(item, tuple):
-            return tuple(_walk(v, depth + 1, allow_raw_int=allow_raw_int) for v in item)
+            return tuple(
+                _walk(v, depth + 1, allow_raw_int=allow_raw_int, sensitive_key=sensitive_key)
+                for v in item
+            )
         if isinstance(item, set):
-            return {_walk(v, depth + 1, allow_raw_int=allow_raw_int) for v in item}
+            return {
+                _walk(v, depth + 1, allow_raw_int=allow_raw_int, sensitive_key=sensitive_key)
+                for v in item
+            }
         if isinstance(item, dict):
             out: dict[Any, Any] = {}
             for k, v in item.items():
                 clean_k = k
                 child_allow_int = False
+                child_sensitive_key: str | None = None
                 if isinstance(k, str):
                     candidate_k, k_tags = scrub_pii(k)
                     if k_tags:
@@ -1119,12 +1713,16 @@ def scrub_pii_in_obj(value: Any, *, max_depth: int = 32) -> tuple[Any, list[str]
                             _record_redaction(redactions, tag)
                     if candidate_k != k:
                         clean_k = candidate_k
+                    if _normalize_sensitive_key(clean_k) in _ALL_SENSITIVE_FIELD_KEYS:
+                        child_sensitive_key = clean_k
                     matched, redacted_v = scrub_sensitive_field_value(clean_k, v, redactions)
                     if matched:
                         out[clean_k] = redacted_v
                         continue
                     child_allow_int = _is_non_pii_numeric_key(clean_k)
-                out[clean_k] = _walk(v, depth + 1, allow_raw_int=child_allow_int)
+                out[clean_k] = _walk(
+                    v, depth + 1, allow_raw_int=child_allow_int, sensitive_key=child_sensitive_key
+                )
             return out
         return item
 
@@ -1141,9 +1739,15 @@ def contains_pii(value: Any, *, max_depth: int = 32) -> tuple[bool, list[str]]:
 
 
 def scan_forbidden_terms(text: str) -> list[str]:
-    """Return forbidden accusatory term labels found after NFKC & invisible-character normalization."""
+    """Return forbidden accusatory term labels found after NFKD, Mn/Cf strip, homoglyph map, and split collapse."""
     normalized = _normalize_for_lint(text)
-    return [label for label, pattern in _FORBIDDEN_TERM_PATTERNS if pattern.search(normalized)]
+    base_view = normalized.replace("_", " ")
+    collapsed_view = _INTRAWORD_PUNCT_SPLIT_RE.sub("", normalized)
+    return [
+        label
+        for label, pattern in _FORBIDDEN_TERM_PATTERNS
+        if pattern.search(base_view) or pattern.search(collapsed_view)
+    ]
 
 
 def lint_neutrality(
@@ -1196,6 +1800,57 @@ def lint_neutrality(
     return LegalLintResult(passed=len(violations) == 0, violations=violations)
 
 
+MIN_CRYPTO_SECRET_LENGTH = 16
+_REDACTION_TOKEN_RE = re.compile(r"\[REDACTED_[A-Z_]+\]")
+
+
+def _env_flag_truthy(name: str) -> bool:
+    val = os.environ.get(name, "").strip().lower()
+    return bool(val and val not in {"0", "false", "no", "off"})
+
+
+def _is_production_env() -> bool:
+    env_name = os.environ.get("AIWATCHDOGS_ENV", "").strip().lower()
+    return _env_flag_truthy("VERCEL") or env_name in {"prod", "production"}
+
+
+def _is_strict_prod_crypto_runtime() -> bool:
+    """Return True when runtime calls must fail closed on missing/short cryptographic secrets."""
+    env_name = os.environ.get("AIWATCHDOGS_ENV", "").strip().lower()
+    vercel_env = os.environ.get("VERCEL_ENV", "").strip().lower()
+    return (
+        env_name in {"prod", "production"}
+        or (_env_flag_truthy("VERCEL") and vercel_env == "production")
+        or _env_flag_truthy("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS")
+    )
+
+
+def _derive_domain_key(master_secret: str, domain: str) -> bytes:
+    """Derive a 32-byte domain-separated subkey via HMAC-SHA256 (HKDF-Expand style)."""
+    return hmac.new(
+        master_secret.encode("utf-8"),
+        f"aiwatchdogs-kdf-v1:{domain}\x01".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+
+
+def validate_production_crypto_secrets(*, strict: bool = False) -> None:
+    """Fail closed in production if AIWATCHDOGS_TOKEN_PEPPER or AIWATCHDOGS_IP_HASH_SECRET is missing or < 16 chars."""
+    if not strict and not _is_production_env():
+        return
+    problems: list[str] = []
+    for var_name in ("AIWATCHDOGS_TOKEN_PEPPER", "AIWATCHDOGS_IP_HASH_SECRET"):
+        val = os.environ.get(var_name, "").strip()
+        if not val:
+            problems.append(f"{var_name} is missing")
+        elif len(val) < MIN_CRYPTO_SECRET_LENGTH:
+            problems.append(f"{var_name} must be at least {MIN_CRYPTO_SECRET_LENGTH} characters")
+    if problems:
+        raise RuntimeError(
+            "Production cryptographic secret validation failed: " + "; ".join(problems) + "."
+        )
+
+
 def compute_sha256(content: bytes | str) -> str:
     """Compute a lowercase hexadecimal SHA-256 digest for bytes or UTF-8 text."""
     data = content.encode("utf-8") if isinstance(content, str) else content
@@ -1205,14 +1860,24 @@ def compute_sha256(content: bytes | str) -> str:
 def compute_token_digest(token: str, *, pepper: str | None = None) -> str:
     """Compute a keyed HMAC-SHA256 digest when a server pepper is configured, else SHA-256."""
     secret = pepper if pepper is not None else os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
+    if pepper is None and _is_strict_prod_crypto_runtime() and len(secret) < MIN_CRYPTO_SECRET_LENGTH:
+        raise RuntimeError(
+            f"AIWATCHDOGS_TOKEN_PEPPER must be configured (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production."
+        )
     raw = token.encode("utf-8")
     if secret:
         return "hmac:" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
     return hashlib.sha256(raw).hexdigest()
 
 
-def verify_token_digest(token: str, stored_hash: str, *, pepper: str | None = None) -> bool:
-    """Constant-time token digest verification supporting both HMAC-SHA256 and legacy SHA-256."""
+def verify_token_digest(
+    token: str,
+    stored_hash: str,
+    *,
+    pepper: str | None = None,
+    reject_unsalted: bool | None = None,
+) -> bool:
+    """Constant-time token digest verification supporting both HMAC-SHA256 and optional legacy SHA-256."""
     if not token or not stored_hash:
         return False
     secret = pepper if pepper is not None else os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
@@ -1221,10 +1886,32 @@ def verify_token_digest(token: str, stored_hash: str, *, pepper: str | None = No
             return False
         expected = "hmac:" + hmac.new(secret.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected, stored_hash)
+    should_reject_unsalted = (
+        reject_unsalted
+        if reject_unsalted is not None
+        else _env_flag_truthy("AIWATCHDOGS_REJECT_UNSALTED_TOKENS")
+    )
+    if should_reject_unsalted:
+        return False
     return hmac.compare_digest(compute_sha256(token), stored_hash)
 
 
 _DISALLOWED_HTML_CHARS = frozenset("<>")
+
+
+def truncate_preserving_redaction_tokens(text: str, max_length: int) -> str:
+    """Truncate ``text`` to ``max_length`` without bisecting any ``[REDACTED_...]`` token."""
+    cleaned = text.strip()
+    if max_length <= 0:
+        return ""
+    if len(cleaned) <= max_length:
+        return cleaned
+    cut = max_length
+    for m in _REDACTION_TOKEN_RE.finditer(cleaned):
+        if m.start() < cut < m.end():
+            cut = m.start()
+            break
+    return cleaned[:cut].rstrip()
 
 
 def validate_safe_single_line_text(
@@ -1239,6 +1926,7 @@ def validate_safe_single_line_text(
     Rejects CR/LF newlines, ASCII/Unicode control or invisible format characters (Cc/Cf),
     and (by default) raw HTML angle brackets ``<`` / ``>`` so probe payloads such as
     ``<img src=x onerror=...>`` or YAML frontmatter newline injections fail closed with HTTP 422.
+    Scrubs PII BEFORE truncating to ``max_length`` and never bisects a ``[REDACTED_...]`` token.
     """
     raw = str("" if value is None else value)
     if "\r" in raw or "\n" in raw:
@@ -1249,9 +1937,9 @@ def validate_safe_single_line_text(
             raise ValueError(f"{field} must not contain control or invisible formatting characters.")
         if disallow_html and ch in _DISALLOWED_HTML_CHARS:
             raise ValueError(f"{field} must not contain HTML angle brackets ('<' or '>').")
-    collapsed = " ".join(raw.split()).strip()[:max_length]
+    collapsed = " ".join(raw.split()).strip()
     scrubbed, _ = scrub_pii(collapsed)
-    return scrubbed.strip()[:max_length]
+    return truncate_preserving_redaction_tokens(scrubbed, max_length)
 
 
 def sanitize_markdown_inline(value: Any, *, max_len: int = 160) -> str:
@@ -1282,7 +1970,8 @@ def compute_client_ip_hash(client_ip: str | None) -> str:
 
     Normalizes IPv4-mapped IPv6 addresses to IPv4 and collapses IPv6 addresses to their /64
     prefix so privacy-address rotation on the same network maps consistently without ever
-    persisting raw IP addresses in the database.
+    persisting raw IP addresses in the database. Uses HMAC domain-separated subkeys so IP
+    hashing never reuses the raw token pepper key directly.
     """
     raw = str(client_ip or "").strip().lower()
     if not raw or raw in _NON_SYBIL_CLIENT_IPS:
@@ -1305,13 +1994,19 @@ def compute_client_ip_hash(client_ip: str | None) -> str:
     except ValueError:
         canonical = raw[:64]
 
-    secret = (
-        os.environ.get("AIWATCHDOGS_IP_HASH_SECRET", "").strip()
-        or os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
-    )
+    ip_secret = os.environ.get("AIWATCHDOGS_IP_HASH_SECRET", "").strip()
+    token_pepper = os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
+    if _is_strict_prod_crypto_runtime() and len(ip_secret) < MIN_CRYPTO_SECRET_LENGTH:
+        raise RuntimeError(
+            f"AIWATCHDOGS_IP_HASH_SECRET must be configured (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production."
+        )
     msg = f"awd-ip-v1:{canonical}".encode("utf-8")
-    if secret:
-        return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+    if ip_secret:
+        key = _derive_domain_key(ip_secret, "client-ip-hash")
+        return hmac.new(key, msg, hashlib.sha256).hexdigest()[:32]
+    if token_pepper:
+        key = _derive_domain_key(token_pepper, "client-ip-hash-from-token-pepper")
+        return hmac.new(key, msg, hashlib.sha256).hexdigest()[:32]
     global _UNSALTED_IP_HASH_WARNED
     if not _UNSALTED_IP_HASH_WARNED:
         _UNSALTED_IP_HASH_WARNED = True

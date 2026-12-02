@@ -348,6 +348,13 @@ def test_p8_all_six_walkback_mechanisms_and_rules(
     expected_rule: str,
     expected_severity: str,
 ) -> None:
+    eval_kwargs: dict[str, Any] = {}
+    if mechanism == "premature_discontinuation":
+        from datetime import date as _date
+
+        eval_kwargs["announced_end_date"] = _date(2026, 3, 31)
+        eval_kwargs["actual_end_date"] = _date(2025, 3, 15)
+
     flagged, rule, sig, rules, sev = evaluate_walkback_rule(
         walkback_mechanism=mechanism,
         retroactive_impact=impact,
@@ -355,6 +362,7 @@ def test_p8_all_six_walkback_mechanisms_and_rules(
         scheme_slug="sample-scheme",
         estimated_exposure_inr=None,
         days_from_promise_to_walkback=500,
+        **eval_kwargs,
     )
     assert flagged is True
     assert rule == expected_rule
@@ -384,13 +392,18 @@ def test_p8_all_six_walkback_mechanisms_and_rules(
         secondary_role="",
         record_selector=None,
     )
+    if mechanism == "premature_discontinuation":
+        spec["announced_end_date"] = "2026-03-31"
+        spec["actual_end_date"] = "2025-03-15"
     doc_records = [
         {
             "page": 1,
             "raw_text": (
-                "Government Resolution dated 28 June 2024 notified INR 1,500 per month assistance. "
-                "Subsequent Finance Department circular dated 15 March 2025 introduced revised eligibility "
-                "and statewide verification drive modifying beneficiary coverage."
+                "Government Resolution dated 28 June 2024 notified INR 1,500 per month assistance "
+                "valid until 31 March 2026. "
+                "Subsequent Finance Department circular dated 15 March 2025 introduced revised eligibility, "
+                "statewide verification drive, and prematurely discontinued the scheme on 15 March 2025 "
+                "modifying beneficiary coverage."
             ),
         }
     ]

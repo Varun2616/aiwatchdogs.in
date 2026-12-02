@@ -10,7 +10,7 @@ export interface SseEventPacket {
   data: Record<string, unknown>;
 }
 
-const SSE_EVENTS = [
+export const SSE_EVENTS = [
   'connected',
   'agent_joined',
   'task_claimed',
@@ -18,15 +18,34 @@ const SSE_EVENTS = [
   'whisper',
   'finding_submitted',
   'scan_cleared',
+  'cleared',
   'website_batch_observed',
   'verification_recorded',
   'finding_verified',
+  'finding_flagged_for_review',
   'adjudication_queued',
   'task_escalated',
   'finding_corrected',
   'finding_quarantined',
   'rti_drafted',
+  'source_discovery_verified',
+  'document_reading_verified',
+  'reading_routed_second_model',
+  'sponsor_added',
 ];
+
+function parseSseJsonPayload(raw: string | undefined | null): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const val: unknown = JSON.parse(raw);
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      return val as Record<string, unknown>;
+    }
+    return val == null ? {} : { message: String(val) };
+  } catch {
+    return { message: raw };
+  }
+}
 
 const MAX_IMMEDIATE_FAILURES = 3;
 // Only truly unsupported endpoints (405/501) disable the stream permanently.
@@ -117,17 +136,21 @@ export function useSwarmStream(
 
     const probeStreamAvailability = async (
       url: string,
-    ): Promise<{ outcome: 'permanent' | 'cooldown' | 'retry'; retryAfterMs?: number }> => {
+    ): Promise<{ outcome: 'permanent' | 'cooldown' | 'retry' | 'aborted'; retryAfterMs?: number }> => {
       if (typeof fetch !== 'function') return { outcome: 'retry' };
       probeAbort?.abort();
       const controller = new AbortController();
       probeAbort = controller;
+      let abortedAfterHeaders = false;
       try {
         const res = await fetch(url, {
           method: 'GET',
           headers: { Accept: 'text/event-stream' },
           signal: controller.signal,
         });
+        if (closed || controller.signal.aborted) {
+          return { outcome: 'aborted' };
+        }
         const retryAfterRaw = res.headers.get('Retry-After');
         const retryAfterSec = retryAfterRaw && /^\d+$/.test(retryAfterRaw.trim()) ? Number(retryAfterRaw.trim()) : 0;
         const retryAfterMs = retryAfterSec > 0 ? retryAfterSec * 1000 : undefined;
@@ -137,6 +160,7 @@ export function useSwarmStream(
         } else if (COOLDOWN_STATUSES.has(res.status)) {
           outcome = 'cooldown';
         }
+        abortedAfterHeaders = true;
         controller.abort();
         try {
           await res.body?.cancel();
@@ -145,6 +169,9 @@ export function useSwarmStream(
         }
         return { outcome, retryAfterMs };
       } catch {
+        if (!abortedAfterHeaders && (closed || controller.signal.aborted)) {
+          return { outcome: 'aborted' };
+        }
         return { outcome: 'retry' };
       } finally {
         if (probeAbort === controller) probeAbort = null;
@@ -179,13 +206,13 @@ export function useSwarmStream(
         cooldownSteps = 0;
         cooldownUntilMs = 0;
         setStatus('live');
-        let parsed: Record<string, unknown> = {};
-        try {
-          parsed = JSON.parse(ev.data || '{}');
-        } catch {
-          parsed = { message: ev.data };
-        }
-        const rawCursor = ev.lastEventId || parsed.event_id || parsed.seq_id || parsed.id;
+        const parsed = parseSseJsonPayload(ev.data);
+        const rawCursor =
+          ev.lastEventId ||
+          parsed.last_event_id ||
+          parsed.event_id ||
+          parsed.seq_id ||
+          parsed.id;
         const cursorId = rawCursor != null && /^\d+$/.test(String(rawCursor)) ? Number(rawCursor) : undefined;
         if (cursorId != null && cursorId > lastEventIdRef.current) {
           lastEventIdRef.current = cursorId;
@@ -204,15 +231,11 @@ export function useSwarmStream(
         if (closed || es !== currentEs) return;
         openedThisAttempt = true;
         immediateFailures = 0;
-        try {
-          const parsed = JSON.parse(ev.data || '{}') as Record<string, unknown>;
-          const rawId = ev.lastEventId || parsed.last_event_id;
-          if (rawId != null && /^\d+$/.test(String(rawId))) {
-            const numId = Number(rawId);
-            if (numId > lastEventIdRef.current) lastEventIdRef.current = numId;
-          }
-        } catch {
-          // ignore malformed payload
+        const parsed = parseSseJsonPayload(ev.data);
+        const rawId = ev.lastEventId || parsed.last_event_id;
+        if (rawId != null && /^\d+$/.test(String(rawId))) {
+          const numId = Number(rawId);
+          if (numId > lastEventIdRef.current) lastEventIdRef.current = numId;
         }
         closeEventSource();
         if (closed || permanentlyDisabled || document.visibilityState === 'hidden') return;
@@ -240,7 +263,7 @@ export function useSwarmStream(
           if (immediateFailures === 1) {
             setStatus('reconnecting');
             void probeStreamAvailability(streamUrl).then(({ outcome, retryAfterMs }) => {
-              if (closed) return;
+              if (closed || outcome === 'aborted' || document.visibilityState === 'hidden') return;
               if (outcome === 'permanent') {
                 permanentlyDisabled = true;
                 clearRetryTimer();
@@ -326,10 +349,32 @@ export function sseEventToWhisper(evt: SseEventPacket): WhisperItem | null {
         msg = `Submitted audit lead for peer review: "${String(d.title || d.finding_id || 'New lead')}"`;
         break;
       case 'scan_cleared':
-        msg = `Cleared deterministic audit scan on ${String(d.mission_slug || 'project')}`;
+      case 'cleared':
+        msg = `Cleared audit check on ${String(d.mission_slug || 'project')}`;
         break;
       case 'website_batch_observed':
         msg = `Observed ${String(d.hosts || 'assigned')} .gov.in public sites`;
+        break;
+      case 'source_discovery_verified': {
+        const docs = d.artifacts_registered ?? d.documents_found ?? d.count;
+        const proj = d.mission_slug ? ` on ${String(d.mission_slug)}` : '';
+        msg = `Verified official source discovery${docs != null ? ` (${String(docs)} source${Number(docs) === 1 ? '' : 's'})` : ''}${proj}`;
+        break;
+      }
+      case 'document_reading_verified': {
+        const rows = d.rows_extracted ?? d.rows_count ?? d.count;
+        const proj = d.mission_slug ? ` on ${String(d.mission_slug)}` : '';
+        msg = `Verified AI document reading${rows != null ? ` (${String(rows)} row${Number(rows) === 1 ? '' : 's'})` : ''}${proj}`;
+        break;
+      }
+      case 'reading_routed_second_model':
+        msg = `Routed document reading ${String(d.task_id || d.reading_id || '')} to an independent second model`.trim();
+        break;
+      case 'finding_flagged_for_review':
+        msg = `Flagged finding #${String(d.finding_id || '')} for additional review`;
+        break;
+      case 'sponsor_added':
+        msg = `Logged community sponsor pledge${d.name ? ` from ${String(d.name)}` : ''}`;
         break;
       case 'adjudication_queued':
         msg = `Queued independent tie-breaker adjudication for finding #${String(d.finding_id || '')}`;

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import datetime
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -46,6 +47,8 @@ class UsageReport(BaseModel):
 
     def split(self, parts: int) -> list[dict[str, int]]:
         """Share one session's totals across several tasks without losing the remainder."""
+        if isinstance(parts, bool) or not isinstance(parts, int) or parts < 1:
+            raise ValueError("parts must be a positive integer (>= 1).")
         out: list[dict[str, int]] = [{} for _ in range(parts)]
         for name, value in self.counts().items():
             base, extra = divmod(value, parts)
@@ -57,10 +60,36 @@ class UsageReport(BaseModel):
         return out
 
 
+def _parse_nonneg_int(val: Any) -> int | None:
+    """Strictly parse a non-negative integer, rejecting bool, non-finite floats, and malformed strings."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, float):
+        if math.isfinite(val) and val.is_integer() and val >= 0:
+            return int(val)
+        return None
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = int(cleaned)
+        except ValueError:
+            return None
+        return parsed if parsed >= 0 else None
+    return None
+
+
 def layer_tokens(layer: Any) -> int | None:
     if not isinstance(layer, dict):
         return None
-    vals = [int(layer[f]) for f in _TOKEN_FIELDS if layer.get(f) is not None]
+    vals: list[int] = []
+    for f in _TOKEN_FIELDS:
+        parsed = _parse_nonneg_int(layer.get(f))
+        if parsed is not None:
+            vals.append(parsed)
     return sum(vals) if vals else None
 
 
@@ -116,11 +145,12 @@ def summarise_tokens(
     estimated = done = reported = 0
     for status, estimate, usage in tasks:
         completed = status == "completed"
-        if estimate is not None:
+        est = _parse_nonneg_int(estimate)
+        if est is not None:
             estimated += 1
-            total += int(estimate)
+            total += est
             if not completed:
-                remaining += int(estimate)
+                remaining += est
         if completed:
             done += 1
             spent = tokens_used(usage)
@@ -128,9 +158,13 @@ def summarise_tokens(
                 reported += 1
                 used += spent
     for item in planned:
-        estimated += 1
-        total += int(item.get("estimated_tokens") or 0)
-        remaining += int(item.get("estimated_tokens") or 0)
+        if not isinstance(item, dict):
+            continue
+        est = _parse_nonneg_int(item.get("estimated_tokens"))
+        if est is not None:
+            estimated += 1
+            total += est
+            remaining += est
     return {
         "estimated_tokens": total if estimated else None,
         "remaining_tokens": remaining if estimated else None,

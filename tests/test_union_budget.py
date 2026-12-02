@@ -439,7 +439,12 @@ def test_repository_project_is_ten_thousand_pinned_ub1_tasks() -> None:
         years[spec["financial_year"]] = years.get(spec["financial_year"], 0) + 1
 
     coverage = json.loads((REPO_PROJECTS / "union-budget-unspent-funds" / "coverage.json").read_text(encoding="utf-8"))
-    assert coverage["tasks"] == 10_000 and coverage["lines"] == lines
+    assert (
+        coverage["tasks"] == 10_011
+        and coverage["ub1_tasks"] == 10_000
+        and coverage["reading_tasks"] == 11
+        and coverage["lines"] == lines
+    )
     assert {year: row["tasks"] for year, row in coverage["by_year"].items()} == years
     assert sorted(years) == [ub.financial_year(y) for y in range(2014, 2026)]
 

@@ -94,8 +94,27 @@ _NAME_TAILS = re.compile(
 # ----------------------------------------------------------------------------------------------- text
 
 
-def _regroup(match: re.Match[str]) -> str:
-    return fmt_num(match.group(1).replace(",", ""), 0) or match.group(1)
+_BIG_INT_ID_PREFIX = re.compile(
+    r"\b(?:pin(?:\s*code)?|postal(?:\s*code)?|zip|no\.?|number|id|ref(?:erence)?|code|memo|order|"
+    r"notif(?:ication)?|circular|gazette|g\.?o\.?|advt\.?|file|docket|case|serial|sr\.?|report|"
+    r"clause|section|para(?:graph)?|question|uq|sq|q)\s*[:#=\-\u2010-\u2015]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _regroup(match: re.Match[str], text: str) -> str:
+    raw = match.group(1)
+    if "," not in raw:
+        start, end = match.span(1)
+        prefix = text[max(0, start - 32) : start]
+        if _BIG_INT_ID_PREFIX.search(prefix):
+            return raw
+        if (start > 0 and text[start - 1] in "#/") or (end < len(text) and text[end] == "/"):
+            return raw
+        # Exact 6-digit Indian PIN code (1xxxxx..8xxxxx) after comma/dash/space (e.g. "New Delhi - 110001")
+        if len(raw) == 6 and raw[0] in "12345678" and re.search(r"(?:,\s*|-\s*)$", prefix):
+            return raw
+    return fmt_num(raw.replace(",", ""), 0) or raw
 
 
 def _dotted(match: re.Match[str]) -> str:
@@ -112,13 +131,12 @@ def _tidy(value: Any, *, parens: bool = False) -> str:
         return ""
     if not parens:
         text = _PAREN.sub("", text)
-    text = text.replace("`", "₹")
     text = re.sub(r"(?:Rs\.?|INR)\s?(?=[\d~])", "₹", text)
     text = re.sub(r"~\s?₹", "about ₹", text)
     text = re.sub(r"₹\s+(?=\d)", "₹", text)
-    text = re.sub(r"(₹[\d,.]+)\s?(?:lakh crore|Lakh Crore)\b", r"\1 lakh crore", text)
+    text = re.sub(r"(₹[\d,.]+)\s?(?:lakh\s+crore)\b", r"\1 lakh crore", text, flags=re.IGNORECASE)
     text = re.sub(r"(₹[\d,.]+)\s?(?:Cr|cr|Crore)\b\.?", r"\1 crore", text)
-    text = re.sub(r"(₹[\d,.]+)\s?(?:L|Lakh)\b", r"\1 lakh", text)
+    text = re.sub(r"(₹[\d,.]+)\s?(?:L|Lakh)\b(?!\s+crore)", r"\1 lakh", text)
     text = re.sub(r"\bINR (?=crore|lakh)", "₹ ", text)
     text = re.sub(r"/\s?(?:yr|year)\b", " a year", text)
     text = re.sub(r"/\s?(?:mo|month)\b", " a month", text)
@@ -135,7 +153,7 @@ def _tidy(value: Any, *, parens: bool = False) -> str:
     text = re.sub(r"\bBE\b", "budget", text)
     text = re.sub(r"\b[Ss]lashed\b", lambda mt: "Cut" if mt.group(0)[0] == "S" else "cut", text)
     text = _DOTTED_DATE.sub(_dotted, text)
-    text = _BIG_INT.sub(_regroup, text)
+    text = _BIG_INT.sub(lambda mt: _regroup(mt, text), text)
     text = re.sub(r"(?<=\S)[–—](?=\S)", "-", text)
     text = _upper_first(re.sub(r"^Only\s+", "", text))
     text = re.sub(r"\s*\b(?:reported |cited )?in (?:RS|LS) Q\s?\d+\b", "", text)
@@ -361,12 +379,12 @@ def _cag_quote(m: dict[str, Any]) -> str:
     text = clean(m.get("walkback_summary"))
     text = re.sub(r"^CAG Audit Finding\s*\([^)]*\):\s*", "", text)
     text = re.sub(r"\(Paragraph[^)]*\)", "", text)
-    text = clean(text.replace("`", "₹"))
+    text = clean(text)
     text = re.sub(r"₹\s+(?=\d)", "₹", text)
     text = re.sub(r"\(\s+", "(", text)
     sentences = [clean(p) for p in re.split(r"(?<=[A-Za-z0-9\)%])\s?\.\s+(?=[A-Z₹])", text)]
     sentences = [_upper_first(_QUOTE_LEAD.sub("", p).rstrip(".").strip()) for p in sentences if p]
-    figure = re.search(r"₹\s?([\d,]+(?:\.\d+)?)\s*(?:crore|lakh)", clean(m.get("revised_metric")))
+    figure = re.search(r"₹\s?([\d,]+(?:\.\d+)?)\s*(?:lakh\s+crore|crore|lakh)\b", clean(m.get("revised_metric")), re.IGNORECASE)
     if figure:
         sentences = [p for p in sentences if figure.group(1) in p]
     if not sentences:
@@ -389,10 +407,15 @@ def _cag(finding: dict[str, Any], m: dict[str, Any]) -> tuple[str, str] | None:
         return None
     state = _state(finding, m)
     subject = _cag_subject(m, state)
-    printed = re.search(r"₹\s?([\d,]+(?:\.\d+)?)\s*(crore|lakh)\b", clean(m.get("revised_metric")))
+    printed = re.search(
+        r"₹\s?([\d,]+(?:\.\d+)?)\s*(lakh\s+crore|crore|lakh)\b",
+        clean(m.get("revised_metric")),
+        re.IGNORECASE,
+    )
     if printed and num(printed.group(1).replace(",", "")):
         # The figure exactly as the audit page prints it, so the headline matches the quoted sentence.
-        amount = f"₹{fmt_num(printed.group(1).replace(',', ''), 2)} {printed.group(2)}"
+        unit = re.sub(r"\s+", " ", printed.group(2).lower())
+        amount = f"₹{fmt_num(printed.group(1).replace(',', ''), 2)} {unit}"
     else:
         amount = fmt_inr(finding.get("monetary_exposure_inr"))
     lead = f"CAG audit of {subject}" if subject else "CAG audit report"

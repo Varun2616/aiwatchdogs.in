@@ -37,8 +37,6 @@ import multiprocessing
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date
@@ -46,7 +44,13 @@ from pathlib import Path
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO / "src"))
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _safe_http import SafeHttpStatusError, safe_fetch_bytes  # noqa: E402
 
 from aiwatchdogs.cli.runner import _build_task_context  # noqa: E402
 from aiwatchdogs.connectors.loader import load_dataset  # noqa: E402
@@ -175,25 +179,27 @@ class Statement:
 
 
 def _download(url: str, dest: Path) -> bool:
-    """Fetch one statement. ``False`` when the site has no such file."""
-    for attempt in range(4):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310 - fixed https host
-                data = resp.read()
-                ctype = resp.headers.get("Content-Type", "")
-            if not data.startswith(b"%PDF-") or "html" in ctype.lower():
-                return False
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-            return True
-        except urllib.error.HTTPError as exc:
-            if exc.code in (403, 404, 410):
-                return False
-        except OSError:
-            pass
-        time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"Could not download {url}")
+    """Fetch one statement via safe bounded HTTPS. ``False`` when the site has no such file."""
+    try:
+        resp = safe_fetch_bytes(
+            url,
+            headers={"User-Agent": USER_AGENT},
+            timeout=60.0,
+            max_bytes=100 * 1024 * 1024,
+            retries=4,
+            retry_backoff=1.5,
+        )
+    except SafeHttpStatusError as exc:
+        if exc.status_code in (403, 404, 410):
+            return False
+        raise RuntimeError(f"Could not download {url}: HTTP {exc.status_code}") from exc
+    data = resp.content
+    ctype = resp.headers.get("content-type", "")
+    if not data.startswith(b"%PDF-") or "html" in ctype.lower():
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    return True
 
 
 def ensure_documents(cache: Path, download: bool) -> list[Statement]:
@@ -1032,6 +1038,11 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     project_path = args.out / f"{SLUG}.json"
     project = preserve_existing_non_ub1_tasks_and_planned(project_document(tasks, coverage), project_path)
+    # Reconcile coverage task counts with the final manifest (including preserved non-UB1/R1 tasks).
+    total_manifest_tasks = len(project.get("tasks") or [])
+    coverage["ub1_tasks"] = len(tasks)
+    coverage["reading_tasks"] = max(0, total_manifest_tasks - len(tasks))
+    coverage["tasks"] = total_manifest_tasks
     val_errors = validate_project(project, filename_stem=SLUG)
     if val_errors:
         for err in val_errors[:25]:

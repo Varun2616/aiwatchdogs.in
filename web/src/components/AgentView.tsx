@@ -132,7 +132,10 @@ export function AgentViewProvider({ children }: { children: ReactNode }) {
     return cleanup;
   }, [navigate, setAgentView, toggleAgentView]);
 
-  const currentMarkdownPath = useMemo(() => routeToMarkdownPath(pathname), [pathname]);
+  const currentMarkdownPath = useMemo(
+    () => routeToMarkdownPath(pathname, search),
+    [pathname, search],
+  );
 
   const ctxValue = useMemo<InternalAgentViewContextValue>(
     () => ({

@@ -173,6 +173,15 @@ _NEGATED_PAYMENT_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Explicit double-funding / claimed-from-both signals that override legitimate co-funding exclusion.
+_EXPLICIT_DOUBLE_FUNDING_RE = re.compile(
+    r"(?i)\b(?:"
+    r"double\s+funding|duplicate\s+funding|"
+    r"(?:claimed|billed|paid|drawn|reimbursed|funded|sanctioned)\s+(?:from|under|by)\s+both|"
+    r"funded\s+twice|sanctioned\s+twice"
+    r")\b"
+)
+
 # Dual-agency / dual-department / overlapping-work signals (require irregularity + spending context).
 _DUAL_AGENCY_OVERLAP_RE = re.compile(
     r"(?i)\b(?:"
@@ -182,7 +191,8 @@ _DUAL_AGENCY_OVERLAP_RE = re.compile(
     r"overlapping\s+works?|duplicate\s+works?|"
     r"already\s+(?:executed|constructed|completed)\b[^\n.]{0,60}\b(?:again|another|same)|"
     r"double\s+funding|duplicate\s+funding|"
-    r"claimed\s+from\s+both|funded\s+twice|sanctioned\s+twice"
+    r"(?:claimed|billed|paid|drawn|reimbursed|funded|sanctioned)\s+(?:from|under|by)\s+both|"
+    r"funded\s+twice|sanctioned\s+twice"
     r")\b"
 )
 
@@ -1008,9 +1018,14 @@ def _evaluate_window(
     substantive_text = " ".join(sentence.text for sentence in substantive_sentences)
     has_cofunding = bool(_LEGITIMATE_COFUNDING_RE.search(substantive_text))
     strong_matches = [sentence for sentence in substantive_sentences if _has_affirmative_signal(sentence.text, _STRONG_DUPLICATE_BILLING_RE)]
+    explicit_double_funding = [
+        sentence
+        for sentence in substantive_sentences
+        if _has_affirmative_signal(sentence.text, _EXPLICIT_DOUBLE_FUNDING_RE)
+    ]
 
-    # Exclude legitimate co-funding / cost-sharing unless explicit double-billing is documented.
-    if has_cofunding and not strong_matches:
+    # Exclude legitimate co-funding / cost-sharing unless explicit double-billing or double-funding is documented.
+    if has_cofunding and not strong_matches and not explicit_double_funding:
         return {"key": key, "status": "cleared", "excluded_cofunding": True, "reason": "legitimate_cofunding"}
 
     if not _PROJECT_SPENDING_CONTEXT_RE.search(scan_text):
@@ -1023,7 +1038,7 @@ def _evaluate_window(
         signal_category = "duplicate_payment_or_billing"
         signal_pattern = _STRONG_DUPLICATE_BILLING_RE
         matching_sents = strong_matches
-    elif _IRREGULARITY_INDICATOR_RE.search(substantive_text):
+    elif explicit_double_funding or _IRREGULARITY_INDICATOR_RE.search(substantive_text):
         signal_category = "dual_agency_or_scheme_overlap"
         signal_pattern = _DUAL_AGENCY_OVERLAP_RE
         matching_sents = [

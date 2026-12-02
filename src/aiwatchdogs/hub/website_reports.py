@@ -73,12 +73,17 @@ def _validate_evidence(row: dict, domain: str) -> None:
     if reason == "contact_unavailable":
         if checks["contact_link"] != "observed" or any(checks[k] == "not_observed" for k in CORE_CONTACT_FIELDS):
             raise HTTPException(422, "Inconsistent contact-page evidence")
-        if checks["rti_link"] != "observed" and len(pages) != 1:
+        if len(pages) > 2 or (checks["rti_link"] != "observed" and len(pages) != 1):
             raise HTTPException(422, "Inconsistent contact-page evidence")
 
     if reason == "rti_unavailable":
         if checks["rti_link"] != "observed" or checks["pio_faa_disclosure"] == "not_observed":
             raise HTTPException(422, "Inconsistent RTI-page evidence")
+        if len(pages) > 2 or (checks["contact_link"] != "observed" and len(pages) != 1):
+            raise HTTPException(422, "Inconsistent RTI-page evidence")
+
+    if checks["gov_email_domain"] == "observed" and checks["email"] != "observed":
+        raise HTTPException(422, "gov_email_domain cannot be observed when no email was observed")
 
     rti_exempt = is_rti_sec24_exempt(domain)
     for key, state in checks.items():

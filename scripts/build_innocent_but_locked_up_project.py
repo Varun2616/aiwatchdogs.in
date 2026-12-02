@@ -41,7 +41,9 @@ import json
 import logging
 import math
 import multiprocessing
+import os
 import re
+import secrets
 import sys
 import time
 import unicodedata
@@ -55,9 +57,14 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 import httpx
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
 # Respect PYTHONPATH if caller points to a newer backend worktree; append REPO_ROOT/src as fallback.
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.append(str(REPO_ROOT / "src"))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _safe_http import safe_fetch_bytes  # noqa: E402
 
 from aiwatchdogs.core.safety import (  # noqa: E402
     contains_pii,
@@ -479,21 +486,18 @@ def _fetch_one_url(
     headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,application/json,text/html,*/*"}
 
     def _download_once() -> bytes:
-        last_exc: Exception | None = None
-        for attempt in range(3):
-            try:
-                with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(60.0, connect=20.0), headers=headers) as cli:
-                    resp = cli.get(url)
-                    if resp.status_code != 200:
-                        raise RuntimeError(f"HTTP {resp.status_code} for {url}")
-                    data = resp.content
-                    if not data:
-                        raise RuntimeError(f"Empty body for {url}")
-                    return data
-            except Exception as exc:
-                last_exc = exc
-                time.sleep(0.8 * (attempt + 1))
-        raise RuntimeError(f"Failed fetching {url}: {last_exc}") from last_exc
+        resp = safe_fetch_bytes(
+            url,
+            headers=headers,
+            timeout=httpx.Timeout(60.0, connect=20.0),
+            retries=3,
+            retry_backoff=0.8,
+            require_https=True,
+        )
+        data = resp.content
+        if not data:
+            raise RuntimeError(f"Empty body for {url}")
+        return data
 
     b1 = _download_once()
     sha1 = hashlib.sha256(b1).hexdigest()
@@ -507,11 +511,24 @@ def _fetch_one_url(
         if sha1 != sha2:
             raise RuntimeError(f"Non-byte-stable URL {url}: fetch1={sha1}, fetch2={sha2}")
 
-    blob_path.write_bytes(b1)
-    meta_path.write_text(
-        json.dumps({"url": url, "sha256": sha1, "bytes": len(b1), "fetched_at": datetime.now(timezone.utc).isoformat()}),
-        encoding="utf-8",
+    tmp_blob = blob_path.with_name(f".{blob_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    try:
+        tmp_blob.write_bytes(b1)
+        os.replace(tmp_blob, blob_path)
+    finally:
+        if tmp_blob.exists():
+            tmp_blob.unlink(missing_ok=True)
+
+    meta_payload = json.dumps(
+        {"url": url, "sha256": sha1, "bytes": len(b1), "fetched_at": datetime.now(timezone.utc).isoformat()}
     )
+    tmp_meta = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    try:
+        tmp_meta.write_text(meta_payload, encoding="utf-8")
+        os.replace(tmp_meta, meta_path)
+    finally:
+        if tmp_meta.exists():
+            tmp_meta.unlink(missing_ok=True)
     return url, sha1, len(b1), blob_path
 
 
@@ -546,13 +563,15 @@ def _parse_blob_worker(job: tuple[str, str, str, str]) -> tuple[str, str, str, i
     fmt = str(getattr(loaded, "format", None) or getattr(loaded, "dataset_format", None) or "pdf").lower()
     bsz = int(getattr(loaded, "byte_size", 0) or blob_path.stat().st_size)
 
+    tmp_cache = cache_file.with_name(f".{cache_file.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
     try:
-        cache_file.write_text(
+        tmp_cache.write_text(
             json.dumps({"sha256": sha, "format": fmt, "bytes": bsz, "pages": pages, "records": recs}, ensure_ascii=False),
             encoding="utf-8",
         )
+        os.replace(tmp_cache, cache_file)
     except OSError:
-        pass
+        tmp_cache.unlink(missing_ok=True)
 
     return url, sha, fmt, bsz, pages, recs
 
@@ -675,7 +694,15 @@ def _normalize_record_from_court_manifest(row: dict[str, Any], *, is_flagship: b
     s2 = bool(ctx.get("stage_2_continued_detention_verified", row.get("stage_2_continued_detention", False)))
     s3 = bool(ctx.get("stage_3_contempt_verified", row.get("stage_3_contempt_filed", False)))
     s4 = bool(ctx.get("stage_4_release_verified", row.get("stage_4_released", False)))
-    rel_ver = bool(ctx.get("release_verified", row.get("release_verified", s4))) or s4
+    court_acq_type = str(ctx.get("acquittal_order_type") or row.get("acquittal_order_type") or "acquittal").strip().lower()
+    court_rel_dt = str(ctx.get("release_date") or row.get("release_date") or "").strip()[:10] or None
+
+    # Institutional compliance reviews without an individual release date never claim Stage-4 release.
+    if court_acq_type == "institutional_compliance_review" and not court_rel_dt:
+        s4 = False
+        rel_ver = False
+    else:
+        rel_ver = bool(ctx.get("release_verified", row.get("release_verified", s4))) or s4
 
     overrun_days = ctx.get("overrun_days") if "overrun_days" in ctx else row.get("overrun_days")
     if isinstance(overrun_days, bool) or not isinstance(overrun_days, int):
@@ -862,7 +889,16 @@ def _normalize_record_from_prisons_manifest(row: dict[str, Any]) -> dict[str, An
     if pcat == "nhrc_shrc" and any(kw in title_probe for kw in ("newsletter", "annual report", "compendium", "advisory")):
         s1 = False
 
-    rel_ver = bool(ctx.get("release_verified", row.get("release_verified", s4))) or s4
+    acq_order_type = str(ctx.get("acquittal_order_type") or "institutional_compliance_review").strip().lower()
+    release_date_val = str(ctx.get("release_date") or "").strip()[:10] or None
+
+    # Institutional compliance/oversight/parliamentary records without a case-linked individual
+    # release date must NEVER be marked as Stage-4 individual prisoner releases.
+    if acq_order_type == "institutional_compliance_review" and not release_date_val:
+        s4 = False
+        rel_ver = False
+    else:
+        rel_ver = bool(ctx.get("release_verified", row.get("release_verified", s4))) or s4
 
     title_raw = ctx.get("case_title") or row.get("title") or row.get("document_ref") or "Official Custody Compliance Record"
     case_title = neutralize_clean(title_raw, max_len=200)
@@ -967,7 +1003,7 @@ def _normalize_record_from_prisons_manifest(row: dict[str, Any]) -> dict[str, An
             "acquittal_order_date": str(ctx.get("acquittal_order_date") or "").strip()[:10] or None,
             "acquittal_court": neutralize_clean(ctx.get("acquittal_court") or authority, max_len=200),
             "acquittal_case_number": neutralize_clean(ctx.get("acquittal_case_number") or doc_ref, max_len=140),
-            "acquittal_order_type": str(ctx.get("acquittal_order_type") or "institutional_compliance_review").strip().lower(),
+            "acquittal_order_type": acq_order_type,
             "acquittal_quote": acq_quote,
             "stage_2_continued_detention_verified": s2,
             "prison_name": prison_name,
@@ -982,7 +1018,7 @@ def _normalize_record_from_prisons_manifest(row: dict[str, Any]) -> dict[str, An
             "contempt_order_date": str(ctx.get("contempt_order_date") or "").strip()[:10] or None,
             "contempt_quote": _snap_quote_words(ctx.get("contempt_quote") or "", max_len=440) or None,
             "stage_4_release_verified": s4,
-            "release_date": str(ctx.get("release_date") or "").strip()[:10] or None,
+            "release_date": release_date_val,
             "release_verified": rel_ver,
             "compensation_inr": comp_val,
             "judicial_direction_summary": jud_dir,
@@ -1177,7 +1213,6 @@ def _select_1000_records(
 
     # Guarantee at least 1 record from every distinct court present in remaining_courts
     must_keep: list[dict[str, Any]] = []
-    rest_pool: list[dict[str, Any]] = []
     by_court: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in sorted(remaining_courts, key=_court_base_score):
         by_court[r["spec"]["acquittal_court"]].append(r)
@@ -1215,22 +1250,35 @@ def _select_1000_records(
     if slots_left < 0:
         raise RuntimeError(f"must_keep ({len(must_keep)}) exceeds needed_courts ({needed_courts})")
 
-    desired_cleared_add = max(0, min(len(cleared_rem), target_min_cleared - current_cleared, slots_left))
-    # If not enough flagged to fill remaining slots, take extra cleared up to available
+    max_cleared_add = max(0, target_max_cleared - current_cleared)
+    desired_cleared_add = max(
+        0,
+        min(len(cleared_rem), target_min_cleared - current_cleared, max_cleared_add, slots_left),
+    )
+    # Honor target_max_cleared first; only exceed target_max_cleared if the flagged pool cannot fill slots.
     flagged_take = min(len(flagged_rem), slots_left - desired_cleared_add)
-    cleared_take = slots_left - flagged_take
-    if cleared_take > len(cleared_rem):
-        cleared_take = len(cleared_rem)
-        flagged_take = slots_left - cleared_take
+    remaining_after_flagged = slots_left - flagged_take
+    cleared_take = min(len(cleared_rem), max(desired_cleared_add, min(remaining_after_flagged, max_cleared_add)))
+    if flagged_take + cleared_take < slots_left:
+        extra_flagged = min(len(flagged_rem) - flagged_take, slots_left - (flagged_take + cleared_take))
+        flagged_take += extra_flagged
+        extra_cleared = min(len(cleared_rem) - cleared_take, slots_left - (flagged_take + cleared_take))
+        cleared_take += extra_cleared
+    if flagged_take + cleared_take != slots_left:
+        raise RuntimeError(
+            f"Unable to fill {slots_left} court slots from flagged={len(flagged_rem)} and cleared={len(cleared_rem)}"
+        )
 
     # Keep flagged/cleared balanced across courts if capping
     chosen_courts = must_keep + flagged_rem[:flagged_take] + cleared_rem[:cleared_take]
-    assert len(chosen_courts) == needed_courts
+    if len(chosen_courts) != needed_courts:
+        raise RuntimeError(f"Expected {needed_courts} court records, selected {len(chosen_courts)}")
 
     # Order final 1,000 cleanly: Task #1 flagship, then remaining anchors, then high-signal courts, then non-court portals
     chosen_courts_sorted = sorted(chosen_courts, key=_court_base_score)
     selected = [flagship] + chosen_courts_sorted + chosen_prisons
-    assert len(selected) == TARGET_TASKS
+    if len(selected) != TARGET_TASKS:
+        raise RuntimeError(f"Expected {TARGET_TASKS} selected records, got {len(selected)}")
     return selected
 
 
@@ -1295,7 +1343,8 @@ def _make_clean_task(
         if tid in used_task_ids or contains_pii(tid)[0]:
             mid_slug = slugify(f"r-{mid_slug[: max(4, max_slug - 8)]}-k{seq_num}", max_len=max_slug)
             tid = f"{prefix}{mid_slug}{seq_str}"
-    assert P10_TASK_ID_RE.fullmatch(tid) and len(tid) <= 60, f"Invalid task ID: {tid}"
+    if not (P10_TASK_ID_RE.fullmatch(tid) and len(tid) <= 60):
+        raise RuntimeError(f"Invalid P10 task ID generated: {tid}")
     used_task_ids.add(tid)
 
     # Verify record_selector page bounds against actual parsed page count
@@ -1678,7 +1727,8 @@ def main() -> None:
         selected_raw = _select_1000_records(raw_courts, raw_prisons, preferred_flagship_key=preferred_flagship)
         print(f"Selected exactly {len(selected_raw)} unique high-signal tasks (Task #1 = {selected_raw[0]['raw_case_key']}).", flush=True)
 
-    assert len(selected_raw) == TARGET_TASKS, f"Expected {TARGET_TASKS} tasks, got {len(selected_raw)}"
+    if len(selected_raw) != TARGET_TASKS:
+        raise RuntimeError(f"Expected {TARGET_TASKS} tasks, got {len(selected_raw)}")
 
     # 1. Collect all unique pinned URLs -> expected SHA-256
     url_expected: dict[str, str] = {}
@@ -1794,8 +1844,10 @@ def main() -> None:
                 flush=True,
             )
 
-    assert len(tasks) == TARGET_TASKS
-    assert dry_unevaluable == 0
+    if len(tasks) != TARGET_TASKS:
+        raise RuntimeError(f"Expected {TARGET_TASKS} built P10 tasks, got {len(tasks)}")
+    if dry_unevaluable != 0:
+        raise RuntimeError(f"P10 dry-run produced {dry_unevaluable} unevaluable tasks")
 
     # 5. Aggregate coverage.json & documents.csv matching backend `desk.py` & frontend `types.ts`
     portal_agg: dict[str, dict[str, Any]] = {
@@ -1828,6 +1880,7 @@ def main() -> None:
     full_4_stage_tasks = 0
     contempt_tasks = 0
     verified_release_tasks = 0
+    institutional_compliance_records = 0
     cleared_controls = 0
     overrun_days_list: list[int] = []
     total_compensation_inr = 0.0
@@ -1876,7 +1929,13 @@ def main() -> None:
 
         if s3:
             contempt_tasks += 1
-        if s4 or bool(s.get("release_verified")):
+        is_inst_review = (
+            str(s.get("acquittal_order_type") or "").strip().lower() == "institutional_compliance_review"
+            and not s.get("release_date")
+        )
+        if is_inst_review:
+            institutional_compliance_records += 1
+        elif s4 or bool(s.get("release_verified")):
             verified_release_tasks += 1
         if ov_pos > 0:
             overrun_days_list.append(ov_pos)
@@ -2041,6 +2100,7 @@ def main() -> None:
         "full_4_stage_tasks": full_4_stage_tasks,
         "contempt_tasks": contempt_tasks,
         "verified_release_tasks": verified_release_tasks,
+        "institutional_compliance_records": institutional_compliance_records,
         "cleared_control_tasks_embedded": cleared_controls,
         "total_overrun_days_documented": sum(overrun_days_list),
         "median_overrun_days": median_overrun,

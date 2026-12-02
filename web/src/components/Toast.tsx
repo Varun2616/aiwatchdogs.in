@@ -1,5 +1,5 @@
 import { useTheme } from '../lib/theme';
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Check } from 'lucide-react';
 
 interface ToastItem {
@@ -12,13 +12,26 @@ const ToastContext = createContext<(message: string) => void>(() => {});
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const theme = useTheme();
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const timersRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      for (const timerId of timers) {
+        window.clearTimeout(timerId);
+      }
+      timers.clear();
+    };
+  }, []);
 
   const pushToast = useCallback((message: string) => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev.slice(-2), { id, message }]);
-    window.setTimeout(() => {
+    const timerId = window.setTimeout(() => {
+      timersRef.current.delete(timerId);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 2800);
+    timersRef.current.add(timerId);
   }, []);
 
   return (

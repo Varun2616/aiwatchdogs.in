@@ -29,7 +29,7 @@ exactly where to look:
 
 ``context.flag_re_equals_be`` — also report heads whose RE repeats the BE exactly.
 
-Numbers are read from the matched line as whitespace-separated tokens; ``..``,
+Numbers are read from the matched line as whitespace-separated tokens; ``...``, ``..``,
 ``–`` and ``-`` mean nil. Indian digit grouping (``1670,92.50``) is handled by
 dropping commas. Every reading is cited with page and the exact printed line,
 so a second agent can reproduce it from the same checksummed PDF.
@@ -51,7 +51,7 @@ from aiwatchdogs.core.safety import validate_safe_http_url
 
 UNIT_MULTIPLIER = {"crore": 1e7, "lakh": 1e5, "thousand": 1e3, "rupee": 1.0}
 _NUM_TOKEN = re.compile(r"^[-\u2212]?\d[\d,]*(?:\.\d+)?$")
-_NIL_TOKENS = {"..", "–", "-", "—", "…"}
+_NIL_TOKENS = {"..", "...", "–", "-", "—", "…"}
 _UNSAFE_REGEX_RE = re.compile(
     r"(\([^)]*(?:[+*?]|\{\s*\d+\s*(?:,\s*\d*\s*)?\})[^)]*\)(?:[+*]|\{\s*(?:[2-9]|\d{2,}|0?\s*,\s*(?:[2-9]|\d{2,}|))\s*\})"
     r"|\([^)]*\|[^)]*\)(?:[+*]|\{\s*(?:[2-9]|\d{2,}|0?\s*,\s*(?:[2-9]|\d{2,}|))\s*\})"
@@ -102,22 +102,150 @@ def _parse_regex_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool, bo
                 if not high_str:
                     return nxt, True, True, True, low == 0
                 high = int(high_str)
-                return nxt, True, high >= 2, high > 10, low == 0
+                return nxt, True, high >= 2, high > 10, (low == 0 or low < high)
             return nxt, True, low >= 2, low > 10, False
     return pos, False, False, False, False
 
 
-def _atoms_may_overlap(a: str, b: str) -> bool:
-    """Reject immediately adjacent identical/duplicate unbounded-quantified atoms (e.g. ``\\w+\\w+``)."""
-    if not a or not b:
+_ASCII_ALL_MASK = (1 << 128) - 1
+_NON_ASCII_DIGIT = 1 << 128
+_NON_ASCII_WORD_NON_DIGIT = 1 << 129
+_NON_ASCII_SPACE = 1 << 130
+_NON_ASCII_OTHER = 1 << 131
+_NON_ASCII_ALL = _NON_ASCII_DIGIT | _NON_ASCII_WORD_NON_DIGIT | _NON_ASCII_SPACE | _NON_ASCII_OTHER
+_ALL_CHARS_MASK = _ASCII_ALL_MASK | _NON_ASCII_ALL
+
+
+def _char_mask(ch: str) -> int:
+    o = ord(ch)
+    if o < 128:
+        return 1 << o
+    if ch.isspace():
+        return _NON_ASCII_SPACE
+    if ch.isdigit():
+        return _NON_ASCII_DIGIT
+    if ch.isalnum() or ch == "_":
+        return _NON_ASCII_WORD_NON_DIGIT
+    return _NON_ASCII_OTHER
+
+
+def _mask_from_chars(chars: str) -> int:
+    m = 0
+    for ch in chars:
+        m |= _char_mask(ch)
+    return m
+
+
+_DIGITS_MASK = _mask_from_chars("0123456789") | _NON_ASCII_DIGIT
+_WORD_MASK = (
+    _mask_from_chars("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+    | _NON_ASCII_DIGIT
+    | _NON_ASCII_WORD_NON_DIGIT
+)
+_SPACE_MASK = _mask_from_chars(" \t\n\r\f\v") | _NON_ASCII_SPACE
+_NON_DIGITS_MASK = _ALL_CHARS_MASK & ~_DIGITS_MASK
+_NON_WORD_MASK = _ALL_CHARS_MASK & ~_WORD_MASK
+_NON_SPACE_MASK = _ALL_CHARS_MASK & ~_SPACE_MASK
+_DOT_MASK = _ALL_CHARS_MASK & ~(1 << ord("\n"))
+_ESCAPE_MASKS: dict[str, int] = {
+    "d": _DIGITS_MASK,
+    "D": _NON_DIGITS_MASK,
+    "w": _WORD_MASK,
+    "W": _NON_WORD_MASK,
+    "s": _SPACE_MASK,
+    "S": _NON_SPACE_MASK,
+    "n": 1 << ord("\n"),
+    "r": 1 << ord("\r"),
+    "t": 1 << ord("\t"),
+    "f": 1 << ord("\f"),
+    "v": 1 << ord("\v"),
+}
+
+
+def _parse_charclass_mask(body: str, negated: bool) -> tuple[int, bool]:
+    """Compute a character-equivalence bitmask and broad-wildcard flag for a regex bracket class."""
+    mask = 0
+    n = len(body)
+    idx = 0
+    prev_single_ord: int | None = None
+
+    def _read_cc_token(pos: int) -> tuple[int, int, int | None]:
+        """Return (next_pos, mask_bits, single_char_ord_or_None)."""
+        if body[pos] == "\\" and pos + 1 < n:
+            nxt = body[pos + 1]
+            if nxt in {"d", "D", "w", "W", "s", "S"}:
+                return pos + 2, _ESCAPE_MASKS[nxt], None
+            if nxt in _ESCAPE_MASKS:
+                esc_char = {"n": "\n", "r": "\r", "t": "\t", "f": "\f", "v": "\v"}[nxt]
+                return pos + 2, _ESCAPE_MASKS[nxt], ord(esc_char)
+            return pos + 2, _char_mask(nxt), ord(nxt)
+        return pos + 1, _char_mask(body[pos]), ord(body[pos])
+
+    while idx < n:
+        if body[idx] == "-" and prev_single_ord is not None and idx + 1 < n:
+            end_pos, end_bits, end_ord = _read_cc_token(idx + 1)
+            if end_ord is not None and prev_single_ord <= end_ord:
+                lo = prev_single_ord
+                hi = min(end_ord, 127)
+                if lo <= hi:
+                    mask |= ((1 << (hi - lo + 1)) - 1) << lo
+                if end_ord >= 128:
+                    mask |= _NON_ASCII_ALL
+            else:
+                mask |= (1 << ord("-")) | end_bits
+            prev_single_ord = None
+            idx = end_pos
+            continue
+        nxt_pos, bits, single_ord = _read_cc_token(idx)
+        mask |= bits
+        prev_single_ord = single_ord
+        idx = nxt_pos
+
+    if negated:
+        mask = _ALL_CHARS_MASK & ~mask
+    is_broad = negated or (mask & _ASCII_ALL_MASK).bit_count() >= 64
+    return mask, is_broad
+
+
+def _atoms_may_overlap(
+    a: tuple[str, int, bool, bool] | None,
+    b: tuple[str, int, bool, bool] | None,
+    chain_len: int = 1,
+) -> bool:
+    """Reject adjacent unbounded/large-quantified atoms with dangerous overlap.
+
+    Tuple format: ``(sig, char_mask, is_broad, is_charclass_or_group)``.
+    Allows benign ``\\s+\\D+`` pairs while rejecting identical repeats (``\\w+\\w+``),
+    broad wildcard chains (``[\\s\\S]+[\\w\\W]+``, ``(.)+(.)+``), overlapping bracket
+    character classes or groups (``[a-z]+[a-f]+``, ``[a-z]+\\w+``, ``(a)+(a)+``),
+    overlapping word/digit escapes (``\\w+\\d+``), and chains of >=3 overlapping atoms.
+    """
+    if a is None or b is None:
         return False
-    return a == b
+    a_sig, a_mask, a_broad, a_cc = a
+    b_sig, b_mask, b_broad, b_cc = b
+    if not a_sig or not b_sig:
+        return False
+    if a_sig == b_sig:
+        return True
+    if (a_mask & b_mask) == 0:
+        return False
+    if a_broad and b_broad:
+        return True
+    if a_cc or b_cc:
+        return True
+    if a_sig in {"esc:w", "esc:d"} and b_sig in {"esc:w", "esc:d"}:
+        return True
+    if chain_len >= 2:
+        return True
+    return False
 
 
 def _is_unsafe_regex(pattern: str) -> bool:
     """Reject ReDoS-prone regexes: nested quantifiers (including ``{m,n}``),
-    alternation inside repeating groups, optional repetition bombs, backreferences,
-    chained broad wildcards, and immediately adjacent duplicate unbounded quantifiers.
+    alternation inside repeating groups, optional/variable-width repetition bombs,
+    backreferences, chained broad wildcards (including parenthesized wildcards and
+    universal character classes like ``[\\s\\S]``), and overlapping adjacent quantifiers.
     """
     if not isinstance(pattern, str) or len(pattern) > _MAX_PATTERN_LEN:
         return True
@@ -129,18 +257,25 @@ def _is_unsafe_regex(pattern: str) -> bool:
     in_charclass = False
     charclass_start = -1
     charclass_negated = False
-    # Stack frames: [has_inner_quantifier, has_inner_alternation]
-    group_stack: list[list[bool]] = []
-    last_atom_broad = False
-    last_atom_sig = ""
-    prev_quant_atom_sig = ""
+    # Group frame:
+    # [has_inner_q, has_inner_alt, has_broad_atom, union_mask, saved_prev_quant, saved_chain_len]
+    group_stack: list[list[Any]] = []
+    last_atom: tuple[str, int, bool, bool] | None = None
+    prev_quant_atom: tuple[str, int, bool, bool] | None = None
+    overlap_chain_len = 0
     broad_wildcard_count = 0
     optional_quant_count = 0
 
+    def _record_atom_in_group(atom: tuple[str, int, bool, bool]) -> None:
+        if group_stack:
+            group_stack[-1][2] = bool(group_stack[-1][2] or atom[2])
+            group_stack[-1][3] |= atom[1]
+
     def _finish_unquantified_atom() -> None:
-        nonlocal prev_quant_atom_sig
-        if last_atom_sig:
-            prev_quant_atom_sig = ""
+        nonlocal prev_quant_atom, overlap_chain_len
+        if last_atom is not None:
+            prev_quant_atom = None
+            overlap_chain_len = 0
 
     while i < n:
         ch = pattern[i]
@@ -154,9 +289,12 @@ def _is_unsafe_regex(pattern: str) -> bool:
                 continue
             if ch == "]" and i > charclass_start + (2 if charclass_negated else 1):
                 in_charclass = False
-                last_atom_broad = charclass_negated
-                cc_body = pattern[charclass_start + 1 : i]
-                last_atom_sig = "broad" if charclass_negated else ("cc:" + cc_body)
+                cc_start = charclass_start + (2 if charclass_negated else 1)
+                cc_body = pattern[cc_start:i]
+                cc_mask, cc_broad = _parse_charclass_mask(cc_body, charclass_negated)
+                cc_sig = "broad" if cc_broad else ("cc:" + cc_body)
+                last_atom = (cc_sig, cc_mask, cc_broad, True)
+                _record_atom_in_group(last_atom)
                 i += 1
                 continue
             i += 1
@@ -170,21 +308,25 @@ def _is_unsafe_regex(pattern: str) -> bool:
                     return True
                 if nxt == "g" and i + 2 < n and pattern[i + 2] == "<":
                     return True
-                last_atom_broad = nxt in {"D", "S", "W"}
                 if nxt in {"b", "B", "A", "Z"}:
-                    last_atom_sig = ""
-                    prev_quant_atom_sig = ""
-                elif last_atom_broad:
-                    last_atom_sig = "broad"
+                    last_atom = None
+                    prev_quant_atom = None
+                    overlap_chain_len = 0
+                elif nxt in {"D", "S", "W"}:
+                    last_atom = (f"esc:{nxt}", _ESCAPE_MASKS[nxt], True, False)
+                    _record_atom_in_group(last_atom)
                 elif nxt in {"d", "s", "w"}:
-                    last_atom_sig = f"esc:{nxt}"
+                    last_atom = (f"esc:{nxt}", _ESCAPE_MASKS[nxt], False, False)
+                    _record_atom_in_group(last_atom)
                 else:
-                    last_atom_sig = f"lit:{nxt}"
+                    esc_mask = _ESCAPE_MASKS.get(nxt, _char_mask(nxt))
+                    last_atom = (f"lit:{nxt}", esc_mask, False, False)
+                    _record_atom_in_group(last_atom)
                 i += 2
                 continue
-            last_atom_broad = False
-            last_atom_sig = ""
-            prev_quant_atom_sig = ""
+            last_atom = None
+            prev_quant_atom = None
+            overlap_chain_len = 0
             i += 1
             continue
 
@@ -193,8 +335,7 @@ def _is_unsafe_regex(pattern: str) -> bool:
             in_charclass = True
             charclass_start = i
             charclass_negated = False
-            last_atom_broad = False
-            last_atom_sig = ""
+            last_atom = None
             i += 1
             continue
 
@@ -208,10 +349,12 @@ def _is_unsafe_regex(pattern: str) -> bool:
                     return True
                 i = end_c + 1
                 continue
-            group_stack.append([False, False])
-            last_atom_broad = False
-            last_atom_sig = ""
-            prev_quant_atom_sig = ""
+            # Save the outer prev_quant_atom across the group boundary so chained groups
+            # like (.)+(.)+ or (a)+(a)+ are compared against the preceding quantified atom.
+            group_stack.append([False, False, False, 0, prev_quant_atom, overlap_chain_len])
+            last_atom = None
+            prev_quant_atom = None
+            overlap_chain_len = 0
             if i + 1 < n and pattern[i + 1] == "?":
                 if pattern.startswith("(?P<", i):
                     end_name = pattern.find(">", i + 4)
@@ -232,7 +375,10 @@ def _is_unsafe_regex(pattern: str) -> bool:
             continue
 
         if ch == ")":
-            has_q, has_alt = group_stack.pop() if group_stack else (False, False)
+            if group_stack:
+                has_q, has_alt, has_broad, grp_mask, outer_prev, outer_chain = group_stack.pop()
+            else:
+                has_q, has_alt, has_broad, grp_mask, outer_prev, outer_chain = False, False, False, 0, None, 0
             nxt, is_q, can_repeat, is_large, is_opt = _parse_regex_quantifier(pattern, i + 1)
             if is_q and can_repeat and (has_q or has_alt):
                 return True
@@ -240,30 +386,52 @@ def _is_unsafe_regex(pattern: str) -> bool:
                 optional_quant_count += 1
                 if optional_quant_count >= 10:
                     return True
+            grp_atom: tuple[str, int, bool, bool] = (
+                "broad" if has_broad else f"grp:{grp_mask}",
+                grp_mask if grp_mask else _ALL_CHARS_MASK,
+                has_broad,
+                True,
+            )
             if group_stack:
                 if has_q or is_q:
                     group_stack[-1][0] = True
                 if has_alt:
                     group_stack[-1][1] = True
-            last_atom_broad = False
-            last_atom_sig = ""
-            prev_quant_atom_sig = "broad" if (is_q and is_large) else ""
+                if has_broad:
+                    group_stack[-1][2] = True
+                group_stack[-1][3] |= grp_atom[1]
+            if is_q and is_large:
+                if has_broad:
+                    broad_wildcard_count += 1
+                    if broad_wildcard_count >= 2:
+                        return True
+                if _atoms_may_overlap(outer_prev, grp_atom, outer_chain):
+                    return True
+                if outer_prev is not None and (outer_prev[1] & grp_atom[1]) != 0:
+                    overlap_chain_len = outer_chain + 1
+                else:
+                    overlap_chain_len = 1
+                prev_quant_atom = grp_atom
+            else:
+                prev_quant_atom = None
+                overlap_chain_len = 0
+            last_atom = None
             i = nxt
             continue
 
         if ch == "|":
             if group_stack:
                 group_stack[-1][1] = True
-            last_atom_broad = False
-            last_atom_sig = ""
-            prev_quant_atom_sig = ""
+            last_atom = None
+            prev_quant_atom = None
+            overlap_chain_len = 0
             i += 1
             continue
 
         if ch == ".":
             _finish_unquantified_atom()
-            last_atom_broad = True
-            last_atom_sig = "broad"
+            last_atom = ("broad", _DOT_MASK, True, False)
+            _record_atom_in_group(last_atom)
             i += 1
             continue
 
@@ -276,25 +444,32 @@ def _is_unsafe_regex(pattern: str) -> bool:
                 if optional_quant_count >= 10:
                     return True
             if is_large:
-                if _atoms_may_overlap(prev_quant_atom_sig, last_atom_sig):
+                if _atoms_may_overlap(prev_quant_atom, last_atom, overlap_chain_len):
                     return True
-                if last_atom_broad:
+                if last_atom is not None and last_atom[2]:
                     broad_wildcard_count += 1
                     if broad_wildcard_count >= 2:
                         return True
-                prev_quant_atom_sig = last_atom_sig
+                if prev_quant_atom is not None and last_atom is not None and (prev_quant_atom[1] & last_atom[1]) != 0:
+                    overlap_chain_len += 1
+                else:
+                    overlap_chain_len = 1 if last_atom is not None else 0
+                prev_quant_atom = last_atom
             else:
-                prev_quant_atom_sig = ""
-            last_atom_broad = False
-            last_atom_sig = ""
+                prev_quant_atom = None
+                overlap_chain_len = 0
+            last_atom = None
             i = nxt
             continue
 
         _finish_unquantified_atom()
-        last_atom_broad = False
-        last_atom_sig = f"lit:{ch}" if ch not in {"^", "$"} else ""
         if ch in {"^", "$"}:
-            prev_quant_atom_sig = ""
+            last_atom = None
+            prev_quant_atom = None
+            overlap_chain_len = 0
+        else:
+            last_atom = (f"lit:{ch}", _char_mask(ch), False, False)
+            _record_atom_in_group(last_atom)
         i += 1
 
     return False
@@ -542,7 +717,7 @@ def run_p1_police_budget_heads(
             if not math.isfinite(threshold) or threshold < 0:
                 threshold = 10.0
             kind = str(comp.get("kind", "re_be"))
-            if abs(pct) < threshold:
+            if abs(pct) <= threshold:
                 cleared += 1
                 continue
             comp_label = _neutralize_text(str(comp.get("label", f"{a_name} vs {b_name}")))
@@ -555,7 +730,7 @@ def run_p1_police_budget_heads(
                     summary=(
                         f"The official budget document prints {_fmt(a_val, unit)} for {_figure_label(a_name, years)} "
                         f"against {_fmt(b_val, unit)} for {_figure_label(b_name, years)} on {label}, a difference of "
-                        f"{pct:+.1f}% (threshold {threshold:.0f}%). This is a statistical divergence in published "
+                        f"{pct:+.1f}% (threshold >{threshold:.0f}%). This is a statistical divergence in published "
                         "figures for public review, not a finding of wrongdoing."
                     ),
                     methodology_code="P1",

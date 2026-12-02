@@ -87,7 +87,7 @@ class LoadedDataset(BaseModel):
     records: list[dict[str, Any]] = Field(default_factory=list)
     raw_text: str = ""
     sha256: str
-    byte_size: int
+    byte_size: int = Field(ge=0)
     format: str
     is_demo_sample: bool = False
     source_ref: str

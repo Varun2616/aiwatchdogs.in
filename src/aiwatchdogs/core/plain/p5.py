@@ -17,6 +17,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from aiwatchdogs.core.safety import scan_forbidden_terms
+
 from ._common import clean, fmt_num, fmt_pct, metrics, num
 
 _HEADLINE_TARGET = 95
@@ -205,4 +207,7 @@ def render(finding: dict[str, Any]) -> tuple[str, str]:
             sentences.append(f"They averaged {per_text} students per school.")
         if gov_sentence:
             sentences.append(gov_sentence)
-    return headline, " ".join(s for s in sentences if s)
+    brief = " ".join(s for s in sentences if s)
+    if scan_forbidden_terms(f"{headline} {brief}"):
+        return "", ""
+    return headline, brief

@@ -13,16 +13,33 @@ import re
 from typing import Any, Callable, Iterable
 
 UNSUPPORTED_ENGINE_NOTE_RE = re.compile(
-    r"\b(?:unknown\s+methodology(?:_code)?|unsupported\s+methodology|no\s+engine\s+for\s+methodology)\b",
+    r"^\s*(?:(?:error|valueerror|runtimeerror|failed|skipped|warning|verification\s+failed|auto[-_\s]?dispute)\s*:\s*)?"
+    r"(?:"
+    r"unknown\s+methodology(?:[_\s]+code)?\b"
+    r"|unsupported\s+methodology(?:[_\s]+code)?\b"
+    r"|(?:this\s+cli\s+build\s+has\s+)?no\s+engine\s+for\s+methodology\b"
+    r")",
     re.IGNORECASE,
 )
+
+KNOWN_DISPUTE_VERDICTS: frozenset[str] = frozenset(
+    {
+        "dispute",
+        "reject_false_positive",
+        "needs_review",
+        "flag_pii_or_legal",
+    }
+)
+KNOWN_VERDICTS: frozenset[str] = frozenset({"confirm"}) | KNOWN_DISPUTE_VERDICTS
 
 
 def is_unsupported_engine_vote(vote: Any) -> bool:
     """Return True when a peer verification vote came from a client lacking the engine.
 
     A worker that could not execute the methodology must never change a finding's consensus
-    or earn verification points.
+    or earn verification points. The pattern is anchored so explanatory prose on a valid
+    ``confirm`` vote that merely mentions ``unsupported methodology`` mid-sentence is not
+    discarded.
     """
     notes = str(_get(vote, "notes", "") or "")
     return bool(UNSUPPORTED_ENGINE_NOTE_RE.search(notes))
@@ -83,8 +100,11 @@ def is_attribution_required() -> bool:
     """Return True when strict harness/model attribution is enforced for new peer reviews.
 
     Obeys explicit ``AIWATCHDOGS_REQUIRE_ATTRIBUTION`` (``1``/``0``) when set; otherwise
-    defaults to ``True`` in production (``VERCEL`` or ``AIWATCHDOGS_ENV=production``) and
-    ``False`` in local/legacy test fixtures so existing unattributed rows stay compatible.
+    fails closed (returns ``True``) in production (``VERCEL``, ``AIWATCHDOGS_ENV=production``),
+    or whenever PostgreSQL is required/configured (``AIWATCHDOGS_REQUIRE_POSTGRES=1`` or
+    ``DATABASE_URL``/``POSTGRES_URL`` set and ``AIWATCHDOGS_ENV`` is not in
+    ``{"dev", "development", "test", "local"}``), while returning ``False`` for local SQLite
+    dev/test fixtures so legacy unattributed fixtures stay compatible.
     """
     explicit = os.environ.get("AIWATCHDOGS_REQUIRE_ATTRIBUTION", "").strip().lower()
     if explicit in {"1", "true", "yes", "on"}:
@@ -92,7 +112,35 @@ def is_attribution_required() -> bool:
     if explicit in {"0", "false", "no", "off"}:
         return False
     env_name = os.environ.get("AIWATCHDOGS_ENV", "").strip().lower()
-    return bool(os.environ.get("VERCEL")) or env_name in {"prod", "production"}
+    if bool(os.environ.get("VERCEL")) or env_name in {"prod", "production"}:
+        return True
+    if os.environ.get("AIWATCHDOGS_REQUIRE_POSTGRES", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    has_pg_url = bool(
+        (os.environ.get("DATABASE_URL") or "").strip()
+        or (os.environ.get("POSTGRES_URL") or "").strip()
+    )
+    if has_pg_url and env_name not in {"dev", "development", "test", "local"}:
+        return True
+    return False
+
+
+def is_strict_sybil_identity_required() -> bool:
+    """Return True when participants must carry either a registration IP hash or a verified GitHub ID."""
+    explicit = os.environ.get("AIWATCHDOGS_REQUIRE_IP_HASH_OR_GITHUB", "").strip().lower()
+    if explicit in {"1", "true", "yes", "on"}:
+        return True
+    if explicit in {"0", "false", "no", "off"}:
+        return False
+    return is_attribution_required()
+
+
+def meets_consensus_threshold(qualified_confirms: int, dispute_count: int) -> bool:
+    """Return True iff qualified_confirms / (qualified_confirms + dispute_count) >= 3/4 via exact integer math."""
+    q = max(0, int(qualified_confirms))
+    d = max(0, int(dispute_count))
+    total = q + d
+    return total > 0 and (4 * q >= 3 * total)
 
 
 def normalize_check_state(raw_val: Any, *, field_name: str = "", strict: bool = False) -> str:
@@ -209,12 +257,21 @@ def _same_ip_sybil_conflict(
     other_verified: bool,
     other_gh_uid: str,
     other_ip_hash: str,
+    require_ip_hash_or_github: bool = False,
 ) -> bool:
-    """Return True when two participants share a registration IP hash without distinct verified GitHub IDs."""
-    if not cand_ip_hash or not other_ip_hash or cand_ip_hash != other_ip_hash:
-        return False
+    """Return True when two participants share a registration IP hash without distinct verified GitHub IDs,
+    or when ``require_ip_hash_or_github`` is enabled and either participant lacks both an IP hash and a
+    verified GitHub account.
+    """
     # Two distinct GitHub-verified contributors on the same office/campus NAT are genuinely independent.
     if cand_verified and other_verified and cand_gh_uid and other_gh_uid and cand_gh_uid != other_gh_uid:
+        return False
+    if require_ip_hash_or_github:
+        cand_has_identity = bool(cand_ip_hash) or (cand_verified and bool(cand_gh_uid))
+        other_has_identity = bool(other_ip_hash) or (other_verified and bool(other_gh_uid))
+        if not cand_has_identity or not other_has_identity:
+            return True
+    if not cand_ip_hash or not other_ip_hash or cand_ip_hash != other_ip_hash:
         return False
     return True
 
@@ -236,6 +293,7 @@ def check_pairwise_verifier_independence(
     author_github_user_id: Any = None,
     author_ip_hash: Any = None,
     require_attribution: bool | None = None,
+    require_ip_hash_or_github: bool | None = None,
 ) -> str | None:
     """Validate pairwise independence of ``(handle, coding_agent, coding_agent_model, identity)`` across all participants.
 
@@ -260,6 +318,11 @@ def check_pairwise_verifier_independence(
     a_gh_verified = bool(author_github_verified)
     a_gh_uid = norm_attr(author_github_user_id)
     a_ip = norm_attr(author_ip_hash)
+    enforce_sybil_id = (
+        is_strict_sybil_identity_required()
+        if require_ip_hash_or_github is None
+        else bool(require_ip_hash_or_github)
+    )
 
     if cand_handle and cand_handle == norm_attr(author_handle):
         return (
@@ -278,6 +341,7 @@ def check_pairwise_verifier_independence(
         other_verified=a_gh_verified,
         other_gh_uid=a_gh_uid,
         other_ip_hash=a_ip,
+        require_ip_hash_or_github=enforce_sybil_id,
     ):
         return (
             f"Sybil independence guard: unverified accounts from the same network cannot peer-verify "
@@ -325,6 +389,7 @@ def check_pairwise_verifier_independence(
             other_verified=p_gh_verified,
             other_gh_uid=p_gh_uid,
             other_ip_hash=p_ip,
+            require_ip_hash_or_github=enforce_sybil_id,
         ):
             return (
                 f"Sybil independence guard: unverified accounts from the same network cannot both "
@@ -393,25 +458,27 @@ def evaluate_pairwise_quorum(
     author_ip_hash: Any = None,
     require_github_verified: bool = False,
     require_attribution: bool | None = None,
+    require_ip_hash_or_github: bool | None = None,
 ) -> dict[str, Any]:
     """Compute pairwise-independent quorum counts over ``peer_verifications`` ordered ``created_at ASC, id ASC``.
 
     A ``confirm`` vote counts toward ``qualified_confirms`` only when:
     1. All 4 canonical checks are ``'pass'`` and ``reproduced_metrics`` is a non-empty dict.
-    2. Its handle is distinct from the author and every previously counted confirm.
+    2. Its case-normalized handle is distinct from the author and every previously counted vote.
     3. When strict attribution is enabled (or whenever the author or any previously counted
-       confirm declared ``coding_agent`` / ``coding_agent_model``), this vote has non-empty
+       vote declared ``coding_agent`` / ``coding_agent_model``), this vote has non-empty
        ``coding_agent`` and ``coding_agent_model`` distinct from all previously counted ones.
     4. Its verified ``github_user_id`` (if present) is distinct, and it does not share a
        registration IP hash with the author or an already-counted participant unless both hold
        distinct verified GitHub accounts.
 
-    ``flag_pii_or_legal`` and dispute votes enforce the same ``require_github_verified``,
-    non-empty non-author handle, and ``seen_identities`` (GitHub UID + same-IP Sybil) guards.
+    Known dispute verdicts (``dispute``, ``reject_false_positive``, ``needs_review``,
+    ``flag_pii_or_legal``) enforce the unified case-normalized ``seen_handles`` set, pairwise
+    ``(coding_agent, coding_agent_model)`` independence, ``require_github_verified``, and
+    ``seen_identities`` (GitHub UID + same-IP Sybil) guards. Unknown verdicts are ignored.
 
-    ``consensus`` is computed over ``effective_votes = qualified_confirms + dispute_count`` so that
-    legacy non-independent confirms retained in the audit trail never permanently poison consensus
-    below 0.75 once 3 pairwise-independent confirmations arrive.
+    ``consensus`` is computed over ``effective_votes = qualified_confirms + dispute_count`` and
+    ``meets_consensus`` uses exact integer arithmetic (``4 * qualified_confirms >= 3 * effective_votes``).
     """
     author_h_raw = str(author_handle or "").strip()
     author_h = norm_attr(author_h_raw)
@@ -421,9 +488,13 @@ def evaluate_pairwise_quorum(
     author_gh_uid = norm_attr(author_github_user_id)
     author_ip = norm_attr(author_ip_hash)
     enforce_attr = is_attribution_required() if require_attribution is None else bool(require_attribution)
+    enforce_sybil_id = (
+        is_strict_sybil_identity_required()
+        if require_ip_hash_or_github is None
+        else bool(require_ip_hash_or_github)
+    )
 
     seen_handles: set[str] = {author_h} if author_h else set()
-    seen_dispute_handles: set[str] = {author_h} if author_h else set()
     seen_harnesses: set[str] = {author_har} if author_har else set()
     seen_models: set[str] = {author_mod} if author_mod else set()
     seen_identities: list[tuple[bool, str, str]] = [(author_gh_verified, author_gh_uid, author_ip)]
@@ -439,6 +510,7 @@ def evaluate_pairwise_quorum(
                 other_verified=o_verified,
                 other_gh_uid=o_uid,
                 other_ip_hash=o_ip,
+                require_ip_hash_or_github=enforce_sybil_id,
             ):
                 return True
         return False
@@ -453,6 +525,9 @@ def evaluate_pairwise_quorum(
     for v in votes:
         if is_unsupported_engine_vote(v):
             continue
+        v_verdict = str(_get(v, "verdict") or "").strip().lower()
+        if v_verdict not in KNOWN_VERDICTS:
+            continue
         raw_vote_count += 1
         raw_handle = str(_get(v, "contributor_id") or _get(v, "verifier_handle") or "").strip()
         if raw_handle:
@@ -460,7 +535,6 @@ def evaluate_pairwise_quorum(
         v_handle = norm_attr(raw_handle)
         v_harness = norm_attr(_get(v, "coding_agent"))
         v_model = norm_attr(_get(v, "coding_agent_model"))
-        v_verdict = str(_get(v, "verdict") or "").strip().lower()
         v_gh_verified = coerce_bool_flag(_get(v, "github_verified", 0))
         v_gh_uid = norm_attr(_get(v, "github_user_id"))
         v_ip = norm_attr(_get(v, "registered_ip_hash"))
@@ -468,17 +542,7 @@ def evaluate_pairwise_quorum(
         if require_github_verified and not v_gh_verified:
             continue
 
-        if v_verdict == "flag_pii_or_legal":
-            if not v_handle or v_handle in seen_dispute_handles:
-                continue
-            if _has_identity_conflict(v_gh_verified, v_gh_uid, v_ip):
-                continue
-            seen_dispute_handles.add(v_handle)
-            seen_identities.append((v_gh_verified, v_gh_uid, v_ip))
-            has_pii_or_legal_flag = True
-            dispute_count += 1
-            counted_verdicts.append(v_verdict)
-        elif v_verdict == "confirm":
+        if v_verdict == "confirm":
             v_checks = normalize_checks(loads_json_fn(_get(v, "checks_json"), {}), strict=False)
             v_metrics = loads_json_fn(_get(v, "reproduced_metrics_json"), {})
             if not (all_checks_passed(v_checks) and isinstance(v_metrics, dict) and len(v_metrics) > 0):
@@ -501,18 +565,31 @@ def evaluate_pairwise_quorum(
                 seen_models.add(v_model)
             seen_identities.append((v_gh_verified, v_gh_uid, v_ip))
             counted_verdicts.append(v_verdict)
-        else:
-            if not v_handle or v_handle in seen_dispute_handles:
+        elif v_verdict in KNOWN_DISPUTE_VERDICTS:
+            if not v_handle or v_handle in seen_handles:
+                continue
+            if enforce_attr and (not v_harness or not v_model):
+                continue
+            if v_harness and v_harness in seen_harnesses:
+                continue
+            if v_model and v_model in seen_models:
                 continue
             if _has_identity_conflict(v_gh_verified, v_gh_uid, v_ip):
                 continue
-            seen_dispute_handles.add(v_handle)
+            seen_handles.add(v_handle)
+            if v_harness:
+                seen_harnesses.add(v_harness)
+            if v_model:
+                seen_models.add(v_model)
             seen_identities.append((v_gh_verified, v_gh_uid, v_ip))
+            if v_verdict == "flag_pii_or_legal":
+                has_pii_or_legal_flag = True
             dispute_count += 1
             counted_verdicts.append(v_verdict)
 
     effective_votes = qualified_confirms + dispute_count
     consensus = round(qualified_confirms / effective_votes, 3) if effective_votes > 0 else 0.0
+    meets_consensus = meets_consensus_threshold(qualified_confirms, dispute_count)
     all_fp = bool(counted_verdicts) and all(vd == "reject_false_positive" for vd in counted_verdicts)
 
     return {
@@ -521,6 +598,7 @@ def evaluate_pairwise_quorum(
         "effective_votes": effective_votes,
         "raw_vote_count": raw_vote_count,
         "consensus": consensus,
+        "meets_consensus": meets_consensus,
         "has_pii_or_legal_flag": has_pii_or_legal_flag,
         "all_fp": all_fp,
         "voter_handles": voter_handles,

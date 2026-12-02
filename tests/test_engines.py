@@ -615,17 +615,19 @@ def test_m2_two_point_five_lakh_lpc_ceiling() -> None:
 
 
 def test_m5_monthly_treasury_obds_policystack_and_cga_html(tmp_path: Path) -> None:
-    # (a) Monthly AP Treasury rollup (Indian FY Apr..Mar; Q4=Jan..Mar)
+    # (a) Monthly AP Treasury rollup (full 12-month Indian FY Apr..Mar; Q4=Jan..Mar)
     ap_rows = [
         {"District": "KRISHNA", "Year": "2016", "Month": m, "Major Head": "2202", "Major Head Description": "General Education", "Amount": amt}
         for m, amt in [
-            ("APRIL", 5_000_000),
-            ("MAY", 5_000_000),
-            ("JUNE", 5_000_000),
-            ("JULY", 5_000_000),
-            ("AUG", 5_000_000),
-            ("OCT", 5_000_000),
-            ("DEC", 5_000_000),
+            ("APRIL", 4_000_000),
+            ("MAY", 4_000_000),
+            ("JUNE", 4_000_000),
+            ("JULY", 4_000_000),
+            ("AUG", 4_000_000),
+            ("SEP", 3_500_000),
+            ("OCT", 4_000_000),
+            ("NOV", 3_500_000),
+            ("DEC", 4_000_000),
         ]
     ] + [
         {"District": "KRISHNA", "Year": "2017", "Month": "JAN", "Major Head": "2202", "Major Head Description": "General Education", "Amount": 10_000_000},

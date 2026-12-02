@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import threading
@@ -36,6 +37,22 @@ DEFAULT_POLL_SECONDS = max(1.0, float(os.environ.get("AIWATCHDOGS_SSE_POLL_SECON
 DEFAULT_GAP_TTL_SECONDS = max(5.0, float(os.environ.get("AIWATCHDOGS_SSE_GAP_TTL_SECONDS", "60.0")))
 _MAX_PENDING_GAPS = 500
 _MAX_SEEN_IDS = 2000
+_MAX_PUBLIC_LIMIT = 500
+_MAX_FETCH_LIMIT = _MAX_PUBLIC_LIMIT + 1  # 501: allows exact limit+1 lookahead for has_more
+_MAX_REDACT_OVERFETCH_PAGES = 25
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Infinity/-Infinity) with None for RFC-8259 JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_value(item) for item in value]
+    return value
 
 
 class SSESubscriberLimitError(Exception):
@@ -160,6 +177,7 @@ class SSEBroker:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._poller_task: asyncio.Task[None] | None = None
         self._poller_last_id: int = 0
+        self._poller_initialized: bool = False
         self._pending_gap_ids: dict[int, float] = {}
         self._poller_seen_ids: OrderedDict[int, None] = OrderedDict()
         self._suppressed_ids: OrderedDict[int, None] = OrderedDict()
@@ -266,7 +284,7 @@ class SSEBroker:
         """Persist an event inside an active DB transaction and return its monotonic envelope."""
         ts = created_at or utc_now_iso()
         safe_type = _sanitize_event_type(event_type)
-        clean_payload = dict(payload)
+        clean_payload = _sanitize_json_value(dict(payload))
         if "id" in clean_payload:
             clean_payload.setdefault("item_id", clean_payload.pop("id"))
         resolved_finding_id = (
@@ -298,7 +316,7 @@ class SSEBroker:
         """Persist (if not already persisted) and broadcast an event to all SSE subscribers."""
         ts = timestamp or utc_now_iso()
         safe_type = _sanitize_event_type(event_type)
-        clean_payload = dict(payload)
+        clean_payload = _sanitize_json_value(dict(payload))
         if "id" in clean_payload:
             clean_payload.setdefault("item_id", clean_payload.pop("id"))
         assigned_id = event_id
@@ -328,17 +346,18 @@ class SSEBroker:
                 if self._subscribers:
                     prev_high = self._poller_last_id
                     self._mark_seen_locked(assigned_id)
-                    # Only advance the shared poller cursor for contiguous IDs; if
+                    # Only advance the shared poller cursor for contiguous IDs once initialized; if
                     # assigned_id > prev_high + 1 (e.g. a burst of cross-instance writes
                     # or an uncommitted concurrent transaction), leave _poller_last_id at
                     # prev_high so _poll_once() paginates every intervening committed event
                     # without hitting the _MAX_PENDING_GAPS cap, and skips assigned_id via
                     # _poller_seen_ids.
-                    if assigned_id == prev_high + 1:
+                    if self._poller_initialized and assigned_id == prev_high + 1:
                         self._poller_last_id = assigned_id
                 else:
                     # Keep poller cursor and gap tracking idle when no subscribers are connected.
                     self._poller_last_id = 0
+                    self._poller_initialized = False
                     self._pending_gap_ids.clear()
             subscribers_snapshot = list(self._subscribers)
             target_loop = self._loop
@@ -380,65 +399,56 @@ class SSEBroker:
             persist=False,
         )
 
-    def _fetch_events_page(
-        self,
+    @staticmethod
+    def _fetch_events_page_on_conn(
+        conn: Any,
         since_id: int,
         *,
         limit: int = 200,
         event_type: str | None = None,
         include_suppressed: bool = False,
     ) -> tuple[list[dict[str, Any]], int, int, set[int]]:
-        """Fetch one page of persisted non-quarantined events.
-
-        Returns ``(events, last_raw_id, raw_count, committed_ids)``. When
-        ``include_suppressed=True`` (used by the live poller and SSE replay),
-        quarantined/redacted rows are still filtered out of ``events`` but their
-        IDs are included in ``committed_ids`` so committed suppressed rows are
-        never misclassified as uncommitted transaction gaps.
-        """
-        if self._db is None:
-            return [], int(since_id), 0, set()
-        capped = max(1, min(int(limit), 500))
+        """Execute a single page query on an already-open read connection."""
+        capped = max(1, min(int(limit), _MAX_FETCH_LIMIT))
         quarantine_guard = (
             "(e.finding_id IS NULL OR NOT EXISTS ("
             "SELECT 1 FROM findings f WHERE f.id = e.finding_id "
             "AND (COALESCE(f.quarantined, 0) = 1 OR f.status = 'quarantined')))"
         )
-        with self._db.read() as conn:
-            if event_type:
-                rows = conn.execute(
-                    f"""
-                    SELECT e.id, e.event_type, e.payload_json, e.created_at, 1 AS is_visible
-                    FROM events e
-                    WHERE e.id > ? AND e.event_type = ? AND {quarantine_guard}
-                    ORDER BY e.id ASC
-                    LIMIT ?
-                    """,
-                    (since_id, event_type, capped),
-                ).fetchall()
-            elif include_suppressed:
-                rows = conn.execute(
-                    f"""
-                    SELECT e.id, e.event_type, e.payload_json, e.created_at,
-                           CASE WHEN {quarantine_guard} THEN 1 ELSE 0 END AS is_visible
-                    FROM events e
-                    WHERE e.id > ?
-                    ORDER BY e.id ASC
-                    LIMIT ?
-                    """,
-                    (since_id, capped),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"""
-                    SELECT e.id, e.event_type, e.payload_json, e.created_at, 1 AS is_visible
-                    FROM events e
-                    WHERE e.id > ? AND {quarantine_guard}
-                    ORDER BY e.id ASC
-                    LIMIT ?
-                    """,
-                    (since_id, capped),
-                ).fetchall()
+        if event_type:
+            rows = conn.execute(
+                f"""
+                SELECT e.id, e.event_type, e.payload_json, e.created_at, 1 AS is_visible
+                FROM events e
+                WHERE e.id > ? AND e.event_type = ? AND {quarantine_guard}
+                ORDER BY e.id ASC
+                LIMIT ?
+                """,
+                (since_id, event_type, capped),
+            ).fetchall()
+        elif include_suppressed:
+            rows = conn.execute(
+                f"""
+                SELECT e.id, e.event_type, e.payload_json, e.created_at,
+                       CASE WHEN {quarantine_guard} THEN 1 ELSE 0 END AS is_visible
+                FROM events e
+                WHERE e.id > ?
+                ORDER BY e.id ASC
+                LIMIT ?
+                """,
+                (since_id, capped),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT e.id, e.event_type, e.payload_json, e.created_at, 1 AS is_visible
+                FROM events e
+                WHERE e.id > ? AND {quarantine_guard}
+                ORDER BY e.id ASC
+                LIMIT ?
+                """,
+                (since_id, capped),
+            ).fetchall()
         results: list[dict[str, Any]] = []
         last_raw_id = int(since_id)
         committed_ids: set[int] = set()
@@ -466,6 +476,74 @@ class SSEBroker:
             )
         return results, last_raw_id, len(rows), committed_ids
 
+    def _fetch_events_page(
+        self,
+        since_id: int,
+        *,
+        limit: int = 200,
+        event_type: str | None = None,
+        include_suppressed: bool = False,
+    ) -> tuple[list[dict[str, Any]], int, int, set[int]]:
+        """Fetch one page of persisted non-quarantined events.
+
+        Returns ``(events, last_raw_id, raw_count, committed_ids)``. When
+        ``include_suppressed=True`` (used by the live poller and SSE replay),
+        quarantined/redacted rows are still filtered out of ``events`` but their
+        IDs are included in ``committed_ids`` so committed suppressed rows are
+        never misclassified as uncommitted transaction gaps.
+        """
+        if self._db is None:
+            return [], int(since_id), 0, set()
+        with self._db.read() as conn:
+            return self._fetch_events_page_on_conn(
+                conn,
+                since_id,
+                limit=limit,
+                event_type=event_type,
+                include_suppressed=include_suppressed,
+            )
+
+    def _collect_visible_events_snapshot(
+        self,
+        since_id: int,
+        *,
+        target_limit: int,
+        event_type: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Collect up to ``target_limit`` visible events inside a single read snapshot.
+
+        Continues scanning forward when Python-side redaction skips rows so callers get
+        accurate pages and ``has_more`` lookahead even when redacted rows exist, and
+        returns ``(events, max_scanned_id)`` from the same snapshot.
+        """
+        eff_since = max(0, int(since_id))
+        if self._db is None:
+            return [], eff_since
+        target = max(1, min(int(target_limit), _MAX_FETCH_LIMIT))
+        collected: list[dict[str, Any]] = []
+        cursor = eff_since
+        with self._db.read() as conn:
+            for _ in range(_MAX_REDACT_OVERFETCH_PAGES):
+                needed = target - len(collected)
+                if needed <= 0:
+                    break
+                # Fetch at least ``needed`` rows (up to 501); when looping after redactions,
+                # overfetch slightly to keep round-trips bounded.
+                batch_limit = min(_MAX_FETCH_LIMIT, needed if cursor == eff_since else max(needed, 64))
+                page, last_raw_id, raw_count, _ = self._fetch_events_page_on_conn(
+                    conn,
+                    cursor,
+                    limit=batch_limit,
+                    event_type=event_type,
+                    include_suppressed=False,
+                )
+                collected.extend(page)
+                if last_raw_id > cursor:
+                    cursor = last_raw_id
+                if raw_count < batch_limit or len(collected) >= target:
+                    break
+        return collected[:target], cursor
+
     def fetch_events_since(
         self,
         since_id: int,
@@ -473,9 +551,48 @@ class SSEBroker:
         limit: int = 200,
         event_type: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Fetch persisted non-quarantined events with strictly greater monotonic integer ID."""
-        events, _, _, _ = self._fetch_events_page(since_id, limit=limit, event_type=event_type)
+        """Fetch persisted non-quarantined, non-redacted events with strictly greater monotonic integer ID.
+
+        Supports internal ``limit + 1`` lookahead up to 501 and loops past redacted rows
+        within a single read snapshot so ``has_more`` checks remain accurate.
+        """
+        events, _ = self._collect_visible_events_snapshot(
+            since_id,
+            target_limit=limit,
+            event_type=event_type,
+        )
         return events
+
+    def list_events_page(
+        self,
+        since_id: int = 0,
+        *,
+        limit: int = 100,
+        event_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a consistent paginated event window from a single DB read snapshot.
+
+        On an empty page (no visible rows after ``since_id``), ``last_event_id`` stays at
+        ``since_id`` (or the highest scanned ID within the SAME read snapshot) and NEVER
+        performs a separate unlocked ``latest_event_id()`` read that could skip newly
+        committed events.
+        """
+        eff_since = max(0, int(since_id))
+        eff_limit = max(1, min(int(limit), _MAX_PUBLIC_LIMIT))
+        fetched, max_scanned_id = self._collect_visible_events_snapshot(
+            eff_since,
+            target_limit=eff_limit + 1,
+            event_type=event_type,
+        )
+        has_more = len(fetched) > eff_limit
+        events = fetched[:eff_limit]
+        last_event_id = int(events[-1]["id"]) if events else max_scanned_id
+        return {
+            "events": events,
+            "last_event_id": last_event_id,
+            "since_id": eff_since,
+            "has_more": has_more,
+        }
 
     def latest_event_id(self) -> int:
         """Return highest persisted monotonic event ID (0 if none)."""
@@ -485,14 +602,17 @@ class SSEBroker:
             row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM events").fetchone()
             return int(row["max_id"]) if row is not None else 0
 
-    def _ensure_poller_running(self, loop: asyncio.AbstractEventLoop, start_id: int) -> None:
+    def _ensure_poller_running(self, loop: asyncio.AbstractEventLoop, db_tail_id: int = 0) -> None:
+        """Start the shared poller anchored strictly at the DB's live tail (never client since_id)."""
         if self._db is None:
             return
+        safe_tail = max(0, int(db_tail_id))
         with self._state_lock:
             poller_inactive = self._poller_task is None or self._poller_task.done()
             if poller_inactive:
-                if self._poller_last_id == 0 and start_id > 0:
-                    self._poller_last_id = start_id
+                if not self._poller_initialized:
+                    self._poller_last_id = safe_tail
+                    self._poller_initialized = True
                 self._poller_task = loop.create_task(self._shared_cross_instance_poller())
 
     def _fetch_events_by_ids(self, event_ids: list[int]) -> tuple[list[dict[str, Any]], set[int]]:
@@ -655,12 +775,15 @@ class SSEBroker:
         eff_keepalive = max(5.0, float(keepalive_seconds))
 
         try:
+            db_latest_id = (
+                await asyncio.to_thread(self.latest_event_id)
+                if self._db is not None
+                else 0
+            )
             if since_id is not None:
-                initial_floor_id = int(since_id)
-            elif self._db is not None:
-                initial_floor_id = await asyncio.to_thread(self.latest_event_id)
+                initial_floor_id = max(0, int(since_id))
             else:
-                initial_floor_id = 0
+                initial_floor_id = db_latest_id
             tracker = _GapTracker(initial_floor_id, gap_ttl_seconds=self._gap_ttl_seconds)
             delivered_ids: OrderedDict[int, None] = OrderedDict()
 
@@ -670,7 +793,9 @@ class SSEBroker:
                 while len(delivered_ids) > _MAX_SEEN_IDS:
                     delivered_ids.popitem(last=False)
 
-            self._ensure_poller_running(loop, initial_floor_id)
+            # Initialize the shared poller strictly from DB live tail (NEVER client since_id)
+            # so no client can blind the poller with since_id=999999999 or flood with since_id=0.
+            self._ensure_poller_running(loop, db_latest_id)
             deadline = (loop.time() + max_duration_seconds) if max_duration_seconds is not None else None
             last_keepalive = loop.time()
 
@@ -686,12 +811,14 @@ class SSEBroker:
             if max_events is not None and sent >= max_events:
                 return
 
-            # Durable replay of missed events when client provides since_id / Last-Event-ID
+            # Durable per-subscriber replay of missed events when client provides since_id / Last-Event-ID.
+            # Replay state is strictly subscriber-local and MUST NOT mutate shared _pending_gap_ids or
+            # _suppressed_ids (gap tracking belongs solely to live poller progression).
             if since_id is not None and self._db is not None:
-                replay_cursor = int(since_id)
+                replay_cursor = initial_floor_id
                 replay_batch_size = 200
+                replay_suppressed: set[int] = set()
                 for _ in range(50):
-                    prev_replay_cursor = replay_cursor
                     replayed, last_raw_id, raw_count, committed_ids = await asyncio.to_thread(
                         self._fetch_events_page,
                         replay_cursor,
@@ -702,12 +829,9 @@ class SSEBroker:
                     suppressed_in_batch = committed_ids - visible_ids
                     if last_raw_id > replay_cursor:
                         replay_cursor = last_raw_id
-                        now_mono = time.monotonic()
-                        with self._state_lock:
-                            for sid in suppressed_in_batch:
-                                self._mark_suppressed_locked(sid)
-                            self._record_gaps_locked(prev_replay_cursor, last_raw_id, committed_ids, now_mono)
-                    suppressed_snapshot = self._get_suppressed_snapshot() | suppressed_in_batch
+                    if suppressed_in_batch:
+                        replay_suppressed.update(suppressed_in_batch)
+                    suppressed_snapshot = self._get_suppressed_snapshot() | replay_suppressed
                     for ev in replayed:
                         ev_id = int(ev.get("id") or 0)
                         if (
@@ -804,6 +928,7 @@ class SSEBroker:
                             task_to_cancel = self._poller_task
                         self._poller_task = None
                     self._poller_last_id = 0
+                    self._poller_initialized = False
                     self._pending_gap_ids.clear()
                     self._poller_seen_ids.clear()
                     self._suppressed_ids.clear()
@@ -817,6 +942,7 @@ class SSEBroker:
     @staticmethod
     def _format_sse(event_type: str, data: dict[str, Any], *, event_id: int | None = None) -> str:
         safe_type = _sanitize_event_type(event_type)
-        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        clean_data = _sanitize_json_value(data)
+        encoded = json.dumps(clean_data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         prefix = f"id: {event_id}\n" if event_id is not None else ""
         return f"{prefix}event: {safe_type}\ndata: {encoded}\n\n"

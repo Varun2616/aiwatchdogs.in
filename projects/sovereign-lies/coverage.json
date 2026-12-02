@@ -33,7 +33,7 @@
       "tasks": 143
     },
     "premature_discontinuation": {
-      "tasks": 113
+      "tasks": 103
     },
     "eligibility_narrowing": {
       "tasks": 120
@@ -42,7 +42,7 @@
       "tasks": 18
     },
     "arrears_or_unfunded_promise": {
-      "tasks": 425
+      "tasks": 435
     },
     "grandfathered_or_honored": {
       "tasks": 119
@@ -52,9 +52,9 @@
     "eligibility_narrowing": 81,
     "grandfathered_or_honored": 119,
     "mid_stream_active_scheme": 194,
-    "prospective_discontinuation": 116,
+    "prospective_discontinuation": 106,
     "retroactive_existing_holders": 62,
-    "unfulfilled_arrears": 428
+    "unfulfilled_arrears": 438
   },
   "by_category": [
     {
@@ -641,8 +641,8 @@
       "jurisdiction": "Multi-State (10 States & UTs)",
       "jurisdiction_level": "state",
       "scheme_category": "ev_housing_farm_subsidies",
-      "walkback_mechanism": "premature_discontinuation",
-      "retroactive_impact": "prospective_discontinuation",
+      "walkback_mechanism": "arrears_or_unfunded_promise",
+      "retroactive_impact": "unfulfilled_arrears",
       "tasks": 10,
       "is_sgb_anchor": false
     },
@@ -830,17 +830,17 @@
     "cleared": 119,
     "unevaluable": 0,
     "by_signal": {
-      "arrears_or_unfunded_promise": 425,
+      "arrears_or_unfunded_promise": 435,
       "eligibility_narrowing": 120,
       "lockin_or_exit_restriction": 18,
       "midstream_benefit_cut": 143,
-      "premature_discontinuation": 113,
+      "premature_discontinuation": 103,
       "retroactive_tax_reversal": 62
     },
     "by_severity": {
       "critical": 89,
-      "high": 617,
-      "medium": 175
+      "high": 627,
+      "medium": 165
     }
   }
 }

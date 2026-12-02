@@ -27,7 +27,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from aiwatchdogs.core.safety import (
     scan_forbidden_terms,
@@ -118,6 +118,60 @@ OFFICIAL_PUBLIC_RECORD_HOSTS: frozenset[str] = frozenset(
 VALID_FINDING_SEVERITIES: frozenset[str] = frozenset({"low", "medium", "high", "critical"})
 
 
+_GITHUB_SCOPED_HOSTS: frozenset[str] = frozenset(
+    {"raw.githubusercontent.com", "github.com", "www.github.com"}
+)
+
+
+def _canonical_github_host(host: str) -> str:
+    h = host.strip().lower().rstrip(".")
+    return "github.com" if h == "www.github.com" else h
+
+
+def _decode_url_path(path: str) -> str:
+    """Iteratively percent-decode a URL path (up to 3 rounds) and normalize backslashes."""
+    decoded = str(path or "")
+    for _ in range(3):
+        unq = unquote(decoded)
+        if unq == decoded:
+            break
+        decoded = unq
+    return decoded.replace("\\", "/")
+
+
+def _extract_github_repo_scope(raw: str) -> tuple[str, str, str] | None:
+    """Extract ``(canonical_host, owner, repo)`` from a GitHub / raw.githubusercontent URL or scoped entry."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if "://" in s:
+        parsed = urlsplit(s)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        path = parsed.path or ""
+    else:
+        if "/" not in s:
+            return None
+        host_part, _, rest = s.partition("/")
+        host = host_part.split(":", 1)[0].strip().lower().rstrip(".")
+        path = "/" + rest
+    if host not in _GITHUB_SCOPED_HOSTS:
+        return None
+    decoded = _decode_url_path(path)
+    segs = [seg for seg in decoded.split("/") if seg]
+    if len(segs) < 2 or segs[0] in {".", ".."} or segs[1] in {".", ".."}:
+        return None
+    return _canonical_github_host(host), segs[0].lower(), segs[1].lower()
+
+
+def _parse_allowed_entry(raw: str) -> tuple[str, tuple[str, str] | None]:
+    """Parse an allowlist entry into ``(host, (owner, repo) | None)``."""
+    scope = _extract_github_repo_scope(raw)
+    if scope is not None:
+        canon_host, owner, repo = scope
+        return canon_host, (owner, repo)
+    return normalize_domain(raw), None
+
+
 def normalize_domain(raw: str) -> str:
     """Extract a normalized lowercase hostname from a domain or URL string."""
     s = str(raw or "").strip().lower()
@@ -137,21 +191,45 @@ def extract_allowed_domains(
     project_sources: list[dict[str, Any]] | None = None,
     explicit_domains: list[str] | None = None,
 ) -> set[str]:
-    """Build the maintainer-approved extra domain allowlist for a project's S1 discovery."""
+    """Build the maintainer-approved extra domain/prefix allowlist for a project's S1 discovery.
+
+    When a seed or project source URL points to ``raw.githubusercontent.com`` or ``github.com``,
+    the allowlist is scoped strictly to ``<host>/<owner>/<repo>`` rather than opening the entire
+    host to arbitrary third-party repositories.
+    """
     out: set[str] = set()
-    for url in seed_urls or []:
+
+    def _add_url_allowlist(url: str) -> None:
         host = normalize_domain(url)
-        if host:
-            out.add(host)
+        if not host:
+            return
+        if host in _GITHUB_SCOPED_HOSTS:
+            scope = _extract_github_repo_scope(url)
+            if scope is not None:
+                canon_host, owner, repo = scope
+                out.add(f"{canon_host}/{owner}/{repo}")
+                if canon_host == "github.com":
+                    out.add(f"raw.githubusercontent.com/{owner}/{repo}")
+            return
+        out.add(host)
+
+    for url in seed_urls or []:
+        _add_url_allowlist(str(url or ""))
     for src in project_sources or []:
         if isinstance(src, dict):
-            host = normalize_domain(str(src.get("url") or ""))
+            _add_url_allowlist(str(src.get("url") or ""))
+    for dom in explicit_domains or []:
+        raw_dom = str(dom or "").strip()
+        if not raw_dom:
+            continue
+        scope = _extract_github_repo_scope(raw_dom)
+        if scope is not None:
+            canon_host, owner, repo = scope
+            out.add(f"{canon_host}/{owner}/{repo}")
+        else:
+            host = normalize_domain(raw_dom)
             if host:
                 out.add(host)
-    for dom in explicit_domains or []:
-        host = normalize_domain(dom)
-        if host:
-            out.add(host)
     return out
 
 
@@ -179,29 +257,46 @@ def is_official_public_record_url(
     parsed = urlsplit(raw)
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     path = parsed.path or ""
+    decoded_path = _decode_url_path(path)
 
-    if ".." in path.split("/"):
+    if "\x00" in decoded_path:
+        return False, "URL path must not contain NUL bytes."
+    if ".." in path.replace("\\", "/").split("/") or ".." in decoded_path.split("/"):
         return False, "URL path must not contain '..' segments."
     if host == "raw.github.com":
         return False, "Use immutable commit-pinned raw.githubusercontent.com URLs, not raw.github.com."
     if host == "raw.githubusercontent.com":
-        if not _PINNED_RAW_GHUSER_PATH_RE.match(path):
+        if not (_PINNED_RAW_GHUSER_PATH_RE.match(path) and _PINNED_RAW_GHUSER_PATH_RE.match(decoded_path)):
             return False, "GitHub raw URLs must pin an immutable 40-character lowercase commit SHA."
     if host in {"github.com", "www.github.com"}:
         query_params = parse_qs(parsed.query, keep_blank_values=True)
         raw_vals = [v.strip().lower() for v in query_params.get("raw", [])]
-        is_blob_raw = "/blob/" in path and any(v in {"1", "true", "yes"} for v in raw_vals)
-        if "/raw/" in path or is_blob_raw:
-            if not _PINNED_GH_BLOB_OR_RAW_PATH_RE.match(path):
+        is_blob_raw = ("/blob/" in path or "/blob/" in decoded_path) and any(v in {"1", "true", "yes"} for v in raw_vals)
+        if "/raw/" in path or "/raw/" in decoded_path or is_blob_raw:
+            if not (_PINNED_GH_BLOB_OR_RAW_PATH_RE.match(path) and _PINNED_GH_BLOB_OR_RAW_PATH_RE.match(decoded_path)):
                 return False, "GitHub raw URLs must pin an immutable 40-character lowercase commit SHA."
 
     if host in OFFICIAL_PUBLIC_RECORD_HOSTS or any(host.endswith(suf) for suf in OFFICIAL_PUBLIC_RECORD_SUFFIXES):
         return True, ""
 
-    allowed = {normalize_domain(d) for d in (extra_allowed_domains or set()) if normalize_domain(d)}
-    for dom in allowed:
-        if host == dom or host.endswith(f".{dom}") or (dom.startswith("www.") and host == dom[4:]):
-            return True, ""
+    decoded_segs = [seg for seg in decoded_path.split("/") if seg]
+    canon_host = _canonical_github_host(host)
+    for raw_entry in extra_allowed_domains or set():
+        dom_host, repo_scope = _parse_allowed_entry(str(raw_entry or ""))
+        if not dom_host:
+            continue
+        if repo_scope is not None:
+            req_owner, req_repo = repo_scope
+            if (
+                canon_host == dom_host
+                and len(decoded_segs) >= 2
+                and decoded_segs[0].lower() == req_owner
+                and decoded_segs[1].lower() == req_repo
+            ):
+                return True, ""
+        else:
+            if host == dom_host or host.endswith(f".{dom_host}") or (dom_host.startswith("www.") and host == dom_host[4:]):
+                return True, ""
 
     return (
         False,
@@ -255,18 +350,21 @@ def verify_source_discovery(
         "sha256_fingerprints": "unrecorded",
         "content_bounds": "unrecorded",
         "neutrality_privacy": "unrecorded",
+        "metadata_schema": "unrecorded",
         "deduplication": "unrecorded",
     }
     errors: list[str] = []
     cap = max(1, min(int(max_sources or 10), MAX_SWARM_DISCOVERY_SOURCES))
 
     if not isinstance(discovered_sources, list) or not discovered_sources:
+        checks["metadata_schema"] = "fail"
         return SourceDiscoveryVerificationResult(
             accepted=False,
             errors=["discovered_sources must be a non-empty list of verified official document objects."],
             checks=checks,
         )
     if len(discovered_sources) > cap:
+        checks["content_bounds"] = "fail"
         return SourceDiscoveryVerificationResult(
             accepted=False,
             errors=[f"discovered_sources exceeds this task's cap of {cap} source(s) (got {len(discovered_sources)})."],
@@ -280,14 +378,22 @@ def verify_source_discovery(
     verified: list[dict[str, Any]] = []
     skipped_dups: list[str] = []
 
+    domain_checked = False
+    sha_checked = False
+    bounds_checked = False
+    safety_checked = False
+    schema_checked = False
     domain_failed = False
     sha_failed = False
     bounds_failed = False
     safety_failed = False
+    schema_failed = False
 
     for idx, item in enumerate(discovered_sources):
         where = f"discovered_sources[{idx}]"
         if not isinstance(item, dict):
+            schema_checked = True
+            schema_failed = True
             errors.append(f"{where} must be a JSON object.")
             continue
 
@@ -295,12 +401,14 @@ def verify_source_discovery(
         item = strip_nul_chars(item)
 
         # Privacy & neutrality check
+        safety_checked = True
         _, pii_cats = scrub_pii_in_obj(item)
         if pii_cats:
             safety_failed = True
             errors.append(f"{where} contains personal data (DPDP Act 2023): {', '.join(sorted(set(pii_cats)))}.")
             continue
 
+        domain_checked = True
         url = str(item.get("url") or "").strip()
         ok_url, url_reason = is_official_public_record_url(url, extra_allowed_domains=allowed_domains)
         if not ok_url:
@@ -308,12 +416,14 @@ def verify_source_discovery(
             errors.append(f"{where}.url rejected: {url_reason}")
             continue
 
+        sha_checked = True
         sha = str(item.get("sha256") or "").strip().lower()
         if not _SHA256_RE.match(sha):
             sha_failed = True
             errors.append(f"{where}.sha256 must be a valid 64-character lowercase hex SHA-256.")
             continue
 
+        bounds_checked = True
         byte_len = item.get("byte_length")
         if isinstance(byte_len, bool) or not isinstance(byte_len, int) or byte_len < MIN_SOURCE_BYTES or byte_len > MAX_SOURCE_BYTES:
             bounds_failed = True
@@ -329,16 +439,20 @@ def verify_source_discovery(
             )
             continue
 
+        schema_checked = True
         title = str(item.get("title") or "").replace("\x00", "").strip()
         if len(title) < 6 or len(title) > 220:
+            schema_failed = True
             errors.append(f"{where}.title must be 6..220 characters.")
             continue
         publisher = str(item.get("official_publisher") or "").replace("\x00", "").strip()
         if len(publisher) < 2 or len(publisher) > 200:
+            schema_failed = True
             errors.append(f"{where}.official_publisher must be 2..200 characters.")
             continue
         rel_quote = str(item.get("relevance_quote") or "").replace("\x00", "").strip()
         if len(_norm_text(rel_quote)) < 10 or len(rel_quote) > 600:
+            schema_failed = True
             errors.append(f"{where}.relevance_quote must be a non-empty excerpt (10..600 chars) from the document.")
             continue
 
@@ -363,6 +477,7 @@ def verify_source_discovery(
 
         doc_type = str(item.get("document_type") or "public_record").strip().lower() or "public_record"
         if len(doc_type) > 64:
+            schema_failed = True
             errors.append(f"{where}.document_type must be <= 64 characters.")
             continue
 
@@ -381,12 +496,14 @@ def verify_source_discovery(
                 or any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in table_pages)
                 or table_pages[0] > table_pages[1]
             ):
+                schema_failed = True
                 errors.append(f"{where}.table_pages must be [start_page, end_page] with 1 <= start <= end.")
                 continue
 
         extraction_goal = str(item.get("extraction_goal") or "").strip()
         if extraction_goal:
             if len(extraction_goal) > 500:
+                schema_failed = True
                 errors.append(f"{where}.extraction_goal must be <= 500 characters.")
                 continue
             goal_terms = scan_forbidden_terms(extraction_goal)
@@ -399,6 +516,7 @@ def verify_source_discovery(
         raw_rf = item.get("required_fields")
         if raw_rf is not None:
             if not isinstance(raw_rf, list) or len(raw_rf) > 20:
+                schema_failed = True
                 errors.append(f"{where}.required_fields must be a list of up to 20 field names.")
                 continue
             req_fields_clean = [str(f).strip() for f in raw_rf if isinstance(f, str) and str(f).strip()]
@@ -407,6 +525,7 @@ def verify_source_discovery(
         raw_gt = item.get("expected_grand_total")
         if raw_gt is not None:
             if not isinstance(raw_gt, dict) or not raw_gt:
+                schema_failed = True
                 errors.append(f"{where}.expected_grand_total must be a non-empty numeric map when provided.")
                 continue
             exp_gt_clean = {}
@@ -415,6 +534,7 @@ def verify_source_discovery(
                 col = str(k).strip()
                 num = _to_float(v)
                 if not col or num is None:
+                    schema_failed = True
                     errors.append(f"{where}.expected_grand_total['{col}'] must be a finite number.")
                     bad_gt = True
                     break
@@ -452,16 +572,21 @@ def verify_source_discovery(
             clean_entry["expected_grand_total"] = exp_gt_clean
         verified.append(clean_entry)
 
-    checks["official_domains"] = "fail" if domain_failed else "pass"
-    checks["sha256_fingerprints"] = "fail" if sha_failed else "pass"
-    checks["content_bounds"] = "fail" if bounds_failed else "pass"
-    checks["neutrality_privacy"] = "fail" if safety_failed else "pass"
+    checks["official_domains"] = "fail" if domain_failed else ("pass" if domain_checked else "unrecorded")
+    checks["sha256_fingerprints"] = "fail" if sha_failed else ("pass" if sha_checked else "unrecorded")
+    checks["content_bounds"] = "fail" if bounds_failed else ("pass" if bounds_checked else "unrecorded")
+    checks["neutrality_privacy"] = "fail" if safety_failed else ("pass" if safety_checked else "unrecorded")
+    checks["metadata_schema"] = "fail" if schema_failed else ("pass" if schema_checked else "unrecorded")
 
     if not errors and not verified:
         checks["deduplication"] = "fail"
         errors.append("All submitted sources are duplicates of documents already registered for this mission.")
-    else:
+    elif verified:
         checks["deduplication"] = "pass"
+    elif skipped_dups:
+        checks["deduplication"] = "fail"
+    else:
+        checks["deduplication"] = "unrecorded"
 
     # Record explicit per-seed archive coverage so multi-state/multi-portal S1 tasks keep unreviewed
     # archives visibly marked 'unchecked' instead of silently implying every archive was searched.
@@ -546,6 +671,11 @@ def verify_source_discovery(
     )
 
 
+def _within_symmetric_tol(a: float, b: float, *, abs_tol: float, rel_tol: float) -> bool:
+    """Symmetric/commutative numeric agreement check: ``verify(a, b) == verify(b, a)``."""
+    return abs(a - b) <= max(abs_tol, rel_tol * max(abs(a), abs(b)))
+
+
 def verify_generalized_reading_agreement(
     first_submission: dict[str, Any],
     second_submission: dict[str, Any],
@@ -559,14 +689,22 @@ def verify_generalized_reading_agreement(
     """Compare two independent AI models' extractions for a Stage 2 R1 task.
 
     Always verifies:
-    1. Exact numeric column sets and column-sum totals within tolerance, AND
+    1. Exact numeric column sets and column-sum totals within symmetric tolerance, AND
     2. Whenever both extractions supply ``rows``, row-by-row matching and per-row numeric/text
        field agreement — even when ``printed_grand_total`` is present — so swapping figures
        between two entities on a balanced ledger is caught as a disagreement.
     """
     clean_type = str(document_type or "public_record").strip().lower()
-    sums_1 = {str(k): float(v) for k, v in (first_column_sums or {}).items() if _to_float(v) is not None}
-    sums_2 = {str(k): float(v) for k, v in (second_column_sums or {}).items() if _to_float(v) is not None}
+    sums_1: dict[str, float] = {}
+    for k, v in (first_column_sums or {}).items():
+        fv = _to_float(v)
+        if fv is not None:
+            sums_1[str(k)] = fv
+    sums_2: dict[str, float] = {}
+    for k, v in (second_column_sums or {}).items():
+        fv = _to_float(v)
+        if fv is not None:
+            sums_2[str(k)] = fv
     both_have_gt = bool(
         isinstance(first_submission.get("printed_grand_total"), dict)
         and first_submission.get("printed_grand_total")
@@ -598,7 +736,7 @@ def verify_generalized_reading_agreement(
     for col in shared_num_cols:
         v1 = sums_1[col]
         v2 = sums_2[col]
-        if not _within_tol(v2, v1, abs_tol=abs_tolerance, rel_tol=num_rel_tol):
+        if not _within_symmetric_tol(v1, v2, abs_tol=abs_tolerance, rel_tol=num_rel_tol):
             mismatches.append(f"{col}: reader1={v1:.2f} vs reader2={v2:.2f}")
 
     # Legacy budget-only synthetic payloads without rows fall back to column_sums result
@@ -663,6 +801,36 @@ def verify_generalized_reading_agreement(
             "unverified",
             "unapproved",
             "disapproved",
+            "partially",
+            "partial",
+            "partly",
+            "part",
+            "fully",
+            "full",
+            "yet",
+            "still",
+            "remains",
+            "remaining",
+            "balance",
+            "unadjusted",
+            "unreconciled",
+            "unutilized",
+            "unutilised",
+            "unrealized",
+            "unrealised",
+            "uncollected",
+            "unclaimed",
+            "short",
+            "excess",
+            "denied",
+            "rejected",
+            "cancelled",
+            "canceled",
+            "disputed",
+            "failed",
+            "nil",
+            "none",
+            "zero",
         }
     )
 
@@ -680,8 +848,10 @@ def verify_generalized_reading_agreement(
                 return m1 == m2
         s1 = _norm_text(raw1)
         s2 = _norm_text(raw2)
-        if not s1 or not s2 or s1 == s2:
+        if s1 == s2:
             return True
+        if not s1 or not s2:
+            return False
         if min(len(s1), len(s2)) < 4:
             return False
         w1 = s1.split()
@@ -695,6 +865,7 @@ def verify_generalized_reading_agreement(
     consistent_rows = 0
     corroborated_rows: list[dict[str, Any]] = []
     uncorroborated_rows_r1: list[dict[str, Any]] = []
+    uncorroborated_rows_r2_disputed: list[dict[str, Any]] = []
     row_field_mismatches: list[str] = []
 
     def _row_page(row: dict[str, Any], sub: dict[str, Any]) -> int | None:
@@ -763,17 +934,20 @@ def verify_generalized_reading_agreement(
             if nk not in nums1 or nk not in nums2:
                 row_ok = False
                 row_field_mismatches.append(f"row '{lbl1[:30]}' missing numeric field '{nk}' on one reader")
-            elif not _within_tol(nums1[nk], nums2[nk], abs_tol=abs_tolerance, rel_tol=num_rel_tol):
+            elif not _within_symmetric_tol(nums1[nk], nums2[nk], abs_tol=abs_tolerance, rel_tol=num_rel_tol):
                 row_ok = False
                 row_field_mismatches.append(
                     f"row '{lbl1[:30]}'.{nk}: reader1={nums1[nk]:.2f} vs reader2={nums2[nk]:.2f}"
                 )
-        # Compare non-empty string fields present on both rows (word-bounded & polarity-safe)
+        # Compare string fields present on both rows (word-bounded, polarity-safe, and blank-sensitive)
         for sk in sorted(set(r1.keys()) & set(r2.keys())):
             if sk in _meta_skip or sk in nums1 or sk in nums2:
                 continue
-            if isinstance(r1.get(sk), str) and isinstance(r2.get(sk), str):
-                if not _row_strings_agree(sk, r1[sk], r2[sk]):
+            v1, v2 = r1.get(sk), r2.get(sk)
+            if (isinstance(v1, str) or v1 is None) and (isinstance(v2, str) or v2 is None):
+                if v1 is None and v2 is None:
+                    continue
+                if not _row_strings_agree(sk, v1 or "", v2 or ""):
                     row_ok = False
                     row_field_mismatches.append(f"row '{lbl1[:30]}'.{sk} text diverges")
         if row_ok:
@@ -781,14 +955,22 @@ def verify_generalized_reading_agreement(
             corroborated_rows.append(r1)
         else:
             uncorroborated_rows_r1.append(r1)
+            uncorroborated_rows_r2_disputed.append(r2)
 
-    uncorroborated_rows_r2 = [r2 for i2, r2 in enumerate(rows_2) if i2 not in used_r2]
+    uncorroborated_rows_r2 = uncorroborated_rows_r2_disputed + [
+        r2 for i2, r2 in enumerate(rows_2) if i2 not in used_r2
+    ]
 
     match_ratio = matched_rows / max(n1, n2)
     consistent_ratio = consistent_rows / max(n1, n2)
-    if row_field_mismatches:
+    # In strict budget-totals mode (printed Grand Total closure), ANY row field mismatch fails.
+    # In generalized partial-corroboration mode, divergent rows are quarantined out of
+    # corroborated_rows and fail the whole extraction only when consistent_ratio drops below 0.75.
+    if is_budget_totals_mode and row_field_mismatches:
         mismatches.extend(row_field_mismatches[:5])
     if consistent_ratio < 0.75:
+        if row_field_mismatches and not is_budget_totals_mode:
+            mismatches.extend(row_field_mismatches[:5])
         mismatches.append(
             f"per-row verified agreement too low ({consistent_rows}/{max(n1, n2)} = {consistent_ratio:.2f}, required>=0.75)"
         )
@@ -806,6 +988,7 @@ def verify_generalized_reading_agreement(
         "match_ratio": round(match_ratio, 4),
         "consistent_ratio": round(consistent_ratio, 4),
         "shared_numeric_columns": shared_num_cols,
+        "row_field_mismatches": row_field_mismatches[:5],
         "mismatches": mismatches,
     }
 
@@ -943,14 +1126,31 @@ _OUTSTANDING_SIGNAL_RE = re.compile(
     r"\b(?:unrecovered|not\s+recovered|pending|outstanding|overdue|unspent|unadjusted|short\s+levy|short\s+collection|balance|sanctioned|budget|avoidable|excess\s+expenditure|irregular|loss|recoverable)\b",
     re.IGNORECASE,
 )
+_NEGATED_RECOVERY_RE = re.compile(
+    r"\b(?:"
+    r"(?:not|never|yet|still|remains?|remaining|failed|unable|cannot|could\s+not|did\s+not|has\s+not|have\s+not|had\s+not|was\s+not|were\s+not|is\s+not|are\s+not)"
+    r"(?:\s+(?:yet|been|be|to\s+be|fully|completely)){0,3}"
+    r"\s+(?:recovered|realised|realized|effected|collected)"
+    r"|to\s+be\s+(?:recovered|realised|realized)"
+    r"|(?:partially|partly)\s+(?:recovered|realised|realized)"
+    r"|(?:non[\s-]+recovery|no\s+recovery|short\s+recovery|less\s+recovery|pending\s+recovery)"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 def _col_name_inr_multiplier(col_key: str) -> float | None:
     ck = str(col_key or "").strip().lower()
+    if ck.endswith(("_bn", "_billion", "_billions")):
+        return 1_000_000_000.0
     if ck.endswith(("_cr", "_crore", "_crores")):
         return 10_000_000.0
+    if ck.endswith(("_mn", "_million", "_millions")):
+        return 1_000_000.0
     if ck.endswith(("_lakh", "_lakhs", "_lac", "_lacs")):
         return 100_000.0
+    if ck.endswith(("_thousand", "_thousands")):
+        return 1_000.0
     if ck.endswith(("_inr", "_rs", "_rupees")):
         return 1.0
     return None
@@ -960,13 +1160,18 @@ def _row_is_purely_recovered(row: dict[str, Any]) -> bool:
     """True when a cited row indicates an already-recovered amount with no outstanding/unrecovered balance."""
     text_parts = [
         str(row.get("status_text") or ""),
+        str(row.get("status") or ""),
         str(row.get("label") or ""),
         str(row.get("verbatim_quote") or ""),
     ]
     joined = " ".join(p for p in text_parts if p.strip())
     if not joined:
         return False
-    return bool(_RECOVERED_POSITIVE_RE.search(joined)) and not bool(_OUTSTANDING_SIGNAL_RE.search(joined))
+    return (
+        bool(_RECOVERED_POSITIVE_RE.search(joined))
+        and not bool(_OUTSTANDING_SIGNAL_RE.search(joined))
+        and not bool(_NEGATED_RECOVERY_RE.search(joined))
+    )
 
 
 def _entity_distinctive_tokens(name: str) -> list[str]:
@@ -1075,35 +1280,172 @@ def _entity_matches_rows(entity_name: str, matched_rows: list[dict[str, Any]]) -
     return any(_row_matches_entity(entity_name, row) for row in matched_rows)
 
 
+_NON_MONETARY_COL_EXACT = frozenset(
+    {
+        "pct",
+        "percent",
+        "percentage",
+        "ratio",
+        "rate",
+        "count",
+        "days",
+        "months",
+        "years",
+        "age",
+        "score",
+        "index",
+        "rank",
+        "qty",
+        "quantity",
+        "unit",
+        "units",
+        "status",
+        "status_text",
+        "remarks",
+        "notes",
+        "entity",
+        "entity_name",
+        "category",
+        "scheme",
+        "department",
+        "ministry",
+        "district",
+        "state",
+        "jurisdiction",
+        "major_head",
+        "demand_no",
+        "ptr",
+    }
+)
+_NON_MONETARY_COL_SUFFIXES = (
+    "_pct",
+    "_percent",
+    "_percentage",
+    "_ratio",
+    "_rate",
+    "_count",
+    "_days",
+    "_months",
+    "_years",
+    "_age",
+    "_score",
+    "_index",
+    "_rank",
+    "_no",
+    "_number",
+    "_qty",
+    "_quantity",
+    "_km",
+    "_schools",
+    "_teachers",
+    "_students",
+    "_bids",
+    "_bidders",
+    "_ptr",
+    "_share",
+)
+
+
+def _is_non_monetary_col(col_key: str) -> bool:
+    ck = str(col_key or "").strip().lower()
+    if not ck or ck in _NON_MONETARY_COL_EXACT:
+        return True
+    return ck.endswith(_NON_MONETARY_COL_SUFFIXES)
+
+
+def _strict_numeric_value(val: Any) -> float | None:
+    """Parse genuine numeric values for grounding pools, excluding bare dashes/blanks/nil placeholders."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or not any(ch.isdigit() for ch in s):
+            return None
+        return _to_float(s)
+    return None
+
+
+def _strict_exposure_value(val: Any) -> float | None:
+    """Strictly parse ``monetary_exposure_inr`` as a finite non-negative float (rejecting dashes/unit text)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) and f >= 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or not any(ch.isdigit() for ch in s):
+            return None
+        cleaned = s.replace(",", "").strip()
+        try:
+            f = float(cleaned)
+        except ValueError:
+            return None
+        return f if math.isfinite(f) and f >= 0 else None
+    return None
+
+
+def _pick_primary_row_inr(row_inr_by_key: dict[str, float]) -> float | None:
+    """Select one representative INR figure per row deterministically (independent of dict insertion order)."""
+    if not row_inr_by_key:
+        return None
+    if "amount_inr" in row_inr_by_key:
+        return row_inr_by_key["amount_inr"]
+    if "amount_printed" in row_inr_by_key:
+        return row_inr_by_key["amount_printed"]
+    priority_groups = (
+        ("exposure", "unspent", "shortfall", "outstanding", "unrecovered", "pending", "loss", "excess", "variance", "gap", "balance", "cut"),
+        ("actual", "expenditure", "spent", "disbursed", "recovered", "recovery", "amount"),
+        ("sanctioned", "budget", "be", "allocation", "re", "revised", "total"),
+    )
+    keys_sorted = sorted(row_inr_by_key.keys())
+    for tokens in priority_groups:
+        for k in keys_sorted:
+            kl = k.lower()
+            if any(tok in kl for tok in tokens):
+                return row_inr_by_key[k]
+    return row_inr_by_key[keys_sorted[0]]
+
+
 def _derive_grounded_metric_pools(matched_rows: list[dict[str, Any]]) -> tuple[list[float], list[float]]:
     """Compute unit-aware grounded numbers and arithmetic derivations from cited verified Stage 2 rows.
 
     Returns ``(general_pool, inr_pool)`` where ``inr_pool`` derives rupee figures strictly from each
-    row's printed ``unit`` (e.g. ``lakh`` -> ``* 1e5``, ``crore`` -> ``* 1e7``) or explicit column
-    unit suffix so a ``3.61 lakh`` row never grounds a ``3.61 crore`` claim.
+    row's printed ``unit`` (e.g. ``lakh`` -> ``* 1e5``, ``crore`` -> ``* 1e7``, ``million`` -> ``* 1e6``,
+    ``billion`` -> ``* 1e9``) or explicit column unit suffix so a ``3.61 lakh`` row never grounds a
+    ``3.61 crore`` claim, and standard budget columns (``be``, ``re``, ``actual``, ``sanctioned``,
+    ``spent``, etc.) on unit-tagged rows scale cleanly into ``inr_pool``.
     """
     from aiwatchdogs.engines.reading_verifier import _extract_numeric_tokens, unit_to_inr_multiplier
 
     general_pool: list[float] = [float(len(matched_rows))]
     inr_pool: list[float] = []
     col_sums: dict[str, float] = {}
+    col_units: dict[str, set[float]] = {}
     col_inr_sums: dict[str, float] = {}
     row_num_lists: list[list[float]] = []
+    row_inr_lists: list[list[float]] = []
     row_inr_totals: list[float] = []
-    amount_printed_units: set[float] = set()
     any_unitless_row = False
 
     for row in matched_rows:
         r_vals: list[float] = []
         r_inr_vals: list[float] = []
+        row_inr_by_key: dict[str, float] = {}
         row_unit_mult = unit_to_inr_multiplier(row.get("unit"))
         row_has_unit_info = row_unit_mult is not None
-        row_has_printed_with_unit = row_unit_mult is not None and _to_float(row.get("amount_printed")) is not None
+        row_has_printed_with_unit = (
+            row_unit_mult is not None and _strict_numeric_value(row.get("amount_printed")) is not None
+        )
 
-        for k, v in row.items():
+        # Iterate keys in sorted order for 100% deterministic pool construction
+        for k in sorted(row.keys()):
             if k in _X1_ROW_META_KEYS:
                 continue
-            fv = _to_float(v)
+            fv = _strict_numeric_value(row[k])
             if fv is None:
                 continue
             # When both amount_printed (+unit) and normalized amount_inr appear on the same row,
@@ -1116,10 +1458,11 @@ def _derive_grounded_metric_pools(matched_rows: list[dict[str, Any]]) -> tuple[l
             r_vals.append(fv)
 
             if k == "amount_printed" and row_unit_mult is not None:
-                amount_printed_units.add(row_unit_mult)
+                col_units.setdefault(k, set()).add(row_unit_mult)
                 exact_inr = fv * row_unit_mult
                 inr_pool.append(exact_inr)
                 r_inr_vals.append(exact_inr)
+                row_inr_by_key[k] = exact_inr
                 general_pool.append(exact_inr)
                 general_pool.append(exact_inr / 10_000_000.0)
                 general_pool.append(exact_inr / 100_000.0)
@@ -1129,9 +1472,21 @@ def _derive_grounded_metric_pools(matched_rows: list[dict[str, Any]]) -> tuple[l
                 col_mult = _col_name_inr_multiplier(k)
                 if col_mult is not None:
                     row_has_unit_info = True
+                    col_units.setdefault(k, set()).add(col_mult)
                     exact_inr = fv * col_mult
                     inr_pool.append(exact_inr)
                     r_inr_vals.append(exact_inr)
+                    row_inr_by_key[k] = exact_inr
+                    general_pool.append(exact_inr)
+                    general_pool.append(exact_inr / 10_000_000.0)
+                    general_pool.append(exact_inr / 100_000.0)
+                    col_inr_sums[k] = col_inr_sums.get(k, 0.0) + exact_inr
+                elif row_unit_mult is not None and not _is_non_monetary_col(k):
+                    col_units.setdefault(k, set()).add(row_unit_mult)
+                    exact_inr = fv * row_unit_mult
+                    inr_pool.append(exact_inr)
+                    r_inr_vals.append(exact_inr)
+                    row_inr_by_key[k] = exact_inr
                     general_pool.append(exact_inr)
                     general_pool.append(exact_inr / 10_000_000.0)
                     general_pool.append(exact_inr / 100_000.0)
@@ -1140,21 +1495,25 @@ def _derive_grounded_metric_pools(matched_rows: list[dict[str, Any]]) -> tuple[l
 
         if not row_has_unit_info and r_vals:
             any_unitless_row = True
-        if r_inr_vals:
-            row_inr_totals.append(r_inr_vals[0])
+        primary_inr = _pick_primary_row_inr(row_inr_by_key)
+        if primary_inr is not None:
+            row_inr_totals.append(primary_inr)
         # Also include numeric tokens printed inside the row's verbatim_quote
-        for tok in _extract_numeric_tokens(str(row.get("verbatim_quote") or "")):
+        for tok in sorted(_extract_numeric_tokens(str(row.get("verbatim_quote") or ""))):
             general_pool.append(tok)
         if r_vals:
             row_num_lists.append(r_vals)
+        if r_inr_vals:
+            row_inr_lists.append(r_inr_vals)
 
-    # Never sum raw amount_printed across mixed units (e.g. 5 crore + 5 lakh = 10)
-    if len(amount_printed_units) > 1:
-        col_sums.pop("amount_printed", None)
+    # Never sum raw values across mixed units (e.g. 5 crore + 5 lakh = 10)
+    for col_k, unit_set in col_units.items():
+        if len(unit_set) > 1:
+            col_sums.pop(col_k, None)
 
-    sum_vals = list(col_sums.values())
+    sum_vals = [col_sums[k] for k in sorted(col_sums.keys())]
     general_pool.extend(sum_vals)
-    inr_sum_vals = list(col_inr_sums.values())
+    inr_sum_vals = [col_inr_sums[k] for k in sorted(col_inr_sums.keys())]
     inr_pool.extend(inr_sum_vals)
     general_pool.extend(inr_sum_vals)
     for sv in inr_sum_vals:
@@ -1185,7 +1544,9 @@ def _derive_grounded_metric_pools(matched_rows: list[dict[str, Any]]) -> tuple[l
 
     _add_pair_derivations(sum_vals, general_pool, include_ratios=True)
     _add_pair_derivations(inr_sum_vals, inr_pool, include_ratios=False)
-    for iv in list(inr_pool[:120]):
+    for r_inr_vals in row_inr_lists:
+        _add_pair_derivations(r_inr_vals, inr_pool, include_ratios=False)
+    for iv in list(inr_pool[:160]):
         general_pool.append(iv)
         general_pool.append(iv / 10_000_000.0)
         general_pool.append(iv / 100_000.0)
@@ -1362,6 +1723,7 @@ def verify_cross_check_submission(
     safety_failed = False
     benign_failed = False
     metrics_failed = False
+    schema_failed = False
 
     if isinstance(metrics, dict) and metrics:
         clean_outer_metrics = strip_nul_chars(metrics)
@@ -1398,17 +1760,22 @@ def verify_cross_check_submission(
         summary = str(fobj.get("summary") or "").strip()
         severity = str(fobj.get("severity") or "medium").strip().lower()
         if len(title) < 10 or len(title) > 220:
+            schema_failed = True
             errors.append(f"{where}.title must be 10..220 characters.")
         if len(summary) < 20 or len(summary) > 3000:
+            schema_failed = True
             errors.append(f"{where}.summary must be 20..3000 characters.")
         if severity not in VALID_FINDING_SEVERITIES:
+            schema_failed = True
             errors.append(f"{where}.severity must be one of {sorted(VALID_FINDING_SEVERITIES)}.")
 
         raw_editorial = fobj.get("editorial_interpretation")
         if raw_editorial is not None:
             if not isinstance(raw_editorial, str):
+                schema_failed = True
                 errors.append(f"{where}.editorial_interpretation must be a string.")
             elif len(raw_editorial.strip()) > MAX_EDITORIAL_INTERPRETATION_CHARS:
+                schema_failed = True
                 errors.append(
                     f"{where}.editorial_interpretation must be <= {MAX_EDITORIAL_INTERPRETATION_CHARS} characters."
                 )
@@ -1417,16 +1784,20 @@ def verify_cross_check_submission(
         bad_terms = _scan_forbidden_terms_in_obj(fobj, skip_keys=_X1_QUOTE_SKIP_KEYS)
         benign_raw = fobj.get("benign_explanations")
         benign_clean: list[str] = []
+        seen_benign_norm: set[str] = set()
         if isinstance(benign_raw, list):
             for b in benign_raw:
                 bs = str(b or "").strip()
                 if len(bs) >= 10:
-                    benign_clean.append(bs)
                     bad_terms.extend(scan_forbidden_terms(bs))
+                    bnorm = re.sub(r"[^a-z0-9]+", " ", bs.lower()).strip()
+                    if bnorm and bnorm not in seen_benign_norm:
+                        seen_benign_norm.add(bnorm)
+                        benign_clean.append(bs)
         if len(benign_clean) < 2:
             benign_failed = True
             errors.append(
-                f"{where}.benign_explanations must include at least 2 concrete non-malicious explanations (>= 10 chars each)."
+                f"{where}.benign_explanations must include at least 2 distinct concrete non-malicious explanations (>= 10 chars each)."
             )
 
         if bad_terms:
@@ -1599,29 +1970,38 @@ def verify_cross_check_submission(
 
             # Ground monetary_exposure_inr strictly against non-recovered (exposure-eligible) entity-matched rows
             raw_exp = fobj.get("monetary_exposure_inr")
+            normalized_exp: float | None = None
             if raw_exp is not None:
-                exp_val = _to_float(raw_exp)
+                exp_val = _strict_exposure_value(raw_exp)
                 if exp_val is None or exp_val < 0:
                     metrics_failed = True
                     errors.append(f"{where}.monetary_exposure_inr must be a non-negative finite number.")
-                elif exp_val > 1e-6:
-                    exposure_eligible_rows = [r for r in entity_rows_for_grounding if not _row_is_purely_recovered(r)]
-                    if not exposure_eligible_rows:
-                        metrics_failed = True
-                        errors.append(
-                            f"{where}.monetary_exposure_inr must be 0 when all cited rows record already-recovered "
-                            "amounts (record recovered money in anomaly_metrics such as recovered_amount_inr; cite "
-                            "an unrecovered/outstanding balance row to claim exposure)."
-                        )
-                    else:
-                        exp_general_pool, exp_inr_pool = _derive_grounded_metric_pools(exposure_eligible_rows)
-                        exp_pool = exp_inr_pool if exp_inr_pool else exp_general_pool
-                        if not _metric_grounded_in_pool(exp_val, exp_pool):
+                else:
+                    normalized_exp = float(exp_val)
+                    if exp_val > 1e-6:
+                        exposure_eligible_rows = [r for r in entity_rows_for_grounding if not _row_is_purely_recovered(r)]
+                        if not exposure_eligible_rows:
                             metrics_failed = True
                             errors.append(
-                                f"{where}.monetary_exposure_inr={exp_val:g} does not match the unit-derived rupee "
-                                "amount of the non-recovered (outstanding) cited Stage 2 rows for this entity."
+                                f"{where}.monetary_exposure_inr must be 0 when all cited rows record already-recovered "
+                                "amounts (record recovered money in anomaly_metrics such as recovered_amount_inr; cite "
+                                "an unrecovered/outstanding balance row to claim exposure)."
                             )
+                        else:
+                            exp_general_pool, exp_inr_pool = _derive_grounded_metric_pools(exposure_eligible_rows)
+                            exp_pool = exp_inr_pool if exp_inr_pool else exp_general_pool
+                            if not _metric_grounded_in_pool(exp_val, exp_pool):
+                                metrics_failed = True
+                                errors.append(
+                                    f"{where}.monetary_exposure_inr={exp_val:g} does not match the unit-derived rupee "
+                                    "amount of the non-recovered (outstanding) cited Stage 2 rows for this entity."
+                                )
+        else:
+            raw_exp = fobj.get("monetary_exposure_inr")
+            normalized_exp = _strict_exposure_value(raw_exp) if raw_exp is not None else None
+            if raw_exp is not None and normalized_exp is None:
+                metrics_failed = True
+                errors.append(f"{where}.monetary_exposure_inr must be a non-negative finite number.")
 
         # Reject unset placeholder fiscal_year and never silently fabricate FY2024-25
         raw_fy = str(fobj.get("fiscal_year") or "").strip()
@@ -1634,6 +2014,11 @@ def verify_cross_check_submission(
             sanitized: dict[str, Any] = {
                 k: fobj[k] for k in _X1_ALLOWED_FINDING_FIELDS if k in fobj
             }
+            if "monetary_exposure_inr" in sanitized:
+                if normalized_exp is not None:
+                    sanitized["monetary_exposure_inr"] = normalized_exp
+                else:
+                    sanitized.pop("monetary_exposure_inr", None)
             sanitized["title"], _ = scrub_pii(title)
             sanitized["summary"], _ = scrub_pii(summary)
             sanitized["severity"] = severity
@@ -1679,6 +2064,8 @@ def verify_cross_check_submission(
     checks["neutrality_privacy"] = "fail" if safety_failed else "pass"
     checks["benign_explanations"] = "fail" if benign_failed else "pass"
     checks["metrics_present"] = "fail" if metrics_failed else "pass"
+    if schema_failed:
+        checks["schema_fields"] = "fail"
 
     primary_sha, primary_url = cited_docs[0] if cited_docs else ("", "")
     secondary_sha, secondary_url = cited_docs[1] if len(cited_docs) >= 2 else ("", "")

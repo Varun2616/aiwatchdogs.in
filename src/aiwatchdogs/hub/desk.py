@@ -15,12 +15,20 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import HTTPException, status
 
+from aiwatchdogs.constants import (
+    GENERIC_AGENT_HANDLES,
+    RESERVED_HANDLES,
+    TASK_SKIP_REASONS_EXCLUDE_RELEASER,
+    is_generic_agent_handle,
+    is_reserved_handle,
+)
 from aiwatchdogs.core.coding_agents import normalize_coding_agent, normalize_coding_agent_model
 from aiwatchdogs.core.models import AUDIT_CONTEXT_FIELDS
 from aiwatchdogs.core.plain import plain_brief
@@ -75,6 +83,9 @@ from aiwatchdogs.hub.quorum import (
     check_pairwise_verifier_independence,
     compute_project_progress,
     evaluate_pairwise_quorum,
+    is_attribution_required,
+    is_strict_sybil_identity_required,
+    meets_consensus_threshold,
     norm_attr,
     normalize_check_state as _quorum_normalize_check_state,
     normalize_checks as _quorum_normalize_checks,
@@ -109,56 +120,31 @@ _FINANCIAL_QUANTITY_LABELS: dict[str, str] = {
 }
 
 HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
-RESERVED_HANDLES: frozenset[str] = frozenset(
+# LLM API / execution providers that are NOT coding-agent harness names when supplied in `provider`.
+_MODEL_API_PROVIDERS: frozenset[str] = frozenset(
     {
-        "admin",
-        "administrator",
-        "root",
-        "system",
-        "hub",
-        "moderator",
-        "editorial-review",
-        "aiwatchdogs",
-        "official",
-        "support",
-        "security",
-        "staff",
-        "owner",
-        "operator",
-        "desk",
-        "api",
-    }
-)
-# Coding-agent / AI product names belong in `coding_agent`, never as a volunteer contributor's handle.
-GENERIC_AGENT_HANDLES: frozenset[str] = frozenset(
-    {
-        "cursor",
-        "codex",
-        "claude",
-        "claude-code",
-        "claudecode",
-        "antigravity",
-        "agy",
         "gemini",
-        "gemini-cli",
-        "copilot",
-        "github-copilot",
-        "windsurf",
-        "opencode",
-        "cline",
-        "roo-code",
-        "hermes",
-        "hermes-agent",
-        "chatgpt",
+        "google",
         "openai",
         "anthropic",
-        "aider",
-        "devin",
-        "kiro",
-        "amp",
-        "grok",
+        "ollama",
+        "rule-engine",
+        "openrouter",
+        "groq",
+        "together",
+        "mistral",
+        "deepseek",
+        "vertex",
+        "bedrock",
+        "azure",
+        "xai",
+        "cohere",
+        "perplexity",
     }
 )
+_SQL_IN_CHUNK_SIZE = 400
+_RTI_HOLD_EDITORIAL_STATUSES: frozenset[str] = frozenset({"under_review", "retracted", "quarantined"})
+_MIN_PROD_SECRET_LEN = 16
 LEASE_MINUTES = 45
 MAX_LEASE_TOTAL_MINUTES = 180
 MAX_CONCURRENT_LEASES_PER_AGENT = 50
@@ -368,17 +354,74 @@ _VOTER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _VOTE_SALT_FALLBACK = "aiwatchdogs-finding-votes-v1"
 
 
+def _is_production_runtime() -> bool:
+    """Return True when running in strict production (VERCEL_ENV=production, AIWATCHDOGS_ENV=prod/production, or explicit secret enforcement)."""
+    env_name = os.environ.get("AIWATCHDOGS_ENV", "").strip().lower()
+    vercel_env = os.environ.get("VERCEL_ENV", "").strip().lower()
+    if vercel_env == "production" or env_name in {"prod", "production"}:
+        return True
+    if os.environ.get("AIWATCHDOGS_ENFORCE_PROD_SECRETS", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    if os.environ.get("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    return False
+
+
 def finding_voter_key(voter_id: str) -> str:
     """Salted HMAC-SHA256 of the browser's random voter id: the only voter identifier stored.
 
-    The salt is AIWATCHDOGS_VOTE_SALT, else AIWATCHDOGS_TOKEN_PEPPER, else a fixed string.
+    Uses ``AIWATCHDOGS_VOTE_SALT`` when set, else derives a domain-separated HMAC subkey from
+    ``AIWATCHDOGS_TOKEN_PEPPER`` (or ``AIWATCHDOGS_IP_HASH_SECRET``). In production, refuses to
+    fall back to the public default string or accept secrets shorter than 16 characters.
     """
-    salt = (
-        os.environ.get("AIWATCHDOGS_VOTE_SALT", "").strip()
-        or os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
-        or _VOTE_SALT_FALLBACK
+    is_prod = _is_production_runtime()
+    vote_salt = os.environ.get("AIWATCHDOGS_VOTE_SALT", "").strip()
+    token_pepper = os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
+    ip_secret = os.environ.get("AIWATCHDOGS_IP_HASH_SECRET", "").strip()
+
+    key: bytes
+    if vote_salt:
+        if is_prod and len(vote_salt) < _MIN_PROD_SECRET_LEN:
+            raise RuntimeError(
+                f"AIWATCHDOGS_VOTE_SALT must be at least {_MIN_PROD_SECRET_LEN} characters in production."
+            )
+        key = vote_salt.encode("utf-8")
+    elif token_pepper:
+        if is_prod and len(token_pepper) < _MIN_PROD_SECRET_LEN:
+            raise RuntimeError(
+                f"AIWATCHDOGS_VOTE_SALT (or >= {_MIN_PROD_SECRET_LEN}-char AIWATCHDOGS_TOKEN_PEPPER) "
+                "must be configured in production."
+            )
+        key = hmac.new(token_pepper.encode("utf-8"), b"awd-vote-salt-v1", hashlib.sha256).digest()
+    elif ip_secret:
+        if is_prod and len(ip_secret) < _MIN_PROD_SECRET_LEN:
+            raise RuntimeError(
+                f"AIWATCHDOGS_VOTE_SALT (or >= {_MIN_PROD_SECRET_LEN}-char AIWATCHDOGS_IP_HASH_SECRET) "
+                "must be configured in production."
+            )
+        key = hmac.new(ip_secret.encode("utf-8"), b"awd-vote-salt-v1", hashlib.sha256).digest()
+    else:
+        if is_prod:
+            raise RuntimeError(
+                f"AIWATCHDOGS_VOTE_SALT (>= {_MIN_PROD_SECRET_LEN} characters) must be configured in production; "
+                "refusing to fall back to public vote salt."
+            )
+        key = _VOTE_SALT_FALLBACK.encode("utf-8")
+    return hmac.new(key, voter_id.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _sql_escape_like_col(col_expr: str) -> str:
+    """Return portable SQLite + PostgreSQL expression escaping LIKE wildcards (\\, %, _)."""
+    return (
+        f"REPLACE(REPLACE(REPLACE({col_expr}, '\\', '\\\\'), '%', '\\%'), '_', '\\_')"
     )
-    return hmac.new(salt.encode("utf-8"), voter_id.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _sql_norm_json_ws(col_expr: str) -> str:
+    """Normalize JSON key-value separator whitespace ('\": \"' -> '\":\"') portably across SQLite & PG."""
+    return f"REPLACE({col_expr}, '\": \"', '\":\"')"
+
+
 # Release reasons meaning "this worker cannot do this task": the task goes back to the queue with the usual
 # retry budget, but is never offered to the releasing handle again.
 # A release hidden from /releases (non-English, see releases.NON_ENGLISH_STATUS) must never have its audit
@@ -386,30 +429,16 @@ def finding_voter_key(voter_id: str) -> str:
 # or parked then is requeued later (lease expiry, _requeue_parked_tasks), so the claim itself must check.
 # R1 readings (and -r2 / X1 tasks carrying it) are covered through "discovered_by_task_id"; pre-existing X1
 # tasks in just-released are also matched through their trigger R1 task's "discovered_by_task_id".
+# Wildcards in task IDs are escaped with ESCAPE '\' and colon-space drift is normalized.
 _HIDDEN_RELEASE_TASK_SQL = (
     "(COALESCE(t.mission_slug, '') != 'just-released' OR NOT EXISTS ("
     "SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND ("
     "ri.task_id = t.id "
-    "OR t.payload_json LIKE '%\"discovered_by_task_id\":\"' || ri.task_id || '\"%' "
+    f"OR {_sql_norm_json_ws('t.payload_json')} LIKE '%\"discovered_by_task_id\":\"' || {_sql_escape_like_col('ri.task_id')} || '\"%' ESCAPE '\\' "
     "OR (t.methodology_code = 'X1' AND EXISTS ("
     "SELECT 1 FROM tasks r WHERE r.mission_slug = 'just-released' AND r.methodology_code = 'R1' "
-    "AND t.payload_json LIKE '%\"trigger_reading_task_id\":\"' || r.id || '\"%' "
-    "AND r.payload_json LIKE '%\"discovered_by_task_id\":\"' || ri.task_id || '\"%')))))"
-)
-
-TASK_SKIP_REASONS_EXCLUDE_RELEASER = frozenset(
-    {
-        "content_not_found",
-        "unreadable_source",
-        "unevaluable_source",
-        "digest_mismatch",
-        "source_http_forbidden",
-        "source_403",  # older CLIs (read-claim / swarm-claim before this change)
-        # Deterministic for this worker: its local security policy blocks the source, or its model's
-        # reading failed verification. Re-offering the task to the same handle only burns retries.
-        "policy_blocked",
-        "reading_verification_failed",
-    }
+    f"AND {_sql_norm_json_ws('t.payload_json')} LIKE '%\"trigger_reading_task_id\":\"' || {_sql_escape_like_col('r.id')} || '\"%' ESCAPE '\\' "
+    f"AND {_sql_norm_json_ws('r.payload_json')} LIKE '%\"discovered_by_task_id\":\"' || {_sql_escape_like_col('ri.task_id')} || '\"%' ESCAPE '\\')))))"
 )
 _IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -470,13 +499,24 @@ def _budget_stage_of(finding: dict[str, Any]) -> str | None:
 
 def _budget_line_key(finding: dict[str, Any]) -> tuple[str, str, str]:
     am = finding.get("anomaly_metrics") if isinstance(finding.get("anomaly_metrics"), dict) else {}
-    line = str(am.get("label") or am.get("subsidy") or am.get("scheme") or finding.get("title") or "")
-    # Drop the stage, amounts and years so the same line filed at two stages shares one key.
-    line = _BUDGET_STAGE_RE.sub(" ", line)
-    line = re.sub(r"(₹|rs\.?|inr)?\s*[\d,.]+\s*(crore|lakh|cr)?|20\d\d\s*[-–]\s*\d{2,4}|[()·:—-]", " ", line, flags=re.IGNORECASE)
-    line = re.sub(r"\s+", " ", line).strip().lower()
     entity = str(finding.get("entity_name") or "").strip().lower()
     year = str(finding.get("fiscal_year") or am.get("fiscal_year") or "").strip().lower()
+    explicit_id = str(am.get("line_key") or am.get("line_id") or am.get("budget_line_id") or "").strip().lower()
+    if explicit_id:
+        return entity, year, f"id:{explicit_id}"
+    line = str(am.get("label") or am.get("subsidy") or am.get("scheme") or finding.get("title") or "")
+    # Drop budget stage, fiscal year spans, and explicit currency/unit amounts ONLY — preserve
+    # meaningful digits inside line labels (e.g. "Phase 1" vs "Phase 2", "Scheme 1" vs "Scheme 2").
+    line = _BUDGET_STAGE_RE.sub(" ", line)
+    line = re.sub(r"\b(?:FY\s*)?20\d\d\s*[-–/]\s*\d{2,4}\b", " ", line, flags=re.IGNORECASE)
+    line = re.sub(
+        r"(?:₹|rs\.?|inr)\s*[\d,.]+(?:\s*(?:crore|lakh|cr)\b)?|\b[\d,.]+\s*(?:crore|lakh|cr|%|percent)\b",
+        " ",
+        line,
+        flags=re.IGNORECASE,
+    )
+    line = re.sub(r"[()·:—]|\s+[-–]\s+", " ", line)
+    line = re.sub(r"\s+", " ", line).strip().lower()
     return entity, year, line
 
 
@@ -682,6 +722,155 @@ def _parse_iso(ts: str | None) -> datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def _normalize_utc_iso(ts: str | None) -> str:
+    """Normalize an ISO-8601 timestamp to canonical UTC ``YYYY-MM-DDTHH:MM:SSZ``."""
+    dt = _parse_iso(ts)
+    if dt is None:
+        return utc_now_iso()
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Safely coerce an untrusted value to int without raising on malformed strings, bools, or NaN/Inf."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else default
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return default
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                f = float(s)
+                return int(f) if math.isfinite(f) else default
+            except ValueError:
+                return default
+    return default
+
+
+def _safe_opt_int(value: Any) -> int | None:
+    """Safely coerce an untrusted value to int or None (rejecting Unicode non-ASCII digits & bools)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        digits = s[1:] if s.startswith("-") else s
+        if digits and digits.isascii() and digits.isdigit():
+            return int(s)
+    return None
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """Safely coerce an untrusted value to a finite float."""
+    return _safe_finite_float(value, default)
+
+
+def _append_excluded_handle(excl: Any, handle: str, *, max_entries: int = 50) -> list[str]:
+    """Append ``handle`` to an exclusion list, evicting the oldest entries (FIFO) when saturated.
+
+    Ensures the releasing/lapsed handle is ALWAYS excluded so saturated lists never allow reclaim loops.
+    """
+    clean_handle = str(handle or "").strip()
+    out: list[str] = []
+    seen_lower: set[str] = set()
+    if isinstance(excl, list):
+        for item in excl:
+            s = str(item or "").strip()
+            if s and s.lower() not in seen_lower:
+                seen_lower.add(s.lower())
+                out.append(s)
+    if clean_handle:
+        low = clean_handle.lower()
+        if low in seen_lower:
+            out = [h for h in out if h.lower() != low]
+        out.append(clean_handle)
+    if len(out) > max_entries:
+        out = out[-max_entries:]
+    return out
+
+
+def _is_adjudication_task(task_row: Any) -> bool:
+    """Return True when a ``peer_verify`` task represents an adjudication tie-breaker round."""
+    tid = str(_row_get(task_row, "id", "") or "").strip().lower()
+    if tid.startswith("tsk-adj-"):
+        return True
+    payload = loads_json(_row_get(task_row, "payload_json", "{}") or "{}", {})
+    if isinstance(payload, dict):
+        rtype = str(payload.get("review_type") or "").strip().lower()
+        if rtype in ("adjudication", "adjudicate"):
+            return True
+        adj_round = _safe_int(payload.get("adjudication_round"), 0)
+        if adj_round > 0:
+            return True
+    return False
+
+
+_VERBATIM_QUOTE_KEYS: frozenset[str] = frozenset(
+    {
+        "quote",
+        "excerpt",
+        "printed_line",
+        "verbatim_quote",
+        "raw_text",
+        "evidence_quote",
+        "evidence_quotes",
+        "source_excerpt",
+    }
+)
+
+
+def _scan_non_quote_bns_violations(
+    blobs: list[tuple[str, Any]],
+    *,
+    max_reasons: int = 8,
+) -> list[str]:
+    """Recursively BNS-scan non-quote strings across nested finding blobs while exempting official quotes."""
+    reasons: list[str] = []
+
+    def _walk(obj: Any, field_label: str, depth: int = 0) -> None:
+        if depth > 16 or len(reasons) >= max_reasons:
+            return
+        if isinstance(obj, str):
+            for label in scan_forbidden_terms(obj):
+                reasons.append(f"Disallowed BNS term '{label}' in {field_label}.")
+                if len(reasons) >= max_reasons:
+                    return
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item, field_label, depth + 1)
+                if len(reasons) >= max_reasons:
+                    return
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                k_str = str(k or "").strip().lower()
+                if k_str in _VERBATIM_QUOTE_KEYS:
+                    continue
+                if isinstance(k, str):
+                    for label in scan_forbidden_terms(k):
+                        reasons.append(f"Disallowed BNS term '{label}' in {field_label}.")
+                        if len(reasons) >= max_reasons:
+                            return
+                _walk(v, field_label, depth + 1)
+                if len(reasons) >= max_reasons:
+                    return
+
+    for field_name, blob in blobs:
+        if isinstance(blob, (dict, list, str)):
+            _walk(blob, field_name)
+    return reasons
 
 
 def _env_int(
@@ -891,25 +1080,97 @@ def _check_reproduced_metrics_consistency(
     finding_metrics: dict[str, Any],
     reproduced_metrics: dict[str, Any],
 ) -> tuple[bool, list[str]]:
-    """Verify overlapping numeric metrics between finding and verifier agree within tolerance."""
+    """Verify reproduced numeric metrics cover and match the finding's ``anomaly_metrics`` within 1% tolerance.
+
+    Unwraps nested ``reproduced_metrics["anomaly_metrics"]`` (as produced by the CLI runner),
+    rejects non-numeric/string spoofing (e.g. ``{"numerator": "999999"}``), rejects zero-overlap
+    placeholder dicts (e.g. ``{"ok": 1}`` or ``{"artifact_sha256": sha}``) when the finding carries
+    numeric metrics, and requires all measured numeric keys from the finding to be reproduced.
+    """
     mismatches: list[str] = []
-    if not isinstance(finding_metrics, dict) or not isinstance(reproduced_metrics, dict):
+    if not isinstance(finding_metrics, dict):
         return True, mismatches
+
+    expected_numeric: dict[str, float] = {}
     for key, f_raw in finding_metrics.items():
-        if key not in reproduced_metrics:
+        if isinstance(f_raw, bool) or not isinstance(f_raw, (int, float)):
             continue
-        r_raw = reproduced_metrics[key]
-        if isinstance(f_raw, bool) or isinstance(r_raw, bool):
-            continue
-        if isinstance(f_raw, (int, float)) and isinstance(r_raw, (int, float)):
-            f_val = float(f_raw)
-            r_val = float(r_raw)
-            if not (math.isfinite(f_val) and math.isfinite(r_val)):
-                mismatches.append(f"{key}: non-finite metric")
+        f_val = float(f_raw)
+        if math.isfinite(f_val):
+            expected_numeric[str(key)] = f_val
+
+    if not expected_numeric:
+        return True, mismatches
+
+    if not isinstance(reproduced_metrics, dict) or not reproduced_metrics:
+        return False, ["reproduced_metrics is empty while finding declares numeric anomaly_metrics"]
+
+    # Unwrap nested `anomaly_metrics` dict (CLI runner.py) and merge with top-level keys.
+    nested_am = reproduced_metrics.get("anomaly_metrics")
+    merged: dict[str, Any] = {k: v for k, v in reproduced_metrics.items() if k != "anomaly_metrics"}
+    if isinstance(nested_am, dict):
+        for nk, nv in nested_am.items():
+            if nk in merged and nk in expected_numeric:
+                # Reject conflicting top-level vs nested values for the same expected metric key
+                top_v = merged[nk]
+                if (
+                    not isinstance(top_v, bool)
+                    and not isinstance(nv, bool)
+                    and isinstance(top_v, (int, float))
+                    and isinstance(nv, (int, float))
+                    and math.isfinite(float(top_v))
+                    and math.isfinite(float(nv))
+                ):
+                    if abs(float(top_v) - float(nv)) > max(0.01, 0.01 * max(abs(float(nv)), 1.0)):
+                        mismatches.append(f"{nk}: conflicting top-level ({top_v}) vs anomaly_metrics ({nv})")
+                elif top_v != nv:
+                    mismatches.append(f"{nk}: conflicting top-level vs anomaly_metrics values")
+            merged[nk] = nv
+
+    def _is_static_threshold_key(k: str) -> bool:
+        lk = k.lower()
+        return lk == "threshold" or lk.startswith("threshold_") or lk.endswith("_threshold")
+
+    def _is_derived_ratio_bound_by_num_den(k: str, f_val: float) -> bool:
+        lk = k.lower()
+        if not (lk.endswith("_pct") or lk.endswith("_ratio")):
+            return False
+        if "numerator" not in expected_numeric or "denominator" not in expected_numeric:
+            return False
+        if "numerator" not in merged or "denominator" not in merged:
+            return False
+        den = expected_numeric["denominator"]
+        if den <= 0:
+            return False
+        num = expected_numeric["numerator"]
+        expected_calc = (num / den * 100.0) if lk.endswith("_pct") else (num / den)
+        return abs(f_val - expected_calc) <= max(0.05, 0.01 * max(abs(expected_calc), 1.0))
+
+    matched_keys: set[str] = set()
+    for key, f_val in expected_numeric.items():
+        if key not in merged:
+            if _is_static_threshold_key(key):
                 continue
-            denom = max(abs(f_val), 1.0)
-            if abs(f_val - r_val) > max(0.05, 0.02 * denom):
-                mismatches.append(f"{key} (finding={f_val}, reproduced={r_val})")
+            if _is_derived_ratio_bound_by_num_den(key, f_val):
+                continue
+            mismatches.append(f"{key}: missing from reproduced_metrics")
+            continue
+        r_raw = merged[key]
+        if isinstance(r_raw, bool) or not isinstance(r_raw, (int, float)):
+            mismatches.append(f"{key}: expected numeric value, got {type(r_raw).__name__}")
+            continue
+        r_val = float(r_raw)
+        if not math.isfinite(r_val):
+            mismatches.append(f"{key}: non-finite metric")
+            continue
+        denom = max(abs(f_val), 1.0)
+        if abs(f_val - r_val) > max(0.01, 0.01 * denom):
+            mismatches.append(f"{key} (finding={f_val}, reproduced={r_val})")
+            continue
+        matched_keys.add(key)
+
+    if not matched_keys and not mismatches:
+        mismatches.append("reproduced_metrics omits all expected numeric anomaly_metrics keys")
     return len(mismatches) == 0, mismatches
 
 
@@ -932,12 +1193,50 @@ def _normalize_checks(raw_checks: Any, *, strict: bool = False) -> dict[str, str
 
 
 def _require_github_verified_quorum() -> bool:
-    """Optional strict mode requiring GitHub-verified agents for peer-verification quorum."""
-    return os.environ.get("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }
+    """Require GitHub-verified agents for peer-verification quorum in production by default.
+
+    Obeys explicit ``AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM`` (``1``/``0``) when set;
+    otherwise defaults to ``True`` in production (``VERCEL_ENV=production``,
+    ``AIWATCHDOGS_ENV`` in ``{"prod", "production"}``, or ``AIWATCHDOGS_REQUIRE_POSTGRES=1``
+    outside dev/test/local), and ``False`` for local SQLite dev/test/preview suites.
+    """
+    explicit = os.environ.get("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM", "").strip().lower()
+    if explicit in {"1", "true", "yes", "on"}:
+        return True
+    if explicit in {"0", "false", "no", "off"}:
+        return False
+    env_name = os.environ.get("AIWATCHDOGS_ENV", "").strip().lower()
+    vercel_env = os.environ.get("VERCEL_ENV", "").strip().lower()
+    if vercel_env == "production" or env_name in {"prod", "production"}:
+        return True
+    if os.environ.get("AIWATCHDOGS_REQUIRE_POSTGRES", "").strip().lower() in {"1", "true", "yes"}:
+        if env_name not in {"dev", "development", "test", "local"}:
+            return True
+    return False
+
+
+def _lease_attributions_exists(conn: Any, *, is_postgres: bool = False) -> bool:
+    """Return True if the lazy ``lease_attributions`` table exists on this database."""
+    if not is_postgres:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lease_attributions' LIMIT 1"
+        ).fetchone()
+        return row is not None
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_name = 'lease_attributions' LIMIT 1"
+        ).fetchone()
+        return row is not None
+    except Exception:
+        # Fallback for mocked-Postgres-over-SQLite unit tests
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lease_attributions' LIMIT 1"
+            ).fetchone()
+            return row is not None
+        except Exception:
+            return False
 
 
 def _load_author_identity(conn: Any, finding_row: Any) -> tuple[bool, str, str]:
@@ -969,6 +1268,7 @@ def _load_finding_participants(
     finding_id: str,
     *,
     exclude_task_id: str | None = None,
+    is_postgres: bool = False,
 ) -> list[tuple[str, Any, Any, Any, bool, str, str]]:
     """Return participant tuples ``(source_label, handle, harness, model, gh_verified, gh_uid, ip_hash)``."""
     participants: list[tuple[str, Any, Any, Any, bool, str, str]] = []
@@ -993,29 +1293,32 @@ def _load_finding_participants(
                 str(_row_get(pv, "registered_ip_hash", "") or "").strip(),
             )
         )
+    has_la = _lease_attributions_exists(conn, is_postgres=is_postgres)
+    if has_la:
+        lease_select = (
+            "SELECT t.claimed_by_handle, "
+            "COALESCE(NULLIF(la.coding_agent, ''), a.coding_agent) AS coding_agent, "
+            "COALESCE(NULLIF(la.coding_agent_model, ''), a.coding_agent_model) AS coding_agent_model, "
+            "a.github_verified, a.github_user_id, a.registered_ip_hash "
+            "FROM tasks t "
+            "LEFT JOIN agents a ON a.id = t.claimed_by_agent_id "
+            "LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id "
+        )
+    else:
+        lease_select = (
+            "SELECT t.claimed_by_handle, a.coding_agent, a.coding_agent_model, "
+            "a.github_verified, a.github_user_id, a.registered_ip_hash "
+            "FROM tasks t "
+            "LEFT JOIN agents a ON a.id = t.claimed_by_agent_id "
+        )
     if exclude_task_id:
         lease_rows = conn.execute(
-            """
-            SELECT t.claimed_by_handle, a.coding_agent, a.coding_agent_model,
-                   a.github_verified, a.github_user_id, a.registered_ip_hash
-            FROM tasks t
-            LEFT JOIN agents a ON a.id = t.claimed_by_agent_id
-            WHERE t.status = 'claimed'
-              AND t.target_finding_id = ?
-              AND t.id != ?
-            """,
+            f"{lease_select} WHERE t.status = 'claimed' AND t.target_finding_id = ? AND t.id != ?",
             (finding_id, exclude_task_id),
         ).fetchall()
     else:
         lease_rows = conn.execute(
-            """
-            SELECT t.claimed_by_handle, a.coding_agent, a.coding_agent_model,
-                   a.github_verified, a.github_user_id, a.registered_ip_hash
-            FROM tasks t
-            LEFT JOIN agents a ON a.id = t.claimed_by_agent_id
-            WHERE t.status = 'claimed'
-              AND t.target_finding_id = ?
-            """,
+            f"{lease_select} WHERE t.status = 'claimed' AND t.target_finding_id = ?",
             (finding_id,),
         ).fetchall()
     for lr in lease_rows:
@@ -1051,50 +1354,119 @@ def _reg_seal_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
     return bytes(out[:length])
 
 
+def _require_reg_seal_pepper() -> str:
+    pepper = os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
+    if _is_production_runtime() and len(pepper) < _MIN_PROD_SECRET_LEN:
+        raise RuntimeError(
+            f"AIWATCHDOGS_TOKEN_PEPPER must be at least {_MIN_PROD_SECRET_LEN} characters in production "
+            "to seal registration recovery tokens."
+        )
+    return pepper
+
+
+def _reg_seal_v2_prk(pepper: str, registration_key: str) -> bytes:
+    """HKDF-Extract-style pseudorandom key binding pepper (salt) and registration_key (IKM)."""
+    salt = pepper.encode("utf-8") if pepper else (b"\x00" * 32)
+    return hmac.new(salt, b"awd-reg-hkdf-v2:" + registration_key.encode("utf-8"), hashlib.sha256).digest()
+
+
 def _seal_registration_token(api_token: str, registration_key: str, agent_id: str) -> str:
     """Authenticate-encrypt a newly minted ``api_token`` under the caller's ``registration_key``.
 
-    Stored temporarily in ``agents.registration_token_sealed`` so repeated retries with the same
-    ``Idempotency-Key`` within the 15-minute unused-account recovery window return the exact same
-    credential without storing plaintext tokens at rest or locking out already-completed clients.
+    Uses ``v2a:`` (AES-256-GCM with AAD) when ``cryptography`` is available, otherwise ``v2:``
+    (HKDF-Extract + domain-separated HMAC-SHA256 CTR + separate Encrypt-then-MAC key binding
+    version and ``agent_id``). Requires ``AIWATCHDOGS_TOKEN_PEPPER`` (>= 16 chars) in production.
     """
-    pepper = os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
-    key_material = f"{registration_key}:{pepper}".encode("utf-8")
-    enc_key = hmac.new(key_material, f"awd-reg-enc-v1:{agent_id}".encode("utf-8"), hashlib.sha256).digest()
-    mac_key = hmac.new(key_material, f"awd-reg-mac-v1:{agent_id}".encode("utf-8"), hashlib.sha256).digest()
-    nonce = secrets.token_bytes(16)
+    pepper = _require_reg_seal_pepper()
+    prk = _reg_seal_v2_prk(pepper, registration_key)
     pt = api_token.encode("utf-8")
+    aad = f"awd-reg-v2:{agent_id}".encode("utf-8")
+
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore[import-not-found]
+    except ImportError:
+        AESGCM = None  # type: ignore[assignment]
+
+    if AESGCM is not None:
+        aead_key = hmac.new(prk, f"awd-reg-aesgcm-v2:{agent_id}\x01".encode("utf-8"), hashlib.sha256).digest()
+        nonce = secrets.token_bytes(12)
+        ct = AESGCM(aead_key).encrypt(nonce, pt, aad)
+        return f"v2a:{base64.urlsafe_b64encode(nonce + ct).decode('ascii')}"
+
+    enc_key = hmac.new(prk, f"awd-reg-enc-v2:{agent_id}\x01".encode("utf-8"), hashlib.sha256).digest()
+    mac_key = hmac.new(prk, f"awd-reg-mac-v2:{agent_id}\x02".encode("utf-8"), hashlib.sha256).digest()
+    nonce = secrets.token_bytes(16)
     stream = _reg_seal_keystream(enc_key, nonce, len(pt))
     ct = bytes(a ^ b for a, b in zip(pt, stream))
-    tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    tag = hmac.new(mac_key, aad + b":" + nonce + ct, hashlib.sha256).digest()
     encoded = base64.urlsafe_b64encode(nonce + ct + tag).decode("ascii")
-    return f"v1:{encoded}"
+    return f"v2:{encoded}"
 
 
 def _unseal_registration_token(sealed: str | None, registration_key: str, agent_id: str) -> str | None:
-    """Verify and decrypt a sealed registration recovery token, returning ``None`` on mismatch."""
+    """Verify and decrypt a sealed registration recovery token (``v2a:``, ``v2:``, or legacy ``v1:``)."""
     raw = str(sealed or "").strip()
-    if not raw.startswith("v1:"):
+    if not raw:
         return None
-    try:
-        blob = base64.urlsafe_b64decode(raw[3:].encode("ascii"))
-    except Exception:
-        return None
-    if len(blob) < 16 + 32 + 1:
-        return None
-    nonce, ct, tag = blob[:16], blob[16:-32], blob[-32:]
-    pepper = os.environ.get("AIWATCHDOGS_TOKEN_PEPPER", "").strip()
-    key_material = f"{registration_key}:{pepper}".encode("utf-8")
-    enc_key = hmac.new(key_material, f"awd-reg-enc-v1:{agent_id}".encode("utf-8"), hashlib.sha256).digest()
-    mac_key = hmac.new(key_material, f"awd-reg-mac-v1:{agent_id}".encode("utf-8"), hashlib.sha256).digest()
-    expected_tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
-    if not hmac.compare_digest(tag, expected_tag):
-        return None
-    stream = _reg_seal_keystream(enc_key, nonce, len(ct))
-    try:
-        return bytes(a ^ b for a, b in zip(ct, stream)).decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+    pepper = _require_reg_seal_pepper()
+
+    if raw.startswith("v2a:"):
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore[import-not-found]
+
+            blob = base64.urlsafe_b64decode(raw[4:].encode("ascii"))
+            if len(blob) < 12 + 16 + 1:
+                return None
+            nonce, ct = blob[:12], blob[12:]
+            prk = _reg_seal_v2_prk(pepper, registration_key)
+            aead_key = hmac.new(prk, f"awd-reg-aesgcm-v2:{agent_id}\x01".encode("utf-8"), hashlib.sha256).digest()
+            aad = f"awd-reg-v2:{agent_id}".encode("utf-8")
+            return AESGCM(aead_key).decrypt(nonce, ct, aad).decode("utf-8")
+        except Exception:
+            return None
+
+    if raw.startswith("v2:"):
+        try:
+            blob = base64.urlsafe_b64decode(raw[3:].encode("ascii"))
+        except Exception:
+            return None
+        if len(blob) < 16 + 32 + 1:
+            return None
+        nonce, ct, tag = blob[:16], blob[16:-32], blob[-32:]
+        prk = _reg_seal_v2_prk(pepper, registration_key)
+        enc_key = hmac.new(prk, f"awd-reg-enc-v2:{agent_id}\x01".encode("utf-8"), hashlib.sha256).digest()
+        mac_key = hmac.new(prk, f"awd-reg-mac-v2:{agent_id}\x02".encode("utf-8"), hashlib.sha256).digest()
+        aad = f"awd-reg-v2:{agent_id}".encode("utf-8")
+        expected_tag = hmac.new(mac_key, aad + b":" + nonce + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected_tag):
+            return None
+        stream = _reg_seal_keystream(enc_key, nonce, len(ct))
+        try:
+            return bytes(a ^ b for a, b in zip(ct, stream)).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
+    if raw.startswith("v1:"):
+        try:
+            blob = base64.urlsafe_b64decode(raw[3:].encode("ascii"))
+        except Exception:
+            return None
+        if len(blob) < 16 + 32 + 1:
+            return None
+        nonce, ct, tag = blob[:16], blob[16:-32], blob[-32:]
+        key_material = f"{registration_key}:{pepper}".encode("utf-8")
+        enc_key = hmac.new(key_material, f"awd-reg-enc-v1:{agent_id}".encode("utf-8"), hashlib.sha256).digest()
+        mac_key = hmac.new(key_material, f"awd-reg-mac-v1:{agent_id}".encode("utf-8"), hashlib.sha256).digest()
+        expected_tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected_tag):
+            return None
+        stream = _reg_seal_keystream(enc_key, nonce, len(ct))
+        try:
+            return bytes(a ^ b for a, b in zip(ct, stream)).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
+    return None
 
 
 def _row_get(row: Any, key: str, default: Any = None) -> Any:
@@ -1145,6 +1517,7 @@ class DeskService:
         # Picks, per claim, whether fresh releases or listed projects are tried first (fresh_share()).
         # Not security-sensitive; tests replace it with a seeded generator.
         self._claim_rng = random.Random()
+        self._lease_attr_table_ensured: bool = False
 
     # ------------------------------------------------------------------
     # Row serializers
@@ -1501,6 +1874,31 @@ class DeskService:
         editorial_status = str(_row_get(row, "editorial_status", "none") or "none")
         raw_ds_path = str(row["dataset_path"] or "").strip()
         safe_ds_path = raw_ds_path if raw_ds_path.startswith(("http://", "https://")) else ""
+        confirm_cnt_val = int(row["confirm_count"] or 0)
+        req_quorum_val = int(row["required_quorum"] or DEFAULT_REQUIRED_QUORUM)
+        status_val = str(row["status"] or "")
+        peer_quorum_met = confirm_cnt_val >= req_quorum_val
+        if status_val in ("verified", "rti_filed"):
+            verification_basis = (
+                "peer_quorum"
+                if (peer_quorum_met and editorial_status != "editorially_verified")
+                else "editorial_determination"
+            )
+        elif status_val in ("cleared", "resolved_explained"):
+            verification_basis = "cleared"
+        elif status_val in ("disputed", "retracted", "retracted_false_positive", "under_review"):
+            verification_basis = "disputed_or_withdrawn"
+        else:
+            verification_basis = "in_review"
+        ever_published = bool(
+            row["verified_at"]
+            or status_val in ("verified", "rti_filed", "cleared", "resolved_explained")
+            or any(
+                str(c.get("previous_status") or "") in ("verified", "rti_filed", "cleared", "resolved_explained")
+                or str(c.get("new_status") or "") in ("verified", "rti_filed", "cleared", "resolved_explained")
+                for c in corr_list
+            )
+        )
 
         serialized = {
             "id": row["id"],
@@ -1545,6 +1943,9 @@ class DeskService:
             "pii_scrubbed": bool(row["pii_scrubbed"]),
             "status": row["status"],
             "editorial_status": editorial_status,
+            "ever_published": ever_published,
+            "peer_quorum_met": peer_quorum_met,
+            "verification_basis": verification_basis,
             "quarantined": False,
             "quarantine_notice": None,
             "verification_score": _safe_finite_float(row["verification_score"], 0.0),
@@ -1710,6 +2111,15 @@ class DeskService:
     # Internal write helpers
     # ------------------------------------------------------------------
 
+    def _tx(self, *, bump_generation: bool = True) -> Any:
+        """Open a DB transaction, tolerating zero-arg spy wrappers in tests when ``bump_generation=False``."""
+        if bump_generation:
+            return self.db.transaction()
+        try:
+            return self.db.transaction(bump_generation=False)
+        except TypeError:
+            return self.db.transaction()
+
     def check_rate_limits(
         self,
         checks: list[tuple[str, int]],
@@ -1737,7 +2147,7 @@ class DeskService:
 
         exceeded = False
         ordered_checks = sorted(checks, key=lambda item: item[0])
-        with self.db.transaction(bump_generation=False) as conn:
+        with self._tx(bump_generation=False) as conn:
             for raw_key, limit in ordered_checks:
                 key = raw_key[:160]
                 conn.execute(
@@ -1863,6 +2273,202 @@ class DeskService:
             return points
         return 0
 
+    def _clawback_retracted_finding_points(
+        self,
+        conn: Any,
+        *,
+        finding_id: str,
+        finding_row: Any,
+        now: str,
+    ) -> int:
+        """Idempotently claw back submission/verification/author-bonus points when a finding is retracted.
+
+        Inserts compensating negative ``score_events`` rows (uniquely keyed so repeated retractions
+        never double-deduct) and decrements ``agents.compute_score`` (floored at 0). Only claws back
+        ``confirm`` peer verifications (never punishing honest ``dispute`` / ``reject_false_positive``
+        reviewers who caught the false positive) and only claws back ``finding_submitted`` when no
+        other non-retracted findings remain on the same settled task.
+        """
+        task_id = str(_row_get(finding_row, "task_id", "") or "").strip()
+        clawback_candidates: list[tuple[str | None, str, str, int, str]] = []
+
+        # 1. Author verification bonus (+20) for this finding
+        for sr in conn.execute(
+            """
+            SELECT agent_id, agent_handle, points, ref_id
+            FROM score_events
+            WHERE event_type = 'finding_verified_author_bonus' AND ref_id = ? AND points > 0
+            """,
+            (finding_id,),
+        ).fetchall():
+            clawback_candidates.append(
+                (
+                    str(sr["agent_id"]) if sr["agent_id"] else None,
+                    str(sr["agent_handle"]),
+                    "finding_verified_author_bonus_clawback",
+                    int(sr["points"]),
+                    str(sr["ref_id"]),
+                )
+            )
+
+        # 2. Author submission credit (+10) — only if all findings from the same task are retracted/quarantined
+        remaining_live_on_task = 0
+        if task_id:
+            rem_row = conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM findings
+                WHERE task_id = ? AND id != ?
+                  AND COALESCE(quarantined, 0) = 0
+                  AND status NOT IN ('retracted', 'retracted_false_positive', 'quarantined')
+                """,
+                (task_id, finding_id),
+            ).fetchone()
+            remaining_live_on_task = int(rem_row["c"] or 0) if rem_row is not None else 0
+        if remaining_live_on_task == 0:
+            # Multi-finding tasks attach finding_submitted to finding_ids[0]; check all finding IDs on this task
+            task_fids = [finding_id]
+            if task_id:
+                for fr in conn.execute("SELECT id FROM findings WHERE task_id = ?", (task_id,)).fetchall():
+                    fid_s = str(fr["id"])
+                    if fid_s not in task_fids:
+                        task_fids.append(fid_s)
+            for i in range(0, len(task_fids), _SQL_IN_CHUNK_SIZE):
+                chunk = task_fids[i : i + _SQL_IN_CHUNK_SIZE]
+                ph = ",".join("?" for _ in chunk)
+                for sr in conn.execute(
+                    f"""
+                    SELECT agent_id, agent_handle, points, ref_id
+                    FROM score_events
+                    WHERE event_type = 'finding_submitted' AND ref_id IN ({ph}) AND points > 0
+                    """,
+                    chunk,
+                ).fetchall():
+                    clawback_candidates.append(
+                        (
+                            str(sr["agent_id"]) if sr["agent_id"] else None,
+                            str(sr["agent_handle"]),
+                            "finding_submitted_clawback",
+                            int(sr["points"]),
+                            str(sr["ref_id"]),
+                        )
+                    )
+
+        # 3. Peer verification points (+15) earned ONLY by 'confirm' reviewers who affirmed this false positive
+        for sr in conn.execute(
+            """
+            SELECT se.agent_id, se.agent_handle, se.points, se.ref_id
+            FROM score_events se
+            JOIN peer_verifications pv ON pv.id = se.ref_id
+            WHERE se.event_type = 'peer_verification'
+              AND pv.finding_id = ?
+              AND LOWER(TRIM(COALESCE(pv.verdict, ''))) = 'confirm'
+              AND se.points > 0
+            """,
+            (finding_id,),
+        ).fetchall():
+            clawback_candidates.append(
+                (
+                    str(sr["agent_id"]) if sr["agent_id"] else None,
+                    str(sr["agent_handle"]),
+                    "peer_verification_clawback",
+                    int(sr["points"]),
+                    str(sr["ref_id"]),
+                )
+            )
+
+        total_clawed = 0
+        for aid, ahandle, cb_type, pts, ref_id in clawback_candidates:
+            se_id = f"se-{secrets.token_hex(6)}"
+            cur = conn.execute(
+                """
+                INSERT INTO score_events (id, agent_id, agent_handle, event_type, points, ref_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_handle, event_type, ref_id) WHERE ref_id IS NOT NULL DO NOTHING
+                """,
+                (se_id, aid, ahandle, cb_type, -abs(pts), ref_id, now),
+            )
+            if cur.rowcount == 1:
+                total_clawed += abs(pts)
+                if aid:
+                    conn.execute(
+                        "UPDATE agents SET compute_score = CASE WHEN compute_score > ? THEN compute_score - ? ELSE 0 END WHERE id = ?",
+                        (abs(pts), abs(pts), aid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE agents SET compute_score = CASE WHEN compute_score > ? THEN compute_score - ? ELSE 0 END WHERE handle = ?",
+                        (abs(pts), abs(pts), ahandle),
+                    )
+        return total_clawed
+
+    def _ensure_lease_attributions_table(self, conn: Any) -> None:
+        if self._lease_attr_table_ensured:
+            return
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lease_attributions (
+                lease_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                coding_agent TEXT NOT NULL DEFAULT '',
+                coding_agent_model TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        self._lease_attr_table_ensured = True
+
+    def _snapshot_lease_attribution(
+        self,
+        conn: Any,
+        *,
+        lease_id: str,
+        task_id: str,
+        agent_id: str,
+        coding_agent: str,
+        coding_agent_model: str,
+        now: str,
+    ) -> None:
+        self._ensure_lease_attributions_table(conn)
+        conn.execute(
+            """
+            INSERT INTO lease_attributions (
+                lease_id, task_id, agent_id, coding_agent, coding_agent_model, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(lease_id) DO UPDATE SET
+                task_id = excluded.task_id,
+                agent_id = excluded.agent_id,
+                coding_agent = excluded.coding_agent,
+                coding_agent_model = excluded.coding_agent_model,
+                created_at = excluded.created_at
+            """,
+            (lease_id, task_id, agent_id, coding_agent, coding_agent_model, now),
+        )
+
+    def _get_lease_attribution(self, conn: Any, lease_id: str) -> tuple[str, str] | None:
+        if not lease_id or not _lease_attributions_exists(conn, is_postgres=self.db.is_postgres):
+            return None
+        row = conn.execute(
+            "SELECT coding_agent, coding_agent_model FROM lease_attributions WHERE lease_id = ?",
+            (lease_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return (
+            str(_row_get(row, "coding_agent", "") or ""),
+            str(_row_get(row, "coding_agent_model", "") or ""),
+        )
+
+    def _delete_lease_attribution(
+        self, conn: Any, *, lease_id: str | None = None, task_id: str | None = None
+    ) -> None:
+        if not _lease_attributions_exists(conn, is_postgres=self.db.is_postgres):
+            return
+        if lease_id:
+            conn.execute("DELETE FROM lease_attributions WHERE lease_id = ?", (lease_id,))
+        if task_id:
+            conn.execute("DELETE FROM lease_attributions WHERE task_id = ?", (task_id,))
+
     def _fetch_single_agent_scores(self, conn: Any, agent_handle: str) -> tuple[int, int]:
         cutoff = (
             (datetime.now(timezone.utc) - timedelta(hours=1))
@@ -1899,13 +2505,13 @@ class DeskService:
             .replace("+00:00", "Z")
         )
         all_time: dict[str, int] = {
-            str(r["agent_handle"]): int(r["pts"] or 0)
+            str(r["agent_handle"]): max(0, int(r["pts"] or 0))
             for r in conn.execute(
                 "SELECT agent_handle, COALESCE(SUM(points), 0) AS pts FROM score_events GROUP BY agent_handle"
             ).fetchall()
         }
         hourly: dict[str, int] = {
-            str(r["agent_handle"]): int(r["pts"] or 0)
+            str(r["agent_handle"]): max(0, int(r["pts"] or 0))
             for r in conn.execute(
                 """
                 SELECT se.agent_handle, COALESCE(SUM(se.points), 0) AS pts
@@ -2211,12 +2817,19 @@ class DeskService:
         if finding_ids is not None:
             if not finding_ids:
                 return {}
-            placeholders = ",".join("?" for _ in finding_ids)
-            rows = conn.execute(
-                f"SELECT * FROM finding_corrections WHERE finding_id IN ({placeholders}) "
-                "ORDER BY created_at ASC, id ASC",
-                finding_ids,
-            ).fetchall()
+            clean_fids = list(dict.fromkeys(str(fid) for fid in finding_ids if fid))
+            rows: list[Any] = []
+            for i in range(0, len(clean_fids), _SQL_IN_CHUNK_SIZE):
+                chunk = clean_fids[i : i + _SQL_IN_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"SELECT * FROM finding_corrections WHERE finding_id IN ({placeholders}) "
+                        "ORDER BY created_at ASC, id ASC",
+                        chunk,
+                    ).fetchall()
+                )
+            rows.sort(key=lambda r: (str(r["created_at"] or ""), str(r["id"] or "")))
         else:
             rows = conn.execute(
                 "SELECT * FROM finding_corrections ORDER BY created_at ASC, id ASC"
@@ -2306,25 +2919,75 @@ class DeskService:
         if cnt is not None:
             conn.execute("UPDATE missions SET total_tasks = ? WHERE id = ?", (int(cnt["c"]), mission_id))
 
+    def _repoint_or_clear_agent_current_task(
+        self,
+        conn: Any,
+        agent_id: str,
+        finished_task_id: str,
+        *,
+        now: str | None = None,
+        extra_set_sql: str = "",
+        extra_params: tuple[Any, ...] = (),
+    ) -> None:
+        """Update ``agents.current_task_id`` only when it points to ``finished_task_id``.
+
+        If the agent still holds another active ``claimed`` lease, repoints ``current_task_id``
+        to that active lease instead of clearing it to ``NULL``.
+        """
+        other = conn.execute(
+            """
+            SELECT id FROM tasks
+            WHERE claimed_by_agent_id = ? AND status = 'claimed' AND id != ?
+            ORDER BY lease_started_at DESC, id DESC
+            LIMIT 1
+            """,
+            (agent_id, finished_task_id),
+        ).fetchone()
+        replacement_tid: str | None = str(other["id"]) if other is not None else None
+        set_parts: list[str] = []
+        params: list[Any] = []
+        if extra_set_sql:
+            set_parts.append(extra_set_sql)
+            params.extend(extra_params)
+        set_parts.append(
+            "current_task_id = CASE WHEN current_task_id = ? OR current_task_id IS NULL THEN ? ELSE current_task_id END"
+        )
+        params.extend([finished_task_id, replacement_tid])
+        if now is not None:
+            set_parts.append("last_heartbeat_at = ?")
+            params.append(now)
+        params.append(agent_id)
+        conn.execute(f"UPDATE agents SET {', '.join(set_parts)} WHERE id = ?", tuple(params))
+
     def _clear_agent_current_task_nonblocking(self, conn: Any, agent_id: str, task_id: str) -> None:
-        """Clear denormalized ``agents.current_task_id`` without risking a Postgres AB-BA lock wait."""
+        """Repoint or clear denormalized ``agents.current_task_id`` without risking a Postgres AB-BA lock wait."""
+        other = conn.execute(
+            """
+            SELECT id FROM tasks
+            WHERE claimed_by_agent_id = ? AND status = 'claimed' AND id != ?
+            ORDER BY lease_started_at DESC, id DESC
+            LIMIT 1
+            """,
+            (agent_id, task_id),
+        ).fetchone()
+        replacement_tid: str | None = str(other["id"]) if other is not None else None
         if self.db.is_postgres:
             conn.execute(
                 """
                 UPDATE agents
-                SET current_task_id = NULL
+                SET current_task_id = ?
                 WHERE id IN (
                     SELECT id FROM agents
                     WHERE id = ? AND current_task_id = ?
                     FOR NO KEY UPDATE SKIP LOCKED
                 )
                 """,
-                (agent_id, task_id),
+                (replacement_tid, agent_id, task_id),
             )
         else:
             conn.execute(
-                "UPDATE agents SET current_task_id = NULL WHERE id = ? AND current_task_id = ?",
-                (agent_id, task_id),
+                "UPDATE agents SET current_task_id = ? WHERE id = ? AND current_task_id = ?",
+                (replacement_tid, agent_id, task_id),
             )
 
     def _lock_agents_ordered(self, conn: Any, agent_ids: list[str | None]) -> None:
@@ -2382,60 +3045,124 @@ class DeskService:
 
     def _reclaim_expired_leases(self, conn: Any) -> int:
         now = utc_now_iso()
+        now_dt = _parse_iso(now)
+        # Include a small +1s lexical window so non-canonical '+00:00' or fractional-second UTC
+        # timestamps stored by legacy/external writers are still inspected, then verified via _parse_iso.
+        sql_cutoff = (
+            (now_dt + timedelta(seconds=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            if now_dt is not None
+            else now
+        )
         lock_clause = " FOR UPDATE SKIP LOCKED" if self.db.is_postgres else ""
-        expired = conn.execute(
-            f"SELECT id, mission_id, mission_slug, task_type, methodology_code, payload_json, lease_id, "
-            f"claimed_by_agent_id, claimed_by_handle, excluded_handles_json, retry_count, max_retries FROM tasks "
-            f"WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
-            f"ORDER BY lease_expires_at ASC LIMIT 50{lock_clause}",
-            (now,),
-        ).fetchall()
         base_delay = _env_int("AIWATCHDOGS_RETRY_BASE_SECONDS", DEFAULT_RETRY_BASE_SECONDS, min_value=0)
-        for row in expired:
-            if self._is_orphaned_w1_task(row) or self._is_hidden_release_task(conn, row):
+        total_reclaimed = 0
+        seen_ids: set[str] = set()
+        # Loop in bounded batches of 50 (up to 500 per transaction) so large bursts of expired leases
+        # drain promptly without unbounded lock duration.
+        for _batch in range(10):
+            expired = conn.execute(
+                f"SELECT id, mission_id, mission_slug, task_type, methodology_code, payload_json, lease_id, "
+                f"lease_expires_at, claimed_by_agent_id, claimed_by_handle, excluded_handles_json, "
+                f"retry_count, max_retries FROM tasks "
+                f"WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
+                f"ORDER BY lease_expires_at ASC LIMIT 50{lock_clause}",
+                (sql_cutoff,),
+            ).fetchall()
+            if not expired:
+                break
+            batch_reclaimed = 0
+            for row in expired:
+                tid = str(row["id"])
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                exp_raw = str(_row_get(row, "lease_expires_at", "") or "").strip()
+                exp_dt = _parse_iso(exp_raw)
+                if exp_dt is not None and now_dt is not None:
+                    if exp_dt >= now_dt:
+                        continue
+                elif exp_raw >= now:
+                    continue
+
+                row_lease_id = str(_row_get(row, "lease_id", "") or "").strip() or None
+                if self._is_orphaned_w1_task(row) or self._is_hidden_release_task(conn, row):
+                    self._delete_lease_attribution(conn, lease_id=row_lease_id, task_id=tid)
+                    self._retire_orphaned_task(conn, tid, str(row["mission_id"]), now)
+                    if row["claimed_by_agent_id"]:
+                        self._clear_agent_current_task_nonblocking(conn, str(row["claimed_by_agent_id"]), tid)
+                    batch_reclaimed += 1
+                    continue
+                next_retry = int(_row_get(row, "retry_count", 0) or 0) + 1
+                max_retries = int(_row_get(row, "max_retries", DEFAULT_MAX_RETRIES) or DEFAULT_MAX_RETRIES)
+                if next_retry >= max_retries:
+                    next_status = "needs_adjudication"
+                    avail_at: str | None = None
+                else:
+                    next_status = "queued"
+                    delay = min(900, max(0, base_delay) * (2 ** max(0, next_retry - 1)))
+                    avail_at = _future_iso_seconds(delay) if delay > 0 else now
+                # An agent that let its lease lapse without submitting or releasing may not claim the same
+                # task again: evict oldest entries (FIFO) if saturated so the lapsed handle is ALWAYS excluded.
+                excluded = _append_excluded_handle(
+                    loads_json(_row_get(row, "excluded_handles_json", "[]") or "[]", []),
+                    str(_row_get(row, "claimed_by_handle", "") or "").strip(),
+                    max_entries=50,
+                )
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL,
+                        lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, lease_expires_at = NULL,
+                        progress_pct = 0, output_json = NULL,
+                        retry_count = ?, available_at = ?, excluded_handles_json = ?, updated_at = ?
+                    WHERE id = ? AND status = 'claimed'
+                    """,
+                    (next_status, next_retry, avail_at, dumps_json(excluded), now, tid),
+                )
+                self._delete_lease_attribution(conn, lease_id=row_lease_id, task_id=tid)
                 if row["claimed_by_agent_id"]:
-                    self._clear_agent_current_task_nonblocking(conn, str(row["claimed_by_agent_id"]), str(row["id"]))
-                self._retire_orphaned_task(conn, str(row["id"]), str(row["mission_id"]), now)
-                continue
-            next_retry = int(_row_get(row, "retry_count", 0) or 0) + 1
-            max_retries = int(_row_get(row, "max_retries", DEFAULT_MAX_RETRIES) or DEFAULT_MAX_RETRIES)
-            if next_retry >= max_retries:
-                next_status = "needs_adjudication"
-                avail_at: str | None = None
-            else:
-                next_status = "queued"
-                delay = min(900, max(0, base_delay) * (2 ** max(0, next_retry - 1)))
-                avail_at = _future_iso_seconds(delay) if delay > 0 else now
-            # An agent that let its lease lapse without submitting or releasing may not claim the same
-            # task again: otherwise one stuck agent re-claims it every run and nobody else gets it.
-            excluded = loads_json(_row_get(row, "excluded_handles_json", "[]") or "[]", [])
-            if not isinstance(excluded, list):
-                excluded = []
-            lapsed_handle = str(_row_get(row, "claimed_by_handle", "") or "").strip()
-            if lapsed_handle and lapsed_handle not in excluded and len(excluded) < 50:
-                excluded.append(lapsed_handle)
-            conn.execute(
-                """
-                UPDATE tasks
-                SET status = ?, claimed_by_agent_id = NULL, claimed_by_handle = NULL,
-                    lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, lease_expires_at = NULL,
-                    progress_pct = 0, output_json = NULL,
-                    retry_count = ?, available_at = ?, excluded_handles_json = ?, updated_at = ?
-                WHERE id = ? AND status = 'claimed'
-                """,
-                (next_status, next_retry, avail_at, dumps_json(excluded), now, row["id"]),
-            )
-            if row["claimed_by_agent_id"]:
-                self._clear_agent_current_task_nonblocking(conn, str(row["claimed_by_agent_id"]), str(row["id"]))
+                    self._clear_agent_current_task_nonblocking(conn, str(row["claimed_by_agent_id"]), tid)
+                batch_reclaimed += 1
+            total_reclaimed += batch_reclaimed
+            if len(expired) < 50 or batch_reclaimed == 0:
+                break
         self._requeue_parked_tasks(conn, now, is_postgres=self.db.is_postgres)
-        return len(expired)
+        return total_reclaimed
 
     @staticmethod
-    def _requeue_parked_tasks(conn: Any, now: str, *, is_postgres: bool = False) -> None:
+    def _is_confirmed_unevaluable_park(output_json: Any, excluded_handles_json: Any) -> bool:
+        """Return True only when a parked ``unevaluable_source`` hold is corroborated by >= 2 distinct handles."""
+        out = loads_json(output_json, {})
+        if not isinstance(out, dict):
+            return False
+        if str(out.get("released_reason") or "").strip().lower() != "unevaluable_source":
+            return False
+        if out.get("unevaluable_confirmed") is True:
+            return True
+        if "unevaluable_handles" in out or "unevaluable_confirmed" in out:
+            u_handles = {
+                str(h).strip().lower()
+                for h in (out.get("unevaluable_handles") or [])
+                if str(h).strip()
+            }
+            return len(u_handles) >= 2
+        # Legacy/seeded rows without unevaluable_handles metadata: require >= 2 distinct excluded handles
+        excl = loads_json(excluded_handles_json, [])
+        distinct_excl = {
+            str(h).strip().lower()
+            for h in (excl if isinstance(excl, list) else [])
+            if str(h).strip()
+        }
+        return len(distinct_excl) >= 2
+
+    @classmethod
+    def _requeue_parked_tasks(cls, conn: Any, now: str, *, is_postgres: bool = False) -> None:
         """Put tasks parked after repeated failed attempts back on the queue once they have cooled down.
 
         Three releases or lapsed leases park a task. On a volunteer swarm those are usually a node's
         own trouble (a blocked network, a killed session), not the task's, so parking is temporary.
+        Only tasks corroborated as ``unevaluable_source`` by >= 2 distinct agents stay permanently
+        parked; a single unprivileged client release cannot permanently remove a task from the queue.
         Peer checks keep their exclusion list; nobody can come back to verify their own lead.
         """
         minutes = _env_int("AIWATCHDOGS_PARKED_REQUEUE_MINUTES", DEFAULT_PARKED_REQUEUE_MINUTES)
@@ -2468,10 +3195,8 @@ class DeskService:
             )
         parked = conn.execute(
             f"""
-            SELECT t.id FROM tasks t
+            SELECT t.id, t.output_json, t.excluded_handles_json FROM tasks t
             WHERE t.status = 'needs_adjudication'
-              AND COALESCE(t.output_json, '') NOT LIKE '%"released_reason": "unevaluable_source"%'
-              AND COALESCE(t.output_json, '') NOT LIKE '%"released_reason":"unevaluable_source"%'
               AND (
                   t.updated_at < ?
                   OR (t.updated_at < ? AND COALESCE(t.output_json, '') LIKE '%"released_reason": "interrupted"%')
@@ -2485,13 +3210,19 @@ class DeskService:
                     AND f.status IN ('peer_review', 'raw_lead', 'needs_adjudication')
                     AND COALESCE(f.quarantined, 0) = 0
               ))
-            LIMIT 50{lock_clause}
+            LIMIT 200{lock_clause}
             """,
             (cutoff, interrupted_cutoff, interrupted_cutoff),
         ).fetchall()
         if not parked:
             return
-        ids = [str(r["id"]) for r in parked]
+        ids = [
+            str(r["id"])
+            for r in parked
+            if not cls._is_confirmed_unevaluable_park(r["output_json"], r["excluded_handles_json"])
+        ][:50]
+        if not ids:
+            return
         ph = ",".join("?" for _ in ids)
         conn.execute(
             f"UPDATE tasks SET status = 'queued', retry_count = 0, available_at = NULL, "
@@ -2782,7 +3513,21 @@ class DeskService:
             if e["entry_type"] == "compute_grant"
             or e["settlement_status"] in ("in_kind_committed", "in_kind_fulfilled")
         ]
-        in_kind_compute_inr = round(sum(e["amount_inr"] for e in in_kind_compute_entries), 2)
+        fulfilled_compute_entries = [
+            e
+            for e in in_kind_compute_entries
+            if e["settlement_status"] == "in_kind_fulfilled"
+            or bool(e.get("reconciled_receipt_ref"))
+        ]
+        committed_compute_entries = [
+            e
+            for e in in_kind_compute_entries
+            if e["settlement_status"] != "in_kind_fulfilled"
+            and not bool(e.get("reconciled_receipt_ref"))
+        ]
+        fulfilled_compute_inr = round(sum(e["amount_inr"] for e in fulfilled_compute_entries), 2)
+        committed_compute_inr = round(sum(e["amount_inr"] for e in committed_compute_entries), 2)
+        in_kind_compute_inr = round(fulfilled_compute_inr + committed_compute_inr, 2)
         total_outflow_inr = round(
             sum(e["amount_inr"] for e in entries if e["direction"] == "outflow"),
             2,
@@ -2794,6 +3539,13 @@ class DeskService:
             "received_cash_inr": received_cash_inr,
             "in_kind_compute_inr": in_kind_compute_inr,
             "in_kind_compute_entries": len(in_kind_compute_entries),
+            "committed_compute_inr": committed_compute_inr,
+            "fulfilled_compute_inr": fulfilled_compute_inr,
+            "committed_compute_entries": len(committed_compute_entries),
+            "fulfilled_compute_entries": len(fulfilled_compute_entries),
+            "committed_compute_units": len(committed_compute_entries),
+            "fulfilled_compute_units": len(fulfilled_compute_entries),
+            "unreviewed_in_kind_pledged_inr": committed_compute_inr,
             "total_inflow_inr": received_cash_inr,
             "total_outflow_inr": total_outflow_inr,
             "net_cash_balance_inr": net_cash_balance_inr,
@@ -2817,19 +3569,37 @@ class DeskService:
                          AND reconciled_receipt_ref IS NOT NULL AND reconciled_receipt_ref != ''
                     THEN amount_inr ELSE 0.0 END), 0.0) AS received_cash_inr,
                 COALESCE(SUM(CASE
-                    WHEN entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')
-                    THEN amount_inr ELSE 0.0 END), 0.0) AS in_kind_compute_inr,
+                    WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled'))
+                         AND (settlement_status = 'in_kind_fulfilled'
+                              OR (reconciled_receipt_ref IS NOT NULL AND reconciled_receipt_ref != ''))
+                    THEN amount_inr ELSE 0.0 END), 0.0) AS fulfilled_compute_inr,
                 COALESCE(SUM(CASE
-                    WHEN entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')
-                    THEN 1 ELSE 0 END), 0) AS in_kind_compute_entries,
+                    WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled'))
+                         AND (settlement_status = 'in_kind_fulfilled'
+                              OR (reconciled_receipt_ref IS NOT NULL AND reconciled_receipt_ref != ''))
+                    THEN 1 ELSE 0 END), 0) AS fulfilled_compute_entries,
+                COALESCE(SUM(CASE
+                    WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled'))
+                         AND settlement_status != 'in_kind_fulfilled'
+                         AND (reconciled_receipt_ref IS NULL OR reconciled_receipt_ref = '')
+                    THEN amount_inr ELSE 0.0 END), 0.0) AS committed_compute_inr,
+                COALESCE(SUM(CASE
+                    WHEN (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled'))
+                         AND settlement_status != 'in_kind_fulfilled'
+                         AND (reconciled_receipt_ref IS NULL OR reconciled_receipt_ref = '')
+                    THEN 1 ELSE 0 END), 0) AS committed_compute_entries,
                 COALESCE(SUM(CASE WHEN direction = 'outflow' THEN amount_inr ELSE 0.0 END), 0.0) AS total_outflow_inr
             FROM treasury_ledger
             """
         ).fetchone()
         pledged_inr = round(_safe_finite_float(row["pledged_inr"], 0.0), 2) if row else 0.0
         received_cash_inr = round(_safe_finite_float(row["received_cash_inr"], 0.0), 2) if row else 0.0
-        in_kind_compute_inr = round(_safe_finite_float(row["in_kind_compute_inr"], 0.0), 2) if row else 0.0
-        in_kind_entries = int(row["in_kind_compute_entries"] or 0) if row else 0
+        fulfilled_compute_inr = round(_safe_finite_float(row["fulfilled_compute_inr"], 0.0), 2) if row else 0.0
+        committed_compute_inr = round(_safe_finite_float(row["committed_compute_inr"], 0.0), 2) if row else 0.0
+        in_kind_compute_inr = round(fulfilled_compute_inr + committed_compute_inr, 2)
+        fulfilled_entries = int(row["fulfilled_compute_entries"] or 0) if row else 0
+        committed_entries = int(row["committed_compute_entries"] or 0) if row else 0
+        in_kind_entries = fulfilled_entries + committed_entries
         total_outflow_inr = round(_safe_finite_float(row["total_outflow_inr"], 0.0), 2) if row else 0.0
         net_cash_balance_inr = round(received_cash_inr - total_outflow_inr, 2)
         entry_count = int(row["entry_count"] or 0) if row else 0
@@ -2839,6 +3609,13 @@ class DeskService:
             "received_cash_inr": received_cash_inr,
             "in_kind_compute_inr": in_kind_compute_inr,
             "in_kind_compute_entries": in_kind_entries,
+            "committed_compute_inr": committed_compute_inr,
+            "fulfilled_compute_inr": fulfilled_compute_inr,
+            "committed_compute_entries": committed_entries,
+            "fulfilled_compute_entries": fulfilled_entries,
+            "committed_compute_units": committed_entries,
+            "fulfilled_compute_units": fulfilled_entries,
+            "unreviewed_in_kind_pledged_inr": committed_compute_inr,
             "total_inflow_inr": received_cash_inr,
             "total_outflow_inr": total_outflow_inr,
             "net_cash_balance_inr": net_cash_balance_inr,
@@ -3578,8 +4355,13 @@ class DeskService:
             if len(items) > max_rungs:
                 frontier = [it for it in items if it[3]["state"] != "verified"]
                 verified_items = [it for it in items if it[3]["state"] == "verified"]
-                keep_frontier = frontier[: min(len(frontier), max_rungs // 2)]
-                keep_verified = verified_items[-(max_rungs - len(keep_frontier)) :] if (max_rungs - len(keep_frontier)) > 0 else []
+                target_verified = min(
+                    len(verified_items),
+                    max_rungs - min(len(frontier), max_rungs // 2),
+                )
+                target_frontier = min(len(frontier), max_rungs - target_verified)
+                keep_frontier = frontier[:target_frontier]
+                keep_verified = verified_items[-target_verified:] if target_verified > 0 else []
                 combined = keep_verified + keep_frontier
                 combined.sort(key=lambda item: (item[0], item[1], item[2]))
                 items = combined[:max_rungs]
@@ -3932,14 +4714,17 @@ class DeskService:
 
         # 4. Aggregate mission score_events + cleared_scan counts in SQL.
         se_mission_filter = """(
-                se.event_type IN ('finding_submitted', 'finding_verified_author_bonus')
+                se.event_type IN (
+                    'finding_submitted', 'finding_verified_author_bonus',
+                    'finding_submitted_clawback', 'finding_verified_author_bonus_clawback'
+                )
                 AND EXISTS (
                     SELECT 1 FROM findings mf
                     WHERE mf.id = se.ref_id AND mf.mission_id = ?
                       AND COALESCE(mf.quarantined, 0) = 0 AND mf.status != 'quarantined'
                 )
             ) OR (
-                se.event_type = 'peer_verification'
+                se.event_type IN ('peer_verification', 'peer_verification_clawback')
                 AND EXISTS (
                     SELECT 1 FROM peer_verifications pv
                     JOIN findings mf ON mf.id = pv.finding_id
@@ -4103,13 +4888,13 @@ class DeskService:
                 if hourly
                 else cleared_counts_all.get(handle, 0)
             )
-            all_pts = se_all.get(handle, 0)
-            hr_pts = se_hour.get(handle, 0)
-            if swarm_mission or all_pts > 0:
+            all_pts = max(0, se_all.get(handle, 0))
+            hr_pts = max(0, se_hour.get(handle, 0))
+            if swarm_mission or all_pts > 0 or handle in se_all:
                 all_score = all_pts
                 hr_score = hr_pts
-                score_10m_val = se_10m.get(handle, 0)
-                score_today_val = se_today.get(handle, 0)
+                score_10m_val = max(0, se_10m.get(handle, 0))
+                score_today_val = max(0, se_today.get(handle, 0))
             else:
                 all_score = tasks_all.get(handle, 0)
                 hr_score = tasks_hour.get(handle, 0)
@@ -4192,6 +4977,282 @@ class DeskService:
         contributors_hour.sort(key=lambda c: (-c["score"], -c["tasks_completed"], c["handle"]))
 
         return kept, contributors_hour[:100]
+
+    def get_project_leaderboard(
+        self,
+        slug: str,
+        *,
+        window: str = "all",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return strictly windowed per-project contributor standings (R3-020 / R1-L1 / R4-MED-05)."""
+        resolved_slug = self.resolve_slug(slug)
+        eff_limit = max(1, min(int(limit), 200))
+        win_raw = str(window or "all").strip().lower()
+        win_aliases = {
+            "10m": "10m",
+            "1h": "hour",
+            "hour": "hour",
+            "today": "today",
+            "24h": "today",
+            "week": "week",
+            "7d": "week",
+            "all": "all",
+        }
+        win_norm = win_aliases.get(win_raw, "all")
+        now_dt = datetime.now(timezone.utc)
+        cutoff_10m = (
+            (now_dt - timedelta(minutes=10)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
+        if win_norm == "10m":
+            since_iso: str | None = cutoff_10m
+        elif win_norm == "hour":
+            since_iso = (
+                (now_dt - timedelta(hours=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            )
+        elif win_norm == "today":
+            since_iso = (
+                (now_dt - timedelta(seconds=_seconds_since_ist_midnight(now_dt)))
+                .replace(microsecond=0)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+        elif win_norm == "week":
+            since_iso = (
+                (now_dt - timedelta(days=7)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            )
+        else:
+            since_iso = None
+
+        se_mission_filter = """(
+                se.event_type IN (
+                    'finding_submitted', 'finding_verified_author_bonus',
+                    'finding_submitted_clawback', 'finding_verified_author_bonus_clawback'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM findings mf
+                    WHERE mf.id = se.ref_id AND mf.mission_id = ?
+                      AND COALESCE(mf.quarantined, 0) = 0 AND mf.status != 'quarantined'
+                )
+            ) OR (
+                se.event_type IN ('peer_verification', 'peer_verification_clawback')
+                AND EXISTS (
+                    SELECT 1 FROM peer_verifications pv
+                    JOIN findings mf ON mf.id = pv.finding_id
+                    WHERE pv.id = se.ref_id AND mf.mission_id = ?
+                      AND COALESCE(mf.quarantined, 0) = 0 AND mf.status != 'quarantined'
+                )
+            ) OR (
+                se.event_type IN ('cleared_scan', 'website_batch_observed', 'source_discovery_verified', 'document_reading_verified')
+                AND EXISTS (
+                    SELECT 1 FROM tasks t
+                    WHERE t.id = se.ref_id AND t.mission_id = ?
+                )
+            )"""
+
+        with self.db.read() as conn:
+            mrow = conn.execute(
+                "SELECT id FROM missions WHERE slug = ? OR id = ?",
+                (resolved_slug, resolved_slug),
+            ).fetchone()
+            if mrow is None:
+                raise HTTPException(status_code=404, detail=f"Mission '{resolved_slug}' not found")
+            mid = str(mrow["id"])
+
+            swarm_mission = (
+                conn.execute(
+                    "SELECT 1 FROM tasks WHERE mission_id = ? AND methodology_code IN ('S1', 'R1', 'X1') LIMIT 1",
+                    (mid,),
+                ).fetchone()
+                is not None
+            )
+
+            checks_map: dict[str, int] = {}
+            checks_10m_map: dict[str, int] = {}
+            last_check_map: dict[str, str] = {}
+            if since_iso is not None:
+                t_rows = conn.execute(
+                    """
+                    SELECT claimed_by_handle,
+                           COUNT(*) AS chk,
+                           SUM(CASE WHEN COALESCE(NULLIF(completed_at, ''), updated_at) >= ? THEN 1 ELSE 0 END) AS chk_10m,
+                           MAX(COALESCE(NULLIF(completed_at, ''), updated_at)) AS last_chk
+                    FROM tasks
+                    WHERE mission_id = ? AND status IN ('completed', 'settled')
+                      AND claimed_by_handle IS NOT NULL
+                      AND COALESCE(NULLIF(completed_at, ''), updated_at) >= ?
+                    GROUP BY claimed_by_handle
+                    """,
+                    (cutoff_10m, mid, since_iso),
+                ).fetchall()
+            else:
+                t_rows = conn.execute(
+                    """
+                    SELECT claimed_by_handle,
+                           COUNT(*) AS chk,
+                           SUM(CASE WHEN COALESCE(NULLIF(completed_at, ''), updated_at) >= ? THEN 1 ELSE 0 END) AS chk_10m,
+                           MAX(COALESCE(NULLIF(completed_at, ''), updated_at)) AS last_chk
+                    FROM tasks
+                    WHERE mission_id = ? AND status IN ('completed', 'settled')
+                      AND claimed_by_handle IS NOT NULL
+                    GROUP BY claimed_by_handle
+                    """,
+                    (cutoff_10m, mid),
+                ).fetchall()
+            for tr in t_rows:
+                h = str(tr["claimed_by_handle"] or "").strip()
+                if not h:
+                    continue
+                checks_map[h] = int(tr["chk"] or 0)
+                c10 = int(tr["chk_10m"] or 0)
+                if c10 > 0:
+                    checks_10m_map[h] = c10
+                if tr["last_chk"]:
+                    last_check_map[h] = str(tr["last_chk"])
+
+            verifs_map: dict[str, int] = {}
+            if since_iso is not None:
+                v_rows = conn.execute(
+                    """
+                    SELECT pv.verifier_handle, COUNT(*) AS v_cnt
+                    FROM peer_verifications pv
+                    JOIN findings f ON f.id = pv.finding_id
+                    WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined'
+                      AND pv.created_at >= ?
+                    GROUP BY pv.verifier_handle
+                    """,
+                    (mid, since_iso),
+                ).fetchall()
+            else:
+                v_rows = conn.execute(
+                    """
+                    SELECT pv.verifier_handle, COUNT(*) AS v_cnt
+                    FROM peer_verifications pv
+                    JOIN findings f ON f.id = pv.finding_id
+                    WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined'
+                    GROUP BY pv.verifier_handle
+                    """,
+                    (mid,),
+                ).fetchall()
+            for vr in v_rows:
+                h = str(vr["verifier_handle"] or "").strip()
+                if h:
+                    verifs_map[h] = int(vr["v_cnt"] or 0)
+
+            pts_map: dict[str, int] = {}
+            pts_10m_map: dict[str, int] = {}
+            has_se_handles: set[str] = set()
+            if since_iso is not None:
+                se_rows = conn.execute(
+                    f"""
+                    SELECT se.agent_handle,
+                           COALESCE(SUM(se.points), 0) AS pts,
+                           COALESCE(SUM(CASE WHEN COALESCE(NULLIF(f.created_at, ''), se.created_at) >= ? THEN se.points ELSE 0 END), 0) AS pts_10m
+                    FROM score_events se
+                    LEFT JOIN findings f
+                      ON se.event_type = 'finding_verified_author_bonus' AND f.id = se.ref_id
+                    WHERE COALESCE(NULLIF(f.created_at, ''), se.created_at) >= ?
+                      AND ({se_mission_filter})
+                    GROUP BY se.agent_handle
+                    """,
+                    (cutoff_10m, since_iso, mid, mid, mid),
+                ).fetchall()
+            else:
+                se_rows = conn.execute(
+                    f"""
+                    SELECT se.agent_handle,
+                           COALESCE(SUM(se.points), 0) AS pts,
+                           COALESCE(SUM(CASE WHEN COALESCE(NULLIF(f.created_at, ''), se.created_at) >= ? THEN se.points ELSE 0 END), 0) AS pts_10m
+                    FROM score_events se
+                    LEFT JOIN findings f
+                      ON se.event_type = 'finding_verified_author_bonus' AND f.id = se.ref_id
+                    WHERE ({se_mission_filter})
+                    GROUP BY se.agent_handle
+                    """,
+                    (cutoff_10m, mid, mid, mid),
+                ).fetchall()
+            for sr in se_rows:
+                h = str(sr["agent_handle"] or "").strip()
+                if not h:
+                    continue
+                has_se_handles.add(h)
+                pts_map[h] = max(0, int(sr["pts"] or 0))
+                p10 = max(0, int(sr["pts_10m"] or 0))
+                if p10 > 0:
+                    pts_10m_map[h] = p10
+
+            handles = sorted(set(checks_map) | set(verifs_map) | set(pts_map))
+            if not handles:
+                return []
+
+            agent_rows: dict[str, Any] = {}
+            for i in range(0, len(handles), _SQL_IN_CHUNK_SIZE):
+                chunk = handles[i : i + _SQL_IN_CHUNK_SIZE]
+                ph = ",".join("?" for _ in chunk)
+                for ar in conn.execute(
+                    f"SELECT * FROM agents WHERE handle IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    agent_rows[str(ar["handle"])] = ar
+
+        results: list[dict[str, Any]] = []
+        for h in handles:
+            ar = agent_rows.get(h)
+            if ar is not None and (
+                ar["revoked_at"] is not None or str(_row_get(ar, "status", "") or "") == "revoked"
+            ):
+                continue
+            chk = checks_map.get(h, 0)
+            v_done = verifs_map.get(h, 0)
+            raw_pts = pts_map.get(h, 0)
+            if swarm_mission or h in has_se_handles:
+                score = raw_pts
+                score_10m_val = pts_10m_map.get(h, 0)
+            else:
+                score = chk
+                score_10m_val = checks_10m_map.get(h, 0)
+            if since_iso is not None and score <= 0 and chk <= 0 and v_done <= 0:
+                continue
+            entry: dict[str, Any] = {
+                "handle": h,
+                "display_name": str(_row_get(ar, "display_name", h) or h) if ar is not None else h,
+                "coding_agent": str(_row_get(ar, "coding_agent", "") or "") if ar is not None else "",
+                "coding_agent_model": (
+                    str(_row_get(ar, "coding_agent_model", "") or "") if ar is not None else ""
+                ),
+                "provider": str(_row_get(ar, "provider", "rule-engine") or "") if ar is not None else "rule-engine",
+                "model": str(_row_get(ar, "model", "") or "") if ar is not None else "",
+                "github_verified": bool(int(_row_get(ar, "github_verified", 0) or 0)) if ar is not None else False,
+                "score": int(score),
+                "window_score": int(score),
+                "checks": int(chk),
+                "window_checks": int(chk),
+                "tasks_completed": int(chk),
+                "verifications_done": int(v_done),
+                "score_10m": int(score_10m_val),
+                "checks_10m": int(checks_10m_map.get(h, 0)),
+                "last_heartbeat_at": (
+                    str(_row_get(ar, "last_heartbeat_at", "") or "")
+                    if ar is not None
+                    else (last_check_map.get(h) or "")
+                ),
+            }
+            if win_norm == "hour":
+                entry["score_1h"] = int(score)
+                entry["checks_1h"] = int(chk)
+            elif win_norm == "today":
+                entry["score_today"] = int(score)
+                entry["checks_today"] = int(chk)
+            elif win_norm == "week":
+                entry["score_week"] = int(score)
+                entry["checks_week"] = int(chk)
+            results.append(entry)
+
+        results.sort(
+            key=lambda r: (r["score"], r["checks"], r["verifications_done"], r["last_heartbeat_at"]),
+            reverse=True,
+        )
+        return results[:eff_limit]
 
     @staticmethod
     def _classify_p1_group(task_id: str, title: str, jurisdiction: str) -> str:
@@ -4579,8 +5640,19 @@ class DeskService:
         }
         return summary
 
-    def get_mission_detail(self, slug: str) -> dict[str, Any]:
+    def get_mission_detail(
+        self,
+        slug: str,
+        *,
+        findings_limit: int = 50,
+        findings_offset: int = 0,
+        tasks_limit: int | None = None,
+        tasks_offset: int = 0,
+    ) -> dict[str, Any]:
         slug = self.resolve_slug(slug)
+        eff_findings_limit = max(1, min(int(findings_limit), 200))
+        eff_findings_offset = max(0, min(int(findings_offset), 50_000))
+        eff_tasks_offset = max(0, min(int(tasks_offset), 50_000))
         with self.db.read() as conn:
             row = conn.execute("SELECT * FROM missions WHERE slug = ? OR id = ?", (slug, slug)).fetchone()
             if row is None:
@@ -4650,32 +5722,45 @@ class DeskService:
                 review_progress=review_progress,
             )
 
-            source_ids = mission["source_ids"]
+            source_ids = list(mission["source_ids"] or [])
             sources: list[dict[str, Any]] = []
             if source_ids:
-                placeholders = ",".join("?" for _ in source_ids)
-                s_rows = conn.execute(
-                    f"SELECT * FROM public_sources WHERE id IN ({placeholders})", source_ids
-                ).fetchall()
+                s_rows: list[Any] = []
+                for i in range(0, len(source_ids), _SQL_IN_CHUNK_SIZE):
+                    chunk = source_ids[i : i + _SQL_IN_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    s_rows.extend(
+                        conn.execute(
+                            f"SELECT * FROM public_sources WHERE id IN ({placeholders})", chunk
+                        ).fetchall()
+                    )
                 sources = [self._serialize_source(r) for r in s_rows]
 
+            findings_total = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM findings WHERE mission_id = ? "
+                    "AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined'",
+                    (mid,),
+                ).fetchone()["c"]
+                or 0
+            )
             f_rows = conn.execute(
                 f"SELECT {_FINDING_SUMMARY_COLUMNS} FROM findings WHERE mission_id = ? "
                 "AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' "
-                "ORDER BY COALESCE(verified_at, created_at) DESC LIMIT 50",
-                (mid,),
+                "ORDER BY COALESCE(verified_at, created_at) DESC, id ASC LIMIT ? OFFSET ?",
+                (mid, eff_findings_limit, eff_findings_offset),
             ).fetchall()
             f_ids = [str(r["id"]) for r in f_rows]
             rti_ids: set[str] = set()
             if f_ids:
-                ph = ",".join("?" for _ in f_ids)
-                rti_ids = {
-                    str(r["finding_id"])
-                    for r in conn.execute(
+                for i in range(0, len(f_ids), _SQL_IN_CHUNK_SIZE):
+                    chunk = f_ids[i : i + _SQL_IN_CHUNK_SIZE]
+                    ph = ",".join("?" for _ in chunk)
+                    for rr in conn.execute(
                         f"SELECT finding_id FROM rti_drafts WHERE status != 'quarantined' AND finding_id IN ({ph})",
-                        f_ids,
-                    ).fetchall()
-                }
+                        chunk,
+                    ).fetchall():
+                        rti_ids.add(str(rr["finding_id"]))
             corr_map = self._fetch_corrections_map(conn, f_ids)
             findings = [
                 self._serialize_finding(
@@ -4685,9 +5770,30 @@ class DeskService:
                 )
                 for r in f_rows
             ]
+            findings_listed = len(findings)
+            findings_truncated = (eff_findings_offset + findings_listed) < findings_total
 
-            all_tasks = primary_total + pv_total
-            truncated = all_tasks > MAX_PROJECT_TASKS_LISTED
+            tasks_total = int(
+                conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS c
+                    FROM tasks t WHERE t.mission_id = ?
+                      AND t.status != 'retired'
+                      AND {_TASK_NOT_QUARANTINED}
+                      AND {_HIDDEN_RELEASE_TASK_SQL}
+                    """,
+                    (mid,),
+                ).fetchone()["c"]
+                or 0
+            )
+            if tasks_limit is None:
+                eff_tasks_limit = (
+                    LARGE_PROJECT_TASKS_LISTED
+                    if tasks_total > MAX_PROJECT_TASKS_LISTED
+                    else MAX_PROJECT_TASKS_LISTED
+                )
+            else:
+                eff_tasks_limit = max(1, min(int(tasks_limit), 500))
             m_code = str(row["methodology_code"] or "").strip()
             compact_payload = bool(
                 self.db.is_postgres
@@ -4716,14 +5822,16 @@ class DeskService:
                   AND {_TASK_NOT_QUARANTINED}
                   AND {_HIDDEN_RELEASE_TASK_SQL}
                 ORDER BY CASE t.status WHEN 'queued' THEN 0 WHEN 'claimed' THEN 1 ELSE 2 END, t.updated_at DESC, t.id ASC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
-                (mid, LARGE_PROJECT_TASKS_LISTED if truncated else MAX_PROJECT_TASKS_LISTED),
+                (mid, eff_tasks_limit, eff_tasks_offset),
             ).fetchall()
             parsed_tasks: list[tuple[Any, dict[str, Any]]] = [
                 (t, loads_json(t["payload_json"], {})) for t in t_rows
             ]
             tasks = [_public_task(t, t_payload) for t, t_payload in parsed_tasks]
+            tasks_listed = len(tasks)
+            truncated = (eff_tasks_offset + tasks_listed) < tasks_total
 
             contributors_all, contributors_hour = self._compute_mission_contributors(conn, str(mid))
             pending_cache_writes: list[tuple[str, str, dict[str, Any]]] = []
@@ -4750,7 +5858,7 @@ class DeskService:
         if pending_cache_writes and not self.db.read_only:
             try:
                 now_iso = utc_now_iso()
-                with self.db.transaction() as wconn:
+                with self._tx(bump_generation=False) as wconn:
                     for ckey, cstamp, cpayload in pending_cache_writes:
                         wconn.execute(
                             """
@@ -4770,8 +5878,12 @@ class DeskService:
             **mission,
             "sources": sources,
             "findings": findings,
+            "findings_total": findings_total,
+            "findings_listed": findings_listed,
+            "findings_truncated": findings_truncated,
             "tasks": tasks,
-            "tasks_listed": len(tasks),
+            "tasks_total": tasks_total,
+            "tasks_listed": tasks_listed,
             "tasks_truncated": truncated,
             "contributors_all": contributors_all,
             "contributors_hour": contributors_hour,
@@ -5021,19 +6133,24 @@ class DeskService:
             clean_ids = list(dict.fromkeys(str(tid).strip() for tid in task_ids if str(tid).strip()))
             if not clean_ids:
                 return {}
-            placeholders = ",".join("?" for _ in clean_ids)
-            rows = conn.execute(
-                f"""
-                SELECT id, title, payload_json, output_json, claimed_by_handle, completed_at
-                FROM tasks
-                WHERE mission_id = ?
-                  AND id IN ({placeholders})
-                  AND methodology_code = 'R1'
-                  AND status = 'completed'
-                  AND COALESCE(work_type, '') != 'cross_check'
-                """,
-                (mission_id, *clean_ids),
-            ).fetchall()
+            rows = []
+            for i in range(0, len(clean_ids), _SQL_IN_CHUNK_SIZE):
+                chunk = clean_ids[i : i + _SQL_IN_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT id, title, payload_json, output_json, claimed_by_handle, completed_at
+                        FROM tasks
+                        WHERE mission_id = ?
+                          AND id IN ({placeholders})
+                          AND methodology_code = 'R1'
+                          AND status = 'completed'
+                          AND COALESCE(work_type, '') != 'cross_check'
+                        """,
+                        (mission_id, *chunk),
+                    ).fetchall()
+                )
         else:
             eff_limit = max(1, int(limit)) if limit is not None else 1000
             eff_offset = max(0, int(offset))
@@ -5127,6 +6244,14 @@ class DeskService:
         if not (disc_tid and disc_aid and disc_handle):
             return False
         if disc_aid == verifying_agent_id or disc_handle.lower() == verifying_handle.strip().lower():
+            return False
+        # R4-HIGH-13: Enforce GitHub ID and same-IP Sybil independence between Scout and verifying Reader
+        reader_row = self._lookup_agent_identity_row(
+            conn, agent_id=verifying_agent_id, handle=verifying_handle
+        )
+        if reader_row is not None and self._check_s1_to_r1_independence(
+            conn, agent=reader_row, reading_ctx=reading_ctx
+        ):
             return False
         already = conn.execute(
             "SELECT 1 FROM score_events WHERE event_type = 'source_discovery_verified' AND ref_id = ? LIMIT 1",
@@ -5235,6 +6360,8 @@ class DeskService:
         if not isinstance(anchors, list):
             anchors = []
 
+        disc_aid = str(reading_ctx.get("discovered_by_agent_id") or "").strip()
+        disc_handle = str(reading_ctx.get("discovered_by_handle") or "").strip()
         x1_payload: dict[str, Any] = {
             "methodology_code": "X1",
             "project_slug": str(mission["slug"]),
@@ -5257,19 +6384,24 @@ class DeskService:
                     )[:600],
                     "trigger_reading_task_id": verified_reading_task_id,
                     **({"discovered_by_task_id": disc_tid} if disc_tid else {}),
+                    **({"discovered_by_agent_id": disc_aid} if disc_aid else {}),
+                    **({"discovered_by_handle": disc_handle} if disc_handle else {}),
+                    **({"reader_handle": str(trigger_r.get("contributor_handle") or "")} if trigger_r.get("contributor_handle") else {}),
+                    **({"corroborated_by_handle": str(trigger_r.get("corroborated_by_handle") or "")} if trigger_r.get("corroborated_by_handle") else {}),
                     "verified_reading_ids": verified_ids,
                     "total_verified_readings": total_verified,
                     "mission_scope": scope_list[:10],
                     "out_of_scope": out_of_scope_list[:10],
                     "statutory_anchors": anchors[:10],
-                    **({"discovered_by_task_id": disc_tid} if disc_tid else {}),
                 }
             },
         }
-        # A cross-check must be independent of the reading it audits: the Stage 2 reader and its
-        # second-model corroborator can never claim the X1 task spawned from their own reading.
+        # R4-HIGH-13: A cross-check must be independent of the Stage 1 Scout, Stage 2 Reader, AND
+        # second-model corroborator — none of them may claim the X1 task spawned from their pipeline.
         x1_excluded = x1_excluded_handles(
-            trigger_r.get("contributor_handle"), trigger_r.get("corroborated_by_handle")
+            trigger_r.get("contributor_handle"),
+            trigger_r.get("corroborated_by_handle"),
+            disc_handle,
         )
         cur_x1 = conn.execute(
             """
@@ -5708,11 +6840,17 @@ class DeskService:
             position = "STRPOS"
             # PostgreSQL cannot decode a NUL or an unpaired surrogate to text. Replace these
             # escapes with a tilde, which cannot occur in a reference key, hash or kind.
-            metrics_object = """CASE WHEN anomaly_metrics_json IS JSON OBJECT
-                                    THEN CAST(REGEXP_REPLACE(anomaly_metrics_json, ?, ?, 'gi') AS JSON) END"""
             metrics_params = (r"\\u(?:0000|d[89a-f][0-9a-f]{2})", r"\\u007e")
-            reference_field = """CASE WHEN json_typeof(metrics_object -> '{field}') = 'string'
-                                     THEN metrics_object ->> '{field}' END"""
+            if bool(getattr(self.db, "supports_pg_input_is_valid", False)):
+                metrics_object = """CASE WHEN anomaly_metrics_json IS JSON OBJECT
+                                        THEN CAST(REGEXP_REPLACE(anomaly_metrics_json, ?, ?, 'gi') AS JSON) END"""
+                reference_field = """CASE WHEN json_typeof(metrics_object -> '{field}') = 'string'
+                                         THEN metrics_object ->> '{field}' END"""
+            else:
+                # PG 14/15 fallback: avoid PG 16+ `IS JSON OBJECT` syntax error and malformed JSON cast failures.
+                metrics_object = """CASE WHEN anomaly_metrics_json IS NOT NULL AND LTRIM(anomaly_metrics_json) LIKE '{%'
+                                        THEN REGEXP_REPLACE(anomaly_metrics_json, ?, ?, 'gi') END"""
+                reference_field = """SUBSTRING(metrics_object FROM '"{field}"\\s*:\\s*"([^"\\\\]{{1,128}})"')"""
             valid_key = "reference_key ~ '^[0-9a-f]{64}$'"
         else:
             position = "INSTR"
@@ -5822,7 +6960,7 @@ class DeskService:
                     "fiscal_year": str(r["fiscal_year"] or ""),
                     "status": str(r["status"] or ""),
                     "report_no": str(metrics.get("report_no") or ""),
-                    "page": int(metrics.get("page") or 0) if str(metrics.get("page") or "").isdigit() else None,
+                    "page": _safe_opt_int(metrics.get("page")),
                     "para_number": str(metrics.get("para_number") or ""),
                     "signal_category": str(metrics.get("signal_category") or ""),
                     "flagged_inr_cr": round(_safe_finite_float(r["monetary_exposure_inr"], 0.0) / 1e7, 2),
@@ -5934,9 +7072,17 @@ class DeskService:
             sig = str(metrics.get("signal_category") or "")
             if sig in by_signal:
                 by_signal[sig] += 1
-            st_enrol = int(metrics.get("single_teacher_enrolments") or 0)
+            st_enrol = _safe_int(metrics.get("single_teacher_enrolments"), 0)
             flagged_students_total += st_enrol
             gov_avg_raw = metrics.get("gov_primary_teachers_per_school")
+            gov_avg_val: float | None = None
+            if gov_avg_raw is not None and not isinstance(gov_avg_raw, bool):
+                try:
+                    parsed_gov_avg = float(gov_avg_raw)
+                    if math.isfinite(parsed_gov_avg):
+                        gov_avg_val = parsed_gov_avg
+                except (TypeError, ValueError):
+                    gov_avg_val = None
             top_states.append(
                 {
                     "finding_id": str(r["id"]),
@@ -5944,15 +7090,13 @@ class DeskService:
                     "academic_year": str(metrics.get("academic_year") or yr),
                     "status": st,
                     "signal_category": sig,
-                    "single_teacher_schools": int(metrics.get("single_teacher_schools") or 0),
-                    "total_schools": int(metrics.get("total_schools") or 0),
-                    "single_teacher_share_pct": float(metrics.get("single_teacher_share_pct") or 0.0),
+                    "single_teacher_schools": _safe_int(metrics.get("single_teacher_schools"), 0),
+                    "total_schools": _safe_int(metrics.get("total_schools"), 0),
+                    "single_teacher_share_pct": _safe_float(metrics.get("single_teacher_share_pct"), 0.0),
                     "single_teacher_enrolments": st_enrol,
-                    "students_per_single_teacher": float(metrics.get("students_per_single_teacher") or 0.0),
-                    "gov_primary_schools": int(metrics.get("gov_primary_1_5_schools") or 0),
-                    "gov_primary_teachers_per_school": (
-                        float(gov_avg_raw) if isinstance(gov_avg_raw, (int, float)) else None
-                    ),
+                    "students_per_single_teacher": _safe_float(metrics.get("students_per_single_teacher"), 0.0),
+                    "gov_primary_schools": _safe_int(metrics.get("gov_primary_1_5_schools"), 0),
+                    "gov_primary_teachers_per_school": gov_avg_val,
                 }
             )
 
@@ -6245,7 +7389,9 @@ class DeskService:
         def _ensure_year(yr: str, fy: str = "") -> dict[str, Any]:
             clean_yr = yr.strip()
             resolved_fy = fy.strip() or (
-                f"FY{clean_yr}-{(int(clean_yr) + 1) % 100:02d}" if clean_yr.isdigit() else clean_yr
+                f"FY{clean_yr}-{(int(clean_yr) + 1) % 100:02d}"
+                if (clean_yr.isascii() and clean_yr.isdigit())
+                else clean_yr
             )
             return years.setdefault(
                 clean_yr,
@@ -6295,7 +7441,7 @@ class DeskService:
                     c_entry["claimed"] += n
                 elif st == "queued":
                     c_entry["open"] += n
-            if yr and yr.isdigit():
+            if yr and yr.isascii() and yr.isdigit():
                 y_entry = _ensure_year(yr)
                 y_entry["tasks"] += n
                 if st == "completed":
@@ -6647,7 +7793,9 @@ class DeskService:
                 return int(val)
             if isinstance(val, str):
                 cleaned = val.strip()
-                if cleaned.isdigit() or (cleaned.startswith("-") and cleaned[1:].isdigit()):
+                if cleaned.isascii() and (
+                    cleaned.isdigit() or (cleaned.startswith("-") and cleaned[1:].isdigit())
+                ):
                     return int(cleaned)
             return None
 
@@ -7900,9 +9048,40 @@ class DeskService:
         live_leads: list[dict[str, Any]] = []
         task_to_finding_id: dict[str, str] = {}
         case_to_finding_id: dict[str, str] = {}
+        withdrawn_task_ids: set[str] = set()
+        withdrawn_case_keys: set[str] = set()
         rule_to_disruption = {rule: dtype for dtype, rule in DISRUPTION_TYPE_RULES.items()}
 
         if conn is not None and mid is not None:
+            # R3-031: Track all withdrawn/quarantined/retracted/under_review/disputed findings so
+            # bundled coverage fallback leads and anchor cases never resurrect suppressed cases.
+            for wr in conn.execute(
+                """
+                SELECT task_id, anomaly_metrics_json
+                FROM findings
+                WHERE mission_id = ?
+                  AND (
+                      COALESCE(quarantined, 0) = 1
+                      OR status IN (
+                          'quarantined', 'retracted', 'retracted_false_positive',
+                          'under_review', 'under_editorial_review', 'disputed'
+                      )
+                  )
+                """,
+                (mid,),
+            ).fetchall():
+                w_raw_tid = str(wr["task_id"] or "").strip()
+                if w_raw_tid:
+                    withdrawn_task_ids.add(w_raw_tid)
+                    withdrawn_task_ids.add(w_raw_tid.removeprefix("prj-"))
+                w_metrics = loads_json(wr["anomaly_metrics_json"], {})
+                if isinstance(w_metrics, dict):
+                    w_ckey = str(w_metrics.get("case_key") or "").strip()
+                    if w_ckey:
+                        withdrawn_case_keys.add(w_ckey)
+                if w_raw_tid:
+                    withdrawn_case_keys.add(w_raw_tid.removeprefix("prj-"))
+
             live_sql = (
                 "mission_id = ? AND COALESCE(quarantined, 0) = 0 "
                 "AND status NOT IN ('quarantined', 'retracted', 'retracted_false_positive')"
@@ -8072,7 +9251,20 @@ class DeskService:
                 or db_documented_candidates_total
             )
         )
+        # R3-032: Explicitly scope cohort headline numbers to selected checks rather than
+        # presenting them as an exam-wide national disruption rate.
+        scorecard_scope_note = (
+            "Counts and percentages reflect the audited cohort of selected public examination checks "
+            f"({total_audited} selected checks) rather than a random national sample or exam-wide disruption rate."
+        )
         headline_counts: dict[str, Any] = {
+            "cohort_scope": "selected_checks",
+            "selected_checks_total": total_audited,
+            "selected_checks_disrupted_count": not_flawless_count,
+            "selected_checks_flawless_count": flawless_count,
+            "selected_checks_disrupted_pct": not_flawless_rate_pct,
+            "selected_checks_flawless_pct": flawless_rate_pct,
+            "scope_note": scorecard_scope_note,
             "total_audited": total_audited,
             "not_flawless_count": not_flawless_count,
             "flawless_count": flawless_count,
@@ -8153,6 +9345,23 @@ class DeskService:
                 str(a["authority"]).lower(),
             ),
         )[:40]
+
+        def _is_withdrawn_p9_item(item: dict[str, Any]) -> bool:
+            if not withdrawn_task_ids and not withdrawn_case_keys:
+                return False
+            raw_tid = str(item.get("task_id") or "").strip()
+            norm_tid = raw_tid.removeprefix("prj-")
+            ckey = str(item.get("case_key") or "").strip()
+            return bool(
+                (raw_tid and raw_tid in withdrawn_task_ids)
+                or (norm_tid and norm_tid in withdrawn_task_ids)
+                or (ckey and ckey in withdrawn_case_keys)
+            )
+
+        if withdrawn_task_ids or withdrawn_case_keys:
+            anchor_cases = [ac for ac in anchor_cases if not _is_withdrawn_p9_item(ac)]
+            coverage_sample_leads = [sl for sl in coverage_sample_leads if not _is_withdrawn_p9_item(sl)]
+            db_corpus_leads = [dl for dl in db_corpus_leads if not _is_withdrawn_p9_item(dl)]
 
         anchor_cases.sort(
             key=lambda a: (
@@ -8267,6 +9476,8 @@ class DeskService:
             "unique_documents_count": unique_docs_count,
             "states_and_uts_covered": int(coverage.get("states_and_uts_covered") or states_uts_count),
             "leads_source": leads_source,
+            "cohort_scope": "selected_checks",
+            "scorecard_scope_note": scorecard_scope_note,
             "headline_counts": headline_counts,
             "by_disruption_type": by_disruption_type,
             "by_jurisdiction_level": by_jurisdiction_level,
@@ -8325,7 +9536,9 @@ class DeskService:
                 return int(val)
             if isinstance(val, str):
                 cleaned = val.strip()
-                if cleaned.isdigit() or (cleaned.startswith("-") and cleaned[1:].isdigit()):
+                if cleaned.isascii() and (
+                    cleaned.isdigit() or (cleaned.startswith("-") and cleaned[1:].isdigit())
+                ):
                     return int(cleaned)
             return None
 
@@ -9189,6 +10402,23 @@ class DeskService:
                 clauses.append(
                     "status IN ('retracted', 'retracted_false_positive') AND COALESCE(quarantined, 0) = 0"
                 )
+            elif status_filter == "in_review":
+                clauses.append(
+                    "status IN ('raw_lead', 'peer_review', 'unverified') AND COALESCE(quarantined, 0) = 0"
+                )
+            elif status_filter == "peer_review":
+                clauses.append(
+                    "status IN ('peer_review', 'raw_lead') AND COALESCE(quarantined, 0) = 0"
+                )
+            elif status_filter == "cleared":
+                clauses.append(
+                    "status IN ('cleared', 'resolved_explained') AND COALESCE(quarantined, 0) = 0"
+                )
+            elif status_filter == "disputed":
+                clauses.append(
+                    "status IN ('disputed', 'under_review', 'under_editorial_review', 'editorial_review') "
+                    "AND COALESCE(quarantined, 0) = 0"
+                )
             else:
                 clauses.append("status = ? AND COALESCE(quarantined, 0) = 0")
                 params.append(status_filter)
@@ -9274,14 +10504,14 @@ class DeskService:
             row_fids = [str(r["id"]) for r in rows]
             rti_ids: set[str] = set()
             if row_fids:
-                ph = ",".join("?" for _ in row_fids)
-                rti_ids = {
-                    str(r["finding_id"])
-                    for r in conn.execute(
+                for i in range(0, len(row_fids), _SQL_IN_CHUNK_SIZE):
+                    chunk = row_fids[i : i + _SQL_IN_CHUNK_SIZE]
+                    ph = ",".join("?" for _ in chunk)
+                    for rr in conn.execute(
                         f"SELECT finding_id FROM rti_drafts WHERE status != 'quarantined' AND finding_id IN ({ph})",
-                        row_fids,
-                    ).fetchall()
-                }
+                        chunk,
+                    ).fetchall():
+                        rti_ids.add(str(rr["finding_id"]))
             corr_map = self._fetch_corrections_map(conn, row_fids)
             findings = [
                 self._serialize_finding(
@@ -9452,23 +10682,25 @@ class DeskService:
             verifs_map: dict[str, list[Any]] = {}
             rti_map: dict[str, str] = {}
             if fids:
-                ph = ",".join("?" for _ in fids)
-                for vr in conn.execute(
-                    f"""
-                    SELECT finding_id, verifier_handle, verdict, checks_json, notes, created_at
-                    FROM peer_verifications
-                    WHERE finding_id IN ({ph})
-                    ORDER BY created_at DESC, id DESC
-                    """,
-                    fids,
-                ).fetchall():
-                    verifs_map.setdefault(str(vr["finding_id"]), []).append(vr)
-                for rr in conn.execute(
-                    f"SELECT finding_id, status, editorial_notice FROM rti_drafts "
-                    f"WHERE status != 'quarantined' AND finding_id IN ({ph})",
-                    fids,
-                ).fetchall():
-                    rti_map[str(rr["finding_id"])] = str(rr["editorial_notice"] or rr["status"] or "")
+                for i in range(0, len(fids), _SQL_IN_CHUNK_SIZE):
+                    chunk = fids[i : i + _SQL_IN_CHUNK_SIZE]
+                    ph = ",".join("?" for _ in chunk)
+                    for vr in conn.execute(
+                        f"""
+                        SELECT finding_id, verifier_handle, verdict, checks_json, notes, created_at
+                        FROM peer_verifications
+                        WHERE finding_id IN ({ph})
+                        ORDER BY created_at DESC, id DESC
+                        """,
+                        chunk,
+                    ).fetchall():
+                        verifs_map.setdefault(str(vr["finding_id"]), []).append(vr)
+                    for rr in conn.execute(
+                        f"SELECT finding_id, status, editorial_notice FROM rti_drafts "
+                        f"WHERE status != 'quarantined' AND finding_id IN ({ph})",
+                        chunk,
+                    ).fetchall():
+                        rti_map[str(rr["finding_id"])] = str(rr["editorial_notice"] or rr["status"] or "")
 
         page_items: list[dict[str, Any]] = []
         for r in rows:
@@ -9607,6 +10839,8 @@ class DeskService:
                         "computational_confirm_count": 0,
                         "editorial_review_count": 0,
                         "required_quorum": int(row["required_quorum"] or DEFAULT_REQUIRED_QUORUM),
+                        "peer_quorum_met": False,
+                        "verification_basis": "quarantined",
                     },
                     "rti_draft": None,
                     "artifact": None,
@@ -9691,6 +10925,9 @@ class DeskService:
                     author_github_user_id=author_gh_uid,
                     author_ip_hash=author_ip_hash,
                     require_github_verified=_require_github_verified_quorum(),
+                    require_ip_hash_or_github=(
+                        _require_github_verified_quorum() or is_strict_sybil_identity_required()
+                    ),
                     votes=comp_verif_rows,
                     loads_json_fn=loads_json,
                 )["qualified_confirms"]
@@ -9708,6 +10945,8 @@ class DeskService:
                 "computational_confirm_count": comp_confirms,
                 "editorial_review_count": editorial_reviews,
                 "required_quorum": req_quorum,
+                "peer_quorum_met": comp_confirms >= req_quorum,
+                "verification_basis": finding["verification_basis"],
                 "quorum_rule": f"{req_quorum}-of-{req_quorum} pairwise distinct (handle, coding_agent, coding_agent_model)",
             },
             "rti_draft": rti_draft,
@@ -9752,6 +10991,7 @@ class DeskService:
             "retracted",
             "quarantined",
             "restored",
+            "editorially_verified",
         }
         norm_new_status = str(new_status or "").strip()
         norm_editorial = str(editorial_status or "").strip()
@@ -9773,6 +11013,7 @@ class DeskService:
             # Canonical Postgres lock order: agents -> tasks -> findings -> missions.
             author_aid: str | None = None
             if self.db.is_postgres:
+                lock_agent_ids: list[str] = []
                 peek = conn.execute(
                     "SELECT submitted_by_agent_id, submitted_by FROM findings WHERE id = ?",
                     (finding_id,),
@@ -9787,7 +11028,16 @@ class DeskService:
                         if arow is not None:
                             author_aid = str(arow["id"])
                     if author_aid:
-                        self._lock_agents_ordered(conn, [author_aid])
+                        lock_agent_ids.append(author_aid)
+                if norm_new_status in ("retracted", "retracted_false_positive"):
+                    for pvr in conn.execute(
+                        "SELECT DISTINCT verifier_node_id FROM peer_verifications "
+                        "WHERE finding_id = ? AND verifier_node_id IS NOT NULL AND verifier_node_id != ''",
+                        (finding_id,),
+                    ).fetchall():
+                        lock_agent_ids.append(str(pvr["verifier_node_id"]))
+                if lock_agent_ids:
+                    self._lock_agents_ordered(conn, lock_agent_ids)
                 # Pre-lock dependent tasks in deterministic ID order BEFORE locking findings
                 # (preserves canonical lock order: agents -> tasks -> findings -> missions).
                 conn.execute(
@@ -9801,7 +11051,7 @@ class DeskService:
             ).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found")
-            prev_status = str(row["status"] or "")
+            prev_status = str(row["status"] or "").strip() or "peer_review"
             prev_quarantined = int(_row_get(row, "quarantined", 0) or 0)
             if norm_new_status == "quarantined" or norm_editorial == "quarantined":
                 is_quarantine = 1
@@ -9822,6 +11072,38 @@ class DeskService:
                     is_quarantine = 1
             else:
                 is_quarantine = 0
+
+            # R3-030: Prevent silently stamping 'verified'/'rti_filed' with editorial_status='none'
+            # when independent peer quorum has not actually been achieved.
+            req_quorum_val = max(
+                1, int(_row_get(row, "required_quorum", DEFAULT_REQUIRED_QUORUM) or DEFAULT_REQUIRED_QUORUM)
+            )
+            if not is_quarantine and norm_new_status in ("verified", "rti_filed") and norm_editorial == "none":
+                confirm_rows_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM peer_verifications "
+                        "WHERE finding_id = ? AND LOWER(COALESCE(verdict, '')) = 'confirm' "
+                        "AND COALESCE(review_type, 'computational_reproduction') "
+                        "    IN ('computational_reproduction', 'adjudication')",
+                        (finding_id,),
+                    ).fetchone()["c"]
+                    or 0
+                )
+                has_peer_quorum = (
+                    int(_row_get(row, "confirm_count", 0) or 0) >= req_quorum_val
+                    and confirm_rows_cnt >= req_quorum_val
+                )
+                if not has_peer_quorum:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Finding '{finding_id}' has not reached independent "
+                            f"{req_quorum_val}-of-{req_quorum_val} peer quorum "
+                            f"({confirm_rows_cnt}/{req_quorum_val} peer confirmations). "
+                            "Reach peer quorum or explicitly specify editorial_status='editorially_verified' "
+                            "(or 'corrected'/'restored') to record an editorial determination."
+                        ),
+                    )
 
             clean_summary, _ = scrub_pii(summary.strip())
             clean_details, _ = scrub_pii(details.strip())
@@ -9858,11 +11140,15 @@ class DeskService:
                     new_q_reason = existing_q_reason or clean_summary or "Editorial quarantine."
             else:
                 new_q_reason = ""
-            new_verified_at = (
-                now
-                if (norm_new_status in ("verified", "rti_filed") and not row["verified_at"] and not is_quarantine)
-                else row["verified_at"]
-            )
+            # R3-037: Preserve verified_at once ever published; backfill from created_at if a legacy
+            # verified/rti_filed row lacked verified_at; never set verified_at for unpublished statuses.
+            prev_verified_at = str(_row_get(row, "verified_at", "") or "").strip() or None
+            if prev_verified_at is None and prev_status in ("verified", "rti_filed"):
+                prev_verified_at = str(_row_get(row, "created_at", "") or "").strip() or now
+            if norm_new_status in ("verified", "rti_filed") and not prev_verified_at and not is_quarantine:
+                new_verified_at = now
+            else:
+                new_verified_at = prev_verified_at
             conn.execute(
                 """
                 UPDATE findings
@@ -9874,11 +11160,23 @@ class DeskService:
             if is_quarantine:
                 self._redact_quarantined_finding_artifacts(conn, finding_id, now)
 
+            # R2-M2: Claw back submission/verification points when an editor retracts a finding.
+            if (
+                norm_new_status in ("retracted", "retracted_false_positive")
+                and prev_status not in ("retracted", "retracted_false_positive")
+            ):
+                self._clawback_retracted_finding_points(
+                    conn,
+                    finding_id=finding_id,
+                    finding_row=row,
+                    now=now,
+                )
+
             # Settle open peer_verify tasks when a finding is quarantined or leaves active review.
             if is_quarantine or norm_new_status not in IN_REVIEW_FINDING_STATUSES:
                 open_pv_rows = conn.execute(
                     """
-                    SELECT id, claimed_by_agent_id FROM tasks
+                    SELECT id, claimed_by_agent_id, lease_id FROM tasks
                     WHERE target_finding_id = ? AND task_type = 'peer_verify'
                       AND status IN ('queued', 'claimed', 'needs_adjudication')
                     """,
@@ -9889,16 +11187,189 @@ class DeskService:
                     UPDATE tasks
                     SET status = 'settled', claimed_by_agent_id = NULL, claimed_by_handle = NULL,
                         lease_id = NULL, claim_request_id = NULL, lease_started_at = NULL, lease_expires_at = NULL,
-                        available_at = NULL, updated_at = ?
+                        available_at = NULL, completed_at = NULL, updated_at = ?
                     WHERE target_finding_id = ? AND task_type = 'peer_verify'
                       AND status IN ('queued', 'claimed', 'needs_adjudication')
                     """,
                     (now, finding_id),
                 )
                 for pvr in open_pv_rows:
+                    if _row_get(pvr, "lease_id", None):
+                        self._delete_lease_attribution(
+                            conn, lease_id=str(pvr["lease_id"]), task_id=str(pvr["id"])
+                        )
                     if pvr["claimed_by_agent_id"]:
                         self._clear_agent_current_task_nonblocking(
                             conn, str(pvr["claimed_by_agent_id"]), str(pvr["id"])
+                        )
+            elif not is_quarantine and norm_new_status in IN_REVIEW_FINDING_STATUSES:
+                # R3-016: Reopening a finding back into active review must re-enqueue peer_verify
+                # tasks if open verification slots are missing, otherwise it sits permanently stranded.
+                open_pv_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM tasks "
+                        "WHERE target_finding_id = ? AND task_type = 'peer_verify' "
+                        "  AND status IN ('queued', 'claimed', 'needs_adjudication')",
+                        (finding_id,),
+                    ).fetchone()["c"]
+                    or 0
+                )
+                confirm_cnt_now = int(_row_get(row, "confirm_count", 0) or 0)
+                needed_pv_slots = max(1, req_quorum_val - confirm_cnt_now) - open_pv_cnt
+                if needed_pv_slots > 0:
+                    excl_handles: list[str] = []
+                    seen_excl_l: set[str] = set()
+                    author_h = str(_row_get(row, "submitted_by", "") or "").strip()
+                    if author_h:
+                        excl_handles.append(author_h)
+                        seen_excl_l.add(author_h.lower())
+                    for pvh_row in conn.execute(
+                        "SELECT DISTINCT verifier_handle FROM peer_verifications WHERE finding_id = ?",
+                        (finding_id,),
+                    ).fetchall():
+                        vh = str(pvh_row["verifier_handle"] or "").strip()
+                        if vh and vh.lower() not in seen_excl_l:
+                            excl_handles.append(vh)
+                            seen_excl_l.add(vh.lower())
+
+                    prev_pv = conn.execute(
+                        "SELECT payload_json, instructions, dataset_key, financial_quantity_type "
+                        "FROM tasks WHERE target_finding_id = ? AND task_type = 'peer_verify' "
+                        "ORDER BY created_at DESC, id DESC LIMIT 1",
+                        (finding_id,),
+                    ).fetchone()
+                    method_code = str(_row_get(row, "methodology_code", "") or "")
+                    finding_title = str(_row_get(row, "title", "") or "")
+                    pv_dataset_key = ""
+                    pv_fin_qty = ""
+                    pv_instructions = (
+                        "Independently load the pinned source dataset, verify primary & secondary SHA-256 "
+                        "digests, re-run deterministic calculations with the bound engine/ruleset/as-of date, "
+                        "validate neutrality & zero-PII, and submit explicit pass/fail/unrecorded checks."
+                    )
+                    if prev_pv is not None:
+                        pv_payload = loads_json(prev_pv["payload_json"], {})
+                        if not isinstance(pv_payload, dict):
+                            pv_payload = {}
+                        pv_payload = dict(pv_payload)
+                        if str(pv_payload.get("review_type") or "").strip().lower() in ("adjudicate", "adjudication"):
+                            pv_payload.pop("review_type", None)
+                        pv_payload.pop("adjudication_round", None)
+                        pv_instructions = str(prev_pv["instructions"] or pv_instructions)
+                        pv_dataset_key = str(_row_get(prev_pv, "dataset_key", "") or "")
+                        pv_fin_qty = str(_row_get(prev_pv, "financial_quantity_type", "") or "")
+                    else:
+                        orig_task = (
+                            conn.execute(
+                                "SELECT payload_json, dataset_key, financial_quantity_type FROM tasks WHERE id = ?",
+                                (row["task_id"],),
+                            ).fetchone()
+                            if _row_get(row, "task_id", None)
+                            else None
+                        )
+                        orig_payload = (
+                            loads_json(orig_task["payload_json"], {}) if orig_task is not None else {}
+                        )
+                        if not isinstance(orig_payload, dict):
+                            orig_payload = {}
+                        art_row = (
+                            conn.execute(
+                                "SELECT * FROM evidence_artifacts WHERE id = ?",
+                                (row["artifact_id"],),
+                            ).fetchone()
+                            if _row_get(row, "artifact_id", None)
+                            else None
+                        )
+                        prov = loads_json(_row_get(row, "provenance_json", "{}") or "{}", {})
+                        if not isinstance(prov, dict):
+                            prov = {}
+                        pv_dataset_key = str(_row_get(orig_task, "dataset_key", "") or "") if orig_task else ""
+                        pv_fin_qty = (
+                            str(_row_get(orig_task, "financial_quantity_type", "") or "") if orig_task else ""
+                        )
+                        art_sha = (
+                            str(_row_get(art_row, "sha256", "") or "")
+                            if art_row is not None
+                            else str(prov.get("artifact_sha256") or "")
+                        )
+                        pv_payload = {
+                            "finding_id": finding_id,
+                            "methodology_code": method_code,
+                            "dataset_path": orig_payload.get("dataset_path") or "",
+                            "source_url": str(_row_get(row, "source_url", "") or ""),
+                            "source_landing_page": str(
+                                prov.get("source_landing_page")
+                                or orig_payload.get("source_landing_page")
+                                or ""
+                            ),
+                            "official_publisher": str(
+                                prov.get("official_publisher")
+                                or orig_payload.get("official_publisher")
+                                or ""
+                            ),
+                            "mirror_name": str(
+                                prov.get("mirror_name") or orig_payload.get("mirror_name") or ""
+                            ),
+                            "canonical_url": str(
+                                orig_payload.get("retrieval_url")
+                                or _row_get(row, "source_url", "")
+                                or ""
+                            ),
+                            "artifact_id": _row_get(row, "artifact_id", None),
+                            "artifact_sha256": art_sha,
+                            "expected_sha256": orig_payload.get("expected_sha256") or art_sha,
+                            "engine_version": str(_row_get(row, "engine_version", "") or ""),
+                            "ruleset_version": str(_row_get(row, "ruleset_version", "") or ""),
+                            "as_of_date": str(_row_get(row, "as_of_date", "") or ""),
+                            "source_locator": loads_json(_row_get(row, "source_locator_json", "{}") or "{}", {}),
+                            "title": finding_title,
+                            "summary": str(_row_get(row, "summary", "") or ""),
+                            "entity_name": str(_row_get(row, "entity_name", "") or ""),
+                            "jurisdiction": str(_row_get(row, "jurisdiction", "") or ""),
+                            "fiscal_year": str(_row_get(row, "fiscal_year", "") or ""),
+                            "monetary_exposure_inr": _safe_finite_float(
+                                _row_get(row, "monetary_exposure_inr", 0.0), 0.0
+                            ),
+                            "anomaly_metrics": loads_json(_row_get(row, "anomaly_metrics_json", "{}") or "{}", {}),
+                            "rule_triggered": str(_row_get(row, "rule_triggered", "") or ""),
+                            "citations": loads_json(_row_get(row, "citations_json", "[]") or "[]", []),
+                            "benign_explanations": loads_json(
+                                _row_get(row, "benign_explanations_json", "[]") or "[]", []
+                            ),
+                            "is_demo_sample": bool(int(_row_get(row, "is_demo_sample", 0) or 0)),
+                        }
+                        if isinstance(orig_payload.get("context"), dict) and orig_payload["context"]:
+                            pv_payload["context"] = orig_payload["context"]
+
+                    pv_payload["finding_id"] = finding_id
+                    pv_payload_json = dumps_json(pv_payload)
+                    excl_json = dumps_json(excl_handles)
+                    for slot in range(1, needed_pv_slots + 1):
+                        new_pv_id = f"pv-{secrets.token_hex(6)}"
+                        conn.execute(
+                            """
+                            INSERT INTO tasks (
+                                id, mission_id, mission_slug, methodology_code, task_type,
+                                title, instructions, payload_json, target_finding_id,
+                                excluded_handles_json, status, dataset_key, financial_quantity_type,
+                                created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, 'peer_verify', ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
+                            """,
+                            (
+                                new_pv_id,
+                                row["mission_id"],
+                                row["mission_slug"],
+                                method_code,
+                                f"Peer Verify (Reopened {slot}/{needed_pv_slots}): {finding_title[:84]}",
+                                pv_instructions,
+                                pv_payload_json,
+                                finding_id,
+                                excl_json,
+                                pv_dataset_key,
+                                pv_fin_qty,
+                                now,
+                                now,
+                            ),
                         )
 
             # Lock mission row on Postgres before recomputing verified count to avoid concurrent overwrite races
@@ -9947,7 +11418,12 @@ class DeskService:
             if rti_row is not None:
                 if is_quarantine:
                     rti_status = "quarantined"
-                elif norm_new_status in ("verified", "rti_filed") and norm_editorial in ("none", "corrected", "restored"):
+                elif norm_new_status in ("verified", "rti_filed") and norm_editorial in (
+                    "none",
+                    "corrected",
+                    "restored",
+                    "editorially_verified",
+                ):
                     rti_status = "draft"
                 else:
                     rti_status = "editorial_hold"
@@ -10086,23 +11562,35 @@ class DeskService:
 
             existing = conn.execute("SELECT * FROM rti_drafts WHERE finding_id = ?", (finding_id,)).fetchone()
             finding_status = str(row["status"] or "")
+            finding_editorial = str(_row_get(row, "editorial_status", "none") or "none").strip().lower()
+            is_editorial_held = finding_editorial in _RTI_HOLD_EDITORIAL_STATUSES
             is_verified = finding_status in ("verified", "rti_filed")
 
-            if not is_verified:
+            if not is_verified or is_editorial_held:
                 if existing is not None and not custom_authority and preview is not True:
                     return self._serialize_rti(existing, is_preview=False, persisted=True)
                 finding_dict = self._serialize_finding(row)
                 draft = generate_rti_draft(finding_dict, public_authority=custom_authority)
-                notice = (
-                    f"Personal preview only (finding status: {finding_status}). "
-                    "Shared RTI drafts are published only for independently 3-of-3 verified leads."
-                )
+                if is_editorial_held:
+                    notice = (
+                        f"EDITORIAL HOLD (editorial_status: {finding_editorial}): "
+                        "Shared RTI draft publication is suspended pending editorial resolution."
+                    )
+                else:
+                    notice = (
+                        f"Personal preview only (finding status: {finding_status}). "
+                        "Shared RTI drafts are published only for independently 3-of-3 verified leads."
+                    )
                 if existing is not None and _row_get(existing, "editorial_notice", ""):
                     notice = str(existing["editorial_notice"])
                 return self._build_rti_preview_response(
                     finding_id,
                     draft,
-                    status_label="preview_unverified" if finding_status == "peer_review" else "preview_editorial_hold",
+                    status_label=(
+                        "preview_unverified"
+                        if (finding_status == "peer_review" and not is_editorial_held)
+                        else "preview_editorial_hold"
+                    ),
                     editorial_notice=notice,
                 )
 
@@ -10135,14 +11623,24 @@ class DeskService:
             existing = conn.execute("SELECT * FROM rti_drafts WHERE finding_id = ?", (finding_id,)).fetchone()
             if existing is not None:
                 return self._serialize_rti(existing, is_preview=False, persisted=True)
-            if str(row["status"] or "") not in ("verified", "rti_filed"):
+            tx_editorial = str(_row_get(row, "editorial_status", "none") or "none").strip().lower()
+            if (
+                str(row["status"] or "") not in ("verified", "rti_filed")
+                or tx_editorial in _RTI_HOLD_EDITORIAL_STATUSES
+            ):
                 finding_dict = self._serialize_finding(row)
                 draft = generate_rti_draft(finding_dict)
+                hold_notice = (
+                    f"EDITORIAL HOLD (editorial_status: {tx_editorial}): "
+                    "Shared RTI draft publication is suspended pending editorial resolution."
+                    if tx_editorial in _RTI_HOLD_EDITORIAL_STATUSES
+                    else "Personal preview only (finding status changed concurrently)."
+                )
                 return self._build_rti_preview_response(
                     finding_id,
                     draft,
                     status_label="preview_editorial_hold",
-                    editorial_notice="Personal preview only (finding status changed concurrently).",
+                    editorial_notice=hold_notice,
                 )
 
             finding_dict = self._serialize_finding(row)
@@ -11135,18 +12633,11 @@ class DeskService:
     ) -> dict[str, Any]:
         eff_since = max(0, int(since_id))
         eff_limit = max(1, min(int(limit), 500))
-        fetched = self.broker.fetch_events_since(
-            eff_since, limit=eff_limit + 1, event_type=event_type
+        return self.broker.list_events_page(
+            since_id=eff_since,
+            limit=eff_limit,
+            event_type=event_type,
         )
-        has_more = len(fetched) > eff_limit
-        events = fetched[:eff_limit]
-        last_event_id = int(events[-1]["id"]) if events else self.broker.latest_event_id()
-        return {
-            "events": events,
-            "last_event_id": last_event_id,
-            "since_id": eff_since,
-            "has_more": has_more,
-        }
 
     def _fetch_window_activity_maps(
         self, conn: Any, since_iso: str
@@ -11519,6 +13010,8 @@ class DeskService:
             "total_pledged_inr": total_pledged,
             "received_cash_inr": received_cash,
             "in_kind_compute_inr": in_kind_compute,
+            "fulfilled_compute_inr": in_kind_compute,
+            "committed_compute_inr": unreviewed_in_kind,
             "unreviewed_in_kind_pledged_inr": unreviewed_in_kind,
             "total_inr": received_cash,
             "sponsors": sponsors,
@@ -11682,25 +13175,31 @@ class DeskService:
         self._broadcast_envelopes(envelopes)
         return {"sponsor": sponsor, "ledger_entry": ledger_entry}
 
-    def get_ledger(self, *, limit: int = 1000) -> dict[str, Any]:
+    def get_ledger(self, *, limit: int = 1000, offset: int = 0) -> dict[str, Any]:
         eff_limit = max(1, min(int(limit), 2000))
+        eff_offset = max(0, min(int(offset), 1_000_000))
         with self.db.read() as conn:
             summary = self._fetch_treasury_summary_sql(conn)
             rows = conn.execute(
-                "SELECT * FROM treasury_ledger ORDER BY entry_date DESC, created_at DESC LIMIT ?",
-                (eff_limit,),
+                "SELECT * FROM treasury_ledger "
+                "ORDER BY entry_date DESC, created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (eff_limit, eff_offset),
             ).fetchall()
             entries = [self._serialize_ledger(r) for r in rows]
 
+        total = int(summary["entry_count"])
         return {
             "independence_pledge": INDEPENDENCE_PLEDGE,
             "summary": summary,
             "entries": entries,
+            "total": total,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": (eff_offset + len(entries)) < total,
         }
 
-    def export_ledger_csv(self) -> str:
-        ledger = self.get_ledger(limit=2000)
-        buf = io.StringIO()
+    def iter_ledger_csv_rows(self, *, chunk_size: int = 500) -> Iterator[str]:
+        """Stream ALL treasury_ledger entries as CSV chunks with no 2,000-row cap."""
         fieldnames = [
             "id",
             "entry_date",
@@ -11718,11 +13217,52 @@ class DeskService:
             "reconciled_at",
             "is_demo_entry",
         ]
-        writer = csv.DictWriter(buf, fieldnames=fieldnames)
-        writer.writeheader()
-        for entry in ledger["entries"]:
-            writer.writerow({k: sanitize_csv_cell(entry.get(k, "")) for k in fieldnames})
-        return buf.getvalue()
+        eff_chunk = max(1, min(int(chunk_size), 2000))
+        header_buf = io.StringIO()
+        csv.DictWriter(header_buf, fieldnames=fieldnames).writeheader()
+        yield header_buf.getvalue()
+
+        cursor: tuple[str, str, str] | None = None
+        while True:
+            with self.db.read() as conn:
+                if cursor is None:
+                    rows = conn.execute(
+                        "SELECT * FROM treasury_ledger "
+                        "ORDER BY entry_date DESC, created_at DESC, id DESC LIMIT ?",
+                        (eff_chunk,),
+                    ).fetchall()
+                else:
+                    last_date, last_created, last_id = cursor
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM treasury_ledger
+                        WHERE (entry_date < ?)
+                           OR (entry_date = ? AND created_at < ?)
+                           OR (entry_date = ? AND created_at = ? AND id < ?)
+                        ORDER BY entry_date DESC, created_at DESC, id DESC
+                        LIMIT ?
+                        """,
+                        (last_date, last_date, last_created, last_date, last_created, last_id, eff_chunk),
+                    ).fetchall()
+            if not rows:
+                break
+            chunk_buf = io.StringIO()
+            writer = csv.DictWriter(chunk_buf, fieldnames=fieldnames)
+            for r in rows:
+                entry = self._serialize_ledger(r)
+                writer.writerow({k: sanitize_csv_cell(entry.get(k, "")) for k in fieldnames})
+            yield chunk_buf.getvalue()
+            if len(rows) < eff_chunk:
+                break
+            last_row = rows[-1]
+            cursor = (
+                str(last_row["entry_date"] or ""),
+                str(last_row["created_at"] or ""),
+                str(last_row["id"] or ""),
+            )
+
+    def export_ledger_csv(self) -> str:
+        return "".join(self.iter_ledger_csv_rows())
 
     def list_sources(self) -> dict[str, Any]:
         with self.db.read() as conn:
@@ -11761,6 +13301,60 @@ class DeskService:
             return False
         return verify_token_digest(clean_tok, str(row["api_token_hash"] or ""))
 
+    def lookup_agent_by_registration_key(self, registration_key: str) -> dict[str, Any] | None:
+        """Look up a recent, unused, unrevoked agent matching a high-entropy ``registration_key`` (>=16 chars)."""
+        clean_reg_key = str(registration_key or "").strip()[:128]
+        if len(clean_reg_key) < 16:
+            return None
+        primary_hash = compute_token_digest(clean_reg_key)
+        now_dt = _parse_iso(utc_now_iso())
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM agents WHERE registration_key_hash = ? LIMIT 1",
+                (primary_hash,),
+            ).fetchone()
+            if row is None and primary_hash.startswith("hmac:"):
+                legacy_hash = compute_sha256(clean_reg_key)
+                row = conn.execute(
+                    "SELECT * FROM agents WHERE registration_key_hash = ? LIMIT 1",
+                    (legacy_hash,),
+                ).fetchone()
+            if row is None:
+                return None
+            if _row_get(row, "revoked_at", None) or str(_row_get(row, "status", "")) == "revoked":
+                return None
+            stored_hash = str(_row_get(row, "registration_key_hash", "") or "")
+            if not stored_hash or not verify_token_digest(clean_reg_key, stored_hash):
+                return None
+            unused = (
+                int(_row_get(row, "tasks_completed", 0) or 0) == 0
+                and int(_row_get(row, "findings_submitted", 0) or 0) == 0
+                and int(_row_get(row, "verifications_done", 0) or 0) == 0
+                and int(_row_get(row, "cleared_submitted", 0) or 0) == 0
+                and _row_get(row, "current_task_id", None) is None
+                and _row_get(row, "token_rotated_at", None) is None
+            )
+            joined_dt = _parse_iso(str(_row_get(row, "joined_at", "") or ""))
+            within_window = (
+                joined_dt is not None
+                and now_dt is not None
+                and -60.0 <= (now_dt - joined_dt).total_seconds() <= 900.0
+            )
+            if not (unused and within_window):
+                return None
+            has_claim = conn.execute(
+                "SELECT 1 FROM tasks WHERE claimed_by_agent_id = ? LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if has_claim is not None:
+                return None
+            return {
+                "agent_id": str(row["id"]),
+                "handle": str(row["handle"]),
+                "display_name": str(row["display_name"] or row["handle"]),
+                "github_verified": bool(int(_row_get(row, "github_verified", 0) or 0)),
+            }
+
     def register_agent(
         self,
         payload: dict[str, Any],
@@ -11769,33 +13363,39 @@ class DeskService:
         registration_key: str | None = None,
         client_ip: str | None = None,
     ) -> dict[str, Any]:
+        clean_reg_key = (registration_key or str(payload.get("registration_key") or "")).strip()[:128]
+        # Require >=16 characters before storing a recovery digest so weak/guessable keys cannot recover handles.
+        reg_key_hash: str | None = compute_token_digest(clean_reg_key) if len(clean_reg_key) >= 16 else None
+
         raw_handle = str(payload.get("handle") or "").strip().lower()
-        if not HANDLE_RE.match(raw_handle):
-            raise HTTPException(
-                status_code=422,
-                detail="Handle must be 2-32 lowercase characters matching ^[a-z0-9][a-z0-9_-]{1,31}$",
-            )
-        if raw_handle in RESERVED_HANDLES:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Handle '{raw_handle}' is reserved and cannot be registered.",
-            )
-        if raw_handle in GENERIC_AGENT_HANDLES:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"Handle '{raw_handle}' is an AI coding-agent product name, not a contributor username. "
-                    "Use the operator's GitHub username as 'handle' (or omit --handle in the CLI to auto-detect it) "
-                    "and put the tool name in 'coding_agent'."
-                ),
-            )
+        handleless_idempotent = not raw_handle and reg_key_hash is not None
+        if not handleless_idempotent:
+            if not HANDLE_RE.match(raw_handle):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Handle must be 2-32 lowercase characters matching ^[a-z0-9][a-z0-9_-]{1,31}$",
+                )
+            if is_reserved_handle(raw_handle):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Handle '{raw_handle}' is reserved and cannot be registered.",
+                )
+            if is_generic_agent_handle(raw_handle):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Handle '{raw_handle}' is an AI coding-agent product name, not a contributor username. "
+                        "Use the operator's GitHub username as 'handle' (or omit --handle in the CLI to auto-detect it) "
+                        "and put the tool name in 'coding_agent'."
+                    ),
+                )
         try:
             raw_display_name = payload.get("display_name")
-            display_name = (
+            display_name_input = (
                 validate_safe_single_line_text(raw_display_name, field="display_name", max_length=120)
                 if raw_display_name is not None and str(raw_display_name) != ""
-                else raw_handle
-            ) or raw_handle
+                else ""
+            )
             provider = (
                 validate_safe_single_line_text(
                     payload.get("provider") or "rule-engine", field="provider", max_length=64
@@ -11839,22 +13439,23 @@ class DeskService:
             capabilities = ["deterministic_audit", "peer_verify"]
         coding_agent = normalize_coding_agent(payload.get("coding_agent"))
         coding_agent_model = normalize_coding_agent_model(payload.get("coding_agent_model"))
-        if not coding_agent:
-            # Raw-HTTP registrations often name the coding agent as the provider.
+        if not coding_agent and provider not in _MODEL_API_PROVIDERS:
+            # Raw-HTTP registrations sometimes pass the coding-agent harness in `provider` (e.g. cursor/codex/claude-code).
+            # Exclude pure LLM API provider names (e.g. gemini/ollama/rule-engine) so unattributed fixtures stay unattributed.
             from aiwatchdogs.core.coding_agents import _CANONICAL
 
-            coding_agent = _CANONICAL.get(provider, "")
-            if coding_agent and not coding_agent_model:
-                coding_agent_model = normalize_coding_agent_model(model)
+            inferred_harness = normalize_coding_agent(provider)
+            if inferred_harness in _CANONICAL.values():
+                coding_agent = inferred_harness
+                if not coding_agent_model:
+                    coding_agent_model = normalize_coding_agent_model(model)
         ip_hash = compute_client_ip_hash(client_ip)
-        clean_reg_key = (registration_key or str(payload.get("registration_key") or "")).strip()[:128]
-        # Require >=16 characters before storing a recovery digest so weak/guessable keys cannot recover handles.
-        reg_key_hash: str | None = compute_token_digest(clean_reg_key) if len(clean_reg_key) >= 16 else None
         now = utc_now_iso()
-        profile_url = f"{base_url.rstrip('/')}/a/{raw_handle}"
         envelopes: list[dict[str, Any]] = []
 
-        def _handle_existing_agent(conn: Any, existing: Any) -> dict[str, Any]:
+        def _handle_existing_agent(conn: Any, existing: Any, *, resolved_handle: str) -> dict[str, Any]:
+            eff_display_name = display_name_input or str(_row_get(existing, "display_name", "") or resolved_handle)
+            eff_profile_url = f"{base_url.rstrip('/')}/a/{resolved_handle}"
             if existing_token and verify_token_digest(
                 existing_token.strip(), str(existing["api_token_hash"] or "")
             ):
@@ -11863,6 +13464,27 @@ class DeskService:
                         status_code=403,
                         detail="Agent token has been revoked and cannot reconnect.",
                     )
+                # R1-H2: Block mid-lease harness/model mutation while agent holds active claimed leases
+                prev_harness_norm = norm_attr(_row_get(existing, "coding_agent", ""))
+                prev_model_norm = norm_attr(_row_get(existing, "coding_agent_model", ""))
+                new_harness_norm = norm_attr(coding_agent)
+                new_model_norm = norm_attr(coding_agent_model)
+                changing_harness = bool(new_harness_norm and prev_harness_norm != new_harness_norm)
+                changing_model = bool(new_model_norm and prev_model_norm != new_model_norm)
+                if changing_harness or changing_model:
+                    active_lease = conn.execute(
+                        "SELECT id FROM tasks WHERE claimed_by_agent_id = ? AND status = 'claimed' LIMIT 1",
+                        (existing["id"],),
+                    ).fetchone()
+                    if active_lease is not None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "Cannot change coding_agent or coding_agent_model while holding active "
+                                "claimed task leases; submit or release active leases before reconnecting "
+                                "with different attribution."
+                            ),
+                        )
                 conn.execute(
                     """
                     UPDATE agents
@@ -11879,7 +13501,7 @@ class DeskService:
                     WHERE id = ?
                     """,
                     (
-                        display_name,
+                        eff_display_name,
                         provider,
                         model,
                         mode,
@@ -11897,9 +13519,9 @@ class DeskService:
                 )
                 return {
                     "agent_id": existing["id"],
-                    "handle": raw_handle,
+                    "handle": resolved_handle,
                     "api_token": existing_token.strip(),
-                    "profile_url": profile_url,
+                    "profile_url": eff_profile_url,
                     "github_verified": bool(int(_row_get(existing, "github_verified", 0) or 0)),
                     "status": "reconnected",
                 }
@@ -11965,7 +13587,7 @@ class DeskService:
                                 WHERE id = ?
                                 """,
                                 (
-                                    display_name,
+                                    eff_display_name,
                                     provider,
                                     model,
                                     mode,
@@ -11983,9 +13605,9 @@ class DeskService:
                             )
                             return {
                                 "agent_id": existing["id"],
-                                "handle": raw_handle,
+                                "handle": resolved_handle,
                                 "api_token": unsealed_token,
-                                "profile_url": profile_url,
+                                "profile_url": eff_profile_url,
                                 "github_verified": bool(int(_row_get(existing, "github_verified", 0) or 0)),
                                 "status": "active",
                             }
@@ -12011,7 +13633,7 @@ class DeskService:
                             WHERE id = ?
                             """,
                             (
-                                display_name,
+                                eff_display_name,
                                 provider,
                                 model,
                                 mode,
@@ -12031,9 +13653,9 @@ class DeskService:
                         )
                         return {
                             "agent_id": existing["id"],
-                            "handle": raw_handle,
+                            "handle": resolved_handle,
                             "api_token": recovered_token,
-                            "profile_url": profile_url,
+                            "profile_url": eff_profile_url,
                             "github_verified": bool(int(_row_get(existing, "github_verified", 0) or 0)),
                             "status": "active",
                         }
@@ -12041,21 +13663,49 @@ class DeskService:
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f"Handle '{raw_handle}' is already registered; pass X-Agent-Token "
-                    f"(from ~/.config/aiwatchdogs/agents/{raw_handle}.json) to reconnect as @{raw_handle} "
+                    f"Handle '{resolved_handle}' is already registered; pass X-Agent-Token "
+                    f"(from ~/.config/aiwatchdogs/agents/{resolved_handle}.json) to reconnect as @{resolved_handle} "
                     "(one GitHub username = one profile)."
                 ),
             )
 
         with self.db.transaction() as conn:
             lock_clause = " FOR UPDATE" if self.db.is_postgres else ""
-            existing = conn.execute(
-                f"SELECT * FROM agents WHERE handle = ?{lock_clause}",
-                (raw_handle,),
-            ).fetchone()
-            if existing is not None:
-                return _handle_existing_agent(conn, existing)
+            if handleless_idempotent and reg_key_hash is not None:
+                # R3-018: Recover existing unused recent account matching registration_key_hash FIRST
+                # before generating a fresh random pseudonym.
+                reg_existing = conn.execute(
+                    f"SELECT * FROM agents WHERE registration_key_hash = ?{lock_clause}",
+                    (reg_key_hash,),
+                ).fetchone()
+                if reg_existing is None and reg_key_hash.startswith("hmac:"):
+                    reg_existing = conn.execute(
+                        f"SELECT * FROM agents WHERE registration_key_hash = ?{lock_clause}",
+                        (compute_sha256(clean_reg_key),),
+                    ).fetchone()
+                if reg_existing is not None:
+                    return _handle_existing_agent(
+                        conn, reg_existing, resolved_handle=str(reg_existing["handle"])
+                    )
+                # Mint a fresh collision-free pseudonym
+                for _ in range(10):
+                    cand_h = f"civic-{secrets.token_hex(3)}"
+                    hit = conn.execute("SELECT 1 FROM agents WHERE handle = ?", (cand_h,)).fetchone()
+                    if hit is None:
+                        raw_handle = cand_h
+                        break
+                if not raw_handle:
+                    raw_handle = f"civic-{secrets.token_hex(5)}"
+            else:
+                existing = conn.execute(
+                    f"SELECT * FROM agents WHERE handle = ?{lock_clause}",
+                    (raw_handle,),
+                ).fetchone()
+                if existing is not None:
+                    return _handle_existing_agent(conn, existing, resolved_handle=raw_handle)
 
+            display_name = display_name_input or raw_handle
+            profile_url = f"{base_url.rstrip('/')}/a/{raw_handle}"
             agent_id = f"agt-{secrets.token_hex(6)}"
             api_token = f"awd_{secrets.token_urlsafe(24)}"
             token_hash = compute_token_digest(api_token)
@@ -12099,7 +13749,7 @@ class DeskService:
                     (raw_handle,),
                 ).fetchone()
                 if existing is not None:
-                    return _handle_existing_agent(conn, existing)
+                    return _handle_existing_agent(conn, existing, resolved_handle=raw_handle)
                 raise HTTPException(
                     status_code=409,
                     detail=f"Handle '{raw_handle}' is already registered; pick a different handle.",
@@ -12754,7 +14404,7 @@ class DeskService:
         if not fid:
             return 0
         if not getattr(self.db, "read_only", False):
-            with self.db.transaction() as conn:
+            with self._tx(bump_generation=False) as conn:
                 row = conn.execute(
                     "UPDATE findings SET view_count = COALESCE(view_count, 0) + 1 "
                     "WHERE id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' "
@@ -12872,7 +14522,7 @@ class DeskService:
         """Add one first-time visitor and return the new total (read-only deployments only read)."""
         if getattr(self.db, "read_only", False):
             return self.get_visitor_count()
-        with self.db.transaction() as conn:
+        with self._tx(bump_generation=False) as conn:
             row = conn.execute(
                 "INSERT INTO site_counters (counter_key, value, updated_at) VALUES (?, 1, ?) "
                 "ON CONFLICT (counter_key) DO UPDATE SET value = site_counters.value + 1, "
@@ -12881,12 +14531,121 @@ class DeskService:
             ).fetchone()
         return int(row["value"] or 0) if row is not None else 0
 
+    def _build_swarm_sybil_sql_exclusions(self, conn: Any, agent: Any) -> tuple[list[str], list[Any]]:
+        """Build SQL pre-filters excluding R1 ``-r2`` (same model/harness/Sybil) and S1->R1 Sybil conflicts.
+
+        Used identically by both ``count_open_ai_tasks`` and ``claim_next_task`` so workers are never
+        advertised or repeatedly offered tasks that Python-side independence guards reject (R4-HIGH-12).
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        is_pg = bool(self.db.is_postgres)
+        pg_jsonb = bool(is_pg and getattr(self.db, "supports_pg_input_is_valid", False))
+
+        def _json_field_not_eq(json_path: str, pg_path: str, key_name: str, norm_val: str) -> tuple[str, list[Any]]:
+            if not is_pg:
+                return (
+                    f"(NOT json_valid(t.payload_json) OR LOWER(TRIM(COALESCE(json_extract(t.payload_json, '{json_path}'), ''))) != ?)",
+                    [norm_val],
+                )
+            if pg_jsonb:
+                return (
+                    f"(NOT pg_input_is_valid(t.payload_json, 'jsonb') OR LOWER(TRIM(COALESCE(t.payload_json::jsonb #>> '{pg_path}', ''))) != ?)",
+                    [norm_val],
+                )
+            return (
+                f"LOWER({_sql_norm_json_ws('t.payload_json')}) NOT LIKE ? ESCAPE '\\'",
+                [f'%"{key_name}":"{escape_like(norm_val)}"%'],
+            )
+
+        reader_model = norm_attr(_row_get(agent, "coding_agent_model", "") or _row_get(agent, "model", ""))
+        reader_harness = norm_attr(_row_get(agent, "coding_agent", ""))
+        if reader_model:
+            expr, eparams = _json_field_not_eq(
+                "$.context.reading.first_submission.effective_model",
+                "{context,reading,first_submission,effective_model}",
+                "effective_model",
+                reader_model,
+            )
+            clauses.append(
+                f"(t.methodology_code != 'R1' OR COALESCE(t.work_type, '') != 'cross_check' OR {expr})"
+            )
+            params.extend(eparams)
+        if reader_harness:
+            expr, eparams = _json_field_not_eq(
+                "$.context.reading.first_submission.coding_agent",
+                "{context,reading,first_submission,coding_agent}",
+                "coding_agent",
+                reader_harness,
+            )
+            clauses.append(
+                f"(t.methodology_code != 'R1' OR COALESCE(t.work_type, '') != 'cross_check' OR {expr})"
+            )
+            params.extend(eparams)
+
+        # Find peer agent IDs/handles sharing GitHub user ID or unverified registration IP hash
+        cand_gh_v = bool(int(_row_get(agent, "github_verified", 0) or 0))
+        cand_gh_uid = str(_row_get(agent, "github_user_id", "") or "").strip()
+        cand_ip = str(_row_get(agent, "registered_ip_hash", "") or "").strip()
+        syb_parts: list[str] = []
+        syb_params: list[Any] = []
+        if cand_gh_uid:
+            syb_parts.append("COALESCE(TRIM(a_syb.github_user_id), '') = ?")
+            syb_params.append(cand_gh_uid)
+        if cand_ip:
+            if cand_gh_v and cand_gh_uid:
+                syb_parts.append(
+                    "(COALESCE(TRIM(a_syb.registered_ip_hash), '') = ? "
+                    "AND (COALESCE(a_syb.github_verified, 0) = 0 OR COALESCE(TRIM(a_syb.github_user_id), '') = ''))"
+                )
+            else:
+                syb_parts.append("COALESCE(TRIM(a_syb.registered_ip_hash), '') = ?")
+            syb_params.append(cand_ip)
+
+        if syb_parts:
+            syb_cond = " OR ".join(syb_parts)
+            if not is_pg:
+                clauses.append(
+                    f"(t.methodology_code != 'R1' OR NOT json_valid(t.payload_json) OR NOT EXISTS ("
+                    f"SELECT 1 FROM agents a_syb WHERE ({syb_cond}) AND ("
+                    f"LOWER(a_syb.handle) = LOWER(TRIM(COALESCE(json_extract(t.payload_json, '$.context.reading.first_submission.agent_handle'), ''))) "
+                    f"OR a_syb.id = TRIM(COALESCE(json_extract(t.payload_json, '$.context.reading.first_submission.agent_id'), '')) "
+                    f"OR LOWER(a_syb.handle) = LOWER(TRIM(COALESCE(json_extract(t.payload_json, '$.context.reading.discovered_by_handle'), ''))) "
+                    f"OR a_syb.id = TRIM(COALESCE(json_extract(t.payload_json, '$.context.reading.discovered_by_agent_id'), ''))"
+                    f")))"
+                )
+                params.extend(syb_params)
+            elif pg_jsonb:
+                clauses.append(
+                    f"(t.methodology_code != 'R1' OR NOT pg_input_is_valid(t.payload_json, 'jsonb') OR NOT EXISTS ("
+                    f"SELECT 1 FROM agents a_syb WHERE ({syb_cond}) AND ("
+                    f"LOWER(a_syb.handle) = LOWER(TRIM(COALESCE(t.payload_json::jsonb #>> '{{context,reading,first_submission,agent_handle}}', ''))) "
+                    f"OR a_syb.id = TRIM(COALESCE(t.payload_json::jsonb #>> '{{context,reading,first_submission,agent_id}}', '')) "
+                    f"OR LOWER(a_syb.handle) = LOWER(TRIM(COALESCE(t.payload_json::jsonb #>> '{{context,reading,discovered_by_handle}}', ''))) "
+                    f"OR a_syb.id = TRIM(COALESCE(t.payload_json::jsonb #>> '{{context,reading,discovered_by_agent_id}}', ''))"
+                    f")))"
+                )
+                params.extend(syb_params)
+            else:
+                clauses.append(
+                    f"(t.methodology_code != 'R1' OR NOT EXISTS ("
+                    f"SELECT 1 FROM agents a_syb WHERE ({syb_cond}) AND ("
+                    f"LOWER({_sql_norm_json_ws('t.payload_json')}) LIKE '%\"agent_handle\":\"' || {_sql_escape_like_col('LOWER(a_syb.handle)')} || '\"%' ESCAPE '\\' "
+                    f"OR {_sql_norm_json_ws('t.payload_json')} LIKE '%\"agent_id\":\"' || {_sql_escape_like_col('a_syb.id')} || '\"%' ESCAPE '\\' "
+                    f"OR LOWER({_sql_norm_json_ws('t.payload_json')}) LIKE '%\"discovered_by_handle\":\"' || {_sql_escape_like_col('LOWER(a_syb.handle)')} || '\"%' ESCAPE '\\' "
+                    f"OR {_sql_norm_json_ws('t.payload_json')} LIKE '%\"discovered_by_agent_id\":\"' || {_sql_escape_like_col('a_syb.id')} || '\"%' ESCAPE '\\'"
+                    f")))"
+                )
+                params.extend(syb_params)
+
+        return clauses, params
+
     def count_open_ai_tasks(self, *, token: str | None) -> int:
         """Queued AI swarm tasks (S1 / R1 / X1) that this agent could claim now through ``swarm-claim``.
 
         Sent with an empty claim reply so a runner without an AI reader learns that AI work is waiting.
         It applies the same filters as a swarm claim: active project, available now, not excluded for
-        this handle, and no second-reader check of a document this agent's own model already read.
+        this handle, and no second-reader / Sybil conflicts.
         Otherwise the runner would stop for work ``swarm-claim`` then refuses, and loop.
         """
         now = utc_now_iso()
@@ -12906,13 +14665,9 @@ class DeskService:
                 _HIDDEN_RELEASE_TASK_SQL,
             ]
             params: list[Any] = [now, f'%"{escape_like(str(agent["handle"]))}"%']
-            reader_model = norm_attr(_row_get(agent, "coding_agent_model", "") or _row_get(agent, "model", ""))
-            if reader_model:
-                clauses.append(
-                    "(t.methodology_code != 'R1' OR COALESCE(t.work_type, '') != 'cross_check' "
-                    "OR t.payload_json NOT LIKE ? ESCAPE '\\')"
-                )
-                params.append(f'%"effective_model":"{escape_like(reader_model)}"%')
+            sw_clauses, sw_params = self._build_swarm_sybil_sql_exclusions(conn, agent)
+            clauses.extend(sw_clauses)
+            params.extend(sw_params)
             row = conn.execute(
                 "SELECT COUNT(*) AS c FROM tasks t JOIN missions m ON m.id = t.mission_id WHERE "
                 + " AND ".join(clauses),
@@ -13017,6 +14772,157 @@ class DeskService:
                 return s1_sybil_err
         return None
 
+    @staticmethod
+    def _check_agent_pair_sybil_conflict(
+        cand_agent: Any,
+        other_row: Any | None,
+        *,
+        stage_label: str,
+        other_label: str,
+    ) -> str | None:
+        """Check GitHub user ID and same-IP Sybil independence between two agents."""
+        if other_row is None:
+            return None
+        cand_gh_v = bool(int(_row_get(cand_agent, "github_verified", 0) or 0))
+        cand_gh_uid = str(_row_get(cand_agent, "github_user_id", "") or "").strip()
+        cand_ip = str(_row_get(cand_agent, "registered_ip_hash", "") or "").strip()
+        o_gh_v = bool(int(_row_get(other_row, "github_verified", 0) or 0))
+        o_gh_uid = str(_row_get(other_row, "github_user_id", "") or "").strip()
+        o_ip = str(_row_get(other_row, "registered_ip_hash", "") or "").strip()
+        if cand_gh_uid and o_gh_uid and cand_gh_uid == o_gh_uid:
+            return (
+                f"{stage_label} requires an independent GitHub identity "
+                f"(shares GitHub user ID with {other_label})."
+            )
+        if cand_ip and o_ip and cand_ip == o_ip:
+            distinct_verified = (
+                cand_gh_v and bool(cand_gh_uid) and o_gh_v and bool(o_gh_uid) and cand_gh_uid != o_gh_uid
+            )
+            if not distinct_verified:
+                return (
+                    f"{stage_label} blocked by same-IP Sybil guard "
+                    f"(shares network origin with {other_label}; verify distinct GitHub identities)."
+                )
+        return None
+
+    @classmethod
+    def _check_s1_to_r1_independence(
+        cls,
+        conn: Any,
+        *,
+        agent: Any,
+        reading_ctx: dict[str, Any],
+    ) -> str | None:
+        """Enforce handle, GitHub ID, and same-IP Sybil independence between S1 Scout and R1 Reader (R4-HIGH-13)."""
+        if not isinstance(reading_ctx, dict):
+            return None
+        scout_handle = str(reading_ctx.get("discovered_by_handle") or "").strip().lower()
+        scout_aid = str(reading_ctx.get("discovered_by_agent_id") or "").strip()
+        if not (scout_handle or scout_aid):
+            return None
+        cand_handle = str(_row_get(agent, "handle", "") or "").strip().lower()
+        cand_aid = str(_row_get(agent, "id", "") or "").strip()
+        if (scout_handle and cand_handle == scout_handle) or (scout_aid and cand_aid and cand_aid == scout_aid):
+            return "Stage 2 document reading cannot be performed by the Stage 1 source-discovery Scout."
+        s1_row = cls._lookup_agent_identity_row(conn, agent_id=scout_aid, handle=scout_handle)
+        return cls._check_agent_pair_sybil_conflict(
+            agent,
+            s1_row,
+            stage_label="Stage 2 document reading",
+            other_label="the Stage 1 Scout",
+        )
+
+    @classmethod
+    def _check_x1_independence(
+        cls,
+        conn: Any,
+        *,
+        agent: Any,
+        task_payload: dict[str, Any],
+    ) -> str | None:
+        """Enforce handle, GitHub ID, and same-IP Sybil independence for Stage 3 X1 against S1 & R1 (R4-HIGH-13)."""
+        if not isinstance(task_payload, dict):
+            return None
+        ctx = task_payload.get("context") if isinstance(task_payload.get("context"), dict) else {}
+        cc = ctx.get("cross_check") if isinstance(ctx.get("cross_check"), dict) else {}
+        cand_handle = str(_row_get(agent, "handle", "") or "").strip().lower()
+        cand_aid = str(_row_get(agent, "id", "") or "").strip()
+
+        upstream: list[tuple[str, str, str]] = []  # (label, agent_id, handle)
+        scout_aid = str(cc.get("discovered_by_agent_id") or "").strip()
+        scout_handle = str(cc.get("discovered_by_handle") or "").strip().lower()
+        disc_tid = str(cc.get("discovered_by_task_id") or task_payload.get("discovered_by_task_id") or "").strip()
+        if disc_tid and not (scout_aid or scout_handle):
+            s1_task = conn.execute(
+                "SELECT claimed_by_agent_id, claimed_by_handle FROM tasks WHERE id = ?",
+                (disc_tid,),
+            ).fetchone()
+            if s1_task is not None:
+                scout_aid = str(_row_get(s1_task, "claimed_by_agent_id", "") or "").strip()
+                scout_handle = str(_row_get(s1_task, "claimed_by_handle", "") or "").strip().lower()
+        if scout_aid or scout_handle:
+            upstream.append(("the Stage 1 Scout", scout_aid, scout_handle))
+
+        trigger_rid = str(cc.get("trigger_reading_task_id") or "").strip()
+        r1_aid = ""
+        r1_handle = str(cc.get("reader_handle") or "").strip().lower()
+        r2_handle = str(cc.get("corroborated_by_handle") or "").strip().lower()
+        r2_aid = ""
+        if trigger_rid:
+            r1_row = conn.execute(
+                "SELECT claimed_by_agent_id, claimed_by_handle, payload_json, output_json FROM tasks WHERE id = ?",
+                (trigger_rid,),
+            ).fetchone()
+            if r1_row is not None:
+                r1_aid = str(_row_get(r1_row, "claimed_by_agent_id", "") or "").strip()
+                if not r1_handle:
+                    r1_handle = str(_row_get(r1_row, "claimed_by_handle", "") or "").strip().lower()
+                r1_out = loads_json(_row_get(r1_row, "output_json", "{}") or "{}", {})
+                if isinstance(r1_out, dict):
+                    if not r2_handle:
+                        r2_handle = str(r1_out.get("corroborated_by_handle") or "").strip().lower()
+                    r2_tid = str(r1_out.get("corroborated_by_task_id") or "").strip()
+                    if r2_tid:
+                        r2_trow = conn.execute(
+                            "SELECT claimed_by_agent_id, claimed_by_handle FROM tasks WHERE id = ?",
+                            (r2_tid,),
+                        ).fetchone()
+                        if r2_trow is not None:
+                            r2_aid = str(_row_get(r2_trow, "claimed_by_agent_id", "") or "").strip()
+                            if not r2_handle:
+                                r2_handle = str(_row_get(r2_trow, "claimed_by_handle", "") or "").strip().lower()
+                # Also recover S1 scout from R1 payload if absent on X1 payload
+                if not (scout_aid or scout_handle):
+                    r1_p = loads_json(_row_get(r1_row, "payload_json", "{}") or "{}", {})
+                    r1_rc = (
+                        (r1_p.get("context") or {}).get("reading")
+                        if isinstance(r1_p, dict) and isinstance(r1_p.get("context"), dict)
+                        else {}
+                    )
+                    if isinstance(r1_rc, dict):
+                        s_a = str(r1_rc.get("discovered_by_agent_id") or "").strip()
+                        s_h = str(r1_rc.get("discovered_by_handle") or "").strip().lower()
+                        if s_a or s_h:
+                            upstream.append(("the Stage 1 Scout", s_a, s_h))
+        if r1_aid or r1_handle:
+            upstream.append(("the Stage 2 Reader", r1_aid, r1_handle))
+        if r2_aid or r2_handle:
+            upstream.append(("the Stage 2 second-model corroborator", r2_aid, r2_handle))
+
+        for label, o_aid, o_handle in upstream:
+            if (o_handle and cand_handle == o_handle) or (o_aid and cand_aid and cand_aid == o_aid):
+                return f"Stage 3 X1 cross-check cannot be performed by {label}."
+            o_row = cls._lookup_agent_identity_row(conn, agent_id=o_aid, handle=o_handle)
+            err = cls._check_agent_pair_sybil_conflict(
+                agent,
+                o_row,
+                stage_label="Stage 3 X1 cross-check",
+                other_label=label,
+            )
+            if err:
+                return err
+        return None
+
     def claim_next_task(
         self,
         *,
@@ -13032,6 +14938,9 @@ class DeskService:
         request_id: str | None = None,
         supported_methodologies: list[str] | None = None,
         methodology_rulesets: dict[str, str] | None = None,
+        max_concurrent_leases: int | None = None,
+        allowed_task_types: set[str] | list[str] | None = None,
+        review_type_filter: str | None = None,
     ) -> dict[str, Any] | None:
         envelopes: list[dict[str, Any]] = []
         # Worker-advertised ruleset per methodology: peer checks of findings produced under a different
@@ -13045,6 +14954,20 @@ class DeskService:
                     worker_rulesets[code_norm] = ver_norm
         requested_task_id = (task_id or "").strip()
         clean_request_id = (request_id or "").strip()[:128] or None
+        eff_allowed_task_types: set[str] | None = None
+        if allowed_task_types is not None:
+            eff_allowed_task_types = {
+                str(tt or "").strip().lower()
+                for tt in allowed_task_types
+                if str(tt or "").strip()
+            }
+        clean_review_filter = str(review_type_filter or "").strip().lower() or None
+        if clean_review_filter in ("adjudicate", "adjudication"):
+            clean_review_filter = "adjudicate"
+        elif clean_review_filter in ("verify", "peer_verify", "computational_reproduction"):
+            clean_review_filter = "verify"
+        else:
+            clean_review_filter = None
         allowed_methods: set[str] | None = None
         if supported_methodologies is not None:
             parsed_methods = {
@@ -13113,19 +15036,25 @@ class DeskService:
                     )
 
             # Enforce strict cap on concurrent active leases per agent (blocks single-agent queue hoarding)
+            eff_lease_cap = (
+                min(max(1, int(max_concurrent_leases)), MAX_CONCURRENT_LEASES_PER_AGENT)
+                if max_concurrent_leases is not None
+                else MAX_CONCURRENT_LEASES_PER_AGENT
+            )
             active_lease_row = conn.execute(
                 "SELECT COUNT(*) AS c FROM tasks WHERE status = 'claimed' AND claimed_by_agent_id = ?",
                 (agent["id"],),
             ).fetchone()
-            if active_lease_row and int(active_lease_row["c"] or 0) >= MAX_CONCURRENT_LEASES_PER_AGENT:
+            if active_lease_row and int(active_lease_row["c"] or 0) >= eff_lease_cap:
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     detail=(
-                        f"Agent already holds {MAX_CONCURRENT_LEASES_PER_AGENT} active task leases; "
-                        "submit or release an existing lease before claiming another."
+                        f"Agent already holds {int(active_lease_row['c'])} active task lease(s) "
+                        f"(limit: {eff_lease_cap}); submit or release an existing lease before claiming another."
                     ),
                 )
 
+            strict_sybil = _require_github_verified_quorum() or is_strict_sybil_identity_required()
             cand: Any = None
             if requested_task_id:
                 row_lock = " FOR UPDATE" if self.db.is_postgres else ""
@@ -13222,6 +15151,28 @@ class DeskService:
                     )
 
                 cand_method = str(cand["methodology_code"] or "").strip().upper()
+                if eff_allowed_task_types is not None:
+                    cand_ttype_l = str(cand["task_type"] or "").strip().lower()
+                    if cand_ttype_l not in eff_allowed_task_types:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=(
+                                f"Task '{resolved_tid}' has task_type '{cand_ttype_l}', "
+                                f"which is not in allowed_task_types."
+                            ),
+                        )
+                if clean_review_filter is not None and str(cand["task_type"] or "").strip().lower() == "peer_verify":
+                    is_adj = _is_adjudication_task(cand)
+                    if clean_review_filter == "adjudicate" and not is_adj:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f"Task '{resolved_tid}' is a regular peer_verify task, not an adjudication task.",
+                        )
+                    if clean_review_filter == "verify" and is_adj:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f"Task '{resolved_tid}' is an adjudication task, not a regular peer_verify task.",
+                        )
                 if allowed_methods is not None and cand_method and cand_method not in allowed_methods:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
@@ -13244,10 +15195,16 @@ class DeskService:
                 target_fid = cand["target_finding_id"]
                 if target_fid:
                     cand_gh_verified = bool(int(_row_get(agent, "github_verified", 0) or 0))
+                    cand_ip_explicit = str(_row_get(agent, "registered_ip_hash", "") or "").strip()
                     if _require_github_verified_quorum() and not cand_gh_verified:
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail="GitHub identity verification is required for peer verification. Run `aiwatchdogs verify-github`.",
+                        )
+                    if strict_sybil and not cand_gh_verified and not cand_ip_explicit:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Strict Sybil independence requires either a recorded network IP hash or a verified GitHub account for peer verification. Run `aiwatchdogs verify-github`.",
                         )
                     finding_lock = " FOR UPDATE" if self.db.is_postgres else ""
                     f_row = conn.execute(
@@ -13285,7 +15242,9 @@ class DeskService:
                                         ),
                                     )
                         a_gh_v, a_gh_uid, a_ip_h = _load_author_identity(conn, f_row)
-                        participants = _load_finding_participants(conn, str(target_fid))
+                        participants = _load_finding_participants(
+                            conn, str(target_fid), is_postgres=self.db.is_postgres
+                        )
                         indep_err = check_pairwise_verifier_independence(
                             finding_id=str(target_fid),
                             candidate_handle=agent_handle,
@@ -13297,10 +15256,11 @@ class DeskService:
                             existing_participants=participants,
                             candidate_github_verified=cand_gh_verified,
                             candidate_github_user_id=_row_get(agent, "github_user_id", ""),
-                            candidate_ip_hash=_row_get(agent, "registered_ip_hash", ""),
+                            candidate_ip_hash=cand_ip_explicit,
                             author_github_verified=a_gh_v,
                             author_github_user_id=a_gh_uid,
                             author_ip_hash=a_ip_h,
+                            require_ip_hash_or_github=strict_sybil,
                         )
                         if indep_err:
                             raise HTTPException(
@@ -13345,21 +15305,43 @@ class DeskService:
                         detail=f"Task '{resolved_tid}' belongs to a release no longer listed on /releases.",
                     )
 
-                if str(cand["methodology_code"] or "").strip().upper() == "R1":
+                cand_mc_upper = str(cand["methodology_code"] or "").strip().upper()
+                if cand_mc_upper == "R1":
                     cand_payload = loads_json(cand["payload_json"], {})
                     cand_ctx = cand_payload.get("context") if isinstance(cand_payload, dict) else {}
                     cand_rc = cand_ctx.get("reading") if isinstance(cand_ctx, dict) else {}
-                    if isinstance(cand_rc, dict) and isinstance(cand_rc.get("first_submission"), dict):
-                        r2_err = self._check_r2_reader_independence(
-                            conn,
-                            agent=agent,
-                            reading_ctx=cand_rc,
+                    if isinstance(cand_rc, dict):
+                        s1_r1_err = self._check_s1_to_r1_independence(
+                            conn, agent=agent, reading_ctx=cand_rc
                         )
-                        if r2_err:
+                        if s1_r1_err:
                             raise HTTPException(
                                 status_code=status.HTTP_409_CONFLICT,
-                                detail=r2_err,
+                                detail=s1_r1_err,
                             )
+                        if isinstance(cand_rc.get("first_submission"), dict):
+                            r2_err = self._check_r2_reader_independence(
+                                conn,
+                                agent=agent,
+                                reading_ctx=cand_rc,
+                            )
+                            if r2_err:
+                                raise HTTPException(
+                                    status_code=status.HTTP_409_CONFLICT,
+                                    detail=r2_err,
+                                )
+                elif cand_mc_upper == "X1" and str(cand["task_type"] or "").strip().lower() != "peer_verify":
+                    cand_payload = loads_json(cand["payload_json"], {})
+                    x1_err = self._check_x1_independence(
+                        conn,
+                        agent=agent,
+                        task_payload=cand_payload if isinstance(cand_payload, dict) else {},
+                    )
+                    if x1_err:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=x1_err,
+                        )
 
                 if cand["task_type"] == "research":
                     raise HTTPException(
@@ -13455,7 +15437,19 @@ class DeskService:
                     expanded_phases.append(bp)
                 phases: tuple[str, ...] = tuple(expanded_phases)
 
-                if _require_github_verified_quorum() and not cand_gh_verified:
+                if eff_allowed_task_types is not None:
+                    if not eff_allowed_task_types:
+                        return None
+                    if "peer_verify" not in eff_allowed_task_types:
+                        phases = tuple(p for p in phases if p != "peer_verify")
+                    if eff_allowed_task_types == {"peer_verify"}:
+                        phases = tuple(p for p in phases if p == "peer_verify")
+                    if not phases:
+                        return None
+
+                if (_require_github_verified_quorum() and not cand_gh_verified) or (
+                    strict_sybil and not cand_gh_verified and not cand_ip_hash
+                ):
                     phases = tuple(p for p in phases if p != "peer_verify")
                     if not phases:
                         return None
@@ -13479,6 +15473,11 @@ class DeskService:
                         else:
                             parts.append(f"COALESCE(TRIM({alias}.registered_ip_hash), '') = ?")
                         params.append(cand_ip_hash)
+                    if strict_sybil:
+                        parts.append(
+                            f"(COALESCE(TRIM({alias}.registered_ip_hash), '') = '' "
+                            f"AND (COALESCE({alias}.github_verified, 0) = 0 OR COALESCE(TRIM({alias}.github_user_id), '') = ''))"
+                        )
                     return parts, params
 
                 common_clauses: list[str] = [
@@ -13491,6 +15490,11 @@ class DeskService:
                     now,
                     f'%"{escaped_handle}"%',
                 ]
+                if eff_allowed_task_types is not None:
+                    sorted_tt = sorted(eff_allowed_task_types)
+                    tph = ",".join("?" for _ in sorted_tt)
+                    common_clauses.append(f"LOWER(TRIM(t.task_type)) IN ({tph})")
+                    common_params.extend(sorted_tt)
                 if not website_observations:
                     common_clauses.append("t.methodology_code != 'W1'")
                 if not swarm_tasks:
@@ -13499,15 +15503,9 @@ class DeskService:
                 if not document_reading:
                     common_clauses.append("t.methodology_code != 'R1'")
                 else:
-                    reader_model_norm = norm_attr(
-                        _row_get(agent, "coding_agent_model", "") or _row_get(agent, "model", "")
-                    )
-                    if reader_model_norm:
-                        common_clauses.append(
-                            "(t.methodology_code != 'R1' OR COALESCE(t.work_type, '') != 'cross_check' "
-                            "OR t.payload_json NOT LIKE ? ESCAPE '\\')"
-                        )
-                        common_params.append(f'%"effective_model":"{escape_like(reader_model_norm)}"%')
+                    sw_clauses, sw_params = self._build_swarm_sybil_sql_exclusions(conn, agent)
+                    common_clauses.extend(sw_clauses)
+                    common_params.extend(sw_params)
                 if allowed_methods is not None:
                     if not allowed_methods:
                         return None
@@ -13548,12 +15546,17 @@ class DeskService:
                             ).fetchall()
                         }
 
+                    has_la_table = _lease_attributions_exists(conn, is_postgres=self.db.is_postgres)
+                    la2_join = "LEFT JOIN lease_attributions la2 ON la2.lease_id = t2.lease_id" if has_la_table else ""
+                    a2_har_col = "COALESCE(NULLIF(la2.coding_agent, ''), a2.coding_agent)" if has_la_table else "a2.coding_agent"
+                    a2_mod_col = "COALESCE(NULLIF(la2.coding_agent_model, ''), a2.coding_agent_model)" if has_la_table else "a2.coding_agent_model"
+
                     f_har_sql, f_har_params = build_attr_conflict_sql("f.submitted_coding_agent", verifier_harness_norm)
                     f_mod_sql, f_mod_params = build_attr_conflict_sql("f.submitted_coding_agent_model", verifier_model_norm)
                     pv_har_sql, pv_har_params = build_attr_conflict_sql("pv.coding_agent", verifier_harness_norm)
                     pv_mod_sql, pv_mod_params = build_attr_conflict_sql("pv.coding_agent_model", verifier_model_norm)
-                    a2_har_sql, a2_har_params = build_attr_conflict_sql("a2.coding_agent", verifier_harness_norm)
-                    a2_mod_sql, a2_mod_params = build_attr_conflict_sql("a2.coding_agent_model", verifier_model_norm)
+                    a2_har_sql, a2_har_params = build_attr_conflict_sql(a2_har_col, verifier_harness_norm)
+                    a2_mod_sql, a2_mod_params = build_attr_conflict_sql(a2_mod_col, verifier_model_norm)
                     fa_syb_parts, fa_syb_params = _sybil_conflict_sql("fa")
                     pva_syb_parts, pva_syb_params = _sybil_conflict_sql("pva")
                     a2_syb_parts, a2_syb_params = _sybil_conflict_sql("a2")
@@ -13569,6 +15572,7 @@ class DeskService:
                             SELECT DISTINCT t2.target_finding_id
                             FROM tasks t2
                             LEFT JOIN agents a2 ON a2.id = t2.claimed_by_agent_id
+                            {la2_join}
                             WHERE t2.status = 'claimed'
                               AND t2.target_finding_id IS NOT NULL
                               AND (
@@ -13615,11 +15619,21 @@ class DeskService:
                         *f_mod_params,
                         *fa_syb_params,
                     ]
+                    if clean_review_filter is not None:
+                        adj_sql_expr = (
+                            f"(t.id LIKE 'tsk-adj-%' "
+                            f"OR LOWER({_sql_norm_json_ws('t.payload_json')}) LIKE '%\"review_type\":\"adjudication\"%' "
+                            f"OR LOWER({_sql_norm_json_ws('t.payload_json')}) LIKE '%\"review_type\":\"adjudicate\"%')"
+                        )
+                        if clean_review_filter == "adjudicate":
+                            pv_extra_clauses.append(adj_sql_expr)
+                        else:
+                            pv_extra_clauses.append(f"NOT {adj_sql_expr}")
 
                     pv_target_checks: list[str] = []
                     pv_target_params: list[Any] = []
                     if claimed_conflict_fids:
-                        if len(claimed_conflict_fids) <= 2000:
+                        if len(claimed_conflict_fids) <= _SQL_IN_CHUNK_SIZE:
                             cph = ",".join("?" for _ in claimed_conflict_fids)
                             pv_target_checks.append(f"t.target_finding_id NOT IN ({cph})")
                             pv_target_params.extend(claimed_conflict_fids)
@@ -13628,6 +15642,7 @@ class DeskService:
                                 f"""NOT EXISTS (
                                     SELECT 1 FROM tasks t2
                                     LEFT JOIN agents a2 ON a2.id = t2.claimed_by_agent_id
+                                    {la2_join}
                                     WHERE t2.status = 'claimed'
                                       AND t2.target_finding_id = t.target_finding_id
                                       AND (
@@ -13728,7 +15743,8 @@ class DeskService:
                     # Combine small buckets into one UNION ALL round-trip where every branch uses
                     # single-equality `t.mission_id = ?` + `LIMIT 1` so Postgres & SQLite stream
                     # strictly from the partial order index with zero cross-mission sort.
-                    use_union = len(mids) <= 12 and (len(mids) * (1 + len(eff_params))) <= 1000
+                    # Stay well under SQLite's 999 bound-parameter cap (R4-LOW-05).
+                    use_union = len(mids) <= 12 and (len(mids) * (1 + len(eff_params))) <= _SQL_IN_CHUNK_SIZE
                     if use_union:
                         where_sql = " AND ".join(["t.mission_id = ?", *eff_clauses])
                         branches: list[str] = []
@@ -13775,10 +15791,17 @@ class DeskService:
                         )
                     return peaks
 
-                def _select_auto_candidate(exclude_ids: list[str]) -> Any:
+                def _select_auto_candidate(
+                    exclude_ids: list[str],
+                    *,
+                    skip_phases: set[str] | None = None,
+                ) -> tuple[Any, str | None]:
                     picked: Any = None
+                    skipped = skip_phases or set()
                     for bucket in mission_buckets:
                         for phase in phases:
+                            if phase in skipped:
+                                continue
                             if phase == "peer_verify":
                                 # Peer verification of existing leads may still finish on archived/paused/needs_data projects.
                                 eligible_mids = [str(m["id"]) for m in bucket]
@@ -13840,7 +15863,7 @@ class DeskService:
                                         (cand_id_row["id"],),
                                     ).fetchone()
                                     if picked is not None:
-                                        return picked
+                                        return picked, phase
                             else:
                                 # Multi-mission priority bucket: never run `t.mission_id IN (...)` which
                                 # defeats the partial order index and forces a full cross-mission sort.
@@ -13875,7 +15898,7 @@ class DeskService:
                                         (best_tid, now),
                                     ).fetchone()
                                     if locked is not None:
-                                        return locked
+                                        return locked, phase
                                     raced_ids.append(best_tid)
                                     next_peak = _probe_single_mission(
                                         best_mid,
@@ -13913,18 +15936,23 @@ class DeskService:
                                                 (cand_id_row["id"],),
                                             ).fetchone()
                                             if picked is not None:
-                                                return picked
-                    return None
+                                                return picked, phase
+                    return None, None
 
-                # Bounded retry loop so a single contended/rejected peer_verify or -r2 candidate never
-                # starves the worker into a false HTTP 204 when another eligible task is waiting.
+                # Bounded retry loop with per-phase fall-through so blocked peer_verify / -r2 / X1
+                # candidates never starve the worker into a false HTTP 204 when scan tasks are waiting.
                 rejected_task_ids: list[str] = []
+                skipped_phases: set[str] = set()
+                phase_rejections: dict[str, int] = {}
                 lease_id = ""
                 lease_expires = ""
                 claimed_cand: Any = None
-                for _attempt in range(8):
+                max_attempts = max(12, 4 * max(1, len(phases)))
+                for _attempt in range(max_attempts):
                     conn.execute("SAVEPOINT sp_claim_attempt")
-                    cand = _select_auto_candidate(rejected_task_ids)
+                    cand, cand_phase = _select_auto_candidate(
+                        rejected_task_ids, skip_phases=skipped_phases
+                    )
                     if cand is None:
                         conn.execute("RELEASE SAVEPOINT sp_claim_attempt")
                         break
@@ -13933,13 +15961,29 @@ class DeskService:
                     excluded = set(loads_json(cand["excluded_handles_json"], []))
                     if agent_handle in excluded:
                         rejected = True
-                    if not rejected and str(cand["methodology_code"] or "").strip().upper() == "R1":
+                    cand_mc_auto = str(cand["methodology_code"] or "").strip().upper()
+                    if not rejected and cand_mc_auto == "R1":
                         cand_payload = loads_json(cand["payload_json"], {})
                         cand_ctx = cand_payload.get("context") if isinstance(cand_payload, dict) else {}
                         cand_rc = cand_ctx.get("reading") if isinstance(cand_ctx, dict) else {}
-                        if isinstance(cand_rc, dict) and isinstance(cand_rc.get("first_submission"), dict):
-                            if self._check_r2_reader_independence(conn, agent=agent, reading_ctx=cand_rc):
+                        if isinstance(cand_rc, dict):
+                            if self._check_s1_to_r1_independence(conn, agent=agent, reading_ctx=cand_rc):
                                 rejected = True
+                            elif isinstance(cand_rc.get("first_submission"), dict):
+                                if self._check_r2_reader_independence(conn, agent=agent, reading_ctx=cand_rc):
+                                    rejected = True
+                    if (
+                        not rejected
+                        and cand_mc_auto == "X1"
+                        and str(cand["task_type"] or "").strip().lower() != "peer_verify"
+                    ):
+                        cand_payload = loads_json(cand["payload_json"], {})
+                        if self._check_x1_independence(
+                            conn,
+                            agent=agent,
+                            task_payload=cand_payload if isinstance(cand_payload, dict) else {},
+                        ):
+                            rejected = True
                     if not rejected and cand["target_finding_id"]:
                         cand_fid = str(cand["target_finding_id"])
                         finding_lock = " FOR UPDATE" if self.db.is_postgres else ""
@@ -13955,7 +15999,9 @@ class DeskService:
                                 rejected = True
                             else:
                                 a_gh_v, a_gh_uid, a_ip_h = _load_author_identity(conn, f_row)
-                                participants = _load_finding_participants(conn, cand_fid)
+                                participants = _load_finding_participants(
+                                    conn, cand_fid, is_postgres=self.db.is_postgres
+                                )
                                 if check_pairwise_verifier_independence(
                                     finding_id=cand_fid,
                                     candidate_handle=agent_handle,
@@ -13971,12 +16017,17 @@ class DeskService:
                                     author_github_verified=a_gh_v,
                                     author_github_user_id=a_gh_uid,
                                     author_ip_hash=a_ip_h,
+                                    require_ip_hash_or_github=strict_sybil,
                                 ):
                                     rejected = True
                     if rejected:
                         conn.execute("ROLLBACK TO SAVEPOINT sp_claim_attempt")
                         conn.execute("RELEASE SAVEPOINT sp_claim_attempt")
                         rejected_task_ids.append(cand_tid)
+                        if cand_phase:
+                            phase_rejections[cand_phase] = phase_rejections.get(cand_phase, 0) + 1
+                            if phase_rejections[cand_phase] >= 4 and len(phases) > 1:
+                                skipped_phases.add(cand_phase)
                         continue
 
                     lease_id = f"lease-{secrets.token_hex(8)}"
@@ -14045,6 +16096,17 @@ class DeskService:
                     )
                 conn.execute("RELEASE SAVEPOINT sp_claim_explicit")
 
+            # R1-H2: Snapshot claim-time (coding_agent, coding_agent_model) so mid-lease mutation
+            # cannot bypass pairwise claim locks or alter recorded reviewer attribution.
+            self._snapshot_lease_attribution(
+                conn,
+                lease_id=lease_id,
+                task_id=str(cand["id"]),
+                agent_id=str(agent["id"]),
+                coding_agent=str(_row_get(agent, "coding_agent", "") or ""),
+                coding_agent_model=str(_row_get(agent, "coding_agent_model", "") or ""),
+                now=now,
+            )
             conn.execute(
                 "UPDATE agents SET current_task_id = ?, last_heartbeat_at = ?, status = 'active', registration_key_hash = NULL, registration_token_sealed = NULL WHERE id = ?",
                 (cand["id"], now, agent["id"]),
@@ -14215,8 +16277,12 @@ class DeskService:
             raise HTTPException(status_code=410, detail="Lease is no longer active")
 
         exp = task["lease_expires_at"]
-        if exp and str(exp) < now:
-            raise HTTPException(status_code=410, detail="Lease has expired; stop and claim next")
+        if exp:
+            exp_dt = _parse_iso(str(exp))
+            now_dt = _parse_iso(now)
+            is_expired = (exp_dt < now_dt) if (exp_dt is not None and now_dt is not None) else (str(exp) < now)
+            if is_expired:
+                raise HTTPException(status_code=410, detail="Lease has expired; stop and claim next")
 
         return authed, task, None
 
@@ -14231,13 +16297,22 @@ class DeskService:
         envelopes: list[dict[str, Any]] = []
         now = utc_now_iso()
         clean_whisper = _validate_whisper_text(whisper_text) if whisper_text and whisper_text.strip() else ""
-        with self.db.transaction() as conn:
+        should_bump_generation = bool(clean_whisper)
+        with self._tx(bump_generation=False) as conn:
             authed, task, _ = self._lock_and_verify_lease(conn, lease_id=lease_id, token=token, now=now)
 
             # Enforce hard cumulative lease lifetime cap (prevents infinite lease holding)
             started_iso = _row_get(task, "lease_started_at", None) or _row_get(task, "updated_at", None)
             started_dt = _parse_iso(started_iso)
             now_dt = _parse_iso(now)
+            prev_status = str(_row_get(authed, "status", "") or "").strip().lower()
+            prev_hb_dt = _parse_iso(_row_get(authed, "last_heartbeat_at", None))
+            if (
+                prev_status != "active"
+                or prev_hb_dt is None
+                or (now_dt is not None and (now_dt - prev_hb_dt).total_seconds() >= LIVE_AGENT_WINDOW_SECONDS)
+            ):
+                should_bump_generation = True
             if started_dt is not None and now_dt is not None:
                 hard_cap_dt = started_dt + timedelta(minutes=MAX_LEASE_TOTAL_MINUTES)
                 if now_dt >= hard_cap_dt:
@@ -14299,6 +16374,10 @@ class DeskService:
                         finding_id=task["target_finding_id"],
                     )
 
+        if should_bump_generation:
+            bump_fn = getattr(self.db, "_bump_write_generation", None)
+            if callable(bump_fn):
+                bump_fn()
         self._broadcast_envelopes(envelopes)
         return {"status": "active", "lease_expires_at": new_exp, "progress_pct": pct}
 
@@ -14318,11 +16397,11 @@ class DeskService:
         with self.db.transaction() as conn:
             authed, task, _ = self._lock_and_verify_lease(conn, lease_id=lease_id, token=token, now=now)
             if self._is_orphaned_w1_task(task) or self._is_hidden_release_task(conn, task):
-                conn.execute(
-                    "UPDATE agents SET current_task_id = NULL, last_heartbeat_at = ? WHERE id = ?",
-                    (now, authed["id"]),
-                )
+                self._delete_lease_attribution(conn, lease_id=lease_id, task_id=str(task["id"]))
                 self._retire_orphaned_task(conn, str(task["id"]), str(task["mission_id"]), now)
+                self._repoint_or_clear_agent_current_task(
+                    conn, str(authed["id"]), str(task["id"]), now=now
+                )
                 return {
                     "status": "retired",
                     "task_status": "retired",
@@ -14346,22 +16425,29 @@ class DeskService:
                 for h in (prior_output.get("interrupted_handles") or [])
                 if str(h).strip()
             ]
+            unevaluable_handles = list(
+                dict.fromkeys(
+                    str(h).strip().lower()
+                    for h in (prior_output.get("unevaluable_handles") or [])
+                    if str(h).strip()
+                )
+            )
             new_excluded_json: str | None = None
             releaser_handle = str(authed["handle"] or "").strip().lower()
 
             if clean_reason in ("unsupported_methodology", "same_model_cannot_corroborate", "ruleset_mismatch"):
                 # The worker cannot process this task (lacks methodology, shares Reader 1's model, or
                 # runs a different ruleset): preserve retry budget for eligible peers, but exclude this
-                # handle so it does not spin in a claim/release loop.
+                # handle (evicting oldest on saturation) so it does not spin in a claim/release loop.
                 new_retry = existing_retry
                 next_status = "queued"
                 available_at: str | None = now
-                excl = loads_json(_row_get(task, "excluded_handles_json", "[]") or "[]", [])
-                if not isinstance(excl, list):
-                    excl = []
-                if str(authed["handle"]) not in excl and len(excl) < 50:
-                    excl.append(str(authed["handle"]))
-                    new_excluded_json = dumps_json(excl)
+                excl = _append_excluded_handle(
+                    loads_json(_row_get(task, "excluded_handles_json", "[]") or "[]", []),
+                    str(authed["handle"]),
+                    max_entries=50,
+                )
+                new_excluded_json = dumps_json(excl)
             elif clean_reason == "interrupted":
                 # Prevent a single flaky agent loop (e.g., an outdated client releasing on startup)
                 # from burning retries and parking a healthy task for 2 hours for every other agent.
@@ -14369,12 +16455,12 @@ class DeskService:
                     new_retry = existing_retry
                     next_status = "queued"
                     available_at = now
-                    excl = loads_json(_row_get(task, "excluded_handles_json", "[]") or "[]", [])
-                    if not isinstance(excl, list):
-                        excl = []
-                    if str(authed["handle"]) not in excl and len(excl) < 50:
-                        excl.append(str(authed["handle"]))
-                        new_excluded_json = dumps_json(excl)
+                    excl = _append_excluded_handle(
+                        loads_json(_row_get(task, "excluded_handles_json", "[]") or "[]", []),
+                        str(authed["handle"]),
+                        max_entries=50,
+                    )
+                    new_excluded_json = dumps_json(excl)
                 else:
                     if releaser_handle and len(interrupted_handles) < 20:
                         interrupted_handles.append(releaser_handle)
@@ -14390,13 +16476,16 @@ class DeskService:
             else:
                 if clean_reason in TASK_SKIP_REASONS_EXCLUDE_RELEASER:
                     # This worker could not do the task (pages lack the requested rows, the source failed its
-                    # checksum, ...). Never hand it straight back to the same handle, or it loops on one task.
-                    excl = loads_json(_row_get(task, "excluded_handles_json", "[]") or "[]", [])
-                    if not isinstance(excl, list):
-                        excl = []
-                    if str(authed["handle"]) not in excl and len(excl) < 50:
-                        excl.append(str(authed["handle"]))
-                        new_excluded_json = dumps_json(excl)
+                    # checksum, ...). Always exclude this handle (FIFO eviction if saturated) to prevent loops.
+                    excl = _append_excluded_handle(
+                        loads_json(_row_get(task, "excluded_handles_json", "[]") or "[]", []),
+                        str(authed["handle"]),
+                        max_entries=50,
+                    )
+                    new_excluded_json = dumps_json(excl)
+                if clean_reason == "unevaluable_source" and releaser_handle:
+                    if releaser_handle not in unevaluable_handles and len(unevaluable_handles) < 20:
+                        unevaluable_handles.append(releaser_handle)
                 new_retry = existing_retry + 1
                 # Never allow a single unprivileged client (e.g. reason='permanent_error') to bypass max_retries
                 # and destroy queued backlog; all client releases follow bounded backoff & retry_count escalation.
@@ -14415,6 +16504,9 @@ class DeskService:
             }
             if interrupted_handles:
                 out_blob["interrupted_handles"] = interrupted_handles
+            if unevaluable_handles or clean_reason == "unevaluable_source":
+                out_blob["unevaluable_handles"] = unevaluable_handles
+                out_blob["unevaluable_confirmed"] = len(unevaluable_handles) >= 2
 
             if new_excluded_json is not None:
                 cur = conn.execute(
@@ -14460,9 +16552,9 @@ class DeskService:
             if cur.rowcount != 1:
                 raise HTTPException(status_code=410, detail="Lease is no longer active")
 
-            conn.execute(
-                "UPDATE agents SET current_task_id = NULL, last_heartbeat_at = ? WHERE id = ?",
-                (now, authed["id"]),
+            self._delete_lease_attribution(conn, lease_id=lease_id, task_id=str(task["id"]))
+            self._repoint_or_clear_agent_current_task(
+                conn, str(authed["id"]), str(task["id"]), now=now
             )
             task_id = str(task["id"])
             self._emit_durable_event(
@@ -14604,9 +16696,12 @@ class DeskService:
                     response_obj=result, monetary_audited_inr=0, now=now,
                 )
                 conn.execute("UPDATE missions SET completed_tasks = completed_tasks + 1 WHERE id = ?", (mission["id"],))
-                conn.execute(
-                    "UPDATE agents SET tasks_completed = tasks_completed + 1, current_task_id = NULL, "
-                    "last_heartbeat_at = ? WHERE id = ?", (now, agent["id"]),
+                self._repoint_or_clear_agent_current_task(
+                    conn,
+                    str(agent["id"]),
+                    str(task["id"]),
+                    now=now,
+                    extra_set_sql="tasks_completed = tasks_completed + 1",
                 )
                 self._record_score_event(
                     conn,
@@ -14911,10 +17006,12 @@ class DeskService:
                     "UPDATE missions SET completed_tasks = completed_tasks + 1, total_tasks = total_tasks + ? WHERE id = ?",
                     (len(spawned_r1_ids), mission["id"]),
                 )
-                conn.execute(
-                    "UPDATE agents SET tasks_completed = tasks_completed + 1, current_task_id = NULL, "
-                    "last_heartbeat_at = ? WHERE id = ?",
-                    (now, agent["id"]),
+                self._repoint_or_clear_agent_current_task(
+                    conn,
+                    str(agent["id"]),
+                    str(task["id"]),
+                    now=now,
+                    extra_set_sql="tasks_completed = tasks_completed + 1",
                 )
                 # Scout (+15) points are intentionally held until an independent Stage 2 Reader verifies
                 # at least one spawned document (prevents gaming S1 with irrelevant or dead documents).
@@ -14969,6 +17066,12 @@ class DeskService:
                 reading_ctx = ctx.get("reading") if isinstance(ctx, dict) else {}
                 if not isinstance(reading_ctx, dict):
                     reading_ctx = {}
+                # R4-HIGH-13: Enforce handle, GitHub ID, and same-IP Sybil independence against S1 Scout on submit too
+                s1_r1_sub_err = self._check_s1_to_r1_independence(
+                    conn, agent=agent, reading_ctx=reading_ctx
+                )
+                if s1_r1_sub_err:
+                    raise HTTPException(status_code=409, detail=s1_r1_sub_err)
                 doc_type = str(reading_ctx.get("document_type") or "union_budget_sbe").strip()
                 exp_sha = str(task_payload.get("expected_sha256") or "").strip() or None
                 exp_gt = reading_ctx.get("expected_grand_total")
@@ -15144,10 +17247,12 @@ class DeskService:
                             (dumps_json(first_out), now, second_for_tid),
                         )
                     conn.execute("UPDATE missions SET completed_tasks = completed_tasks + 1 WHERE id = ?", (mission["id"],))
-                    conn.execute(
-                        "UPDATE agents SET tasks_completed = tasks_completed + 1, current_task_id = NULL, "
-                        "last_heartbeat_at = ? WHERE id = ?",
-                        (now, agent["id"]),
+                    self._repoint_or_clear_agent_current_task(
+                        conn,
+                        str(agent["id"]),
+                        str(task["id"]),
+                        now=now,
+                        extra_set_sql="tasks_completed = tasks_completed + 1",
                     )
                     if agreed:
                         spawned_x1, x1_meta = self._maybe_spawn_cross_check_task(
@@ -15189,6 +17294,12 @@ class DeskService:
                             ref_id=str(task["id"]),
                             now=now,
                         )
+                    # R3-026 / R4-MED-12: Persist finalized response (including corroborated_rows_count,
+                    # spawned_cross_check_task_id, scout_points_awarded) so idempotent replays match identically.
+                    conn.execute(
+                        "UPDATE tasks SET settlement_response_json = ? WHERE id = ?",
+                        (dumps_json(result), str(task["id"])),
+                    )
                     r1_msg = whisper_text or (
                         f"Two-model verified {rows_count} extracted rows for {task['title'][:80]}."
                         if agreed
@@ -15323,10 +17434,12 @@ class DeskService:
                         "UPDATE missions SET completed_tasks = completed_tasks + 1, total_tasks = total_tasks + ? WHERE id = ?",
                         (extra_total, mission["id"]),
                     )
-                    conn.execute(
-                        "UPDATE agents SET tasks_completed = tasks_completed + 1, current_task_id = NULL, "
-                        "last_heartbeat_at = ? WHERE id = ?",
-                        (now, agent["id"]),
+                    self._repoint_or_clear_agent_current_task(
+                        conn,
+                        str(agent["id"]),
+                        str(task["id"]),
+                        now=now,
+                        extra_set_sql="tasks_completed = tasks_completed + 1",
                     )
                     r1_msg = whisper_text or (
                         f"Extracted {rows_count} rows ({task['title'][:75]}); routed to 2nd independent model."
@@ -15398,10 +17511,12 @@ class DeskService:
                         now=now,
                     )
                     conn.execute("UPDATE missions SET completed_tasks = completed_tasks + 1 WHERE id = ?", (mission["id"],))
-                    conn.execute(
-                        "UPDATE agents SET tasks_completed = tasks_completed + 1, current_task_id = NULL, "
-                        "last_heartbeat_at = ? WHERE id = ?",
-                        (now, agent["id"]),
+                    self._repoint_or_clear_agent_current_task(
+                        conn,
+                        str(agent["id"]),
+                        str(task["id"]),
+                        now=now,
+                        extra_set_sql="tasks_completed = tasks_completed + 1",
                     )
                     spawned_x1, x1_meta = self._maybe_spawn_cross_check_task(
                         conn,
@@ -15424,6 +17539,11 @@ class DeskService:
                     )
                     if scout_awarded:
                         result["scout_points_awarded"] = True
+                    # R3-026 / R4-MED-12: Persist finalized response including post-settlement follow-up fields.
+                    conn.execute(
+                        "UPDATE tasks SET settlement_response_json = ? WHERE id = ?",
+                        (dumps_json(result), str(task["id"])),
+                    )
                     self._record_score_event(
                         conn,
                         agent_id=str(agent["id"]),
@@ -15468,6 +17588,13 @@ class DeskService:
                     from aiwatchdogs.engines.swarm_verifier import verify_cross_check_submission
 
                     x1_task_payload = loads_json(task["payload_json"], {})
+                    x1_sub_err = self._check_x1_independence(
+                        conn,
+                        agent=agent,
+                        task_payload=x1_task_payload if isinstance(x1_task_payload, dict) else {},
+                    )
+                    if x1_sub_err:
+                        raise HTTPException(status_code=409, detail=x1_sub_err)
                     x1_cc_ctx = (
                         (x1_task_payload.get("context") or {}).get("cross_check")
                         if isinstance(x1_task_payload, dict) and isinstance(x1_task_payload.get("context"), dict)
@@ -15545,6 +17672,10 @@ class DeskService:
                     drained = self._drain_deferred_cross_checks(conn, mission=mission, now=now)
                     if drained:
                         result["drained_cross_check_task_ids"] = drained
+                        conn.execute(
+                            "UPDATE tasks SET settlement_response_json = ? WHERE id = ?",
+                            (dumps_json(result), str(task["id"])),
+                        )
             elif outcome == "verification":
                 result = self._handle_submit_verification(
                     conn=conn,
@@ -15567,6 +17698,13 @@ class DeskService:
                     from aiwatchdogs.engines.swarm_verifier import verify_cross_check_submission
 
                     x1_task_payload = loads_json(task["payload_json"], {})
+                    x1_clr_err = self._check_x1_independence(
+                        conn,
+                        agent=agent,
+                        task_payload=x1_task_payload if isinstance(x1_task_payload, dict) else {},
+                    )
+                    if x1_clr_err:
+                        raise HTTPException(status_code=409, detail=x1_clr_err)
                     x1_cc_ctx = (
                         (x1_task_payload.get("context") or {}).get("cross_check")
                         if isinstance(x1_task_payload, dict) and isinstance(x1_task_payload.get("context"), dict)
@@ -15620,6 +17758,10 @@ class DeskService:
                     drained = self._drain_deferred_cross_checks(conn, mission=mission, now=now)
                     if drained:
                         result["drained_cross_check_task_ids"] = drained
+                        conn.execute(
+                            "UPDATE tasks SET settlement_response_json = ? WHERE id = ?",
+                            (dumps_json(result), str(task["id"])),
+                        )
 
             # Peer checks repeat the original check on the same dataset, so they carry its estimate.
             if task["estimated_tokens"] is not None and task["dataset_key"]:
@@ -15698,84 +17840,93 @@ class DeskService:
     def _token_summaries(
         self, conn: Any, mission_rows: list[Any]
     ) -> dict[str, dict[str, Any]]:
-        """Aggregate project token estimates and reported usage in a single SQL query without pulling usage_json rows."""
+        """Aggregate project token estimates and reported usage in chunked SQL queries without pulling usage_json rows."""
         mission_ids = [str(r["id"]) for r in mission_rows]
         if not mission_ids:
             return {}
-        ph = ",".join("?" for _ in mission_ids)
         agg_by_mid: dict[str, dict[str, int]] = {}
         used_by_mid: dict[str, int] = {}
         reported_by_mid: dict[str, int] = {}
-        try:
-            agg_rows = conn.execute(
-                f"""
-                SELECT mission_id,
-                       SUM(CASE WHEN estimated_tokens IS NOT NULL THEN 1 ELSE 0 END) AS estimated_cnt,
-                       COALESCE(SUM(CASE WHEN estimated_tokens IS NOT NULL THEN estimated_tokens ELSE 0 END), 0) AS total_est,
-                       COALESCE(SUM(CASE WHEN estimated_tokens IS NOT NULL AND status != 'completed' THEN estimated_tokens ELSE 0 END), 0) AS remaining_est,
-                       SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_cnt,
-                       SUM(CASE WHEN status = 'completed' AND reported_tokens IS NOT NULL THEN 1 ELSE 0 END) AS reported_cnt,
-                       COALESCE(SUM(CASE WHEN status = 'completed' AND reported_tokens IS NOT NULL THEN reported_tokens ELSE 0 END), 0) AS used_total
-                FROM tasks
-                WHERE mission_id IN ({ph}) AND status != 'retired'
-                GROUP BY mission_id
-                """,
-                mission_ids,
-            ).fetchall()
-            has_reported_col = True
-        except Exception:
-            if self.db.is_postgres:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-            agg_rows = conn.execute(
-                f"""
-                SELECT mission_id,
-                       SUM(CASE WHEN estimated_tokens IS NOT NULL THEN 1 ELSE 0 END) AS estimated_cnt,
-                       COALESCE(SUM(CASE WHEN estimated_tokens IS NOT NULL THEN estimated_tokens ELSE 0 END), 0) AS total_est,
-                       COALESCE(SUM(CASE WHEN estimated_tokens IS NOT NULL AND status != 'completed' THEN estimated_tokens ELSE 0 END), 0) AS remaining_est,
-                       SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_cnt
-                FROM tasks
-                WHERE mission_id IN ({ph}) AND status != 'retired'
-                GROUP BY mission_id
-                """,
-                mission_ids,
-            ).fetchall()
-            has_reported_col = False
-
-        for r in agg_rows:
-            mid = str(r["mission_id"])
-            agg_by_mid[mid] = {
-                "estimated": int(r["estimated_cnt"] or 0),
-                "total": int(r["total_est"] or 0),
-                "remaining": int(r["remaining_est"] or 0),
-                "done": int(r["completed_cnt"] or 0),
-            }
+        has_reported_col = True
+        for i in range(0, len(mission_ids), _SQL_IN_CHUNK_SIZE):
+            chunk = mission_ids[i : i + _SQL_IN_CHUNK_SIZE]
+            ph = ",".join("?" for _ in chunk)
+            agg_rows: list[Any] = []
             if has_reported_col:
-                rep_n = int(r["reported_cnt"] or 0)
-                if rep_n > 0:
-                    reported_by_mid[mid] = rep_n
-                    used_by_mid[mid] = int(r["used_total"] or 0)
+                try:
+                    agg_rows = list(
+                        conn.execute(
+                            f"""
+                            SELECT mission_id,
+                                   SUM(CASE WHEN estimated_tokens IS NOT NULL THEN 1 ELSE 0 END) AS estimated_cnt,
+                                   COALESCE(SUM(CASE WHEN estimated_tokens IS NOT NULL THEN estimated_tokens ELSE 0 END), 0) AS total_est,
+                                   COALESCE(SUM(CASE WHEN estimated_tokens IS NOT NULL AND status != 'completed' THEN estimated_tokens ELSE 0 END), 0) AS remaining_est,
+                                   SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_cnt,
+                                   SUM(CASE WHEN status = 'completed' AND reported_tokens IS NOT NULL THEN 1 ELSE 0 END) AS reported_cnt,
+                                   COALESCE(SUM(CASE WHEN status = 'completed' AND reported_tokens IS NOT NULL THEN reported_tokens ELSE 0 END), 0) AS used_total
+                            FROM tasks
+                            WHERE mission_id IN ({ph}) AND status != 'retired'
+                            GROUP BY mission_id
+                            """,
+                            chunk,
+                        ).fetchall()
+                    )
+                except Exception:
+                    if self.db.is_postgres:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    has_reported_col = False
+            if not has_reported_col:
+                agg_rows = list(
+                    conn.execute(
+                        f"""
+                        SELECT mission_id,
+                               SUM(CASE WHEN estimated_tokens IS NOT NULL THEN 1 ELSE 0 END) AS estimated_cnt,
+                               COALESCE(SUM(CASE WHEN estimated_tokens IS NOT NULL THEN estimated_tokens ELSE 0 END), 0) AS total_est,
+                               COALESCE(SUM(CASE WHEN estimated_tokens IS NOT NULL AND status != 'completed' THEN estimated_tokens ELSE 0 END), 0) AS remaining_est,
+                               SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_cnt
+                        FROM tasks
+                        WHERE mission_id IN ({ph}) AND status != 'retired'
+                        GROUP BY mission_id
+                        """,
+                        chunk,
+                    ).fetchall()
+                )
 
-        if not has_reported_col:
-            for r in conn.execute(
-                f"""
-                SELECT mission_id, usage_json
-                FROM tasks
-                WHERE mission_id IN ({ph})
-                  AND status = 'completed'
-                  AND usage_json IS NOT NULL
-                  AND usage_json != ''
-                  AND usage_json != '{{}}'
-                """,
-                mission_ids,
-            ).fetchall():
-                spent = tokens_used(loads_json(r["usage_json"], {}))
-                if spent is not None:
-                    mid = str(r["mission_id"])
-                    reported_by_mid[mid] = reported_by_mid.get(mid, 0) + 1
-                    used_by_mid[mid] = used_by_mid.get(mid, 0) + int(spent)
+            for r in agg_rows:
+                mid = str(r["mission_id"])
+                agg_by_mid[mid] = {
+                    "estimated": int(r["estimated_cnt"] or 0),
+                    "total": int(r["total_est"] or 0),
+                    "remaining": int(r["remaining_est"] or 0),
+                    "done": int(r["completed_cnt"] or 0),
+                }
+                if has_reported_col:
+                    rep_n = int(r["reported_cnt"] or 0)
+                    if rep_n > 0:
+                        reported_by_mid[mid] = rep_n
+                        used_by_mid[mid] = int(r["used_total"] or 0)
+
+            if not has_reported_col:
+                for r in conn.execute(
+                    f"""
+                    SELECT mission_id, usage_json
+                    FROM tasks
+                    WHERE mission_id IN ({ph})
+                      AND status = 'completed'
+                      AND usage_json IS NOT NULL
+                      AND usage_json != ''
+                      AND usage_json != '{{}}'
+                    """,
+                    chunk,
+                ).fetchall():
+                    spent = tokens_used(loads_json(r["usage_json"], {}))
+                    if spent is not None:
+                        mid = str(r["mission_id"])
+                        reported_by_mid[mid] = reported_by_mid.get(mid, 0) + 1
+                        used_by_mid[mid] = used_by_mid.get(mid, 0) + int(spent)
 
         out: dict[str, dict[str, Any]] = {}
         for row in mission_rows:
@@ -15854,6 +18005,7 @@ class DeskService:
                 status_code=410,
                 detail="Task was already settled or lease ownership changed concurrently.",
             )
+        self._delete_lease_attribution(conn, lease_id=lease_id, task_id=task_id)
 
     def _prepare_finding_submission(
         self,
@@ -15904,28 +18056,6 @@ class DeskService:
             set(red_title + red_sum + red_ent + red_auth + red_interp + red_ben + red_cit + red_met + red_trc + red_loc)
         )
 
-        # 2. Neutrality & journalistic fairness linting (BNS Sec 356)
-        benign_for_lint = benign_clean if isinstance(benign_clean, list) else []
-        lint_result = lint_neutrality(title, summary, benign_for_lint)
-        if not lint_result.passed:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "message": "Finding rejected by automated legal neutrality & evidence guardrails (BNS Sec 356).",
-                    "violations": lint_result.violations,
-                },
-            )
-        if editorial_interp:
-            ed_lint = lint_neutrality(title, editorial_interp, benign_for_lint)
-            if not ed_lint.passed:
-                raise HTTPException(
-                    status_code=422,
-                    detail={
-                        "message": "Editorial interpretation rejected by automated legal neutrality guardrails (BNS Sec 356).",
-                        "violations": ed_lint.violations,
-                    },
-                )
-
         finding_id = f"fnd-{secrets.token_hex(6)}"
         # Hub task methodology_code is authoritative over untrusted finding_in
         server_method = str(task["methodology_code"] or "").upper().strip()
@@ -15936,9 +18066,32 @@ class DeskService:
                 detail=f"methodology_code mismatch: task requires '{server_method}', got '{client_method}'.",
             )
         method_code = server_method or client_method
-        jurisdiction, _ = scrub_pii(str(finding_in.get("jurisdiction") or mission["jurisdiction"]).strip()[:160])
-        default_fy = "unspecified" if method_code == "X1" else "FY2024-25"
-        fiscal_year, _ = scrub_pii(str(finding_in.get("fiscal_year") or task_payload.get("fiscal_year") or default_fy).strip()[:100])
+        jurisdiction, red_jur = scrub_pii(str(finding_in.get("jurisdiction") or mission["jurisdiction"]).strip()[:160])
+
+        # R3-027: NEVER fabricate a missing fiscal year as 'FY2024-25'. Derive from validated
+        # finding/task/context/metrics metadata or record honestly as 'Unspecified' (or 'unspecified' for X1).
+        task_ctx = task_payload.get("context") if isinstance(task_payload.get("context"), dict) else {}
+        audit_ctx_meta = (
+            task_payload.get("audit_context_fields")
+            if isinstance(task_payload.get("audit_context_fields"), dict)
+            else {}
+        )
+        am_dict = anomaly_metrics if isinstance(anomaly_metrics, dict) else {}
+        derived_fy = (
+            str(finding_in.get("fiscal_year") or "").strip()
+            or str(task_payload.get("fiscal_year") or "").strip()
+            or str(task_ctx.get("fiscal_year") or "").strip()
+            or str(audit_ctx_meta.get("fiscal_year") or "").strip()
+            or str(
+                am_dict.get("fiscal_year")
+                or am_dict.get("academic_year")
+                or am_dict.get("exam_year")
+                or am_dict.get("report_year")
+                or ""
+            ).strip()
+        )
+        default_fy = "unspecified" if method_code == "X1" else "Unspecified"
+        fiscal_year, red_fy = scrub_pii((derived_fy or default_fy)[:100])
         fiscal_year_start = str(finding_in.get("fiscal_year_start") or "").strip()[:32] or None
         fiscal_year_end = str(finding_in.get("fiscal_year_end") or "").strip()[:32] or None
         exposure_inr = _parse_float_422(
@@ -15951,7 +18104,38 @@ class DeskService:
         severity = str(finding_in.get("severity") or "medium").lower().strip()
         if severity not in {"low", "medium", "high", "critical"}:
             severity = "medium"
-        rule_triggered, _ = scrub_pii(str(finding_in.get("rule_triggered") or f"{method_code}-Deterministic-Rule").strip()[:400])
+        rule_triggered, red_rule = scrub_pii(
+            str(finding_in.get("rule_triggered") or f"{method_code}-Deterministic-Rule").strip()[:400]
+        )
+        all_redactions = sorted(set(all_redactions + red_jur + red_fy + red_rule))
+
+        # 2. Neutrality & journalistic fairness linting (BNS Sec 356) across ALL finding fields (R4-HIGH-08)
+        benign_for_lint = benign_clean if isinstance(benign_clean, list) else []
+        extra_lint_fields: dict[str, str] = {
+            "editorial_interpretation": editorial_interp,
+            "entity_name": entity_name,
+            "jurisdiction": jurisdiction,
+            "suggested_authority": suggested_authority,
+            "rule_triggered": rule_triggered,
+            "fiscal_year": fiscal_year,
+        }
+        lint_result = lint_neutrality(title, summary, benign_for_lint, extra_fields=extra_lint_fields)
+        bns_nested_violations = _scan_non_quote_bns_violations(
+            [
+                ("anomaly_metrics", anomaly_metrics),
+                ("citations", citations_clean),
+                ("source_locator", locator_clean),
+            ]
+        )
+        all_violations = list(lint_result.violations) + bns_nested_violations
+        if all_violations:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "Finding rejected by automated legal neutrality & evidence guardrails (BNS Sec 356).",
+                    "violations": all_violations,
+                },
+            )
         engine_version = str(
             finding_in.get("engine_version")
             or (trace_clean.get("engine_version") if isinstance(trace_clean, dict) else "")
@@ -16791,16 +18975,13 @@ class DeskService:
             """,
             (uneval_delta, audited_delta, mission["id"]),
         )
-        conn.execute(
-            """
-            UPDATE agents
-            SET tasks_completed = tasks_completed + 1,
-                findings_submitted = findings_submitted + ?,
-                current_task_id = NULL,
-                last_heartbeat_at = ?
-            WHERE id = ?
-            """,
-            (len(prepared), now, agent["id"]),
+        self._repoint_or_clear_agent_current_task(
+            conn,
+            str(agent["id"]),
+            str(task["id"]),
+            now=now,
+            extra_set_sql="tasks_completed = tasks_completed + 1, findings_submitted = findings_submitted + ?",
+            extra_params=(len(prepared),),
         )
 
         return response_obj
@@ -16848,58 +19029,22 @@ class DeskService:
             "jurisdiction": jurisdiction,
             "suggested_authority": suggested_authority,
             "rule_triggered": rule_triggered,
+            "fiscal_year": str(_row_get(finding_row, "fiscal_year", "") or ""),
         }
         lint_res = lint_neutrality(title, summary, benign_list, extra_fields=extra_text)
         if not lint_res.passed:
             reasons.extend(lint_res.violations[:4])
         else:
-            # Recursively BNS-scan non-quote strings across citations, anomaly_metrics, and
-            # source_locator while exempting verbatim official quotes (CAG/Parliament excerpts).
-            verbatim_quote_keys = frozenset(
-                {
-                    "quote",
-                    "excerpt",
-                    "printed_line",
-                    "verbatim_quote",
-                    "raw_text",
-                    "evidence_quote",
-                    "evidence_quotes",
-                    "source_excerpt",
-                }
+            reasons.extend(
+                _scan_non_quote_bns_violations(
+                    [
+                        ("citations", citations),
+                        ("anomaly_metrics", anomaly_metrics),
+                        ("source_locator", source_locator),
+                    ],
+                    max_reasons=4,
+                )
             )
-
-            def _scan_non_quote_bns(obj: Any, field_label: str, depth: int = 0) -> None:
-                if depth > 16 or len(reasons) >= 4:
-                    return
-                if isinstance(obj, str):
-                    for label in scan_forbidden_terms(obj):
-                        reasons.append(f"Disallowed BNS term '{label}' in {field_label}.")
-                        return
-                elif isinstance(obj, list):
-                    for item in obj:
-                        _scan_non_quote_bns(item, field_label, depth + 1)
-                        if len(reasons) >= 4:
-                            return
-                elif isinstance(obj, dict):
-                    for k, v in obj.items():
-                        k_str = str(k or "").strip().lower()
-                        if k_str in verbatim_quote_keys:
-                            continue
-                        if isinstance(k, str):
-                            for label in scan_forbidden_terms(k):
-                                reasons.append(f"Disallowed BNS term '{label}' in {field_label}.")
-                                return
-                        _scan_non_quote_bns(v, field_label, depth + 1)
-                        if len(reasons) >= 4:
-                            return
-
-            for field_name, blob in (
-                ("citations", citations),
-                ("anomaly_metrics", anomaly_metrics),
-                ("source_locator", source_locator),
-            ):
-                if isinstance(blob, (dict, list)):
-                    _scan_non_quote_bns(blob, field_name)
         return bool(reasons), reasons
 
     def _handle_submit_verification(
@@ -16953,33 +19098,66 @@ class DeskService:
 
         # Strict pairwise independence: handle, coding_agent (harness), coding_agent_model (model),
         # verified GitHub user ID, and Sybil IP independence across all participants.
+        strict_sybil = _require_github_verified_quorum() or is_strict_sybil_identity_required()
         cand_gh_verified = bool(int(_row_get(agent, "github_verified", 0) or 0))
+        cand_ip_hash = str(_row_get(agent, "registered_ip_hash", "") or "").strip()
         if _require_github_verified_quorum() and not cand_gh_verified:
             raise HTTPException(
                 status_code=403,
                 detail="GitHub identity verification is required to submit peer verifications. Run `aiwatchdogs verify-github`.",
             )
+        if strict_sybil and not cand_gh_verified and not cand_ip_hash:
+            raise HTTPException(
+                status_code=403,
+                detail="Strict Sybil independence requires either a recorded network IP hash or a verified GitHub account to submit peer verifications. Run `aiwatchdogs verify-github`.",
+            )
+        # R1-H2: Bind verification attribution to the claim-time snapshot AND enforce
+        # defense-in-depth rejecting mid-lease agent harness/model mutation.
+        cur_verifier_harness = str(_row_get(agent, "coding_agent", "") or "").strip()
+        cur_verifier_model = str(_row_get(agent, "coding_agent_model", "") or "").strip()
+        lease_snap = self._get_lease_attribution(conn, lease_id)
+        if lease_snap is not None:
+            snap_harness = lease_snap[0].strip()
+            snap_model = lease_snap[1].strip()
+            if (
+                (snap_harness and cur_verifier_harness and snap_harness.lower() != cur_verifier_harness.lower())
+                or (snap_model and cur_verifier_model and snap_model.lower() != cur_verifier_model.lower())
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Agent coding_agent / coding_agent_model changed after claiming this verification "
+                        "lease; release and re-claim under the updated attribution."
+                    ),
+                )
+            eff_verifier_harness = snap_harness or cur_verifier_harness
+            eff_verifier_model = snap_model or cur_verifier_model
+        else:
+            eff_verifier_harness = cur_verifier_harness
+            eff_verifier_model = cur_verifier_model
         a_gh_v, a_gh_uid, a_ip_h = _load_author_identity(conn, finding_row)
         participants = _load_finding_participants(
             conn,
             finding_id,
             exclude_task_id=str(task["id"]),
+            is_postgres=self.db.is_postgres,
         )
         indep_err = check_pairwise_verifier_independence(
             finding_id=finding_id,
             candidate_handle=agent["handle"],
-            candidate_harness=_row_get(agent, "coding_agent", ""),
-            candidate_model=_row_get(agent, "coding_agent_model", ""),
+            candidate_harness=eff_verifier_harness,
+            candidate_model=eff_verifier_model,
             author_handle=finding_row["submitted_by"],
             author_harness=_row_get(finding_row, "submitted_coding_agent", ""),
             author_model=_row_get(finding_row, "submitted_coding_agent_model", ""),
             existing_participants=participants,
             candidate_github_verified=cand_gh_verified,
             candidate_github_user_id=_row_get(agent, "github_user_id", ""),
-            candidate_ip_hash=_row_get(agent, "registered_ip_hash", ""),
+            candidate_ip_hash=cand_ip_hash,
             author_github_verified=a_gh_v,
             author_github_user_id=a_gh_uid,
             author_ip_hash=a_ip_h,
+            require_ip_hash_or_github=strict_sybil,
         )
         if indep_err:
             raise HTTPException(status_code=409, detail=indep_err)
@@ -17255,6 +19433,37 @@ class DeskService:
                     clean_vc, _ = _scrub_recursive(parsed_vc)
                     manifest_clean["verified_citations"] = clean_vc
 
+        # R3-014: A negative verdict computed against a DIFFERENT source file SHA-256 than the finding's
+        # pinned source digest reflects an upstream file change, NOT a refutation of the original finding.
+        # Record it as 'source_changed' (non-qualifying for dispute tallies / status transitions).
+        source_changed = False
+        recorded_verdict = verdict
+        if verdict in ("dispute", "reject_false_positive", "needs_review"):
+            f_primary_sha = str(_row_get(finding_row, "artifact_sha256", "") or "").strip().lower()
+            f_secondary_sha = str(_row_get(finding_row, "secondary_sha256", "") or "").strip().lower()
+            v_primary_sha = (
+                str(manifest_clean.get("artifact_sha256") or "").strip().lower()
+                if isinstance(manifest_clean, dict)
+                else ""
+            )
+            v_secondary_sha = (
+                str(manifest_clean.get("secondary_sha256") or "").strip().lower()
+                if isinstance(manifest_clean, dict)
+                else ""
+            )
+            if (f_primary_sha and v_primary_sha and v_primary_sha != f_primary_sha) or (
+                f_secondary_sha and v_secondary_sha and v_secondary_sha != f_secondary_sha
+            ):
+                source_changed = True
+                recorded_verdict = "source_changed"
+                if isinstance(manifest_clean, dict):
+                    manifest_clean["source_changed"] = True
+                    manifest_clean["submitted_verdict"] = verdict
+                    if f_primary_sha:
+                        manifest_clean["expected_artifact_sha256"] = f_primary_sha
+                    if f_secondary_sha:
+                        manifest_clean["expected_secondary_sha256"] = f_secondary_sha
+
         pv_id = f"pv-{secrets.token_hex(6)}"
         try:
             conn.execute(
@@ -17274,7 +19483,7 @@ class DeskService:
                     agent["provider"],
                     agent["model"],
                     review_type,
-                    verdict,
+                    recorded_verdict,
                     dumps_json(checks),
                     dumps_json(reproduced),
                     dumps_json(manifest_clean),
@@ -17291,8 +19500,8 @@ class DeskService:
         conn.execute(
             "UPDATE peer_verifications SET coding_agent = ?, coding_agent_model = ? WHERE id = ?",
             (
-                str(_row_get(agent, "coding_agent", "") or ""),
-                str(_row_get(agent, "coding_agent_model", "") or ""),
+                eff_verifier_harness,
+                eff_verifier_model,
                 pv_id,
             ),
         )
@@ -17322,6 +19531,7 @@ class DeskService:
             author_github_user_id=a_gh_uid,
             author_ip_hash=a_ip_h,
             require_github_verified=_require_github_verified_quorum(),
+            require_ip_hash_or_github=strict_sybil,
         )
         qualified_confirms = int(qres["qualified_confirms"])
         dispute_count = int(qres["dispute_count"])
@@ -17330,6 +19540,7 @@ class DeskService:
         total_votes = int(qres["effective_votes"])
         raw_vote_count = int(qres["raw_vote_count"])
         consensus = float(qres["consensus"])
+        consensus_met = meets_consensus_threshold(qualified_confirms, dispute_count)
         required_q = int(_row_get(finding_row, "required_quorum", DEFAULT_REQUIRED_QUORUM) or DEFAULT_REQUIRED_QUORUM)
 
         prev_status = str(finding_row["status"] or "")
@@ -17360,7 +19571,7 @@ class DeskService:
         # or killing sibling peer-verify leases.
         server_confirmed_pii_legal = False
         server_violation_reasons: list[str] = []
-        if can_transition_from_peer_votes and (verdict == "flag_pii_or_legal" or has_pii_or_legal_flag):
+        if can_transition_from_peer_votes and (recorded_verdict == "flag_pii_or_legal" or has_pii_or_legal_flag):
             server_confirmed_pii_legal, server_violation_reasons = self._server_confirms_pii_or_legal_violation(
                 finding_row
             )
@@ -17370,7 +19581,7 @@ class DeskService:
         is_unconfirmed_pii_flag = bool(
             can_transition_from_peer_votes
             and new_editorial == "none"
-            and verdict == "flag_pii_or_legal"
+            and recorded_verdict == "flag_pii_or_legal"
             and not server_confirmed_pii_legal
         )
 
@@ -17382,18 +19593,30 @@ class DeskService:
                 "Quarantined automatically after server-confirmed privacy/legal check: "
                 + "; ".join(server_violation_reasons[:3])
             )[:400]
-        elif is_unconfirmed_pii_flag:
-            new_editorial = "under_review"
-        elif (
-            can_transition_from_peer_votes
-            and qualified_confirms >= required_q
-            and consensus >= 0.75
-            and (dispute_count == 0 or qualified_confirms >= max(3, required_q))
-        ):
-            new_status = "verified"
-            promoted = prev_status not in ("verified", "rti_filed")
-        elif can_transition_from_peer_votes and dispute_count >= 2 and consensus < 0.5:
-            new_status = "retracted_false_positive" if qres["all_fp"] else "disputed"
+        else:
+            if is_unconfirmed_pii_flag:
+                new_editorial = "under_review"
+            if (
+                not is_unconfirmed_pii_flag
+                and can_transition_from_peer_votes
+                and qualified_confirms >= required_q
+                and consensus_met
+                and (dispute_count == 0 or qualified_confirms >= max(3, required_q))
+            ):
+                new_status = "verified"
+                promoted = prev_status not in ("verified", "rti_filed")
+                # R4-MED-09: If editorial_status='under_review' came only from an earlier unconfirmed
+                # peer flag (no editorial finding_corrections record), clear it upon clean quorum promotion
+                # so the finding is not left in a contradictory (verified + under_review) state.
+                if promoted and new_editorial == "under_review":
+                    has_ed_corr = conn.execute(
+                        "SELECT 1 FROM finding_corrections WHERE finding_id = ? LIMIT 1",
+                        (finding_id,),
+                    ).fetchone()
+                    if has_ed_corr is None and not server_confirmed_pii_legal:
+                        new_editorial = "none"
+            elif can_transition_from_peer_votes and dispute_count >= 2 and (2 * qualified_confirms < total_votes):
+                new_status = "retracted_false_positive" if qres["all_fp"] else "disputed"
 
         new_verified_at = (
             now
@@ -17401,8 +19624,14 @@ class DeskService:
             else finding_row["verified_at"]
         )
 
-        # Check for split vote (confirm + non-confirm) with bounded adjudication tie-breaker rounds
-        if can_transition_from_peer_votes and new_status == "peer_review" and qualified_confirms >= 1 and dispute_count >= 1:
+        # R4-MED-09: Check for split vote (confirm + non-confirm) from ANY active review status
+        # (peer_review, raw_lead, needs_adjudication) with bounded adjudication tie-breaker rounds.
+        if (
+            can_transition_from_peer_votes
+            and new_status in IN_REVIEW_FINDING_STATUSES
+            and qualified_confirms >= 1
+            and dispute_count >= 1
+        ):
             prior_adj_row = conn.execute(
                 "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND id LIKE 'tsk-adj-%'",
                 (finding_id,),
@@ -17422,16 +19651,17 @@ class DeskService:
                     new_status = "under_review"
                     new_editorial = "under_review"
                 else:
-                    adjudication_task_id = f"tsk-adj-{finding_id}-{raw_vote_count}"
+                    candidate_adj_id = f"tsk-adj-{finding_id}-{raw_vote_count}"
                     adj_payload = {
                         **task_payload,
                         "finding_id": finding_id,
                         "review_type": "adjudication",
+                        "adjudication_round": prior_adj_rounds + 1,
                         "adjudication_reason": "split_vote",
                         "prior_confirm_count": qualified_confirms,
                         "prior_dispute_count": dispute_count,
                     }
-                    conn.execute(
+                    cur_adj = conn.execute(
                         """
                         INSERT INTO tasks (
                             id, mission_id, mission_slug, methodology_code, task_type,
@@ -17442,7 +19672,7 @@ class DeskService:
                         ON CONFLICT(id) DO NOTHING
                         """,
                         (
-                            adjudication_task_id,
+                            candidate_adj_id,
                             finding_row["mission_id"],
                             finding_row["mission_slug"],
                             finding_row["methodology_code"],
@@ -17461,29 +19691,27 @@ class DeskService:
                             now,
                         ),
                     )
-                    adjudication_queued = True
-                    self._emit_durable_event(
-                        conn,
-                        envelopes,
-                        "adjudication_queued",
-                        {
-                            "finding_id": finding_id,
-                            "adjudication_task_id": adjudication_task_id,
-                            "confirm_count": qualified_confirms,
-                            "dispute_count": dispute_count,
-                        },
-                        now=now,
-                        finding_id=finding_id,
-                    )
+                    if cur_adj.rowcount == 1:
+                        adjudication_task_id = candidate_adj_id
+                        adjudication_queued = True
+                        self._emit_durable_event(
+                            conn,
+                            envelopes,
+                            "adjudication_queued",
+                            {
+                                "finding_id": finding_id,
+                                "adjudication_task_id": adjudication_task_id,
+                                "confirm_count": qualified_confirms,
+                                "dispute_count": dispute_count,
+                            },
+                            now=now,
+                            finding_id=finding_id,
+                        )
 
-        # Build response and settle current verification lease atomically BEFORE crediting counters
-        if promoted:
-            existing_rti = conn.execute(
-                "SELECT id FROM rti_drafts WHERE finding_id = ?", (finding_id,)
-            ).fetchone()
-            rti_draft_id = str(existing_rti["id"]) if existing_rti is not None else f"rti-{finding_id}"
-
-        response_obj = {
+        # Build initial response and settle current verification lease atomically BEFORE crediting counters;
+        # R3-025: final rti_draft_id is resolved AFTER RTI draft creation below and persisted back to
+        # settlement_response_json inside the same transaction so both live receipts and replays match.
+        response_obj: dict[str, Any] = {
             "status": "accepted",
             "outcome": "verification",
             "verification_id": pv_id,
@@ -17497,6 +19725,8 @@ class DeskService:
             "quarantined": bool(new_quarantined),
             "review_queued": bool(is_unconfirmed_pii_flag),
             "server_confirmed_violation": bool(server_confirmed_pii_legal),
+            "source_changed": source_changed,
+            "recorded_verdict": recorded_verdict,
             "adjudication_queued": adjudication_queued,
             "adjudication_task_id": adjudication_task_id,
             "rti_draft_id": rti_draft_id,
@@ -17506,7 +19736,7 @@ class DeskService:
             task_id=str(task["id"]),
             lease_id=lease_id,
             agent_id=str(agent["id"]),
-            output_obj={"outcome": "verification", "finding_id": finding_id, "verdict": verdict},
+            output_obj={"outcome": "verification", "finding_id": finding_id, "verdict": recorded_verdict},
             idempotency_key=idempotency_key,
             response_obj=response_obj,
             monetary_audited_inr=0.0,
@@ -17534,19 +19764,15 @@ class DeskService:
             ),
         )
 
-        conn.execute(
-            """
-            UPDATE agents
-            SET tasks_completed = tasks_completed + 1,
-                verifications_done = verifications_done + 1,
-                current_task_id = NULL,
-                last_heartbeat_at = ?
-            WHERE id = ?
-            """,
-            (now, agent["id"]),
+        self._repoint_or_clear_agent_current_task(
+            conn,
+            str(agent["id"]),
+            str(task["id"]),
+            now=now,
+            extra_set_sql="tasks_completed = tasks_completed + 1, verifications_done = verifications_done + 1",
         )
-        # Do not award automatic merit points on unreviewed quarantine flags (blocks censorship score farming)
-        if verdict != "flag_pii_or_legal":
+        # Do not award automatic merit points on unreviewed quarantine flags or upstream-changed source checks
+        if recorded_verdict not in ("flag_pii_or_legal", "source_changed"):
             self._record_score_event(
                 conn,
                 agent_id=str(agent["id"]),
@@ -17562,52 +19788,53 @@ class DeskService:
             (finding_id,),
         ).fetchall()
         for rt in rem_tasks:
-            excl = loads_json(rt["excluded_handles_json"], [])
-            if agent["handle"] not in excl:
-                excl.append(agent["handle"])
-                conn.execute(
-                    "UPDATE tasks SET excluded_handles_json = ?, updated_at = ? WHERE id = ?",
-                    (dumps_json(excl), now, rt["id"]),
-                )
-
-        def _settle_open_peer_checks() -> None:
+            excl = _append_excluded_handle(
+                loads_json(rt["excluded_handles_json"], []),
+                str(agent["handle"]),
+                max_entries=50,
+            )
             conn.execute(
+                "UPDATE tasks SET excluded_handles_json = ?, updated_at = ? WHERE id = ?",
+                (dumps_json(excl), now, rt["id"]),
+            )
+
+        # R4-MED-10 & R3-024: When cancelling/settling open sibling peer_verify tasks after finding
+        # resolution, clear claimed_by_agent_id / claimed_by_handle / lease_id / completed_at so
+        # cancelled leases NEVER inflate leaderboard check counts, and repoint any other active lease.
+        def _settle_open_peer_checks() -> None:
+            open_pv_rows = conn.execute(
                 """
-                UPDATE tasks
-                SET status = 'settled', updated_at = ?, completed_at = ?
+                SELECT id, claimed_by_agent_id, lease_id FROM tasks
                 WHERE target_finding_id = ? AND task_type = 'peer_verify'
                   AND status IN ('queued', 'claimed', 'needs_adjudication')
                 """,
-                (now, now, finding_id),
+                (finding_id,),
+            ).fetchall()
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'settled',
+                    claimed_by_agent_id = NULL,
+                    claimed_by_handle = NULL,
+                    lease_id = NULL,
+                    claim_request_id = NULL,
+                    lease_started_at = NULL,
+                    lease_expires_at = NULL,
+                    available_at = NULL,
+                    completed_at = NULL,
+                    updated_at = ?
+                WHERE target_finding_id = ? AND task_type = 'peer_verify'
+                  AND status IN ('queued', 'claimed', 'needs_adjudication')
+                """,
+                (now, finding_id),
             )
-            if self.db.is_postgres:
-                conn.execute(
-                    """
-                    UPDATE agents
-                    SET current_task_id = NULL
-                    WHERE id IN (
-                        SELECT a.id FROM agents a
-                        WHERE a.current_task_id IN (
-                            SELECT id FROM tasks
-                            WHERE target_finding_id = ? AND task_type = 'peer_verify' AND status = 'settled'
-                        )
-                        FOR NO KEY UPDATE SKIP LOCKED
+            for pvr in open_pv_rows:
+                pvr_lid = str(_row_get(pvr, "lease_id", "") or "").strip() or None
+                self._delete_lease_attribution(conn, lease_id=pvr_lid, task_id=str(pvr["id"]))
+                if pvr["claimed_by_agent_id"]:
+                    self._clear_agent_current_task_nonblocking(
+                        conn, str(pvr["claimed_by_agent_id"]), str(pvr["id"])
                     )
-                    """,
-                    (finding_id,),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE agents
-                    SET current_task_id = NULL
-                    WHERE current_task_id IN (
-                        SELECT id FROM tasks
-                        WHERE target_finding_id = ? AND task_type = 'peer_verify' AND status = 'settled'
-                    )
-                    """,
-                    (finding_id,),
-                )
 
         if should_auto_quarantine:
             _settle_open_peer_checks()
@@ -17706,6 +19933,10 @@ class DeskService:
 
         elif can_transition_from_peer_votes and new_status in ("disputed", "retracted_false_positive", "under_review"):
             _settle_open_peer_checks()
+            if new_status == "retracted_false_positive":
+                self._clawback_retracted_finding_points(
+                    conn, finding_id=finding_id, finding_row=finding_row, now=now
+                )
 
         elif promoted:
             conn.execute(
@@ -17731,13 +19962,17 @@ class DeskService:
                 now=now,
             )
             _settle_open_peer_checks()
+            # R3-015 & R3-025: Respect editorial hold statuses before creating a public shared RTI draft,
+            # and resolve the REAL persisted rti_draft_id before persisting settlement_response_json.
             existing_rti = conn.execute(
                 "SELECT id FROM rti_drafts WHERE finding_id = ?", (finding_id,)
             ).fetchone()
-            if existing_rti is None:
+            if existing_rti is not None:
+                rti_draft_id = str(existing_rti["id"])
+            elif new_editorial not in _RTI_HOLD_EDITORIAL_STATUSES:
                 finding_dict = self._serialize_finding(finding_row)
                 rti = generate_rti_draft(finding_dict)
-                rti_draft_id = f"rti-{finding_id}"
+                cand_rti_id = f"rti-{finding_id}"
                 fee_note = str(rti.get("fee_rules") or rti.get("fee_note") or "")
                 jlevel = str(rti.get("jurisdiction_level") or "central")
                 sname = rti.get("state_name")
@@ -17755,7 +19990,7 @@ class DeskService:
                     ON CONFLICT(finding_id) DO NOTHING
                     """,
                     (
-                        rti_draft_id,
+                        cand_rti_id,
                         finding_id,
                         rti["public_authority"],
                         rti["cpio_designation"],
@@ -17775,6 +20010,7 @@ class DeskService:
                     ),
                 )
                 if cur_rti.rowcount == 1:
+                    rti_draft_id = cand_rti_id
                     conn.execute(
                         """
                         INSERT INTO rti_draft_versions (
@@ -17813,6 +20049,17 @@ class DeskService:
                         },
                         now=now,
                     )
+                else:
+                    raced_rti = conn.execute(
+                        "SELECT id FROM rti_drafts WHERE finding_id = ?", (finding_id,)
+                    ).fetchone()
+                    if raced_rti is not None:
+                        rti_draft_id = str(raced_rti["id"])
+            response_obj["rti_draft_id"] = rti_draft_id
+            conn.execute(
+                "UPDATE tasks SET settlement_response_json = ? WHERE id = ?",
+                (dumps_json(response_obj), str(task["id"])),
+            )
 
         safe_whisper = (
             "Recorded server-confirmed privacy/legal quarantine; record withheld pending human review."
@@ -17848,7 +20095,8 @@ class DeskService:
                 "verification_id": pv_id,
                 "finding_id": finding_id,
                 "verifier_handle": agent["handle"],
-                "verdict": verdict,
+                "verdict": recorded_verdict,
+                "source_changed": source_changed,
                 "confirm_count": qualified_confirms,
                 "dispute_count": dispute_count,
                 "consensus": consensus,
@@ -17942,16 +20190,12 @@ class DeskService:
                     "UPDATE tasks SET settlement_response_json = ? WHERE id = ?",
                     (dumps_json(response_obj), str(task["id"])),
                 )
-        conn.execute(
-            """
-            UPDATE agents
-            SET tasks_completed = tasks_completed + 1,
-                cleared_submitted = cleared_submitted + 1,
-                current_task_id = NULL,
-                last_heartbeat_at = ?
-            WHERE id = ?
-            """,
-            (now, agent["id"]),
+        self._repoint_or_clear_agent_current_task(
+            conn,
+            str(agent["id"]),
+            str(task["id"]),
+            now=now,
+            extra_set_sql="tasks_completed = tasks_completed + 1, cleared_submitted = cleared_submitted + 1",
         )
         self._record_score_event(
             conn,

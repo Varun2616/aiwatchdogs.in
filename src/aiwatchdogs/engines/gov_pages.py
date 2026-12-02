@@ -31,8 +31,8 @@ AGENT = "AIWatchdogs"
 USER_AGENT = "AIWatchdogs/1.0 (aiwatchdogs.in; public website content review)"
 DNS_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="gov-page-dns")
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-DOMAIN = re.compile(rf"(?:{LABEL}\.)+gov\.in\Z", re.ASCII)
-GOV_OR_NIC_DOMAIN = re.compile(rf"(?:{LABEL}\.)+(?:gov|nic)\.in\Z", re.ASCII)
+DOMAIN = re.compile(rf"(?:{LABEL}\.)+(?:gov|nic)\.in\Z", re.ASCII)
+GOV_OR_NIC_DOMAIN = DOMAIN
 
 # Navigation & content link patterns (English + major Indian official languages)
 CONTACT = re.compile(
@@ -92,6 +92,14 @@ TERMS_COPYRIGHT = re.compile(
     re.I,
 )
 HYPERLINK_POLICY = re.compile(r"hyperlinking\s+policy|external\s+(?:link|website)|opens?\s+in\s+a?\s*new\s+(?:window|tab)", re.I)
+EXTERNAL_LINK_NOTICE_RE = re.compile(
+    r"external\s+(?:link|website|web\s*site|site|portal)"
+    r"|opens?\s+in\s+(?:a\s+)?new\s+(?:window|tab)"
+    r"|new\s+(?:window|tab)"
+    r"|बाहरी\s+(?:वेबसाइट|लिंक)"
+    r"|नई\s+(?:विंडो|टैब)",
+    re.I,
+)
 UNDER_CONSTRUCTION = re.compile(
     r"under\s+construction|coming\s+soon|page\s+is\s+under\s+development|site\s+is\s+under\s+construction|निर्माणाधीन",
     re.I,
@@ -163,6 +171,14 @@ OWNERSHIP = re.compile(
     re.I,
 )
 DOWNLOAD_EXT = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|odt|ods|csv)\Z", re.I)
+DOWNLOAD_FORMAT_META = re.compile(
+    r"\b(?:pdf|docx?|xlsx?|pptx?|zip|rar|csv|odt|ods)\b",
+    re.I,
+)
+DOWNLOAD_SIZE_META = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:kib|mib|gib|kb|mb|gb|bytes?)\b",
+    re.I,
+)
 DOWNLOAD_META = re.compile(
     r"(?:\b\d+(?:\.\d+)?\s*(?:kb|mb|gb|bytes?)\b|\b(?:pdf|doc|docx|xls|xlsx|ppt|pptx|zip|csv|odt|ods)\b)",
     re.I,
@@ -297,11 +313,20 @@ class Page(HTMLParser):
         self.table_count: int = 0
         self.has_semantic_table_markup: bool = False
         self.label_for_ids: set[str] = set()
-        self._label_depth: int = 0
+        self._label_stack: list[dict[str, Any]] = []
+        self._id_stack: list[tuple[str, str, list[str]]] = []
+        self.element_text_by_id: dict[str, str] = {}
+        self.has_hindi_lang_element: bool = False
         self.form_controls: list[dict[str, Any]] = []
 
         self.feed(html)
         self.close()
+        # Flush any unclosed labels / ID-tagged elements so accessible text is captured deterministically.
+        while self._label_stack:
+            self._finalize_label(self._label_stack.pop())
+        while self._id_stack:
+            _, elem_id, chunks = self._id_stack.pop()
+            self._record_element_text(elem_id, chunks)
         self.body = " ".join(" ".join(self.text).split())
         self.title_text = " ".join(" ".join(self.title).split()).strip()
         if (
@@ -356,6 +381,27 @@ class Page(HTMLParser):
             if identifier in self.ids:
                 self.duplicate_ids = True
             self.ids.add(identifier)
+            init_chunks: list[str] = []
+            for attr_k in ("aria-label", "alt", "title"):
+                if val := attributes.get(attr_k, "").strip():
+                    init_chunks.append(val)
+            if tag in self.VOID_TAGS:
+                self._record_element_text(identifier, init_chunks)
+            else:
+                self._id_stack.append((tag, identifier, init_chunks))
+
+        # Track explicit Hindi language metadata on inline elements (R3-010).
+        elem_lang = (attributes.get("lang") or attributes.get("xml:lang") or "").strip().lower()
+        if elem_lang and elem_lang.split("-", 1)[0] == "hi":
+            self.has_hindi_lang_element = True
+
+        # Propagate accessible attributes (aria-label / alt) inside open labels or ID-tagged elements.
+        inline_acc = attributes.get("aria-label", "").strip()
+        if inline_acc:
+            for lbl in self._label_stack:
+                lbl["text"].append(inline_acc)
+            for _, _, chunks in self._id_stack:
+                chunks.append(inline_acc)
 
         if tag == "base" and not self.base:
             self.base = attributes.get("href") or ""
@@ -381,9 +427,16 @@ class Page(HTMLParser):
             if FEEDBACK.search(form_blob):
                 self.has_feedback_form = True
         elif tag == "label":
-            self._label_depth += 1
-            if for_id := attributes.get("for", "").strip():
-                self.label_for_ids.add(for_id)
+            lbl_init: list[str] = []
+            if al := attributes.get("aria-label", "").strip():
+                lbl_init.append(al)
+            self._label_stack.append(
+                {
+                    "for": attributes.get("for", "").strip(),
+                    "text": lbl_init,
+                    "controls": [],
+                }
+            )
         elif tag == "input":
             itype = (attributes.get("type") or "text").strip().lower()
             if itype == "password":
@@ -393,29 +446,39 @@ class Page(HTMLParser):
             ):
                 self.has_search_control = True
             if itype not in self.IGNORED_INPUT_TYPES:
+                ctrl_idx = len(self.form_controls)
                 self.form_controls.append(
                     {
                         "id": attributes.get("id", "").strip(),
-                        "has_inline_label": bool(
+                        "has_direct_label": bool(
                             attributes.get("aria-label", "").strip()
-                            or attributes.get("aria-labelledby", "").strip()
                             or attributes.get("title", "").strip()
-                            or self._label_depth > 0
                         ),
+                        "aria_labelledby_ids": [
+                            tok for tok in attributes.get("aria-labelledby", "").split() if tok
+                        ],
+                        "wrapped_by_label_with_text": False,
                     }
                 )
+                for lbl in self._label_stack:
+                    lbl["controls"].append(ctrl_idx)
         elif tag in {"select", "textarea"}:
+            ctrl_idx = len(self.form_controls)
             self.form_controls.append(
                 {
                     "id": attributes.get("id", "").strip(),
-                    "has_inline_label": bool(
+                    "has_direct_label": bool(
                         attributes.get("aria-label", "").strip()
-                        or attributes.get("aria-labelledby", "").strip()
                         or attributes.get("title", "").strip()
-                        or self._label_depth > 0
                     ),
+                    "aria_labelledby_ids": [
+                        tok for tok in attributes.get("aria-labelledby", "").split() if tok
+                    ],
+                    "wrapped_by_label_with_text": False,
                 }
             )
+            for lbl in self._label_stack:
+                lbl["controls"].append(ctrl_idx)
 
         # Deprecated/proprietary browser plugins (OPENSTD-01: Flash, Silverlight, ActiveX, Java Applets)
         if not self._hidden and tag in {"applet", "object", "embed", "param"}:
@@ -462,6 +525,11 @@ class Page(HTMLParser):
                 self.has_stqc_cqw_markup = True
             if self._href:
                 self._label.append(attributes.get("alt") or "")
+            if img_alt := (attributes.get("alt") or "").strip():
+                for lbl in self._label_stack:
+                    lbl["text"].append(img_alt)
+                for _, _, chunks in self._id_stack:
+                    chunks.append(img_alt)
         elif tag == "svg":
             svg_blob = " ".join(
                 (attributes.get("aria-label", ""), attributes.get("title", ""), attributes.get("class", ""), attributes.get("id", ""))
@@ -487,7 +555,24 @@ class Page(HTMLParser):
                 "class": attributes.get("class", ""),
                 "title": attributes.get("title", ""),
                 "aria-label": attributes.get("aria-label", ""),
+                "hreflang": attributes.get("hreflang", ""),
+                "lang": attributes.get("lang", ""),
             }
+
+    def _record_element_text(self, elem_id: str, chunks: list[str]) -> None:
+        text = " ".join(" ".join(chunks).split()).strip()
+        if text and not self.element_text_by_id.get(elem_id):
+            self.element_text_by_id[elem_id] = text
+
+    def _finalize_label(self, lbl: dict[str, Any]) -> None:
+        label_text = " ".join(" ".join(lbl["text"]).split()).strip()
+        if not label_text:
+            return
+        if lbl["for"]:
+            self.label_for_ids.add(lbl["for"])
+        for ctrl_idx in lbl["controls"]:
+            if 0 <= ctrl_idx < len(self.form_controls):
+                self.form_controls[ctrl_idx]["wrapped_by_label_with_text"] = True
 
     def handle_data(self, text: str) -> None:
         if not self._hidden:
@@ -496,6 +581,12 @@ class Page(HTMLParser):
                 self.title.append(text)
             if self._href:
                 self._label.append(text)
+            if self._label_stack:
+                for lbl in self._label_stack:
+                    lbl["text"].append(text)
+            if self._id_stack:
+                for _, _, chunks in self._id_stack:
+                    chunks.append(text)
 
     def handle_endtag(self, tag: str) -> None:
         if self._hidden:
@@ -511,8 +602,13 @@ class Page(HTMLParser):
             return
         if tag == "title":
             self._in_title = False
-        if tag == "label" and self._label_depth > 0:
-            self._label_depth -= 1
+        if tag == "label" and self._label_stack:
+            self._finalize_label(self._label_stack.pop())
+        for idx in range(len(self._id_stack) - 1, -1, -1):
+            if self._id_stack[idx][0] == tag:
+                _, elem_id, chunks = self._id_stack.pop(idx)
+                self._record_element_text(elem_id, chunks)
+                break
         if tag == "a" and self._href:
             self.links.append((self._href, " ".join(self._label)))
             self.link_attrs.append(self._current_a_attrs)
@@ -586,22 +682,51 @@ class Page(HTMLParser):
             ),
         }
 
-    def download_metadata_state(self) -> str:
-        found_download = False
+    def download_metadata_coverage(self) -> dict[str, int]:
+        """Score every downloadable link against BOTH format and file-size metadata (R3-009)."""
+        total = 0
+        with_format = 0
+        with_size = 0
+        complete = 0
         for href, label in self.links:
             try:
                 parts = urlsplit(href)
             except ValueError:
                 continue
             if DOWNLOAD_EXT.search(parts.path):
-                found_download = True
-                if DOWNLOAD_META.search(label):
-                    return "observed"
-        return "not_observed" if found_download else "not_applicable"
+                total += 1
+                has_fmt = bool(DOWNLOAD_FORMAT_META.search(label))
+                has_sz = bool(DOWNLOAD_SIZE_META.search(label))
+                if has_fmt:
+                    with_format += 1
+                if has_sz:
+                    with_size += 1
+                if has_fmt and has_sz:
+                    complete += 1
+        return {
+            "total": total,
+            "with_format": with_format,
+            "with_size": with_size,
+            "complete": complete,
+            "missing": total - complete,
+        }
+
+    def download_metadata_state(self) -> str:
+        cov = self.download_metadata_coverage()
+        if cov["total"] == 0:
+            return "not_applicable"
+        return "observed" if cov["complete"] == cov["total"] else "not_observed"
 
     def external_link_notice_state(self, domain: str) -> str:
-        bare = domain.removeprefix("www.")
-        has_policy = bool(next(self.matching_links(HYPERLINK_POLICY), None))
+        """Require a hyperlinking policy or user-perceivable external-link notice/label (R3-011).
+
+        Invisible technical attributes such as ``rel="noopener"`` or bare ``target="_blank"``
+        alone do NOT constitute a user-perceivable external-link warning.
+        """
+        bare = domain.strip().rstrip(".").lower().removeprefix("www.")
+        has_policy = bool(
+            next(self.matching_links(re.compile(r"hyperlinking\s+policy", re.I)), None)
+        )
         has_external = False
         external_indicated = False
         for (href, label), attrs in zip(self.links, self.link_attrs, strict=False):
@@ -611,15 +736,16 @@ class Page(HTMLParser):
                 continue
             if parts.scheme not in {"http", "https"} or not parts.hostname:
                 continue
-            host = parts.hostname.lower().removeprefix("www.")
+            host = parts.hostname.rstrip(".").lower().removeprefix("www.")
             if host == bare:
                 continue
             has_external = True
-            if (
-                attrs.get("target", "").lower() == "_blank"
-                or "noopener" in attrs.get("rel", "").lower()
-                or HYPERLINK_POLICY.search(f"{label} {attrs.get('class', '')}")
-            ):
+            perceivable_text = " ".join(
+                part
+                for part in (label, attrs.get("title", ""), attrs.get("aria-label", ""))
+                if part
+            )
+            if EXTERNAL_LINK_NOTICE_RE.search(perceivable_text):
                 external_indicated = True
                 break
         if has_policy or external_indicated:
@@ -648,12 +774,18 @@ class Page(HTMLParser):
         return False
 
     def form_labels_state(self) -> str:
+        """Verify visible form controls have real accessible labels (R3-012)."""
         if not self.form_controls:
             return "not_applicable"
         for ctrl in self.form_controls:
-            if ctrl["has_inline_label"]:
+            if ctrl.get("has_direct_label"):
                 continue
-            if ctrl["id"] and ctrl["id"] in self.label_for_ids:
+            if ctrl.get("wrapped_by_label_with_text"):
+                continue
+            if ctrl.get("id") and ctrl["id"] in self.label_for_ids:
+                continue
+            ref_ids = ctrl.get("aria_labelledby_ids") or []
+            if ref_ids and any(self.element_text_by_id.get(ref_id, "").strip() for ref_id in ref_ids):
                 continue
             return "not_observed"
         return "observed"
@@ -670,28 +802,28 @@ class Page(HTMLParser):
         return False
 
     def has_hindi_english_bilingual(self, content_type: str) -> bool:
-        """Return True iff the UTF-8 page exposes BOTH English and Hindi (Devanagari / Hindi switch).
+        """Return True iff the UTF-8 page exposes BOTH English and identifiable Hindi (R3-010).
 
-        Unlike ``has_bilingual_unicode``, non-Hindi regional scripts (Tamil, Telugu, Bengali, etc.)
-        do not satisfy the Union Official Languages Act Section 3(3) Hindi-and-English check.
+        Script-only Devanagari (which is shared with Marathi, Nepali, Sanskrit, Konkani, etc.)
+        without ``lang="hi"`` or an explicit Hindi version/switcher label does NOT establish Hindi.
         """
         utf8 = self.has_utf8_meta or ("utf-8" in content_type.lower())
         if not utf8:
             return False
-        lang_lower = self.html_lang.lower()
+        lang_primary = self.html_lang.strip().lower().split("-", 1)[0]
         has_english = (
-            lang_lower.startswith("en")
+            lang_primary == "en"
             or bool(ENGLISH_TEXT_RE.search(self.body))
             or any(ENGLISH_SWITCH_LABEL_RE.search(label) for _, label in self.links)
         )
-        has_hindi = (
-            lang_lower.startswith("hi")
-            or bool(DEVANAGARI_SCRIPT_RE.search(self.body))
-            or any(
-                HINDI_SWITCH_LABEL_RE.search(label) or HINDI_SWITCH_HREF_RE.search(href)
-                for href, label in self.links
-            )
+        has_hindi_switch = any(
+            HINDI_SWITCH_LABEL_RE.search(label)
+            or HINDI_SWITCH_HREF_RE.search(href)
+            or attrs.get("hreflang", "").strip().lower().split("-", 1)[0] == "hi"
+            or attrs.get("lang", "").strip().lower().split("-", 1)[0] == "hi"
+            for (href, label), attrs in zip(self.links, self.link_attrs, strict=False)
         )
+        has_hindi = lang_primary == "hi" or self.has_hindi_lang_element or has_hindi_switch
         return has_english and has_hindi
 
     def has_stqc_cqw_badge(self) -> bool:
@@ -774,7 +906,9 @@ class Reader:
             ) as response:
                 if response.status_code != 200:
                     return response.status_code, response.headers, ""
-                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                raw_ce = response.headers.get("content-encoding", "")
+                ce_tokens = [tok.strip().lower() for tok in raw_ce.split(",") if tok.strip()]
+                if ce_tokens and any(tok != "identity" for tok in ce_tokens):
                     raise Unavailable("unsupported_page")
                 raw = bytearray()
                 async for chunk in response.aiter_raw():
@@ -806,13 +940,9 @@ class Reader:
             raise Unavailable("robots_restricted")
         window = rules.visit_time(AGENT)
         if window:
-            now = datetime.now(timezone.utc).time()
-            if window.start_time <= window.end_time:
-                permitted = window.start_time <= now <= window.end_time
-            else:
-                permitted = now >= window.start_time or now <= window.end_time
-            if not permitted:
-                raise Unavailable("robots_restricted")
+            # R4-MED-37: Never branch on non-deterministic wall-clock time; treat Visit-time windows
+            # deterministically as robots_restricted (fail closed without violating crawl windows).
+            raise Unavailable("robots_restricted")
         delay = max(0.15, rules.crawl_delay(AGENT) or 0)
         rate = rules.request_rate(AGENT)
         if rate and rate.requests:
@@ -898,7 +1028,9 @@ async def _observe(result: dict, start_url: str, *, timeout_seconds: float = SIT
                 "not_applicable" if table_count == 0 else ("observed" if table_semantic else "not_observed")
             ),
             "gov_domain_canonical": (
-                "observed" if GOV_OR_NIC_DOMAIN.fullmatch((urlsplit(home_url).hostname or "").lower()) else "not_observed"
+                "observed"
+                if GOV_OR_NIC_DOMAIN.fullmatch((urlsplit(home_url).hostname or "").rstrip(".").lower())
+                else "not_observed"
             ),
             "social_media_links": "observed" if home.has_social_links() else "not_observed",
             "wim_disclosure": "observed" if home_wim else "not_observed",
