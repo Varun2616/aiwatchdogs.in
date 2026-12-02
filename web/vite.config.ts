@@ -11,6 +11,10 @@ export default defineConfig({
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
+      '/v1': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
       '/feed.atom': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/graveyard.atom': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/releases.atom': { target: 'http://127.0.0.1:8000', changeOrigin: true },
@@ -31,11 +35,36 @@ export default defineConfig({
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
+      '/llms-full.txt': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+      '/robots.txt': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+      '/sitemap.xml': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
       '/mcp': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
-      '/.well-known': {
+      // Proxy only backend-owned .well-known endpoints so web/public/.well-known/security.txt is served directly.
+      '/.well-known/crowdsourcecompute.json': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+      '/.well-known/api-catalog': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+      '/.well-known/mcp.json': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+      '/.well-known/mcp/server-card.json': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },

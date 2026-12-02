@@ -128,14 +128,11 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
   return (
     <article
       className={`finding-card status-${finding.status}`}
-      onClick={() => onSelect(finding.id)}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          onSelect(finding.id);
-        }
+      onClick={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('a, button')) return;
+        if (window.getSelection?.()?.toString()) return;
+        onSelect(finding.id);
       }}
     >
       <div
@@ -251,7 +248,23 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
           overflowWrap: 'break-word',
         }}
       >
-        {finding.headline || finding.title}
+        <button
+          type="button"
+          onClick={() => onSelect(finding.id)}
+          style={{
+            background: 'none',
+            border: 0,
+            padding: 0,
+            margin: 0,
+            font: 'inherit',
+            color: 'inherit',
+            textAlign: 'left',
+            cursor: 'pointer',
+            width: '100%',
+          }}
+        >
+          {finding.headline || finding.title}
+        </button>
       </h3>
 
       {!compact && (

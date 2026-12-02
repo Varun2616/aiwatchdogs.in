@@ -57,6 +57,7 @@ import type {
   VisualSovereignLiesTierCounts,
   VisualWebsiteCheckpoint,
   VisualWebsiteMatrixItem,
+  VisualWebsiteSection,
   WebsiteVerificationMode,
 } from '../types';
 import {
@@ -83,6 +84,7 @@ import {
   formatSchemeCategory,
   formatSingleBidMechanism,
   formatWalkbackMechanism,
+  projectCodeFor,
   safeExternalUrl,
   safeInternalPath,
 } from '../utils';
@@ -179,14 +181,37 @@ const W1_REASON_LABELS: Record<string, string> = {
   rti_unavailable: 'RTI page unavailable',
 };
 
+function safeArr<T>(val: readonly T[] | T[] | null | undefined): T[];
+function safeArr<T = unknown>(val: unknown): T[];
+function safeArr<T>(val: unknown): T[] {
+  return Array.isArray(val) ? (val as T[]) : [];
+}
+
+function safeStr(val: unknown): string {
+  return typeof val === 'string' ? val : val == null ? '' : String(val);
+}
+
+function safeNum(val: unknown, fallback = 0): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function fmtFixed(val: unknown, decimals = 1): string {
+  const n = Number(val);
+  return Number.isFinite(n) ? n.toFixed(decimals) : (0).toFixed(decimals);
+}
+
 function calcPct(part: number, total: number): number {
-  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0) return 0;
-  return Math.max(0, Math.min(100, (part / total) * 100));
+  const p = Number(part);
+  const t = Number(total);
+  if (!Number.isFinite(p) || !Number.isFinite(t) || t <= 0) return 0;
+  return Math.max(0, Math.min(100, (p / t) * 100));
 }
 
 function fmtPct(pct: number): string {
-  if (!Number.isFinite(pct)) return '0.0%';
-  return `${pct.toFixed(1)}%`;
+  const n = Number(pct);
+  if (!Number.isFinite(n)) return '0.0%';
+  return `${n.toFixed(1)}%`;
 }
 
 function buildDashedArcArray(
@@ -879,7 +904,7 @@ export function ProjectProgressWidget({
             </div>
           </div>
 
-          <div className="pv-legend-list" role="list" aria-label="Task status breakdown">
+          <div className="pv-legend-list" role="group" aria-label="Task status breakdown">
             {segments
               .filter(
                 (s) =>
@@ -892,7 +917,6 @@ export function ProjectProgressWidget({
                   <button
                     key={seg.key}
                     type="button"
-                    role="listitem"
                     aria-pressed={isActive}
                     className={`pv-legend-item${isActive ? ' is-active' : ''}`}
                     onPointerEnter={(e) => {
@@ -1006,7 +1030,7 @@ export function ProjectProgressWidget({
 
               <div
                 className="pv-mosaic-grid"
-                role="grid"
+                role="group"
                 aria-label={
                   truncated
                     ? `First ${mosaicTasks.length} open tasks of ${counts.total}`
@@ -1241,13 +1265,218 @@ export function ProjectResultsVisualizer({
       />
     );
   }
+  if (code === 'P1') {
+    return (
+      <BudgetAuditVisualizer
+        mission={mission}
+        visualSummary={visualSummary}
+        findings={findings}
+        onSelectFinding={onSelectFinding}
+      />
+    );
+  }
   return (
-    <BudgetAuditVisualizer
+    <SourceDiscoveryVisualizer
       mission={mission}
       visualSummary={visualSummary}
       findings={findings}
       onSelectFinding={onSelectFinding}
     />
+  );
+}
+
+/* ---------- 3A-0. Multi-Stage Swarm Audit Visualiser (S1 / R1 / X1 & general projects) ---------- */
+
+function SourceDiscoveryVisualizer({
+  mission,
+  visualSummary,
+  findings = [],
+  onSelectFinding,
+}: {
+  mission: MissionItem;
+  visualSummary?: ProjectVisualSummary;
+  findings?: FindingItem[];
+  onSelectFinding?: (id: string | number) => void;
+}) {
+  const workTag = getWorkTypeTag(undefined, mission.methodology_code);
+  const projectCode = projectCodeFor(mission);
+  const methodCode = (mission.methodology_code || '').trim().toUpperCase() || 'S1';
+
+  const statusCounts = visualSummary?.status_counts;
+  const totalTasks = safeNum(statusCounts?.total ?? mission.total_tasks);
+  const completedTasks = safeNum(statusCounts?.completed ?? mission.completed_tasks);
+  const verifiedCount = safeNum(mission.verified_findings_count);
+  const peerReviewCount = safeNum(mission.peer_review_count);
+  const clearedCount = safeNum(mission.cleared_count);
+  const sourcesList = safeArr(mission.project_sources);
+  const visibleFindings = safeArr(findings)
+    .filter((f) => !f.quarantined)
+    .slice(0, 10);
+
+  const stageLabel =
+    methodCode === 'R1'
+      ? 'Stage 2 · AI Document Reading & Table Extraction'
+      : methodCode === 'X1'
+        ? 'Stage 3 · Cross-Check & Anomaly Verification'
+        : 'Stage 1 · Official Source Discovery & Pipeline';
+
+  const pipelineStages = [
+    {
+      id: 'S1',
+      title: '1. Find Official Sources (S1)',
+      desc: 'Volunteer scouts locate published government PDFs, CSVs, and official portal records and record SHA-256 digests.',
+      active: methodCode === 'S1',
+    },
+    {
+      id: 'R1',
+      title: '2. Read & Extract Tables (R1)',
+      desc: 'Independent agents extract structured rows with verbatim page quotes checked via deterministic or 2-model verification.',
+      active: methodCode === 'R1',
+    },
+    {
+      id: 'X1',
+      title: '3. Cross-Check & Peer Review (X1)',
+      desc: 'Auditors cross-check verified extractions against statutory rules; three independent reviewers verify each lead.',
+      active: methodCode === 'X1',
+    },
+  ];
+
+  return (
+    <section
+      className="card card-pad pv-results"
+      aria-label={`${mission.title} live audit progress and source pipeline`}
+    >
+      <div className="pv-results-head">
+        <div className="pv-results-title-wrap">
+          <span className="kicker">
+            <Layers size={12} aria-hidden="true" />
+            Live results · {projectCode} · {workTag.label}
+          </span>
+          <h2 className="pv-results-title">{stageLabel}</h2>
+        </div>
+
+        <div className="pv-summary-pills tabular">
+          <span className="tag-mono">
+            {completedTasks.toLocaleString('en-IN')}/{totalTasks.toLocaleString('en-IN')} tasks done
+          </span>
+          <span className={FINDING_TAGS.verified.badgeClass}>
+            {verifiedCount.toLocaleString('en-IN')} {FINDING_TAGS.verified.label}
+          </span>
+          <span className={FINDING_TAGS.in_review.badgeClass}>
+            {peerReviewCount.toLocaleString('en-IN')} {FINDING_TAGS.in_review.label}
+          </span>
+          <span className={FINDING_TAGS.cleared.badgeClass}>
+            {clearedCount.toLocaleString('en-IN')} {FINDING_TAGS.cleared.label}
+          </span>
+        </div>
+      </div>
+
+      <div className="pv-results-split">
+        <div className="pv-chart-card">
+          <div className="pv-chart-subhead">
+            <h3>Published leads &amp; extractions</h3>
+            <span className="pv-chart-note">
+              {visibleFindings.length > 0
+                ? `${visibleFindings.length.toLocaleString('en-IN')} recent public-record leads`
+                : 'Appears here as verified readings and cross-checks complete'}
+            </span>
+          </div>
+
+          {visibleFindings.length > 0 ? (
+            <div className="pv-div-list">
+              {visibleFindings.map((item) => {
+                const tag = getFindingTag(item.status);
+                return (
+                  <div key={String(item.id)} className="pv-div-row-wrap">
+                    <button
+                      type="button"
+                      className={`pv-div-row${onSelectFinding ? ' is-clickable' : ''}`}
+                      onClick={() => onSelectFinding?.(item.id)}
+                      aria-label={`${item.headline || item.title}, ${tag.label}`}
+                    >
+                      <div className="pv-div-label" style={{ flex: 1, minWidth: 0 }}>
+                        <span className="pv-div-entity">{item.headline || item.title}</span>
+                        <span className="pv-div-meta">
+                          {[item.entity_name, item.jurisdiction, item.fiscal_year]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </span>
+                      </div>
+                      <div className="pv-div-val tabular">
+                        <span className={tag.badgeClass}>{tag.label}</span>
+                      </div>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="pv-empty-box">
+              Volunteer agents are gathering official public records and running structured checks
+              for {mission.title}. Verified findings and cleared records appear here automatically.
+            </div>
+          )}
+        </div>
+
+        <div className="pv-chart-card">
+          <div className="pv-chart-subhead">
+            <h3>Audit pipeline &amp; source portals</h3>
+            <span className="pv-chart-note">
+              {sourcesList.length > 0
+                ? `${sourcesList.length.toLocaleString('en-IN')} listed official source${sourcesList.length === 1 ? '' : 's'}`
+                : 'Multi-stage open verification'}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {pipelineStages.map((stage) => (
+              <div
+                key={stage.id}
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 6,
+                  border: stage.active ? '1px solid var(--ep-verified-bd)' : '1px solid var(--rule)',
+                  background: stage.active ? 'var(--ep-verified-bg)' : 'var(--sunk)',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <strong style={{ fontSize: 13 }}>{stage.title}</strong>
+                  {stage.active ? <span className="badge badge-open">Current stage</span> : null}
+                </div>
+                <p style={{ margin: '4px 0 0', fontSize: 12.5, lineHeight: 1.5, color: 'var(--ink-2)' }}>
+                  {stage.desc}
+                </p>
+              </div>
+            ))}
+          </div>
+
+          {sourcesList.length > 0 ? (
+            <div style={{ marginTop: 12 }}>
+              <div className="kicker" style={{ fontSize: 10.5, marginBottom: 6 }}>
+                Official source portals ({sourcesList.length})
+              </div>
+              <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {sourcesList.slice(0, 6).map((src) => {
+                  const safeUrl = safeExternalUrl(src.url);
+                  return (
+                    <li key={src.url || src.name}>
+                      {safeUrl ? (
+                        <a href={safeUrl} target="_blank" rel="noopener noreferrer" className="inline-link">
+                          {src.name}
+                        </a>
+                      ) : (
+                        <span>{src.name}</span>
+                      )}
+                      {src.publisher ? ` — ${src.publisher}` : ''}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -1629,8 +1858,8 @@ function WebsiteAuditVisualizer({
   const hasObservations = batchesDone > 0 && hostsTotal > 0;
 
   const matrixSummary = web?.matrix_summary;
-  const sections = useMemo(() => web?.sections ?? [], [web?.sections]);
-  const matrixItems = useMemo(() => web?.matrix ?? [], [web?.matrix]);
+  const sections = useMemo(() => safeArr<VisualWebsiteSection>(web?.sections), [web?.sections]);
+  const matrixItems = useMemo(() => safeArr<VisualWebsiteMatrixItem>(web?.matrix), [web?.matrix]);
   const hasRichMatrix = Boolean(matrixSummary && matrixItems.length > 0);
 
   const foundTag = WEBSITE_OUTCOME_TAGS.found;
@@ -1638,8 +1867,9 @@ function WebsiteAuditVisualizer({
   const unreachableTag = WEBSITE_OUTCOME_TAGS.unreachable;
 
   const checkpoints = useMemo<VisualWebsiteCheckpoint[]>(() => {
-    if (web?.checkpoints && web.checkpoints.length > 0) {
-      return web.checkpoints;
+    const rawCps = safeArr<VisualWebsiteCheckpoint>(web?.checkpoints);
+    if (rawCps.length > 0) {
+      return rawCps;
     }
     return DEFAULT_W1_CHECKPOINTS.map((c) => ({
       key: c.key,
@@ -1716,14 +1946,14 @@ function WebsiteAuditVisualizer({
       }
       if (!q) return true;
       return (
-        item.id.toLowerCase().includes(q) ||
-        item.title.toLowerCase().includes(q) ||
-        item.requirement_text.toLowerCase().includes(q) ||
-        (item.section_name || '').toLowerCase().includes(q) ||
-        (item.citation || '').toLowerCase().includes(q) ||
-        (item.wcag_reference || '').toLowerCase().includes(q) ||
-        (item.risks_addressed || []).some((r) => r.toLowerCase().includes(q)) ||
-        (item.w1_check_keys || []).some((k) => k.toLowerCase().includes(q))
+        safeStr(item.id).toLowerCase().includes(q) ||
+        safeStr(item.title).toLowerCase().includes(q) ||
+        safeStr(item.requirement_text).toLowerCase().includes(q) ||
+        safeStr(item.section_name).toLowerCase().includes(q) ||
+        safeStr(item.citation).toLowerCase().includes(q) ||
+        safeStr(item.wcag_reference).toLowerCase().includes(q) ||
+        safeArr(item.risks_addressed).some((r) => safeStr(r).toLowerCase().includes(q)) ||
+        safeArr(item.w1_check_keys).some((k) => safeStr(k).toLowerCase().includes(q))
       );
     });
   }, [matrixItems, frameworkFilter, selectedSectionId, modeFilter, matrixQuery]);
@@ -2038,12 +2268,15 @@ function WebsiteAuditVisualizer({
           <div className="pv-gigw-chart" onMouseLeave={() => setHoveredCell(null)}>
             {visibleCheckpoints.map((cp) => {
               const isRowHovered = hoveredCell?.key === cp.key;
-              const naCount = cp.not_applicable ?? 0;
-              const rowTotal = cp.observed + cp.not_observed + cp.unassessable + naCount;
-              const obsPct = rowTotal > 0 ? calcPct(cp.observed, rowTotal) : cp.observed_pct;
-              const notObsPct = rowTotal > 0 ? calcPct(cp.not_observed, rowTotal) : cp.not_observed_pct;
-              const unassPct = rowTotal > 0 ? calcPct(cp.unassessable, rowTotal) : cp.unassessable_pct;
-              const naPct = rowTotal > 0 ? calcPct(naCount, rowTotal) : (cp.not_applicable_pct ?? 0);
+              const obsCount = safeNum(cp.observed);
+              const notObsCount = safeNum(cp.not_observed);
+              const unassCount = safeNum(cp.unassessable);
+              const naCount = safeNum(cp.not_applicable);
+              const rowTotal = obsCount + notObsCount + unassCount + naCount;
+              const obsPct = rowTotal > 0 ? calcPct(obsCount, rowTotal) : safeNum(cp.observed_pct);
+              const notObsPct = rowTotal > 0 ? calcPct(notObsCount, rowTotal) : safeNum(cp.not_observed_pct);
+              const unassPct = rowTotal > 0 ? calcPct(unassCount, rowTotal) : safeNum(cp.unassessable_pct);
+              const naPct = rowTotal > 0 ? calcPct(naCount, rowTotal) : safeNum(cp.not_applicable_pct);
               const cpHint =
                 cp.description || hintByKey[cp.key] || 'Checked on landing page and linked public pages';
               const cpIds = cp.checkpoint_ids && cp.checkpoint_ids.length > 0 ? cp.checkpoint_ids : null;
@@ -2065,16 +2298,16 @@ function WebsiteAuditVisualizer({
                       {hasObservations && rowTotal > 0 ? (
                         <div className="pv-tooltip-row tabular">
                           <span className={hoveredCell?.segment === 'observed' ? 'is-emph' : ''}>
-                            {foundTag.label}: {cp.observed.toLocaleString('en-IN')} ({fmtPct(obsPct)})
+                            {foundTag.label}: {obsCount.toLocaleString('en-IN')} ({fmtPct(obsPct)})
                           </span>
                           <span>·</span>
                           <span className={hoveredCell?.segment === 'not_observed' ? 'is-emph' : ''}>
-                            {missingTag.label}: {cp.not_observed.toLocaleString('en-IN')} (
+                            {missingTag.label}: {notObsCount.toLocaleString('en-IN')} (
                             {fmtPct(notObsPct)})
                           </span>
                           <span>·</span>
                           <span className={hoveredCell?.segment === 'unassessable' ? 'is-emph' : ''}>
-                            {unreachableTag.label}: {cp.unassessable.toLocaleString('en-IN')} (
+                            {unreachableTag.label}: {unassCount.toLocaleString('en-IN')} (
                             {fmtPct(unassPct)})
                           </span>
                           {naCount > 0 ? (
@@ -2105,7 +2338,7 @@ function WebsiteAuditVisualizer({
                       role="group"
                       aria-label={`${cp.label}: ${fmtPct(obsPct)} ${foundTag.label}, ${fmtPct(notObsPct)} ${missingTag.label}, ${fmtPct(unassPct)} ${unreachableTag.label}${naCount > 0 ? `, ${fmtPct(naPct)} exempt or N/A` : ''}`}
                     >
-                      {cp.observed > 0 ? (
+                      {obsCount > 0 ? (
                         <button
                           type="button"
                           className={`pv-gigw-seg pv-gigw-seg--obs${hoveredCell?.key === cp.key && hoveredCell.segment === 'observed' ? ' is-active' : ''}`}
@@ -2124,10 +2357,10 @@ function WebsiteAuditVisualizer({
                           }
                           onFocus={() => setHoveredCell({ key: cp.key, segment: 'observed' })}
                           onBlur={() => setHoveredCell(null)}
-                          aria-label={`${cp.label} ${foundTag.label}: ${cp.observed} hosts (${fmtPct(obsPct)})`}
+                          aria-label={`${cp.label} ${foundTag.label}: ${obsCount} hosts (${fmtPct(obsPct)})`}
                         />
                       ) : null}
-                      {cp.not_observed > 0 ? (
+                      {notObsCount > 0 ? (
                         <button
                           type="button"
                           className={`pv-gigw-seg pv-gigw-seg--notobs${hoveredCell?.key === cp.key && hoveredCell.segment === 'not_observed' ? ' is-active' : ''}`}
@@ -2146,10 +2379,10 @@ function WebsiteAuditVisualizer({
                           }
                           onFocus={() => setHoveredCell({ key: cp.key, segment: 'not_observed' })}
                           onBlur={() => setHoveredCell(null)}
-                          aria-label={`${cp.label} ${missingTag.label}: ${cp.not_observed} hosts (${fmtPct(notObsPct)})`}
+                          aria-label={`${cp.label} ${missingTag.label}: ${notObsCount} hosts (${fmtPct(notObsPct)})`}
                         />
                       ) : null}
-                      {cp.unassessable > 0 ? (
+                      {unassCount > 0 ? (
                         <button
                           type="button"
                           className={`pv-gigw-seg pv-gigw-seg--unass${hoveredCell?.key === cp.key && hoveredCell.segment === 'unassessable' ? ' is-active' : ''}`}
@@ -2168,7 +2401,7 @@ function WebsiteAuditVisualizer({
                           }
                           onFocus={() => setHoveredCell({ key: cp.key, segment: 'unassessable' })}
                           onBlur={() => setHoveredCell(null)}
-                          aria-label={`${cp.label} ${unreachableTag.label}: ${cp.unassessable} hosts (${fmtPct(unassPct)})`}
+                          aria-label={`${cp.label} ${unreachableTag.label}: ${unassCount} hosts (${fmtPct(unassPct)})`}
                         />
                       ) : null}
                       {naCount > 0 ? (
@@ -2901,8 +3134,8 @@ function UnionBudgetVisualizer({
                       </td>
                       <td className="num pv-ub-lead-below" data-label="Below est.">
                         <strong>{formatInrCr(lead.below_estimate_cr)}</strong>
-                        {lead.below_estimate_pct != null ? (
-                          <span className="pv-ub-sub">{lead.below_estimate_pct.toFixed(1)}%</span>
+                        {lead.below_estimate_pct != null && Number.isFinite(Number(lead.below_estimate_pct)) ? (
+                          <span className="pv-ub-sub">{fmtFixed(lead.below_estimate_pct, 1)}%</span>
                         ) : null}
                       </td>
                       <td className="pv-ub-lead-status">
@@ -3504,17 +3737,17 @@ function OneTeacherFiveGradesVisualizer({
                         <span className="pv-ub-sub">{fmtCount(st.single_teacher_enrolments)} pupils</span>
                       </td>
                       <td className="num pv-ub-lead-below" data-label="Share (%)">
-                        <strong>{st.single_teacher_share_pct.toFixed(1)}%</strong>
+                        <strong>{fmtFixed(st.single_teacher_share_pct, 1)}%</strong>
                         <span className="pv-ub-mini-track" aria-hidden="true">
                           <span className="pv-ub-mini-fill" style={{ width: `${barPct}%` }} />
                         </span>
                       </td>
                       <td className="num tabular" data-label="Students / school">
-                        {st.students_per_single_teacher.toFixed(1)}
+                        {fmtFixed(st.students_per_single_teacher, 1)}
                       </td>
                       <td className="num tabular" data-label="Gov Primary avg teachers">
-                        {st.gov_primary_teachers_per_school != null
-                          ? `${st.gov_primary_teachers_per_school.toFixed(2)}`
+                        {st.gov_primary_teachers_per_school != null && Number.isFinite(Number(st.gov_primary_teachers_per_school))
+                          ? `${fmtFixed(st.gov_primary_teachers_per_school, 2)}`
                           : '—'}
                       </td>
                       <td className="pv-ub-lead-status">
@@ -3614,14 +3847,15 @@ export function p6FilterMinistries(
   query: string,
   statusFilter: 'all' | 'pending' | 'fulfilled' = 'all',
 ): VisualParliamentMinistry[] {
-  const q = query.trim().toLowerCase();
-  return ministries.filter((m) => {
+  const q = safeStr(query).trim().toLowerCase();
+  return safeArr<VisualParliamentMinistry>(ministries).filter((m) => {
+    if (!m || typeof m !== 'object') return false;
     if (statusFilter === 'pending' && (m.pending_count ?? 0) <= 0) return false;
     if (statusFilter === 'fulfilled' && (m.fulfilled_count ?? 0) <= 0) return false;
     if (!q) return true;
     return (
-      m.ministry.toLowerCase().includes(q) ||
-      (m.ministry_key || '').toLowerCase().includes(q)
+      safeStr(m.ministry).toLowerCase().includes(q) ||
+      safeStr(m.ministry_key).toLowerCase().includes(q)
     );
   });
 }
@@ -3665,8 +3899,8 @@ function ParliamentsToDoListVisualizer({
   const [showAllMinistries, setShowAllMinistries] = useState(false);
 
   const hook = p6?.hook?.trim() || P6_DEFAULT_HOOK;
-  const ministries = p6?.ministries ?? [];
-  const topLeads = p6?.top_leads ?? [];
+  const ministries = safeArr<VisualParliamentMinistry>(p6?.ministries);
+  const topLeads = safeArr(p6?.top_leads);
   const anchor = p6?.anchor_case ?? null;
   const leads = p6?.leads ?? 0;
   const verified = p6?.verified ?? mission.verified_findings_count ?? 0;
@@ -4089,7 +4323,11 @@ function ParliamentsToDoListVisualizer({
                   </table>
                 </div>
               ) : (
-                <div className="pv-empty-box">No ministries match &ldquo;{ministryQuery}&rdquo;.</div>
+                <div className="pv-empty-box">
+                  {ministryQuery.trim()
+                    ? `No ministries match “${ministryQuery.trim()}”.`
+                    : 'No ministries match the selected status filter.'}
+                </div>
               )}
 
               {ministryQuery.trim().length === 0 &&
@@ -4355,18 +4593,21 @@ export function p7FormatRepeatWinnerShare(w: {
   const singleWins = w.winner_single_bid_wins ?? w.single_bid_wins ?? 0;
   const tasksLabel = w.tasks != null && w.tasks > 0 ? `${fmtCount(w.tasks)} tasks` : null;
 
-  if (shareCount != null) {
+  if (shareCount != null && Number.isFinite(Number(shareCount))) {
+    const sc = Number(shareCount);
+    const sv = shareVal != null && Number.isFinite(Number(shareVal)) ? Number(shareVal) : null;
     return {
-      primary: `${shareCount.toFixed(1)}% count`,
-      secondary: shareVal != null ? `${shareVal.toFixed(1)}% value` : tasksLabel,
-      barPct: Math.min(100, Math.max(4, shareCount)),
+      primary: `${sc.toFixed(1)}% count`,
+      secondary: sv != null ? `${sv.toFixed(1)}% value` : tasksLabel,
+      barPct: Math.min(100, Math.max(4, sc)),
     };
   }
-  if (shareVal != null) {
+  if (shareVal != null && Number.isFinite(Number(shareVal))) {
+    const sv = Number(shareVal);
     return {
-      primary: `${shareVal.toFixed(1)}% value`,
+      primary: `${sv.toFixed(1)}% value`,
       secondary: tasksLabel,
-      barPct: Math.min(100, Math.max(4, shareVal)),
+      barPct: Math.min(100, Math.max(4, sv)),
     };
   }
   if (singleWins > 0 && wins > 0) {
@@ -4526,19 +4767,20 @@ export function p7FilterAuthorities(
   cohortFilter: 'all' | P7CohortKey = 'all',
   jurisdictionFilter = 'all',
 ): VisualOnlyOneBidAuthority[] {
-  const q = query.trim().toLowerCase();
-  const jur = jurisdictionFilter.trim().toLowerCase();
-  return authorities.filter((a) => {
+  const q = safeStr(query).trim().toLowerCase();
+  const jur = safeStr(jurisdictionFilter).trim().toLowerCase();
+  return safeArr<VisualOnlyOneBidAuthority>(authorities).filter((a) => {
+    if (!a || typeof a !== 'object') return false;
     if (cohortFilter === 'single_bidder' && (a.single_bidder_tasks ?? 0) <= 0) return false;
     if (cohortFilter === 'repeat_winner' && (a.repeat_winner_tasks ?? 0) <= 0) return false;
     if (cohortFilter === 'both' && (a.both_tasks ?? 0) <= 0) return false;
-    if (jur && jur !== 'all' && (a.jurisdiction || '').trim().toLowerCase() !== jur) return false;
+    if (jur && jur !== 'all' && safeStr(a.jurisdiction).trim().toLowerCase() !== jur) return false;
     if (!q) return true;
     return (
-      a.authority.toLowerCase().includes(q) ||
-      (a.authority_key || '').toLowerCase().includes(q) ||
-      (a.jurisdiction || '').toLowerCase().includes(q) ||
-      (a.portal || '').toLowerCase().includes(q)
+      safeStr(a.authority).toLowerCase().includes(q) ||
+      safeStr(a.authority_key).toLowerCase().includes(q) ||
+      safeStr(a.jurisdiction).toLowerCase().includes(q) ||
+      safeStr(a.portal).toLowerCase().includes(q)
     );
   });
 }
@@ -4548,17 +4790,18 @@ export function p7FilterRepeatWinners(
   query: string,
   jurisdictionFilter = 'all',
 ): VisualOnlyOneBidRepeatWinner[] {
-  const q = query.trim().toLowerCase();
-  const jur = jurisdictionFilter.trim().toLowerCase();
-  return winners.filter((w) => {
-    if (jur && jur !== 'all' && (w.jurisdiction || '').trim().toLowerCase() !== jur) return false;
+  const q = safeStr(query).trim().toLowerCase();
+  const jur = safeStr(jurisdictionFilter).trim().toLowerCase();
+  return safeArr<VisualOnlyOneBidRepeatWinner>(winners).filter((w) => {
+    if (!w || typeof w !== 'object') return false;
+    if (jur && jur !== 'all' && safeStr(w.jurisdiction).trim().toLowerCase() !== jur) return false;
     if (!q) return true;
     return (
-      w.winner_name.toLowerCase().includes(q) ||
-      (w.normalized_winner_key || '').toLowerCase().includes(q) ||
-      w.authority.toLowerCase().includes(q) ||
-      (w.jurisdiction || '').toLowerCase().includes(q) ||
-      (w.portal || '').toLowerCase().includes(q)
+      safeStr(w.winner_name).toLowerCase().includes(q) ||
+      safeStr(w.normalized_winner_key).toLowerCase().includes(q) ||
+      safeStr(w.authority).toLowerCase().includes(q) ||
+      safeStr(w.jurisdiction).toLowerCase().includes(q) ||
+      safeStr(w.portal).toLowerCase().includes(q)
     );
   });
 }
@@ -4595,13 +4838,13 @@ export function OnlyOneBidVisualiser({
   const yearRange = p7FormatYearRange(p7?.year_range);
   const totalTasks = p7?.total_tasks ?? mission.total_tasks ?? 0;
   const portalsCovered = p7?.portals_covered ?? 0;
-  const authorities = p7?.top_authorities ?? [];
+  const authorities = safeArr<VisualOnlyOneBidAuthority>(p7?.top_authorities);
   const authoritiesCovered = p7?.authorities_covered ?? authorities.length;
-  const repeatWinners = p7?.top_repeat_winners ?? [];
+  const repeatWinners = safeArr<VisualOnlyOneBidRepeatWinner>(p7?.top_repeat_winners);
   const distinctRepeatWinners = p7?.distinct_repeat_winners ?? repeatWinners.length;
-  const years = p7?.years ?? [];
-  const jurisdictions = p7?.jurisdictions ?? [];
-  const topLeads = p7?.top_leads ?? [];
+  const years = safeArr(p7?.years);
+  const jurisdictions = safeArr(p7?.jurisdictions);
+  const topLeads = safeArr(p7?.top_leads);
   const anchor = p7?.anchor_case ?? null;
 
   const leads = p7?.leads ?? 0;
@@ -4964,8 +5207,8 @@ export function OnlyOneBidVisualiser({
                 {anchor.winner_single_bid_wins != null && anchor.winner_single_bid_wins > 0
                   ? ` (${fmtCount(anchor.winner_single_bid_wins)} single-bid)`
                   : ''}
-                {anchor.winner_share_by_count_pct != null
-                  ? ` · ${anchor.winner_share_by_count_pct.toFixed(1)}% share`
+                {anchor.winner_share_by_count_pct != null && Number.isFinite(Number(anchor.winner_share_by_count_pct))
+                  ? ` · ${fmtFixed(anchor.winner_share_by_count_pct, 1)}% share`
                   : ''}
                 {anchor.consecutive_win_streak != null && anchor.consecutive_win_streak >= 2
                   ? ` · ${fmtCount(anchor.consecutive_win_streak)}-win streak`
@@ -5386,8 +5629,8 @@ export function OnlyOneBidVisualiser({
                           </td>
                           <td className="num pv-ub-years-lines" data-label="Single-bid / Repeat">
                             <span className="pv-ub-cell-val">
-                              {a.single_bid_rate_pct != null
-                                ? `${a.single_bid_rate_pct.toFixed(1)}% SB rate`
+                              {a.single_bid_rate_pct != null && Number.isFinite(Number(a.single_bid_rate_pct))
+                                ? `${fmtFixed(a.single_bid_rate_pct, 1)}% SB rate`
                                 : `${fmtCount(sb + bo)} single-bid`}
                             </span>
                             <span className="pv-ub-sub">
@@ -5707,8 +5950,10 @@ export function OnlyOneBidVisualiser({
                           {lead.winner_single_bid_wins != null && lead.winner_single_bid_wins > 0
                             ? ` (${fmtCount(lead.winner_single_bid_wins)} SB)`
                             : ''}
-                          {lead.winner_share_by_count_pct != null && lead.winner_share_by_count_pct > 0
-                            ? ` · ${lead.winner_share_by_count_pct.toFixed(1)}%`
+                          {lead.winner_share_by_count_pct != null &&
+                          Number.isFinite(Number(lead.winner_share_by_count_pct)) &&
+                          Number(lead.winner_share_by_count_pct) > 0
+                            ? ` · ${fmtFixed(lead.winner_share_by_count_pct, 1)}%`
                             : ''}
                           {lead.consecutive_win_streak != null && lead.consecutive_win_streak >= 2
                             ? ` · ${fmtCount(lead.consecutive_win_streak)}x streak`
@@ -6110,16 +6355,17 @@ export function p8FilterJurisdictions(
   query: string,
   tierFilter: 'all' | P8TierKey = 'all',
 ): VisualSovereignLiesJurisdiction[] {
-  const q = query.trim().toLowerCase();
-  return jurisdictions.filter((j) => {
-    const lvl = (j.jurisdiction_level || '').trim().toLowerCase();
+  const q = safeStr(query).trim().toLowerCase();
+  return safeArr<VisualSovereignLiesJurisdiction>(jurisdictions).filter((j) => {
+    if (!j || typeof j !== 'object') return false;
+    const lvl = safeStr(j.jurisdiction_level).trim().toLowerCase();
     if (tierFilter !== 'all' && lvl !== tierFilter) return false;
     if (!q) return true;
     const display = formatJurisdictionLabel(j.jurisdiction, j.state_or_ut, j.jurisdiction_level);
     return (
-      j.jurisdiction.toLowerCase().includes(q) ||
-      (j.state_or_ut || '').toLowerCase().includes(q) ||
-      display.toLowerCase().includes(q) ||
+      safeStr(j.jurisdiction).toLowerCase().includes(q) ||
+      safeStr(j.state_or_ut).toLowerCase().includes(q) ||
+      safeStr(display).toLowerCase().includes(q) ||
       lvl.includes(q)
     );
   });
@@ -6133,30 +6379,31 @@ export function p8FilterSchemes(
   mechanismFilter = 'all',
   jurisdictionFilter = 'all',
 ): VisualSovereignLiesScheme[] {
-  const q = query.trim().toLowerCase();
-  const cat = categoryFilter.trim().toLowerCase();
-  const mech = mechanismFilter.trim().toLowerCase();
-  const jur = jurisdictionFilter.trim().toLowerCase();
+  const q = safeStr(query).trim().toLowerCase();
+  const cat = safeStr(categoryFilter).trim().toLowerCase();
+  const mech = safeStr(mechanismFilter).trim().toLowerCase();
+  const jur = safeStr(jurisdictionFilter).trim().toLowerCase();
 
-  return schemes.filter((s) => {
-    const lvl = (s.jurisdiction_level || '').trim().toLowerCase();
+  return safeArr<VisualSovereignLiesScheme>(schemes).filter((s) => {
+    if (!s || typeof s !== 'object') return false;
+    const lvl = safeStr(s.jurisdiction_level).trim().toLowerCase();
     if (tierFilter !== 'all' && lvl !== tierFilter) return false;
-    if (cat && cat !== 'all' && (s.scheme_category || '').trim().toLowerCase() !== cat) {
+    if (cat && cat !== 'all' && safeStr(s.scheme_category).trim().toLowerCase() !== cat) {
       return false;
     }
     if (mech && mech !== 'all' && formatWalkbackMechanism(s.walkback_mechanism).key !== mech) {
       return false;
     }
-    if (jur && jur !== 'all' && (s.jurisdiction || '').trim().toLowerCase() !== jur) {
+    if (jur && jur !== 'all' && safeStr(s.jurisdiction).trim().toLowerCase() !== jur) {
       return false;
     }
     if (!q) return true;
     const jurDisplay = formatJurisdictionLabel(s.jurisdiction, s.state_or_ut, s.jurisdiction_level);
     return (
-      s.scheme_name.toLowerCase().includes(q) ||
-      (s.scheme_slug || '').toLowerCase().includes(q) ||
-      s.jurisdiction.toLowerCase().includes(q) ||
-      jurDisplay.toLowerCase().includes(q) ||
+      safeStr(s.scheme_name).toLowerCase().includes(q) ||
+      safeStr(s.scheme_slug).toLowerCase().includes(q) ||
+      safeStr(s.jurisdiction).toLowerCase().includes(q) ||
+      safeStr(jurDisplay).toLowerCase().includes(q) ||
       formatSchemeCategory(s.scheme_category).label.toLowerCase().includes(q) ||
       formatWalkbackMechanism(s.walkback_mechanism).label.toLowerCase().includes(q)
     );
@@ -6170,14 +6417,15 @@ export function p8FilterLeads(
   mechanismFilter = 'all',
   jurisdictionFilter = 'all',
 ): VisualSovereignLiesLead[] {
-  const cat = categoryFilter.trim().toLowerCase();
-  const mech = mechanismFilter.trim().toLowerCase();
-  const jur = jurisdictionFilter.trim().toLowerCase();
+  const cat = safeStr(categoryFilter).trim().toLowerCase();
+  const mech = safeStr(mechanismFilter).trim().toLowerCase();
+  const jur = safeStr(jurisdictionFilter).trim().toLowerCase();
 
-  return leads.filter((l) => {
-    const lvl = (l.jurisdiction_level || '').trim().toLowerCase();
+  return safeArr<VisualSovereignLiesLead>(leads).filter((l) => {
+    if (!l || typeof l !== 'object') return false;
+    const lvl = safeStr(l.jurisdiction_level).trim().toLowerCase();
     if (tierFilter !== 'all' && lvl && lvl !== tierFilter) return false;
-    if (cat && cat !== 'all' && (l.scheme_category || '').trim().toLowerCase() !== cat) {
+    if (cat && cat !== 'all' && safeStr(l.scheme_category).trim().toLowerCase() !== cat) {
       return false;
     }
     if (
@@ -6187,7 +6435,7 @@ export function p8FilterLeads(
     ) {
       return false;
     }
-    if (jur && jur !== 'all' && (l.jurisdiction || '').trim().toLowerCase() !== jur) {
+    if (jur && jur !== 'all' && safeStr(l.jurisdiction).trim().toLowerCase() !== jur) {
       return false;
     }
     return true;
@@ -6227,10 +6475,10 @@ export function SovereignLiesVisualiser({
   const hook = p8?.hook?.trim() || P8_DEFAULT_HOOK;
   const totalTasks = p8?.total_tasks ?? mission.total_tasks ?? 0;
   const uniqueSchemesCovered = p8?.unique_schemes_covered ?? p8?.top_schemes?.length ?? 0;
-  const jurisdictions = p8?.jurisdictions ?? [];
+  const jurisdictions = safeArr<VisualSovereignLiesJurisdiction>(p8?.jurisdictions);
   const statesAndUtsCovered =
     p8?.states_and_uts_covered ??
-    jurisdictions.filter((j) => (j.jurisdiction_level || '').toLowerCase() !== 'union').length;
+    jurisdictions.filter((j) => safeStr(j.jurisdiction_level).toLowerCase() !== 'union').length;
   const sgbTasksCount = p8?.sgb_tasks_count ?? 0;
   const clearedEmbedded = p8?.cleared_control_tasks_embedded ?? 0;
   const leads = p8?.leads ?? 0;
@@ -6239,8 +6487,8 @@ export function SovereignLiesVisualiser({
   const clearedTasks = p8?.cleared_tasks ?? mission.cleared_tasks_count ?? 0;
   const flaggedTotalCr = p8?.flagged_total_inr_cr ?? 0;
 
-  const topSchemes = p8?.top_schemes ?? [];
-  const topLeads = p8?.top_leads ?? [];
+  const topSchemes = safeArr<VisualSovereignLiesScheme>(p8?.top_schemes);
+  const topLeads = safeArr<VisualSovereignLiesLead>(p8?.top_leads);
   const sgbAnchor = p8?.sgb_anchor_case ?? null;
   const documentsUrl =
     safeInternalPath(p8?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
@@ -7822,47 +8070,50 @@ export function p9FilterAndSortJurisdictions(
   tierFilter: 'all' | P9TierKey = 'all',
   sortBy: P9JurisdictionSortKey = 'not_flawless',
 ): VisualExamJurisdiction[] {
-  const q = query.trim().toLowerCase();
-  const filtered = jurisdictions.filter((j) => {
-    const lvl = (j.jurisdiction_level || '').trim().toLowerCase();
+  const q = safeStr(query).trim().toLowerCase();
+  const filtered = safeArr<VisualExamJurisdiction>(jurisdictions).filter((j) => {
+    if (!j || typeof j !== 'object') return false;
+    const lvl = safeStr(j.jurisdiction_level).trim().toLowerCase();
     if (tierFilter !== 'all' && lvl !== tierFilter) return false;
     if (!q) return true;
     const display = formatJurisdictionLabel(j.jurisdiction, j.state_or_ut, j.jurisdiction_level);
     return (
-      j.jurisdiction.toLowerCase().includes(q) ||
-      (j.state_or_ut || '').toLowerCase().includes(q) ||
-      display.toLowerCase().includes(q) ||
+      safeStr(j.jurisdiction).toLowerCase().includes(q) ||
+      safeStr(j.state_or_ut).toLowerCase().includes(q) ||
+      safeStr(display).toLowerCase().includes(q) ||
       lvl.includes(q)
     );
   });
 
   const rateOf = (j: VisualExamJurisdiction) =>
-    j.not_flawless_rate_pct != null && Number.isFinite(j.not_flawless_rate_pct)
-      ? j.not_flawless_rate_pct
-      : calcPct(j.not_flawless, j.tasks);
+    j.not_flawless_rate_pct != null && Number.isFinite(Number(j.not_flawless_rate_pct))
+      ? Number(j.not_flawless_rate_pct)
+      : calcPct(safeNum(j.not_flawless), safeNum(j.tasks));
 
   return [...filtered].sort((a, b) => {
+    const aJur = safeStr(a.jurisdiction);
+    const bJur = safeStr(b.jurisdiction);
     if (sortBy === 'rate') {
       return (
         rateOf(b) - rateOf(a) ||
-        b.not_flawless - a.not_flawless ||
-        b.tasks - a.tasks ||
-        a.jurisdiction.localeCompare(b.jurisdiction)
+        safeNum(b.not_flawless) - safeNum(a.not_flawless) ||
+        safeNum(b.tasks) - safeNum(a.tasks) ||
+        aJur.localeCompare(bJur)
       );
     }
     if (sortBy === 'cancelled_after') {
       return (
-        b.cancelled_after_conduct - a.cancelled_after_conduct ||
-        b.not_flawless - a.not_flawless ||
-        b.tasks - a.tasks ||
-        a.jurisdiction.localeCompare(b.jurisdiction)
+        safeNum(b.cancelled_after_conduct) - safeNum(a.cancelled_after_conduct) ||
+        safeNum(b.not_flawless) - safeNum(a.not_flawless) ||
+        safeNum(b.tasks) - safeNum(a.tasks) ||
+        aJur.localeCompare(bJur)
       );
     }
     if (sortBy === 'tasks') {
       return (
-        b.tasks - a.tasks ||
-        b.not_flawless - a.not_flawless ||
-        a.jurisdiction.localeCompare(b.jurisdiction)
+        safeNum(b.tasks) - safeNum(a.tasks) ||
+        safeNum(b.not_flawless) - safeNum(a.not_flawless) ||
+        aJur.localeCompare(bJur)
       );
     }
     if (sortBy === 'name') {
@@ -7871,9 +8122,9 @@ export function p9FilterAndSortJurisdictions(
       return la.localeCompare(lb);
     }
     return (
-      b.not_flawless - a.not_flawless ||
-      b.tasks - a.tasks ||
-      a.jurisdiction.localeCompare(b.jurisdiction)
+      safeNum(b.not_flawless) - safeNum(a.not_flawless) ||
+      safeNum(b.tasks) - safeNum(a.tasks) ||
+      aJur.localeCompare(bJur)
     );
   });
 }
@@ -7885,22 +8136,23 @@ export function p9FilterAuthorities(
   authorityTypeFilter = 'all',
   jurisdictionFilter = 'all',
 ): VisualExamAuthority[] {
-  const q = query.trim().toLowerCase();
-  const at = authorityTypeFilter.trim().toLowerCase();
-  const jur = jurisdictionFilter.trim().toLowerCase();
+  const q = safeStr(query).trim().toLowerCase();
+  const at = safeStr(authorityTypeFilter).trim().toLowerCase();
+  const jur = safeStr(jurisdictionFilter).trim().toLowerCase();
 
-  return authorities.filter((a) => {
-    const lvl = (a.jurisdiction_level || '').trim().toLowerCase();
+  return safeArr<VisualExamAuthority>(authorities).filter((a) => {
+    if (!a || typeof a !== 'object') return false;
+    const lvl = safeStr(a.jurisdiction_level).trim().toLowerCase();
     if (tierFilter !== 'all' && lvl !== tierFilter) return false;
-    if (at && at !== 'all' && (a.authority_type || '').trim().toLowerCase() !== at) return false;
-    if (jur && jur !== 'all' && (a.jurisdiction || '').trim().toLowerCase() !== jur) return false;
+    if (at && at !== 'all' && safeStr(a.authority_type).trim().toLowerCase() !== at) return false;
+    if (jur && jur !== 'all' && safeStr(a.jurisdiction).trim().toLowerCase() !== jur) return false;
     if (!q) return true;
     const jurDisplay = formatJurisdictionLabel(a.jurisdiction, null, a.jurisdiction_level);
     return (
-      a.authority.toLowerCase().includes(q) ||
-      (a.authority_key || '').toLowerCase().includes(q) ||
-      a.jurisdiction.toLowerCase().includes(q) ||
-      jurDisplay.toLowerCase().includes(q) ||
+      safeStr(a.authority).toLowerCase().includes(q) ||
+      safeStr(a.authority_key).toLowerCase().includes(q) ||
+      safeStr(a.jurisdiction).toLowerCase().includes(q) ||
+      safeStr(jurDisplay).toLowerCase().includes(q) ||
       formatExamAuthorityType(a.authority_type).label.toLowerCase().includes(q)
     );
   });
@@ -7915,13 +8167,14 @@ export function p9FilterLeads(
   authorityTypeFilter = 'all',
   yearFilter = 'all',
 ): VisualExamLead[] {
-  const q = query.trim().toLowerCase();
-  const dis = disruptionFilter.trim().toLowerCase();
-  const jur = jurisdictionFilter.trim().toLowerCase();
-  const at = authorityTypeFilter.trim().toLowerCase();
-  const yr = yearFilter.trim();
+  const q = safeStr(query).trim().toLowerCase();
+  const dis = safeStr(disruptionFilter).trim().toLowerCase();
+  const jur = safeStr(jurisdictionFilter).trim().toLowerCase();
+  const at = safeStr(authorityTypeFilter).trim().toLowerCase();
+  const yr = safeStr(yearFilter).trim();
 
-  return leads.filter((l) => {
+  return safeArr<VisualExamLead>(leads).filter((l) => {
+    if (!l || typeof l !== 'object') return false;
     const disruptionKey = formatExamDisruption(l.disruption_type || l.signal_category).key;
     if (dis === 'not_flawless') {
       if (disruptionKey === 'flawless_conduct') return false;
@@ -7929,29 +8182,29 @@ export function p9FilterLeads(
       return false;
     }
 
-    const lvl = (l.jurisdiction_level || '').trim().toLowerCase();
+    const lvl = safeStr(l.jurisdiction_level).trim().toLowerCase();
     if (tierFilter !== 'all' && lvl && lvl !== tierFilter) return false;
 
-    if (jur && jur !== 'all' && (l.jurisdiction || '').trim().toLowerCase() !== jur) return false;
+    if (jur && jur !== 'all' && safeStr(l.jurisdiction).trim().toLowerCase() !== jur) return false;
 
-    if (at && at !== 'all' && (l.authority_type || '').trim().toLowerCase() !== at) return false;
+    if (at && at !== 'all' && safeStr(l.authority_type).trim().toLowerCase() !== at) return false;
 
     if (yr && yr !== 'all' && String(l.exam_year) !== yr) return false;
 
     if (!q) return true;
     const jurDisplay = formatJurisdictionLabel(l.jurisdiction, l.state_or_ut, l.jurisdiction_level);
     return (
-      l.exam_name.toLowerCase().includes(q) ||
-      (l.title || '').toLowerCase().includes(q) ||
-      (l.authority || '').toLowerCase().includes(q) ||
-      (l.cycle_or_stage || '').toLowerCase().includes(q) ||
-      (l.case_key || '').toLowerCase().includes(q) ||
-      l.jurisdiction.toLowerCase().includes(q) ||
-      jurDisplay.toLowerCase().includes(q) ||
-      (l.schedule_summary || '').toLowerCase().includes(q) ||
-      (l.outcome_summary || '').toLowerCase().includes(q) ||
-      (l.schedule_document_ref || '').toLowerCase().includes(q) ||
-      (l.outcome_document_ref || '').toLowerCase().includes(q) ||
+      safeStr(l.exam_name).toLowerCase().includes(q) ||
+      safeStr(l.title).toLowerCase().includes(q) ||
+      safeStr(l.authority).toLowerCase().includes(q) ||
+      safeStr(l.cycle_or_stage).toLowerCase().includes(q) ||
+      safeStr(l.case_key).toLowerCase().includes(q) ||
+      safeStr(l.jurisdiction).toLowerCase().includes(q) ||
+      safeStr(jurDisplay).toLowerCase().includes(q) ||
+      safeStr(l.schedule_summary).toLowerCase().includes(q) ||
+      safeStr(l.outcome_summary).toLowerCase().includes(q) ||
+      safeStr(l.schedule_document_ref).toLowerCase().includes(q) ||
+      safeStr(l.outcome_document_ref).toLowerCase().includes(q) ||
       formatExamDisruption(l.disruption_type).label.toLowerCase().includes(q) ||
       formatExamDisruptionReason(l.disruption_reason_category).label.toLowerCase().includes(q)
     );
@@ -8022,10 +8275,10 @@ export function AuditingGovernmentExamsVisualiser({
   const uniqueAuthoritiesCovered =
     p9?.unique_authorities_covered ?? p9?.top_authorities?.length ?? 0;
   const uniqueDocumentsCount = p9?.unique_documents_count ?? 0;
-  const jurisdictions = p9?.jurisdictions ?? [];
+  const jurisdictions = safeArr<VisualExamJurisdiction>(p9?.jurisdictions);
   const statesAndUtsCovered =
     p9?.states_and_uts_covered ??
-    jurisdictions.filter((j) => (j.jurisdiction_level || '').toLowerCase() !== 'union').length;
+    jurisdictions.filter((j) => safeStr(j.jurisdiction_level).toLowerCase() !== 'union').length;
 
   const publishedLeads = p9?.published_leads ?? 0;
   const verified = p9?.verified ?? mission.verified_findings_count ?? 0;
@@ -8034,13 +8287,15 @@ export function AuditingGovernmentExamsVisualiser({
   const leadsSource = p9?.leads_source ?? (publishedLeads > 0 ? 'live' : 'corpus_fallback');
   const isCorpusFallback = leadsSource === 'corpus_fallback';
 
-  const topAuthorities = p9?.top_authorities ?? [];
-  const authorityTypes = p9?.by_authority_type ?? [];
+  const topAuthorities = safeArr<VisualExamAuthority>(p9?.top_authorities);
+  const authorityTypes = safeArr(p9?.by_authority_type)
+    .filter((at): at is NonNullable<typeof at> => Boolean(at && typeof at === 'object'))
+    .map((at) => ({ ...at, tasks: safeNum(at.tasks) }));
   const activeAuthorityTypes = authorityTypes.filter((at) => at.tasks > 0);
-  const examCategories = p9?.by_exam_category ?? [];
-  const reasonCategories = p9?.by_reason_category ?? [];
-  const anchorCases: VisualExamAnchorCase[] = p9?.anchor_cases ?? [];
-  const allLeads = p9?.leads ?? [];
+  const examCategories = safeArr(p9?.by_exam_category);
+  const reasonCategories = safeArr(p9?.by_reason_category);
+  const anchorCases: VisualExamAnchorCase[] = safeArr<VisualExamAnchorCase>(p9?.anchor_cases);
+  const allLeads = safeArr<VisualExamLead>(p9?.leads);
   const dryRun = p9?.dry_run_summary ?? null;
 
   const documentsUrl =
@@ -8295,7 +8550,7 @@ export function AuditingGovernmentExamsVisualiser({
         </div>
       </div>
 
-      {/* 1. 3-YEAR EXAM RELIABILITY SCORECARD (HEADLINE HERO) */}
+      {/* 1. 3-YEAR EXAM RELIABILITY SCORECARD (HEADLINE HERO — SHARE OF SELECTED CHECKS) */}
       <div className="pv-p9-scorecard">
         <div className="pv-p9-hero-split">
           <button
@@ -8309,7 +8564,7 @@ export function AuditingGovernmentExamsVisualiser({
             }
           >
             <div className="pv-p9-hero-top">
-              <span className="pv-overview-kicker">Did Not Happen Flawlessly</span>
+              <span className="pv-overview-kicker">Did Not Happen Flawlessly (Selected Checks)</span>
               <span className="pv-p9-hero-rate pv-p9-hero-rate--disrupted tabular">
                 {fmtPct(headline.notFlawlessRatePct)}
               </span>
@@ -8318,11 +8573,11 @@ export function AuditingGovernmentExamsVisualiser({
               {fmtCount(headline.notFlawlessCount)}
               <span className="pv-p9-hero-denom">
                 {' '}
-                / {p9Plural(headline.totalAudited, 'exam')}
+                / {p9Plural(headline.totalAudited, 'exam')} checked (selected)
               </span>
             </div>
             <p className="pv-overview-sub tabular">
-              Postponed, rescheduled, delayed, glitch/re-exam, or cancelled (before or after conduct)
+              Share of selected checks in this audit cohort (not an exam-wide national disruption rate) — postponed, rescheduled, delayed, glitch/re-exam, or cancelled
               {candidatesCompactTotal
                 ? ` · ${candidatesCompactTotal} affected candidates documented in official notices`
                 : ''}
@@ -8340,7 +8595,7 @@ export function AuditingGovernmentExamsVisualiser({
             }
           >
             <div className="pv-p9-hero-top">
-              <span className="pv-overview-kicker">Happened Flawlessly (Cleared)</span>
+              <span className="pv-overview-kicker">Happened Flawlessly · Cleared (Selected Checks)</span>
               <span className="pv-p9-hero-rate pv-p9-hero-rate--flawless tabular">
                 {fmtPct(headline.flawlessRatePct)}
               </span>
@@ -8349,48 +8604,48 @@ export function AuditingGovernmentExamsVisualiser({
               {fmtCount(headline.flawlessCount)}
               <span className="pv-p9-hero-denom">
                 {' '}
-                / {p9Plural(headline.totalAudited, 'exam')}
+                / {p9Plural(headline.totalAudited, 'exam')} checked (selected)
               </span>
             </div>
             <p className="pv-overview-sub tabular">
-              Verified benchmark cohort conducted on schedule without documented cancellation, postponement, or re-exam
+              Selected benchmark cohort conducted on schedule without documented cancellation, postponement, or re-exam
             </p>
           </button>
         </div>
 
-        {/* Full-Width Disrupted vs. Flawless Progress Bar */}
+        {/* Full-Width Disrupted vs. Flawless Progress Bar (Selected Checks) */}
         {headline.totalAudited > 0 ? (
           <div className="pv-p9-reliability-wrap">
             <div
               className="pv-p9-reliability-bar"
               role="img"
-              aria-label={`Out of ${fmtCount(headline.totalAudited)} audited government exams: ${fmtCount(headline.notFlawlessCount)} did not happen flawlessly (${fmtPct(headline.notFlawlessRatePct)}) and ${fmtCount(headline.flawlessCount)} happened flawlessly (${fmtPct(headline.flawlessRatePct)}).`}
+              aria-label={`Across ${fmtCount(headline.totalAudited)} selected checks: ${fmtCount(headline.notFlawlessCount)} did not happen flawlessly (${fmtPct(headline.notFlawlessRatePct)} of selected checks) and ${fmtCount(headline.flawlessCount)} happened flawlessly (${fmtPct(headline.flawlessRatePct)} of selected checks).`}
             >
               {headline.notFlawlessRatePct > 0 ? (
                 <span
                   className="pv-p9-rel-seg pv-p9-rel-seg--disrupted"
                   style={{ width: `${Math.min(100, headline.notFlawlessRatePct)}%` }}
-                  title={`Did not happen flawlessly: ${fmtCount(headline.notFlawlessCount)} (${fmtPct(headline.notFlawlessRatePct)})`}
+                  title={`Did not happen flawlessly: ${fmtCount(headline.notFlawlessCount)} (${fmtPct(headline.notFlawlessRatePct)} of selected checks)`}
                 />
               ) : null}
               {headline.flawlessRatePct > 0 ? (
                 <span
                   className="pv-p9-rel-seg pv-p9-rel-seg--flawless"
                   style={{ width: `${Math.min(100, headline.flawlessRatePct)}%` }}
-                  title={`Happened flawlessly (Cleared): ${fmtCount(headline.flawlessCount)} (${fmtPct(headline.flawlessRatePct)})`}
+                  title={`Happened flawlessly (Cleared): ${fmtCount(headline.flawlessCount)} (${fmtPct(headline.flawlessRatePct)} of selected checks)`}
                 />
               ) : null}
             </div>
             <div className="pv-p9-reliability-legend tabular">
               <span>
-                <i className="pv-dot pv-p9-dot--disrupted" aria-hidden="true" /> Disrupted:{' '}
+                <i className="pv-dot pv-p9-dot--disrupted" aria-hidden="true" /> Disrupted checks:{' '}
                 <strong>{fmtCount(headline.notFlawlessCount)}</strong> (
-                {fmtPct(headline.notFlawlessRatePct)})
+                {fmtPct(headline.notFlawlessRatePct)} of selected checks)
               </span>
               <span>
-                <i className="pv-dot pv-p9-dot--flawless" aria-hidden="true" /> Flawless (Cleared):{' '}
+                <i className="pv-dot pv-p9-dot--flawless" aria-hidden="true" /> Flawless checks (Cleared):{' '}
                 <strong>{fmtCount(headline.flawlessCount)}</strong> (
-                {fmtPct(headline.flawlessRatePct)})
+                {fmtPct(headline.flawlessRatePct)} of selected checks)
               </span>
               {headline.documentedAffectedCandidatesTotal > 0 ? (
                 <span className="pv-p9-candidates-note">
@@ -9833,13 +10088,13 @@ export function p10NormalizePortals(
   const lookup = new Map<string, VisualInnocentButLockedUpPortal | number>();
   if (Array.isArray(byPortal)) {
     for (const item of byPortal) {
-      if (item && item.portal_category) {
-        lookup.set(item.portal_category.trim().toLowerCase().replace(/[\s-]+/g, '_'), item);
+      if (item && typeof item === 'object' && item.portal_category) {
+        lookup.set(safeStr(item.portal_category).trim().toLowerCase().replace(/[\s-]+/g, '_'), item);
       }
     }
   } else if (byPortal && typeof byPortal === 'object') {
     for (const [k, v] of Object.entries(byPortal)) {
-      lookup.set(k.trim().toLowerCase().replace(/[\s-]+/g, '_'), v);
+      lookup.set(safeStr(k).trim().toLowerCase().replace(/[\s-]+/g, '_'), v);
     }
   }
 
@@ -10099,16 +10354,33 @@ export function p10NormalizeChainStatuses(
   return { items, total };
 }
 
+function p10NormalizeStateFilterKey(raw?: string | null): string {
+  const stripped = p10StateFilterQuery(undefined, raw).trim().toLowerCase();
+  if (
+    stripped === 'union' ||
+    stripped === 'union of india' ||
+    stripped === 'central' ||
+    stripped === 'all-india' ||
+    stripped === 'all india'
+  ) {
+    return 'union of india';
+  }
+  return stripped;
+}
+
 export function p10FilterStates(
   states: VisualInnocentButLockedUpState[],
   query: string,
 ): VisualInnocentButLockedUpState[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return states;
-  return states.filter(
+  const q = safeStr(query).trim().toLowerCase();
+  const list = safeArr<VisualInnocentButLockedUpState>(states);
+  if (!q) return list;
+  return list.filter(
     (s) =>
-      (s.state_ut || '').toLowerCase().includes(q) ||
-      (s.jurisdiction || '').toLowerCase().includes(q),
+      s &&
+      typeof s === 'object' &&
+      (safeStr(s.state_ut).toLowerCase().includes(q) ||
+        safeStr(s.jurisdiction).toLowerCase().includes(q)),
   );
 }
 
@@ -10118,13 +10390,14 @@ export function p10FilterCourts(
   tierFilter: 'all' | P10CourtTierKey = 'all',
   stateFilter = 'all',
 ): VisualInnocentButLockedUpCourt[] {
-  const q = query.trim().toLowerCase();
-  const st = stateFilter.trim().toLowerCase();
-  return courts.filter((c) => {
-    const tier = (c.court_tier || '').trim().toLowerCase();
+  const q = safeStr(query).trim().toLowerCase();
+  const st = p10NormalizeStateFilterKey(stateFilter);
+  return safeArr<VisualInnocentButLockedUpCourt>(courts).filter((c) => {
+    if (!c || typeof c !== 'object') return false;
+    const tier = safeStr(c.court_tier).trim().toLowerCase();
     if (tierFilter !== 'all' && tier !== tierFilter) return false;
     if (st && st !== 'all') {
-      const courtState = (c.state_ut || '').trim().toLowerCase();
+      const courtState = p10NormalizeStateFilterKey(c.state_ut);
       if (st === 'union of india') {
         if (courtState && courtState !== 'union of india') return false;
       } else if (courtState !== st) {
@@ -10133,8 +10406,8 @@ export function p10FilterCourts(
     }
     if (!q) return true;
     return (
-      c.court_name.toLowerCase().includes(q) ||
-      (c.state_ut || 'Union of India').toLowerCase().includes(q) ||
+      safeStr(c.court_name).toLowerCase().includes(q) ||
+      safeStr(c.state_ut || 'Union of India').toLowerCase().includes(q) ||
       formatCourtTier(c.court_tier).label.toLowerCase().includes(q)
     );
   });
@@ -10149,12 +10422,13 @@ export function p10FilterLeads(
   mechanismFilter: 'all' | P10OverrunMechanismKey = 'all',
   courtTierFilter: 'all' | P10CourtTierKey = 'all',
 ): VisualInnocentButLockedUpLead[] {
-  const st = stateFilter.trim().toLowerCase();
-  return leads.filter((l) => {
+  const st = p10NormalizeStateFilterKey(stateFilter);
+  return safeArr<VisualInnocentButLockedUpLead>(leads).filter((l) => {
+    if (!l || typeof l !== 'object') return false;
     if (yearFilter !== 'all' && Number(l.year) !== yearFilter) return false;
     if (st && st !== 'all') {
-      const leadState = (l.state_ut || '').trim().toLowerCase();
-      const leadJur = p10StateFilterQuery(l.state_ut, l.jurisdiction).toLowerCase();
+      const leadState = p10NormalizeStateFilterKey(l.state_ut);
+      const leadJur = p10NormalizeStateFilterKey(p10StateFilterQuery(l.state_ut, l.jurisdiction));
       if (st === 'union of india') {
         if (
           (leadState && leadState !== 'union of india') ||
@@ -10168,7 +10442,7 @@ export function p10FilterLeads(
     }
     if (
       portalFilter !== 'all' &&
-      (l.portal_category || '').trim().toLowerCase().replace(/[\s-]+/g, '_') !== portalFilter
+      safeStr(l.portal_category).trim().toLowerCase().replace(/[\s-]+/g, '_') !== portalFilter
     ) {
       return false;
     }
@@ -10184,7 +10458,7 @@ export function p10FilterLeads(
     }
     if (
       courtTierFilter !== 'all' &&
-      (l.court_tier || '').trim().toLowerCase().replace(/[\s-]+/g, '_') !== courtTierFilter
+      safeStr(l.court_tier).trim().toLowerCase().replace(/[\s-]+/g, '_') !== courtTierFilter
     ) {
       return false;
     }
@@ -10386,10 +10660,10 @@ export function InnocentButLockedUpVisualiser({
   const inReview = p10?.peer_review ?? mission.peer_review_count ?? 0;
   const clearedTasks = p10?.cleared_tasks ?? mission.cleared_tasks_count ?? 0;
 
-  const states = p10?.states ?? [];
-  const topCourts = p10?.top_courts ?? [];
-  const topPrisons = p10?.top_prisons ?? [];
-  const topLeads = p10?.top_leads ?? [];
+  const states = safeArr<VisualInnocentButLockedUpState>(p10?.states);
+  const topCourts = safeArr<VisualInnocentButLockedUpCourt>(p10?.top_courts);
+  const topPrisons = safeArr(p10?.top_prisons);
+  const topLeads = safeArr<VisualInnocentButLockedUpLead>(p10?.top_leads);
   const anchorCase = p10?.anchor_case ?? null;
   const documentsUrl =
     safeInternalPath(p10?.documents_url) || `/api/missions/${slugPath}/documents.csv`;
@@ -11042,11 +11316,18 @@ export function InnocentButLockedUpVisualiser({
                     <tbody>
                       {visibleStates.map((st) => {
                         const display = st.state_ut || formatJurisdictionLabel(st.jurisdiction);
-                        const stateKey = st.state_ut || st.jurisdiction || 'Union of India';
-                        const total = Math.max(0, st.tasks);
-                        const done = Math.max(0, st.done ?? 0);
+                        const rawStateKey = p10StateFilterQuery(st.state_ut, st.jurisdiction);
+                        const stateKey =
+                          p10NormalizeStateFilterKey(rawStateKey) === 'union of india'
+                            ? 'Union of India'
+                            : rawStateKey || 'Union of India';
+                        const total = Math.max(0, safeNum(st.tasks));
+                        const done = Math.max(0, safeNum(st.done));
                         const donePct = calcPct(done, total);
-                        const isSelected = selectedState === stateKey;
+                        const isSelected =
+                          selectedState !== 'all' &&
+                          p10NormalizeStateFilterKey(selectedState) ===
+                            p10NormalizeStateFilterKey(stateKey);
                         const queueToken = p10StateFilterQuery(st.state_ut, st.jurisdiction);
 
                         return (

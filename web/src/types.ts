@@ -67,6 +67,7 @@ export interface DispositionCounts {
   disputed: number;
   under_editorial_review?: number;
   corrected?: number;
+  retracted?: number;
   quarantined?: number;
 }
 
@@ -1681,6 +1682,8 @@ export interface RtiDraft {
   rti_portal_url: string;
   jurisdiction?: string;
   jurisdiction_level?: 'central' | 'state' | string;
+  state_name?: string | null;
+  central_portal_warning?: string | null;
   fee_note?: string;
   filing_channel?: string;
   statutory_sections: string[];
@@ -1751,6 +1754,7 @@ export interface FindingItem {
   vote_score?: number;
   verifications?: PeerVerification[];
   has_rti_draft?: boolean;
+  suggested_authority?: string | null;
   rti_draft?: RtiDraft | null;
   created_at?: string;
   verified_at?: string | null;
@@ -1985,4 +1989,81 @@ export interface GraveyardResponse {
   counts_by_cause: Record<string, number>;
   projects: Array<{ slug: string; title: string }>;
   entries: GraveyardEntry[];
+}
+
+export interface TreasurySummary {
+  pledged_inr: number;
+  received_cash_inr: number;
+  in_kind_compute_inr: number;
+  committed_compute_usd: number;
+  fulfilled_compute_usd: number;
+  total_outflow_inr: number;
+  net_cash_balance_inr: number;
+  entry_count: number;
+}
+
+export interface TreasuryLedgerEntry {
+  id: string;
+  entry_date: string;
+  entry_type: string;
+  direction: 'inflow' | 'outflow' | string;
+  settlement_status: string;
+  category: string;
+  counterparty: string;
+  description: string;
+  amount_inr: number;
+  signed_amount_inr: number;
+  compute_credit_units?: string | null;
+  receipt_ref?: string | null;
+  reconciled_receipt_ref?: string | null;
+  is_demo_entry?: boolean;
+}
+
+export interface TreasuryResponse {
+  independence_pledge: string;
+  summary: TreasurySummary;
+  entries: TreasuryLedgerEntry[];
+  limit: number;
+  offset: number;
+  total: number;
+}
+
+export interface SponsorItem {
+  id: string;
+  name: string;
+  handle_or_org?: string;
+  tier: string;
+  amount_inr: number;
+  in_kind_value_inr: number;
+  compute_credits_desc?: string;
+  committed_compute_usd?: number | null;
+  fulfilled_compute_usd?: number | null;
+  url?: string;
+  message?: string;
+  status: string;
+  created_at?: string;
+}
+
+export interface SponsorsResponse {
+  independence_pledge: string;
+  total_pledged_inr: number;
+  received_cash_inr: number;
+  in_kind_compute_inr: number;
+  unreviewed_in_kind_pledged_inr: number;
+  committed_compute_usd: number;
+  fulfilled_compute_usd: number;
+  sponsors: SponsorItem[];
+  featured: SponsorItem[];
+  institutional: SponsorItem[];
+  citizen_backers: SponsorItem[];
+}
+
+export interface SponsorPledgePayload {
+  name: string;
+  handle_or_org?: string;
+  amount_inr?: number;
+  in_kind_value_inr?: number;
+  compute_credits_desc?: string;
+  url?: string;
+  message?: string;
 }

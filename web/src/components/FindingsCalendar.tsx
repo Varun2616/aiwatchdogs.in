@@ -140,7 +140,7 @@ export function FindingsCalendar({
           <ChevronRight size={16} aria-hidden="true" />
         </button>
       </div>
-      <div className="findings-calendar-grid" role="grid">
+      <div className="findings-calendar-grid" role="group" aria-label={`Days in ${monthLabel(month)}`}>
         {WEEKDAYS.map((w) => (
           <span key={w} className="findings-calendar-weekday" aria-hidden="true">
             {w}

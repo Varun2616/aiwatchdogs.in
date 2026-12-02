@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { safeExternalUrl } from './utils';
 
 interface RouterContextValue {
@@ -19,27 +19,34 @@ const RouterContext = createContext<RouterContextValue>({
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
-function resolveLinkTarget(to: string): { href?: string; isExternal: boolean } {
+export function resolveLinkTarget(
+  to: string,
+  baseHref?: string,
+): { href?: string; isExternal: boolean } {
   if (typeof to !== 'string') return { href: undefined, isExternal: false };
   const trimmed = to.trim();
-  if (!trimmed || trimmed.startsWith('//') || CONTROL_CHAR_RE.test(trimmed)) {
+  if (!trimmed || trimmed.startsWith('//') || trimmed.includes('\\') || CONTROL_CHAR_RE.test(trimmed)) {
     return { href: undefined, isExternal: false };
   }
   if (SCHEME_PREFIX_RE.test(trimmed)) {
     const safeUrl = safeExternalUrl(trimmed);
     return safeUrl ? { href: safeUrl, isExternal: true } : { href: undefined, isExternal: false };
   }
-  if (typeof window !== 'undefined' && window.location?.origin) {
-    try {
-      const parsed = new URL(trimmed, window.location.origin);
-      if (parsed.origin !== window.location.origin) {
-        return { href: undefined, isExternal: false };
-      }
-    } catch {
+  const effectiveBase =
+    baseHref ||
+    (typeof window !== 'undefined' && window.location?.href
+      ? window.location.href
+      : 'https://aiwatchdogs.in/');
+  try {
+    const baseUrl = new URL(effectiveBase);
+    const parsed = new URL(trimmed, baseUrl);
+    if (parsed.origin !== baseUrl.origin) {
       return { href: undefined, isExternal: false };
     }
+    return { href: `${parsed.pathname}${parsed.search}${parsed.hash}`, isExternal: false };
+  } catch {
+    return { href: undefined, isExternal: false };
   }
-  return { href: trimmed, isExternal: false };
 }
 
 function mergeNoopenerRel(rel?: string): string {
@@ -55,6 +62,45 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
     search: window.location.search || '',
     hash: window.location.hash || '',
   }));
+  const hashTimerRef = useRef<number | null>(null);
+  const hashRafRef = useRef<number | null>(null);
+
+  const cancelPendingHashScroll = useCallback(() => {
+    if (hashTimerRef.current !== null) {
+      window.clearTimeout(hashTimerRef.current);
+      hashTimerRef.current = null;
+    }
+    if (hashRafRef.current !== null) {
+      window.cancelAnimationFrame(hashRafRef.current);
+      hashRafRef.current = null;
+    }
+  }, []);
+
+  const scrollToHashWhenMounted = useCallback(
+    (hash: string) => {
+      cancelPendingHashScroll();
+      const targetId = decodeURIComponent(hash.replace(/^#/, ''));
+      if (!targetId) return;
+      let attempts = 0;
+      const maxAttempts = 15;
+      const tryScroll = () => {
+        const el = document.getElementById(targetId);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          cancelPendingHashScroll();
+          return;
+        }
+        attempts += 1;
+        if (attempts < maxAttempts) {
+          hashTimerRef.current = window.setTimeout(() => {
+            hashRafRef.current = window.requestAnimationFrame(tryScroll);
+          }, 100);
+        }
+      };
+      hashRafRef.current = window.requestAnimationFrame(tryScroll);
+    },
+    [cancelPendingHashScroll],
+  );
 
   useEffect(() => {
     const onPop = () => {
@@ -63,40 +109,53 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
         search: window.location.search || '',
         hash: window.location.hash || '',
       });
+      if (window.location.hash) {
+        scrollToHashWhenMounted(window.location.hash);
+      }
     };
     window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
-  }, []);
+    if (window.location.hash) {
+      scrollToHashWhenMounted(window.location.hash);
+    }
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      cancelPendingHashScroll();
+    };
+  }, [cancelPendingHashScroll, scrollToHashWhenMounted]);
 
-  const navigate = useCallback((to: string, opts?: { replace?: boolean }) => {
-    let url: URL;
-    try {
-      url = new URL(to, window.location.origin);
-    } catch {
-      return;
-    }
-    if (url.origin !== window.location.origin) {
-      return;
-    }
-    const nextUrl = url.pathname + url.search + url.hash;
-    if (opts?.replace) {
-      window.history.replaceState({}, '', nextUrl);
-    } else {
-      window.history.pushState({}, '', nextUrl);
-    }
-    setLoc({ pathname: url.pathname || '/', search: url.search || '', hash: url.hash || '' });
-    if (url.hash) {
-      const targetId = url.hash.replace(/^#/, '');
-      window.requestAnimationFrame(() => {
-        const el = document.getElementById(targetId);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-      });
-    } else {
-      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-    }
-  }, []);
+  const navigate = useCallback(
+    (to: string, opts?: { replace?: boolean }) => {
+      const resolved = resolveLinkTarget(to, window.location.href);
+      if (!resolved.href || resolved.isExternal) {
+        return;
+      }
+      let url: URL;
+      try {
+        url = new URL(resolved.href, window.location.href);
+      } catch {
+        return;
+      }
+      if (url.origin !== window.location.origin) {
+        return;
+      }
+      const prevPathname = window.location.pathname || '/';
+      const nextPathname = url.pathname || '/';
+      const nextUrl = nextPathname + url.search + url.hash;
+      if (opts?.replace) {
+        window.history.replaceState({}, '', nextUrl);
+      } else {
+        window.history.pushState({}, '', nextUrl);
+      }
+      setLoc({ pathname: nextPathname, search: url.search || '', hash: url.hash || '' });
+      if (url.hash) {
+        scrollToHashWhenMounted(url.hash);
+      } else if (!(opts?.replace && nextPathname === prevPathname)) {
+        cancelPendingHashScroll();
+        window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      }
+    },
+    [cancelPendingHashScroll, scrollToHashWhenMounted],
+  );
 
   return (
     <RouterContext.Provider value={{ pathname: loc.pathname, search: loc.search, hash: loc.hash, navigate }}>

@@ -1,0 +1,3432 @@
+//! Multi-format dataset sniffing and bounded, safe parsers for CSV, JSON, JSONL,
+//! OOXML XLSX, XML, HTML, PDF (pure Rust via `lopdf` with optional `pdftotext` fallback),
+//! and World Bank STEP procurement notices.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Cursor, Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
+
+use csv::ReaderBuilder;
+use lopdf::Document as PdfDocument;
+use quick_xml::events::Event;
+use quick_xml::Reader as XmlReader;
+use regex::Regex;
+use scraper::{ElementRef, Html, Node, Selector};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Number, Value};
+use tempfile::NamedTempFile;
+use url::Url;
+use zip::ZipArchive;
+
+use crate::decompress::{read_zip_member_by_name_bounded, DecompressionBudget};
+use crate::ocds::{
+    flatten_ocds_release, infer_ocds_jurisdiction, is_http_url, is_ocds_flat_row,
+    looks_like_ocds_release, normalize_fy, normalize_ocds_flat_row, parse_datetime_flex,
+    to_float_safe, to_int_opt, val_to_str,
+};
+use crate::ConnectorError;
+
+/// Maximum rows allowed while parsing tabular/JSON/HTML datasets.
+pub const DEFAULT_MAX_PARSE_ROWS: usize = 250_000;
+/// Maximum PDF pages allowed per document.
+pub const DEFAULT_MAX_PDF_PAGES: usize = 1000;
+/// Maximum extracted text characters allowed per PDF/HTML document.
+pub const DEFAULT_MAX_PDF_CHARS: usize = 50_000_000;
+/// Maximum shared strings permitted in an XLSX `sharedStrings.xml` table.
+pub const DEFAULT_MAX_SHARED_STRINGS: usize = 500_000;
+
+static ALPHA_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z]").expect("valid static regex"));
+static ALPHA3_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z]{3,}").expect("valid static regex"));
+static NUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^-?\d+(?:\.\d+)?$").expect("valid static regex"));
+static ACCESS_DENIED_TITLE_H1_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(?:title|h1)\b[^>]*>[^<]{0,120}\baccess\s+denied\b[^<]{0,120}</(?:title|h1)>")
+        .expect("valid static regex")
+});
+static CGA_FY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)Budget\s+Estimates\s+(20\d{2})\s*[-–]\s*(20\d{2}|\d{2})")
+        .expect("valid static regex")
+});
+static CGA_UPTO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)Actuals[@\s]*upto\s+([A-Za-z]+)[,\s]+(20\d{2})").expect("valid static regex")
+});
+static WB_AWARDED_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:awarded|successful)\s+(?:bidder(?:\(s\)|s)?|firm(?:/individual|s)?|consultant(?:\(s\)|s)?|contractor(?:\(s\)|s)?|supplier(?:\(s\)|s)?)\s*[:|-]*")
+        .expect("valid static regex")
+});
+static WB_EVALUATED_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:other\s+)?evaluated\s+(?:bidder(?:\(s\)|s)?|firm(?:/individual|s)?|consultant(?:\(s\)|s)?|contractor(?:\(s\)|s)?|supplier(?:\(s\)|s)?)\s*[:|-]*")
+        .expect("valid static regex")
+});
+static WB_REJECTED_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:rejected|non[\s-]*responsive|disqualified)\s+(?:bidder(?:\(s\)|s)?|firm(?:/individual|s)?|consultant(?:\(s\)|s)?|contractor(?:\(s\)|s)?|supplier(?:\(s\)|s)?)\s*[:|-]*")
+        .expect("valid static regex")
+});
+static WB_STOP_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:scope\s+of\s+contract|contract\s+signature\s+date|duration\s+of\s+contract|evaluation\s+currency|beneficial\s+ownership|summary\s+of\s+contract|selection\s+method|procurement\s+method|project\s+id|country\s*:?\s*$)")
+        .expect("valid static regex")
+});
+static WB_NAME_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:name|bidder\s*name|firm\s*name|consultant\s*name|supplier\s*name)\s*[:|]\s*(.+)$")
+        .expect("valid static regex")
+});
+static WB_SUPPLIER_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(.*?)\s*\((\d{4,12})\)\s*$").expect("valid static regex"));
+static WB_META_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:address|country|city|province|postal|zip|phone|tel|fax|email|read[\s-]*out|evaluated\s+price|signed\s+contract|contract\s+price|contract\s+signature|duration|reason\s+for\s+rejection|rejection\s+reason|currency|price|amount|score|rank|technical\s+score|financial\s+score|combined\s+score)\b")
+        .expect("valid static regex")
+});
+static WB_SIGNED_INR_RE_1: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:signed\s+contract\s+price|final\s+contract\s+price|contract\s+price|awarded\s+(?:price|value|amount))[^0-9]{0,50}?(?:INR|Rs\.?|₹|Indian\s+Rupees?)\s*([0-9][0-9,]*(?:\.\d+)?)")
+        .expect("valid static regex")
+});
+static WB_SIGNED_INR_RE_2: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:signed\s+contract\s+price|final\s+contract\s+price|contract\s+price|awarded\s+(?:price|value|amount))[^0-9]{0,50}?([0-9][0-9,]*(?:\.\d+)?)\s*(?:INR|Indian\s+Rupees?)")
+        .expect("valid static regex")
+});
+static WB_AWARD_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:contract\s+signature\s+date|date\s+of\s+contract\s+signature|date\s+of\s+award|award\s+date)\s*[:|]?\s*(?:\(YYYY/MM/DD\)\s*|\([^)]{1,16}\)\s*)?([0-9]{1,2}[-/\s][A-Za-z0-9]{2,9}[-/\s]20\d{2}|20\d{2}[/-]\d{2}[/-]\d{2})")
+        .expect("valid static regex")
+});
+
+const ACCESS_DENIED_WAF_CUES: &[&str] = &[
+    "you don't have permission",
+    "you do not have permission",
+    "reference #",
+    "akamai",
+    "cloudflare",
+    "incapsula",
+    "imperva",
+    "request blocked",
+    "error 403",
+    "403 forbidden",
+];
+
+/// Tuple returned by tabular/HTML/PDF/JSONL parsers: `(records, preview_text, resolved_format_or_locator)`.
+pub type ParsedFormatTuple = (Vec<Map<String, Value>>, String, String);
+
+/// A single extracted page from a PDF document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfPage {
+    pub page: usize,
+    pub raw_text: String,
+}
+
+/// Output returned by [`parse_json_bytes`].
+#[derive(Debug, Clone)]
+pub struct ParsedJson {
+    pub records: Vec<Map<String, Value>>,
+    pub preview: String,
+    pub payload: Option<Value>,
+    pub format: String,
+}
+
+/// Output returned by [`parse_xlsx_bytes`].
+#[derive(Debug, Clone)]
+pub struct ParsedXlsx {
+    pub records: Vec<Map<String, Value>>,
+    pub preview: String,
+    pub format: String,
+    pub source_locator: String,
+}
+
+/// Decode bytes as UTF-8 (lossy) and strip a leading UTF-8 BOM (`\u{feff}`) if present.
+pub(crate) fn decode_utf8_sig_lossy(raw_bytes: &[u8]) -> String {
+    let trimmed = raw_bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw_bytes);
+    String::from_utf8_lossy(trimmed).into_owned()
+}
+
+/// Truncate a string to at most `max_chars` Unicode scalar values cleanly.
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Collapse runs of Unicode whitespace (including NBSP) into single ASCII spaces.
+pub(crate) fn collapse_ws(s: &str) -> String {
+    s.replace('\u{00a0}', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// ============================================================================
+// 1. Format sniffing
+// ============================================================================
+
+/// Infer format purely from a file path or URL extension / query parameter.
+pub fn infer_format_from_ref(reference: &str) -> Option<&'static str> {
+    if reference.is_empty() {
+        return None;
+    }
+    let (lower_path, lower_query) = if is_http_url(reference) {
+        if let Ok(u) = Url::parse(reference.trim()) {
+            (
+                u.path().to_ascii_lowercase(),
+                u.query().unwrap_or("").to_ascii_lowercase(),
+            )
+        } else {
+            (reference.to_ascii_lowercase(), String::new())
+        }
+    } else {
+        (reference.to_ascii_lowercase(), String::new())
+    };
+
+    if lower_path.ends_with(".tar")
+        || lower_path.ends_with(".tar.gz")
+        || lower_path.ends_with(".tgz")
+        || lower_query.contains(".tar.gz")
+        || lower_query.contains(".tgz")
+    {
+        return Some("tar");
+    }
+    if lower_path.ends_with(".gz") || lower_query.contains(".gz") {
+        return Some("gzip");
+    }
+    if lower_path.ends_with(".xlsx") {
+        return Some("xlsx");
+    }
+    if lower_path.ends_with(".json.zip") || lower_path.ends_with(".zip") {
+        return Some("zip");
+    }
+    if lower_path.ends_with(".jsonl")
+        || lower_path.ends_with(".ndjson")
+        || lower_query.contains(".jsonl")
+        || lower_query.contains(".ndjson")
+    {
+        return Some("jsonl");
+    }
+    if lower_path.ends_with(".csv") || lower_query.contains(".csv") {
+        return Some("csv");
+    }
+    if lower_path.ends_with(".json") {
+        return Some("json");
+    }
+    if lower_path.ends_with(".pdf") {
+        return Some("pdf");
+    }
+    if lower_path.ends_with(".html")
+        || lower_path.ends_with(".htm")
+        || lower_path.ends_with(".aspx")
+    {
+        return Some("html");
+    }
+    if lower_path.ends_with(".xml") {
+        return Some("xml");
+    }
+    if lower_path.ends_with(".txt") {
+        return Some("txt");
+    }
+    None
+}
+
+/// Distinguish OOXML `.xlsx` workbooks from ordinary `.zip` archives by inspecting zip entries.
+pub fn is_xlsx_zip_bytes(raw_bytes: &[u8]) -> bool {
+    let Ok(archive) = ZipArchive::new(Cursor::new(raw_bytes)) else {
+        return false;
+    };
+    let mut has_content_types = false;
+    let mut has_xl_prefix = false;
+    for i in 0..archive.len() {
+        if let Some(Ok(name)) = archive.name_for_index(i) {
+            if name.as_ref() == "xl/workbook.xml" {
+                return true;
+            }
+            if name.as_ref() == "[Content_Types].xml" {
+                has_content_types = true;
+            }
+            if name.starts_with("xl/") {
+                has_xl_prefix = true;
+            }
+        }
+    }
+    has_content_types && has_xl_prefix
+}
+
+/// Detect `,`, `;`, or `\t` delimiter across the first logical CSV record, ignoring quoted fields.
+pub fn sniff_csv_delimiter_from_sample(sample: &str) -> u8 {
+    let bytes = sample.as_bytes();
+    let mut in_quotes = false;
+    let mut comma = 0usize;
+    let mut semi = 0usize;
+    let mut tab = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'"' {
+            if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            in_quotes = !in_quotes;
+        } else if !in_quotes {
+            if ch == b'\r' || ch == b'\n' {
+                break;
+            }
+            match ch {
+                b',' => comma += 1,
+                b';' => semi += 1,
+                b'\t' => tab += 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
+    if semi >= 2 && semi > comma && semi >= tab {
+        b';'
+    } else if tab >= 1 && tab > comma && tab > semi {
+        b'\t'
+    } else {
+        b','
+    }
+}
+
+/// Return `true` for leading `#` metadata banner/comment lines, and `false` for real CSV headers
+/// starting with `#` (such as `#,Name,Amount`, `#ID,Name,Amount`, `# ID,Name,Amount`).
+pub fn is_csv_comment_line(line: &str, next_line: Option<&str>) -> bool {
+    let stripped = line.trim_start();
+    let Some(after_hash) = stripped.strip_prefix('#') else {
+        return false;
+    };
+    if after_hash.starts_with([',', ';', '\t']) {
+        return false;
+    }
+    let delim = sniff_csv_delimiter_from_sample(stripped);
+    let delim_char = delim as char;
+    let Some(first_sep) = stripped.find(delim_char) else {
+        return true;
+    };
+    let first_cell = &stripped[..first_sep];
+    // Compact header token like "#ID" or "#Sr_No" with no whitespace -> real header row.
+    if !first_cell.chars().any(char::is_whitespace) && first_cell.len() <= 40 {
+        return false;
+    }
+    // Short spaced header label like "# ID,Name,Amount" whose column count matches next row.
+    if let Some(nxt) = next_line {
+        if first_cell.trim().len() <= 32 && !first_cell.contains(':') {
+            let mut r1 = ReaderBuilder::new()
+                .has_headers(false)
+                .delimiter(delim)
+                .flexible(true)
+                .from_reader(stripped.as_bytes());
+            let mut r2 = ReaderBuilder::new()
+                .has_headers(false)
+                .delimiter(delim)
+                .flexible(true)
+                .from_reader(nxt.trim_start().as_bytes());
+            if let (Some(Ok(c1)), Some(Ok(c2))) = (r1.records().next(), r2.records().next()) {
+                if c1.len() >= 2 && c1.len() == c2.len() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Heuristically detect comma/semicolon/tab-delimited tabular data in extensionless files.
+pub fn looks_like_csv_bytes(raw_bytes: &[u8]) -> bool {
+    let head = &raw_bytes[..raw_bytes.len().min(4096)];
+    if raw_bytes.is_empty() || head.contains(&0u8) {
+        return false;
+    }
+    let sample_slice = &raw_bytes[..raw_bytes.len().min(16_384)];
+    let sample = decode_utf8_sig_lossy(sample_slice);
+    let lines: Vec<&str> = sample.lines().filter(|ln| !ln.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return false;
+    }
+
+    let mut idx = 0usize;
+    while idx < lines.len() && is_csv_comment_line(lines[idx], lines.get(idx + 1).copied()) {
+        idx += 1;
+    }
+    if idx >= lines.len() {
+        return false;
+    }
+    let first_non_empty = lines[idx].trim_start();
+    if first_non_empty.starts_with(['{', '[', '<']) {
+        return false;
+    }
+
+    let tail_end = (idx + 12).min(lines.len());
+    let tail_sample = lines[idx..tail_end].join("\n");
+    let delim = sniff_csv_delimiter_from_sample(&tail_sample);
+
+    let mut reader = ReaderBuilder::new()
+        .has_headers(false)
+        .delimiter(delim)
+        .flexible(true)
+        .from_reader(tail_sample.as_bytes());
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for rec_res in reader.records().take(5) {
+        let Ok(rec) = rec_res else {
+            return false;
+        };
+        let vals: Vec<String> = rec.iter().map(str::to_string).collect();
+        if vals.iter().any(|c| !c.trim().is_empty()) {
+            rows.push(vals);
+        }
+    }
+    if rows.is_empty() {
+        return false;
+    }
+    let col_count = rows[0].len();
+    if col_count < 2 {
+        return false;
+    }
+    if rows.len() >= 2 {
+        let matching = rows[1..].iter().filter(|r| r.len() == col_count).count();
+        return matching >= 1;
+    }
+    rows[0].iter().all(|c| c.trim().len() <= 80)
+        && rows[0].iter().filter(|c| ALPHA_RE.is_match(c)).count() >= 1
+}
+
+/// Sniff dataset format from magic bytes, `Content-Type`, URL/path extension, canonical URL hint,
+/// and content heuristics (safe for extensionless staged files and HTML soft-404 responses).
+pub fn infer_format(
+    bytes: &[u8],
+    path_or_url: &str,
+    content_type: &str,
+    source_url_hint: &str,
+) -> String {
+    infer_format_with_override(bytes, path_or_url, None, content_type, source_url_hint)
+}
+
+/// Same as [`infer_format`], honoring an explicit caller format override when provided.
+pub fn infer_format_with_override(
+    bytes: &[u8],
+    path_or_url: &str,
+    explicit_fmt: Option<&str>,
+    content_type: &str,
+    source_url_hint: &str,
+) -> String {
+    if let Some(fmt) = explicit_fmt {
+        let cleaned = fmt.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    let ct = content_type.to_ascii_lowercase();
+
+    // 1. Binary magic bytes are ground truth.
+    if bytes.starts_with(b"%PDF-") {
+        return "pdf".to_string();
+    }
+    if bytes.len() > 262 && &bytes[257..262] == b"ustar" {
+        return "tar".to_string();
+    }
+    let ref_fmt = infer_format_from_ref(path_or_url);
+    let hint_fmt = if ref_fmt.is_none() && !source_url_hint.is_empty() {
+        infer_format_from_ref(source_url_hint)
+    } else {
+        None
+    };
+    let effective_ext_fmt = ref_fmt.or(hint_fmt);
+
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        if effective_ext_fmt == Some("tar") {
+            return "tar".to_string();
+        }
+        return "gzip".to_string();
+    }
+    if bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+    {
+        if is_xlsx_zip_bytes(bytes) {
+            return "xlsx".to_string();
+        }
+        return "zip".to_string();
+    }
+
+    // 2. Do NOT let URL extension override Content-Type: text/html soft-404 responses.
+    if ct.contains("text/html") || ct.contains("application/xhtml+xml") {
+        return "html".to_string();
+    }
+    if ct.contains("application/pdf") {
+        return "pdf".to_string();
+    }
+
+    // 3. URL / filename extension (falling back to canonical source_url_hint).
+    if let Some(ext_fmt) = effective_ext_fmt {
+        return ext_fmt.to_string();
+    }
+
+    // 4. Content-Type header inspection.
+    if ct.contains("spreadsheetml") {
+        return "xlsx".to_string();
+    }
+    if ct.contains("application/gzip") || ct.contains("application/x-gzip") {
+        return "gzip".to_string();
+    }
+    if ct.contains("application/zip") {
+        return "zip".to_string();
+    }
+    if ct.contains("application/x-ndjson") || ct.contains("application/jsonl") {
+        return "jsonl".to_string();
+    }
+    if ct.contains("application/json") || ct.contains("+json") {
+        return "json".to_string();
+    }
+    if ct.contains("text/csv") {
+        return "csv".to_string();
+    }
+    if ct.contains("application/xml") || ct.contains("text/xml") {
+        return "xml".to_string();
+    }
+    if ct.contains("text/plain") {
+        return "txt".to_string();
+    }
+
+    // 5. Content sniffing for extensionless staged files.
+    if !bytes.is_empty() {
+        let head_bytes = &bytes[..bytes.len().min(1024)];
+        let head_nobom = head_bytes
+            .strip_prefix(&[0xef, 0xbb, 0xbf])
+            .unwrap_or(head_bytes);
+        let head_trimmed = String::from_utf8_lossy(head_nobom)
+            .trim_start()
+            .to_ascii_lowercase();
+        if head_trimmed.starts_with("<!doctype html") || head_trimmed.starts_with("<html") {
+            return "html".to_string();
+        }
+        if head_trimmed.starts_with("<?xml") {
+            if head_trimmed.contains("<html") {
+                return "html".to_string();
+            }
+            return "xml".to_string();
+        }
+        if head_trimmed.starts_with('{') || head_trimmed.starts_with('[') {
+            let sample_txt = decode_utf8_sig_lossy(&bytes[..bytes.len().min(16_384)]);
+            let non_empty: Vec<&str> = sample_txt
+                .lines()
+                .map(str::trim)
+                .filter(|ln| !ln.is_empty())
+                .collect();
+            if non_empty.len() >= 2
+                && non_empty
+                    .iter()
+                    .take(3)
+                    .all(|ln| ln.starts_with('{') && ln.ends_with('}'))
+                && serde_json::from_str::<Value>(non_empty[0]).is_ok()
+                && serde_json::from_str::<Value>(non_empty[1]).is_ok()
+            {
+                return "jsonl".to_string();
+            }
+            return "json".to_string();
+        }
+        if looks_like_csv_bytes(bytes) {
+            return "csv".to_string();
+        }
+        let check_nul = &bytes[..bytes.len().min(4096)];
+        if !check_nul.contains(&0u8) {
+            return "txt".to_string();
+        }
+    }
+
+    "json".to_string()
+}
+
+// ============================================================================
+// 2. CSV parser
+// ============================================================================
+
+/// Parse CSV/TSV/semicolon-delimited bytes while preserving real `#`-prefixed headers and
+/// multiline quoted headers, skipping leading `#` metadata comment lines, and normalizing flat OCDS rows.
+pub fn parse_csv_bytes(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_parse_rows: usize,
+) -> Result<(Vec<Map<String, Value>>, String), ConnectorError> {
+    let preview_src = decode_utf8_sig_lossy(&raw_bytes[..raw_bytes.len().min(16_384)]);
+    let preview = truncate_chars(&preview_src, 8192);
+
+    let full_text = decode_utf8_sig_lossy(raw_bytes);
+    let line_slices: Vec<&str> = full_text.split_inclusive('\n').collect();
+
+    let mut skip_lines = 0usize;
+    let mut byte_offset = 0usize;
+    while skip_lines < line_slices.len() {
+        let cur = line_slices[skip_lines];
+        if cur.trim().is_empty() {
+            byte_offset += cur.len();
+            skip_lines += 1;
+            continue;
+        }
+        let nxt_non_empty = line_slices[skip_lines + 1..]
+            .iter()
+            .copied()
+            .find(|ln| !ln.trim().is_empty());
+        if is_csv_comment_line(cur, nxt_non_empty) {
+            byte_offset += cur.len();
+            skip_lines += 1;
+            continue;
+        }
+        break;
+    }
+
+    if skip_lines >= line_slices.len() {
+        return Ok((Vec::new(), preview));
+    }
+
+    let remaining = &full_text[byte_offset..];
+    let sniff_window: String = remaining.chars().take(16_384).collect();
+    let delimiter = sniff_csv_delimiter_from_sample(&sniff_window);
+
+    let mut reader = ReaderBuilder::new()
+        .delimiter(delimiter)
+        .flexible(true)
+        .has_headers(true)
+        .from_reader(remaining.as_bytes());
+
+    let raw_headers = reader
+        .headers()
+        .map_err(|e| ConnectorError::Parse(format!("Failed reading CSV headers in {source_ref}: {e}")))?
+        .clone();
+
+    let header_names: Vec<String> = raw_headers.iter().map(|h| h.trim().to_string()).collect();
+    let header_set: HashSet<String> = header_names
+        .iter()
+        .filter(|h| !h.is_empty())
+        .cloned()
+        .collect();
+    if header_set.is_empty() {
+        return Ok((Vec::new(), preview));
+    }
+    let is_ocds = is_ocds_flat_row(&header_set);
+    let source_is_url = is_http_url(source_ref);
+
+    let mut records: Vec<Map<String, Value>> = Vec::new();
+    for (idx, rec_res) in reader.records().enumerate() {
+        let row_idx = idx + 1;
+        let rec = rec_res.map_err(|e| {
+            ConnectorError::Parse(format!("CSV parse error at row {row_idx} in {source_ref}: {e}"))
+        })?;
+        if records.len() >= max_parse_rows {
+            return Err(ConnectorError::RowLimitExceeded(format!(
+                "CSV dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows} rows)."
+            )));
+        }
+
+        let mut cleaned_row = Map::new();
+        let mut has_non_empty_val = false;
+        for (col_idx, hdr) in header_names.iter().enumerate() {
+            if hdr.is_empty() {
+                continue;
+            }
+            let val = rec.get(col_idx).unwrap_or("").trim();
+            if !val.is_empty() {
+                has_non_empty_val = true;
+            }
+            cleaned_row.insert(hdr.clone(), Value::String(val.to_string()));
+        }
+        if !has_non_empty_val {
+            continue;
+        }
+
+        let final_row = if is_ocds {
+            normalize_ocds_flat_row(&cleaned_row, source_ref, row_idx)
+        } else {
+            cleaned_row
+                .entry("source_row_index".to_string())
+                .or_insert_with(|| Value::Number((row_idx as u64).into()));
+            if source_is_url {
+                cleaned_row
+                    .entry("source_url".to_string())
+                    .or_insert_with(|| Value::String(source_ref.to_string()));
+            }
+            cleaned_row
+        };
+        records.push(final_row);
+    }
+
+    Ok((records, preview))
+}
+
+// ============================================================================
+// 3. XML safety guard (XXE & Billion-Laughs immune)
+// ============================================================================
+
+fn contains_ascii_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn decode_utf16_le(bytes: &[u8]) -> String {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    let u16s: Vec<u16> = chunks
+        .iter()
+        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+        .collect();
+    String::from_utf16_lossy(&u16s)
+}
+
+fn decode_utf16_be(bytes: &[u8]) -> String {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    let u16s: Vec<u16> = chunks
+        .iter()
+        .map(|&[hi, lo]| u16::from_be_bytes([hi, lo]))
+        .collect();
+    String::from_utf16_lossy(&u16s)
+}
+
+/// Strictly reject XML payloads containing `<!DOCTYPE` or `<!ENTITY` declarations (ASCII, UTF-8,
+/// UTF-16LE, UTF-16BE) or custom entity references, and verify well-formed XML syntax.
+pub fn check_xml_safe(xml_bytes: &[u8], member_name: &str) -> Result<String, ConnectorError> {
+    // 1. Fast raw byte inspection (case-insensitive ASCII + UTF-16LE/BE patterns)
+    let upper: Vec<u8> = xml_bytes.iter().map(u8::to_ascii_uppercase).collect();
+    const FORBIDDEN_PATTERNS: &[&[u8]] = &[
+        b"<!DOCTYPE",
+        b"<!ENTITY",
+        b"<\x00!\x00D\x00O\x00C\x00T\x00Y\x00P\x00E\x00",
+        b"\x00<\x00!\x00D\x00O\x00C\x00T\x00Y\x00P\x00E",
+        b"<\x00!\x00E\x00N\x00T\x00I\x00T\x00Y\x00",
+        b"\x00<\x00!\x00E\x00N\x00T\x00I\x00T\x00Y",
+    ];
+    for pat in FORBIDDEN_PATTERNS {
+        if contains_ascii_subslice(&upper, pat) {
+            return Err(ConnectorError::UnsafeXml(format!(
+                "Refused unsafe XML DTD/ENTITY declaration in '{member_name}'."
+            )));
+        }
+    }
+
+    // 2. Decode to UTF-8 string (supporting UTF-16LE/BE with BOM or NUL-interleaved bytes)
+    let xml_str = if let Some(rest) = xml_bytes.strip_prefix(&[0xff, 0xfe]) {
+        decode_utf16_le(rest)
+    } else if let Some(rest) = xml_bytes.strip_prefix(&[0xfe, 0xff]) {
+        decode_utf16_be(rest)
+    } else if xml_bytes.len() >= 4 && xml_bytes[0] == 0 && xml_bytes[1] == b'<' {
+        decode_utf16_be(xml_bytes)
+    } else if xml_bytes.len() >= 4 && xml_bytes[0] == b'<' && xml_bytes[1] == 0 {
+        decode_utf16_le(xml_bytes)
+    } else {
+        decode_utf8_sig_lossy(xml_bytes)
+    };
+
+    let upper_str = xml_str.to_ascii_uppercase();
+    if upper_str.contains("<!DOCTYPE") || upper_str.contains("<!ENTITY") {
+        return Err(ConnectorError::UnsafeXml(format!(
+            "Refused unsafe XML DTD/ENTITY declaration in '{member_name}'."
+        )));
+    }
+
+    // 3. Streaming quick-xml pass: forbid DocType events, custom entity references, and malformed XML
+    let mut reader = XmlReader::from_str(&xml_str);
+    reader.config_mut().check_end_names = true;
+    loop {
+        match reader.read_event() {
+            Ok(Event::DocType(_)) => {
+                return Err(ConnectorError::UnsafeXml(format!(
+                    "Refused unsafe XML DTD/ENTITY declaration in '{member_name}'."
+                )));
+            }
+            Ok(Event::Text(e)) => {
+                if let Err(err) = e.decode() {
+                    return Err(ConnectorError::UnsafeXml(format!(
+                        "Refused unsafe XML text encoding in '{member_name}': {err}"
+                    )));
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let resolved_char = e.resolve_char_ref().map_err(|err| {
+                    ConnectorError::UnsafeXml(format!(
+                        "Refused unsafe/malformed XML character ref in '{member_name}': {err}"
+                    ))
+                })?;
+                if resolved_char.is_none() {
+                    let entity_name = e.decode().map_err(|err| {
+                        ConnectorError::UnsafeXml(format!(
+                            "Refused invalid XML entity name in '{member_name}': {err}"
+                        ))
+                    })?;
+                    if quick_xml::escape::resolve_xml_entity(&entity_name).is_none() {
+                        return Err(ConnectorError::UnsafeXml(format!(
+                            "Refused unsafe/unknown XML entity '&{entity_name};' in '{member_name}'."
+                        )));
+                    }
+                }
+            }
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                for attr_res in e.attributes() {
+                    let attr = attr_res.map_err(|err| {
+                        ConnectorError::Parse(format!(
+                            "Malformed XML attribute in '{member_name}': {err}"
+                        ))
+                    })?;
+                    if let Err(err) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                        return Err(ConnectorError::UnsafeXml(format!(
+                            "Refused unsafe/unknown XML attribute entity in '{member_name}': {err}"
+                        )));
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => {
+                return Err(ConnectorError::Parse(format!(
+                    "Malformed XML in '{member_name}': {err}"
+                )));
+            }
+        }
+    }
+
+    Ok(xml_str)
+}
+
+// ============================================================================
+// 4. Pure-Rust streaming XLSX parser (`zip` + `quick-xml`)
+// ============================================================================
+
+fn col_letters_to_index(col: &str) -> usize {
+    let mut idx = 0usize;
+    for b in col.bytes() {
+        if b.is_ascii_alphabetic() {
+            let up = b.to_ascii_uppercase();
+            idx = idx * 26 + ((up - b'A') as usize + 1);
+        }
+    }
+    idx.saturating_sub(1)
+}
+
+fn index_to_col_letters(idx: usize) -> String {
+    let mut n = idx + 1;
+    let mut chars = Vec::new();
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        n = (n - 1) / 26;
+        chars.push((b'A' + rem as u8) as char);
+    }
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+/// Resolve an OOXML workbook relationship `Target` (including relative `../`) safely inside the ZIP.
+///
+/// Rejects empty targets and any path that would escape above the ZIP archive root.
+pub fn resolve_xlsx_rel_target(target: &str) -> Option<String> {
+    let raw = target.replace('\\', "/");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut stack: Vec<&str> = Vec::new();
+    let iter_path = if let Some(abs) = trimmed.strip_prefix('/') {
+        abs
+    } else {
+        stack.push("xl");
+        trimmed
+    };
+
+    for part in iter_path.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                // Reject root escape!
+                stack.pop()?;
+            }
+            seg => stack.push(seg),
+        }
+    }
+
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack.join("/"))
+}
+
+fn local_xml_name(raw: &[u8]) -> &[u8] {
+    match raw.iter().rposition(|&b| b == b':') {
+        Some(pos) => &raw[pos + 1..],
+        None => raw,
+    }
+}
+
+pub(crate) fn parse_xlsx_shared_strings(
+    sst_xml_bytes: &[u8],
+) -> Result<Vec<String>, ConnectorError> {
+    let xml_str = check_xml_safe(sst_xml_bytes, "xl/sharedStrings.xml")?;
+    let mut reader = XmlReader::from_str(&xml_str);
+    let mut shared_strings: Vec<String> = Vec::new();
+    let mut in_si = false;
+    let mut in_t = false;
+    let mut cur_si = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local_xml_name(qname.as_ref());
+                if name == b"si" {
+                    in_si = true;
+                    cur_si.clear();
+                } else if in_si && name == b"t" {
+                    in_t = true;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let qname = e.name();
+                let name = local_xml_name(qname.as_ref());
+                if name == b"si" {
+                    if shared_strings.len() >= DEFAULT_MAX_SHARED_STRINGS {
+                        return Err(ConnectorError::SizeLimitExceeded(format!(
+                            "XLSX sharedStrings.xml exceeds maximum cap of {DEFAULT_MAX_SHARED_STRINGS} strings."
+                        )));
+                    }
+                    shared_strings.push(String::new());
+                }
+            }
+            Ok(Event::Text(e)) if in_si && in_t => {
+                if let Ok(txt) = e.decode() {
+                    cur_si.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(e)) if in_si && in_t => {
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    cur_si.push(ch);
+                } else if let Ok(name) = e.decode() {
+                    if let Some(s) = quick_xml::escape::resolve_xml_entity(&name) {
+                        cur_si.push_str(s);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) if in_si && in_t => {
+                cur_si.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::End(e)) => {
+                let qname = e.name();
+                let name = local_xml_name(qname.as_ref());
+                if name == b"t" {
+                    in_t = false;
+                } else if name == b"si" && in_si {
+                    in_si = false;
+                    in_t = false;
+                    if shared_strings.len() >= DEFAULT_MAX_SHARED_STRINGS {
+                        return Err(ConnectorError::SizeLimitExceeded(format!(
+                            "XLSX sharedStrings.xml exceeds maximum cap of {DEFAULT_MAX_SHARED_STRINGS} strings."
+                        )));
+                    }
+                    shared_strings.push(std::mem::take(&mut cur_si));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => {
+                return Err(ConnectorError::Parse(format!(
+                    "Malformed XML in xl/sharedStrings.xml: {err}"
+                )));
+            }
+        }
+    }
+
+    Ok(shared_strings)
+}
+
+pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    sheet_path: &str,
+    shared_strings: &[String],
+    remaining_bytes: usize,
+    max_ratio: f64,
+    max_parse_rows: usize,
+    budget: Option<&mut DecompressionBudget>,
+) -> Result<(Vec<Map<String, Value>>, usize), ConnectorError> {
+    let xml_bytes =
+        read_zip_member_by_name_bounded(archive, sheet_path, remaining_bytes, max_ratio, budget)?;
+    let used_bytes = xml_bytes.len();
+    let xml_str = check_xml_safe(&xml_bytes, sheet_path)?;
+
+    let mut reader = XmlReader::from_str(&xml_str);
+    let mut headers_by_col: BTreeMap<String, String> = BTreeMap::new();
+    let mut records: Vec<Map<String, Value>> = Vec::new();
+
+    let mut in_row = false;
+    let mut excel_row_num: Option<usize> = None;
+    let mut row_vals: BTreeMap<String, String> = BTreeMap::new();
+    let mut next_col_idx: usize = 0;
+
+    let mut in_cell = false;
+    let mut cell_col = String::new();
+    let mut cell_type = String::new();
+    let mut in_v = false;
+    let mut in_is = false;
+    let mut in_t = false;
+    let mut cell_v = String::new();
+    let mut cell_is = String::new();
+    let mut has_v = false;
+    let mut has_is = false;
+
+    let finalize_cell = |row_vals: &mut BTreeMap<String, String>,
+                         cell_col: &str,
+                         cell_type: &str,
+                         has_v: bool,
+                         cell_v: &str,
+                         has_is: bool,
+                         cell_is: &str| {
+        let val = if cell_type == "s" && has_v {
+            cell_v
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|idx| shared_strings.get(idx))
+                .cloned()
+                .unwrap_or_else(|| cell_v.to_string())
+        } else if cell_type == "inlineStr" && has_is {
+            cell_is.to_string()
+        } else if has_v {
+            cell_v.to_string()
+        } else if has_is {
+            cell_is.to_string()
+        } else {
+            String::new()
+        };
+        row_vals.insert(cell_col.to_string(), val.trim().to_string());
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local_xml_name(qname.as_ref());
+                if name == b"row" {
+                    in_row = true;
+                    excel_row_num = None;
+                    row_vals.clear();
+                    next_col_idx = 0;
+                    for attr in e.attributes().flatten() {
+                        if local_xml_name(attr.key.as_ref()) == b"r" {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                excel_row_num = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                } else if in_row && name == b"c" {
+                    in_cell = true;
+                    cell_col.clear();
+                    cell_type.clear();
+                    cell_v.clear();
+                    cell_is.clear();
+                    has_v = false;
+                    has_is = false;
+                    in_v = false;
+                    in_is = false;
+                    in_t = false;
+
+                    let mut ref_attr = String::new();
+                    for attr in e.attributes().flatten() {
+                        match local_xml_name(attr.key.as_ref()) {
+                            b"r" => {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                    ref_attr = v.into_owned();
+                                }
+                            }
+                            b"t" => {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                    cell_type = v.into_owned();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let col: String = ref_attr
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .map(|c| c.to_ascii_uppercase())
+                        .collect();
+                    if !col.is_empty() {
+                        next_col_idx = col_letters_to_index(&col) + 1;
+                        cell_col = col;
+                    } else {
+                        cell_col = index_to_col_letters(next_col_idx);
+                        next_col_idx += 1;
+                    }
+                } else if in_cell && name == b"v" {
+                    in_v = true;
+                    has_v = true;
+                } else if in_cell && name == b"is" {
+                    in_is = true;
+                    has_is = true;
+                } else if in_cell && in_is && name == b"t" {
+                    in_t = true;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let qname = e.name();
+                let name = local_xml_name(qname.as_ref());
+                if in_row && name == b"c" {
+                    let mut ref_attr = String::new();
+                    for attr in e.attributes().flatten() {
+                        if local_xml_name(attr.key.as_ref()) == b"r" {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                ref_attr = v.into_owned();
+                            }
+                        }
+                    }
+                    let col: String = ref_attr
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .map(|c| c.to_ascii_uppercase())
+                        .collect();
+                    let assigned = if !col.is_empty() {
+                        next_col_idx = col_letters_to_index(&col) + 1;
+                        col
+                    } else {
+                        let c = index_to_col_letters(next_col_idx);
+                        next_col_idx += 1;
+                        c
+                    };
+                    row_vals.insert(assigned, String::new());
+                }
+            }
+            Ok(Event::Text(e)) if in_cell => {
+                if let Ok(txt) = e.decode() {
+                    if in_v {
+                        cell_v.push_str(&txt);
+                    } else if in_is && in_t {
+                        cell_is.push_str(&txt);
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(e)) if in_cell => {
+                let mut push_s = |s: &str| {
+                    if in_v {
+                        cell_v.push_str(s);
+                    } else if in_is && in_t {
+                        cell_is.push_str(s);
+                    }
+                };
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    let mut buf = [0u8; 4];
+                    push_s(ch.encode_utf8(&mut buf));
+                } else if let Ok(name) = e.decode() {
+                    if let Some(s) = quick_xml::escape::resolve_xml_entity(&name) {
+                        push_s(s);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) if in_cell => {
+                let txt = String::from_utf8_lossy(e.as_ref());
+                if in_v {
+                    cell_v.push_str(&txt);
+                } else if in_is && in_t {
+                    cell_is.push_str(&txt);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let qname = e.name();
+                let name = local_xml_name(qname.as_ref());
+                if name == b"t" {
+                    in_t = false;
+                } else if name == b"is" {
+                    in_is = false;
+                    in_t = false;
+                } else if name == b"v" {
+                    in_v = false;
+                } else if name == b"c" && in_cell {
+                    finalize_cell(
+                        &mut row_vals,
+                        &cell_col,
+                        &cell_type,
+                        has_v,
+                        &cell_v,
+                        has_is,
+                        &cell_is,
+                    );
+                    in_cell = false;
+                } else if name == b"row" && in_row {
+                    in_row = false;
+                    if headers_by_col.is_empty() {
+                        if row_vals.values().any(|v| !v.is_empty()) {
+                            headers_by_col = row_vals
+                                .iter()
+                                .filter(|(_, hdr)| !hdr.is_empty())
+                                .map(|(col, hdr)| (col.clone(), hdr.clone()))
+                                .collect();
+                        }
+                    } else {
+                        if records.len() >= max_parse_rows {
+                            return Err(ConnectorError::RowLimitExceeded(format!(
+                                "XLSX sheet '{sheet_path}' exceeds maximum allowed row cap ({max_parse_rows} rows)."
+                            )));
+                        }
+                        let mut rec = Map::new();
+                        let mut any_val = false;
+                        for (col, hdr) in &headers_by_col {
+                            let val = row_vals.get(col).cloned().unwrap_or_default();
+                            if !val.is_empty() {
+                                any_val = true;
+                            }
+                            rec.insert(hdr.clone(), Value::String(val));
+                        }
+                        if any_val {
+                            let row_num = excel_row_num.unwrap_or(records.len() + 2);
+                            rec.insert(
+                                "source_row_index".into(),
+                                Value::Number((row_num as u64).into()),
+                            );
+                            records.push(rec);
+                        }
+                    }
+                    row_vals.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => {
+                return Err(ConnectorError::Parse(format!(
+                    "Malformed XML in worksheet '{sheet_path}': {err}"
+                )));
+            }
+        }
+    }
+
+    Ok((records, used_bytes))
+}
+
+fn parse_xlsx_rels(rels_bytes: &[u8]) -> Result<HashMap<String, String>, ConnectorError> {
+    let xml_str = check_xml_safe(rels_bytes, "xl/_rels/workbook.xml.rels")?;
+    let mut reader = XmlReader::from_str(&xml_str);
+    let mut rid_to_target = HashMap::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if local_xml_name(e.name().as_ref()) == b"Relationship" {
+                    let mut rid = String::new();
+                    let mut target = String::new();
+                    for attr in e.attributes().flatten() {
+                        match local_xml_name(attr.key.as_ref()) {
+                            b"Id" => {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                    rid = v.into_owned();
+                                }
+                            }
+                            b"Target" => {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                    target = v.into_owned();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !rid.is_empty() && !target.is_empty() {
+                        if let Some(norm) = resolve_xlsx_rel_target(&target) {
+                            rid_to_target.insert(rid, norm);
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => {
+                return Err(ConnectorError::Parse(format!(
+                    "Malformed XML in xl/_rels/workbook.xml.rels: {err}"
+                )));
+            }
+        }
+    }
+    Ok(rid_to_target)
+}
+
+fn parse_xlsx_workbook_sheets(
+    wb_bytes: &[u8],
+    rid_to_target: &HashMap<String, String>,
+    member_names: &HashSet<String>,
+) -> Result<Vec<(String, String)>, ConnectorError> {
+    let xml_str = check_xml_safe(wb_bytes, "xl/workbook.xml")?;
+    let mut reader = XmlReader::from_str(&xml_str);
+    let mut sheets = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if local_xml_name(e.name().as_ref()) == b"sheet" {
+                    let mut sname = String::new();
+                    let mut rid = String::new();
+                    for attr in e.attributes().flatten() {
+                        let key = attr.key.as_ref();
+                        let lname = local_xml_name(key);
+                        if lname == b"name" {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                sname = v.into_owned();
+                            }
+                        } else if lname == b"id" && (key.contains(&b':') || rid.is_empty()) {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                rid = v.into_owned();
+                            }
+                        }
+                    }
+                    if let Some(target) = rid_to_target.get(&rid) {
+                        if member_names.contains(target) {
+                            sheets.push((sname, target.clone()));
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => {
+                return Err(ConnectorError::Parse(format!(
+                    "Malformed XML in xl/workbook.xml: {err}"
+                )));
+            }
+        }
+    }
+    Ok(sheets)
+}
+
+/// Pure-Rust streaming `.xlsx` reader with bounded decompression, DTD/XXE safety, missing-`r`
+/// sequential column tracking, normalized `../` relationship targets, and OCDS `tenders`+`awards` auto-join.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_xlsx_bytes(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_decompressed_bytes: usize,
+    max_compression_ratio: f64,
+    max_zip_members: usize,
+    max_parse_rows: usize,
+    mut budget: Option<&mut DecompressionBudget>,
+) -> Result<ParsedXlsx, ConnectorError> {
+    let mut archive = ZipArchive::new(Cursor::new(raw_bytes))
+        .map_err(|e| ConnectorError::Parse(format!("Invalid XLSX ZIP archive: {e}")))?;
+
+    if archive.len() > max_zip_members {
+        return Err(ConnectorError::SizeLimitExceeded(format!(
+            "XLSX archive has {} members, exceeding cap of {max_zip_members}.",
+            archive.len()
+        )));
+    }
+
+    let mut names: HashSet<String> = HashSet::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        if let Some(Ok(n)) = archive.name_for_index(i) {
+            names.insert(n.into_owned());
+        }
+    }
+
+    let mut remaining = match budget.as_deref() {
+        Some(b) => b.remaining_bytes(),
+        None => max_decompressed_bytes,
+    };
+
+    let mut shared_strings = Vec::new();
+    if names.contains("xl/sharedStrings.xml") {
+        let sst_bytes = read_zip_member_by_name_bounded(
+            &mut archive,
+            "xl/sharedStrings.xml",
+            remaining,
+            max_compression_ratio,
+            budget.as_deref_mut(),
+        )?;
+        remaining = remaining.saturating_sub(sst_bytes.len());
+        shared_strings = parse_xlsx_shared_strings(&sst_bytes)?;
+    }
+
+    let wb_bytes = read_zip_member_by_name_bounded(
+        &mut archive,
+        "xl/workbook.xml",
+        remaining,
+        max_compression_ratio,
+        budget.as_deref_mut(),
+    )?;
+    remaining = remaining.saturating_sub(wb_bytes.len());
+
+    let rels_bytes = read_zip_member_by_name_bounded(
+        &mut archive,
+        "xl/_rels/workbook.xml.rels",
+        remaining,
+        max_compression_ratio,
+        budget.as_deref_mut(),
+    )?;
+    remaining = remaining.saturating_sub(rels_bytes.len());
+
+    let rid_to_target = parse_xlsx_rels(&rels_bytes)?;
+    let sheets = parse_xlsx_workbook_sheets(&wb_bytes, &rid_to_target, &names)?;
+    let sheet_map: HashMap<String, String> = sheets
+        .iter()
+        .map(|(n, p)| (n.trim().to_ascii_lowercase(), p.clone()))
+        .collect();
+
+    // Auto-join tenders + awards sheets on ocid (e.g. HP Health OCDS workbook)
+    if let (Some(tenders_path), Some(awards_path)) =
+        (sheet_map.get("tenders"), sheet_map.get("awards"))
+    {
+        let (tenders, used_t) = read_xlsx_sheet(
+            &mut archive,
+            tenders_path,
+            &shared_strings,
+            remaining,
+            max_compression_ratio,
+            max_parse_rows,
+            budget.as_deref_mut(),
+        )?;
+        remaining = remaining.saturating_sub(used_t);
+
+        let (awards, _) = read_xlsx_sheet(
+            &mut archive,
+            awards_path,
+            &shared_strings,
+            remaining,
+            max_compression_ratio,
+            max_parse_rows,
+            budget.as_deref_mut(),
+        )?;
+
+        let mut tenders_by_ocid: HashMap<String, &Map<String, Value>> = HashMap::new();
+        for t in &tenders {
+            let ocid = val_to_str(t.get("ocid"));
+            if !ocid.is_empty() {
+                tenders_by_ocid.insert(ocid, t);
+            }
+        }
+
+        let mut matched_ocids: HashSet<String> = HashSet::new();
+        let mut joined: Vec<Map<String, Value>> = Vec::new();
+        for (i, aw) in awards.iter().enumerate() {
+            let ocid = val_to_str(aw.get("ocid"));
+            let mut base = match tenders_by_ocid.get(&ocid) {
+                Some(&t) => {
+                    matched_ocids.insert(ocid.clone());
+                    t.clone()
+                }
+                None => Map::new(),
+            };
+            for (k, v) in aw {
+                if k == "source_row_index" || val_to_str(Some(v)).is_empty() {
+                    continue;
+                }
+                let base_empty = base
+                    .get(k)
+                    .map(|bv| val_to_str(Some(bv)).is_empty())
+                    .unwrap_or(true);
+                if k.starts_with("awards/") || k == "award/date" || k == "ocid" || base_empty {
+                    if k.starts_with("parties/") && !base_empty {
+                        continue;
+                    }
+                    base.insert(k.clone(), v.clone());
+                }
+            }
+            let ridx = to_int_opt(aw.get("source_row_index"))
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(i + 1);
+            joined.push(normalize_ocds_flat_row(&base, source_ref, ridx));
+        }
+
+        for (i, t) in tenders.iter().enumerate() {
+            let ocid = val_to_str(t.get("ocid"));
+            if !matched_ocids.contains(&ocid) {
+                let ridx = to_int_opt(t.get("source_row_index"))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(i + 1);
+                joined.push(normalize_ocds_flat_row(t, source_ref, ridx));
+            }
+        }
+
+        return Ok(ParsedXlsx {
+            preview: format!(
+                "XLSX OCDS workbook: {} tenders, {} awards, {} joined rows",
+                tenders.len(),
+                awards.len(),
+                joined.len()
+            ),
+            records: joined,
+            format: "xlsx_ocds".to_string(),
+            source_locator: "sheets=tenders+awards".to_string(),
+        });
+    }
+
+    // Single-sheet or primary non-empty sheet
+    let mut records: Vec<Map<String, Value>> = Vec::new();
+    let mut chosen_sheet = String::new();
+    for (sname, spath) in &sheets {
+        let (rows, used_s) = read_xlsx_sheet(
+            &mut archive,
+            spath,
+            &shared_strings,
+            remaining,
+            max_compression_ratio,
+            max_parse_rows,
+            budget.as_deref_mut(),
+        )?;
+        remaining = remaining.saturating_sub(used_s);
+        if !rows.is_empty() {
+            records = rows;
+            chosen_sheet = sname.clone();
+            break;
+        }
+    }
+
+    if let Some(first) = records.first() {
+        let headers: HashSet<String> = first.keys().cloned().collect();
+        if is_ocds_flat_row(&headers) {
+            let norm: Vec<Map<String, Value>> = records
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let ridx = to_int_opt(r.get("source_row_index"))
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(i + 1);
+                    normalize_ocds_flat_row(&r, source_ref, ridx)
+                })
+                .collect();
+            return Ok(ParsedXlsx {
+                preview: format!("XLSX OCDS sheet '{chosen_sheet}': {} rows", norm.len()),
+                records: norm,
+                format: "xlsx_ocds".to_string(),
+                source_locator: format!("sheet={chosen_sheet}"),
+            });
+        }
+        if is_http_url(source_ref) {
+            for r in &mut records {
+                r.entry("source_url".to_string())
+                    .or_insert_with(|| Value::String(source_ref.to_string()));
+            }
+        }
+    }
+
+    Ok(ParsedXlsx {
+        preview: format!("XLSX sheet '{chosen_sheet}': {} rows", records.len()),
+        records,
+        format: "xlsx".to_string(),
+        source_locator: format!("sheet={chosen_sheet}"),
+    })
+}
+
+// ============================================================================
+// 5. JSON / JSONL + World Bank STEP procnotices parsers
+// ============================================================================
+
+fn build_package_meta(
+    source_ref: &str,
+    jurisdiction: Option<String>,
+    fiscal_year: Option<String>,
+    source_url: Option<String>,
+) -> Map<String, Value> {
+    let mut m = Map::new();
+    if let Some(j) = jurisdiction.filter(|s| !s.is_empty()) {
+        m.insert("jurisdiction".into(), Value::String(j));
+    }
+    if let Some(fy) = fiscal_year.filter(|s| !s.is_empty()) {
+        m.insert("fiscal_year".into(), Value::String(fy));
+    }
+    if let Some(u) = source_url.filter(|s| !s.is_empty()) {
+        m.insert("source_url".into(), Value::String(u));
+    } else if is_http_url(source_ref) {
+        m.insert("source_url".into(), Value::String(source_ref.to_string()));
+    }
+    m
+}
+
+/// Parse newline-delimited JSON (`.jsonl` / `.ndjson`), flattening OCDS releases automatically.
+pub fn parse_jsonl_bytes(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_parse_rows: usize,
+) -> Result<ParsedFormatTuple, ConnectorError> {
+    let text = decode_utf8_sig_lossy(raw_bytes);
+    let preview = truncate_chars(&text, 8192);
+    let mut records: Vec<Map<String, Value>> = Vec::new();
+    let mut detected_format = "jsonl".to_string();
+    let default_meta = build_package_meta(
+        source_ref,
+        Some(infer_ocds_jurisdiction(source_ref, None)),
+        None,
+        None,
+    );
+    let source_is_url = is_http_url(source_ref);
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(line).map_err(|e| {
+            ConnectorError::Parse(format!("Invalid JSONL at line {line_no} in {source_ref}: {e}"))
+        })?;
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+
+        if let Some(Value::Array(releases)) = obj.get("releases") {
+            detected_format = "ocds_jsonl".to_string();
+            let pub_name = obj
+                .get("publisher")
+                .and_then(Value::as_object)
+                .map(|p| val_to_str(p.get("name")))
+                .filter(|s| !s.is_empty());
+            let explicit_jur = val_to_str(obj.get("jurisdiction"));
+            let jur = if !explicit_jur.is_empty() {
+                explicit_jur
+            } else {
+                infer_ocds_jurisdiction(source_ref, pub_name.as_deref())
+            };
+            let uri = val_to_str(obj.get("uri"));
+            let su = val_to_str(obj.get("source_url"));
+            let meta_url = if !uri.is_empty() {
+                Some(uri)
+            } else if !su.is_empty() {
+                Some(su)
+            } else {
+                None
+            };
+            let pkg_meta = build_package_meta(
+                source_ref,
+                Some(jur),
+                Some(val_to_str(obj.get("fiscal_year"))),
+                meta_url,
+            );
+            for rel in releases {
+                let Some(rel_obj) = rel.as_object() else {
+                    continue;
+                };
+                if records.len() >= max_parse_rows {
+                    return Err(ConnectorError::RowLimitExceeded(format!(
+                        "JSONL dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows})."
+                    )));
+                }
+                records.push(flatten_ocds_release(rel_obj, &pkg_meta, records.len() + 1));
+            }
+            continue;
+        }
+
+        if records.len() >= max_parse_rows {
+            return Err(ConnectorError::RowLimitExceeded(format!(
+                "JSONL dataset {source_ref} exceeds maximum allowed row cap ({max_parse_rows})."
+            )));
+        }
+
+        if let Some(Value::Object(compiled)) = obj.get("compiledRelease") {
+            detected_format = "ocds_jsonl".to_string();
+            let mut rel_obj = compiled.clone();
+            if val_to_str(rel_obj.get("ocid")).is_empty() {
+                if let Some(ocid) = obj.get("ocid") {
+                    rel_obj.insert("ocid".into(), ocid.clone());
+                }
+            }
+            records.push(flatten_ocds_release(&rel_obj, &default_meta, line_no));
+        } else if looks_like_ocds_release(obj) {
+            detected_format = "ocds_jsonl".to_string();
+            records.push(flatten_ocds_release(obj, &default_meta, line_no));
+        } else {
+            let mut row = obj.clone();
+            row.entry("source_row_index".to_string())
+                .or_insert_with(|| Value::Number((line_no as u64).into()));
+            if source_is_url {
+                row.entry("source_url".to_string())
+                    .or_insert_with(|| Value::String(source_ref.to_string()));
+            }
+            records.push(row);
+        }
+    }
+
+    Ok((records, preview, detected_format))
+}
+
+/// Parse JSON bytes (arrays, OCDS packages, CKAN responses, World Bank `procnotices`,
+/// wrapped `{records|rows|data|items|paras|tenders}` objects, or NDJSON fallback).
+pub fn parse_json_bytes(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_parse_rows: usize,
+) -> Result<ParsedJson, ConnectorError> {
+    let text = decode_utf8_sig_lossy(raw_bytes);
+    let payload: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(first_err) => {
+            // Transparently fall back to JSONL when NDJSON is served with a .json suffix.
+            let non_empty: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|ln| !ln.is_empty())
+                .collect();
+            if non_empty.len() >= 2
+                && non_empty
+                    .iter()
+                    .take(3)
+                    .all(|ln| ln.starts_with('{') && ln.ends_with('}'))
+            {
+                let (recs, preview, fmt) =
+                    parse_jsonl_bytes(raw_bytes, source_ref, max_parse_rows)?;
+                return Ok(ParsedJson {
+                    records: recs,
+                    preview,
+                    payload: None,
+                    format: fmt,
+                });
+            }
+            return Err(ConnectorError::Parse(format!(
+                "Invalid JSON in {source_ref}: {first_err}"
+            )));
+        }
+    };
+
+    let preview = truncate_chars(&text, 8192);
+
+    if let Value::Array(ref arr) = payload {
+        if arr.len() > max_parse_rows {
+            return Err(ConnectorError::RowLimitExceeded(format!(
+                "JSON array exceeds maximum allowed row cap ({max_parse_rows})."
+            )));
+        }
+        let dict_rows: Vec<&Map<String, Value>> = arr.iter().filter_map(Value::as_object).collect();
+        if let Some(first) = dict_rows.first() {
+            if first
+                .get("compiledRelease")
+                .is_some_and(Value::is_object)
+                || looks_like_ocds_release(first)
+            {
+                let pkg_meta = build_package_meta(
+                    source_ref,
+                    Some(infer_ocds_jurisdiction(source_ref, None)),
+                    None,
+                    None,
+                );
+                let mut flattened = Vec::with_capacity(dict_rows.len());
+                for (i, item) in dict_rows.into_iter().enumerate() {
+                    let row_idx = i + 1;
+                    if let Some(Value::Object(compiled)) = item.get("compiledRelease") {
+                        let mut rel_obj = compiled.clone();
+                        if val_to_str(rel_obj.get("ocid")).is_empty() {
+                            if let Some(ocid) = item.get("ocid") {
+                                rel_obj.insert("ocid".into(), ocid.clone());
+                            }
+                        }
+                        flattened.push(flatten_ocds_release(&rel_obj, &pkg_meta, row_idx));
+                    } else if looks_like_ocds_release(item) {
+                        flattened.push(flatten_ocds_release(item, &pkg_meta, row_idx));
+                    } else {
+                        let mut row = item.clone();
+                        row.entry("source_row_index".to_string())
+                            .or_insert_with(|| Value::Number((row_idx as u64).into()));
+                        flattened.push(row);
+                    }
+                }
+                return Ok(ParsedJson {
+                    records: flattened,
+                    preview,
+                    payload: Some(payload),
+                    format: "ocds_json".to_string(),
+                });
+            }
+        }
+        let records: Vec<Map<String, Value>> = dict_rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let mut row = item.clone();
+                row.entry("source_row_index".to_string())
+                    .or_insert_with(|| Value::Number(((i + 1) as u64).into()));
+                row
+            })
+            .collect();
+        return Ok(ParsedJson {
+            records,
+            preview,
+            payload: Some(payload),
+            format: "json".to_string(),
+        });
+    }
+
+    if let Value::Object(ref obj) = payload {
+        // OCDS release package
+        if let Some(Value::Array(releases)) = obj.get("releases") {
+            if releases.len() > max_parse_rows {
+                return Err(ConnectorError::RowLimitExceeded(format!(
+                    "OCDS release package exceeds maximum allowed row cap ({max_parse_rows})."
+                )));
+            }
+            let pub_name = obj
+                .get("publisher")
+                .and_then(Value::as_object)
+                .map(|p| val_to_str(p.get("name")))
+                .filter(|s| !s.is_empty());
+            let explicit_jur = val_to_str(obj.get("jurisdiction"));
+            let jur = if !explicit_jur.is_empty() {
+                explicit_jur
+            } else {
+                infer_ocds_jurisdiction(source_ref, pub_name.as_deref())
+            };
+            let uri = val_to_str(obj.get("uri"));
+            let su = val_to_str(obj.get("source_url"));
+            let meta_url = if !uri.is_empty() {
+                Some(uri)
+            } else if !su.is_empty() {
+                Some(su)
+            } else {
+                None
+            };
+            let package_meta = build_package_meta(
+                source_ref,
+                Some(jur),
+                Some(val_to_str(obj.get("fiscal_year"))),
+                meta_url,
+            );
+            let records: Vec<Map<String, Value>> = releases
+                .iter()
+                .enumerate()
+                .filter_map(|(i, rel)| {
+                    rel.as_object()
+                        .map(|r| flatten_ocds_release(r, &package_meta, i + 1))
+                })
+                .collect();
+            return Ok(ParsedJson {
+                records,
+                preview,
+                payload: Some(payload),
+                format: "ocds_json".to_string(),
+            });
+        }
+
+        // OCDS record package (`records[0].compiledRelease`)
+        if let Some(Value::Array(ocds_records)) = obj.get("records") {
+            if ocds_records
+                .first()
+                .and_then(Value::as_object)
+                .and_then(|r| r.get("compiledRelease"))
+                .is_some_and(Value::is_object)
+            {
+                if ocds_records.len() > max_parse_rows {
+                    return Err(ConnectorError::RowLimitExceeded(format!(
+                        "OCDS record package exceeds maximum allowed row cap ({max_parse_rows})."
+                    )));
+                }
+                let pub_name = obj
+                    .get("publisher")
+                    .and_then(Value::as_object)
+                    .map(|p| val_to_str(p.get("name")))
+                    .filter(|s| !s.is_empty());
+                let explicit_jur = val_to_str(obj.get("jurisdiction"));
+                let jur = if !explicit_jur.is_empty() {
+                    explicit_jur
+                } else {
+                    infer_ocds_jurisdiction(source_ref, pub_name.as_deref())
+                };
+                let uri = val_to_str(obj.get("uri"));
+                let su = val_to_str(obj.get("source_url"));
+                let meta_url = if !uri.is_empty() {
+                    Some(uri)
+                } else if !su.is_empty() {
+                    Some(su)
+                } else {
+                    None
+                };
+                let package_meta = build_package_meta(
+                    source_ref,
+                    Some(jur),
+                    Some(val_to_str(obj.get("fiscal_year"))),
+                    meta_url,
+                );
+                let mut records = Vec::new();
+                for (i, rec_val) in ocds_records.iter().enumerate() {
+                    let Some(rec_obj) = rec_val.as_object() else {
+                        continue;
+                    };
+                    if let Some(Value::Object(compiled)) = rec_obj.get("compiledRelease") {
+                        let mut rel_obj = compiled.clone();
+                        if val_to_str(rel_obj.get("ocid")).is_empty() {
+                            if let Some(ocid) = rec_obj.get("ocid") {
+                                rel_obj.insert("ocid".into(), ocid.clone());
+                            }
+                        }
+                        records.push(flatten_ocds_release(&rel_obj, &package_meta, i + 1));
+                    }
+                }
+                return Ok(ParsedJson {
+                    records,
+                    preview,
+                    payload: Some(payload),
+                    format: "ocds_json".to_string(),
+                });
+            }
+        }
+
+        // CKAN API response
+        if obj.get("success") == Some(&Value::Bool(true)) {
+            if let Some(Value::Object(result_obj)) = obj.get("result") {
+                for key in ["records", "results"] {
+                    if let Some(Value::Array(rows)) = result_obj.get(key) {
+                        if rows.len() > max_parse_rows {
+                            return Err(ConnectorError::RowLimitExceeded(format!(
+                                "CKAN dataset exceeds maximum allowed row cap ({max_parse_rows})."
+                            )));
+                        }
+                        let records = rows
+                            .iter()
+                            .filter_map(Value::as_object)
+                            .cloned()
+                            .collect();
+                        return Ok(ParsedJson {
+                            records,
+                            preview,
+                            payload: Some(payload),
+                            format: "ckan_json".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // World Bank STEP procnotices
+        if let Some(Value::Array(notices)) = obj.get("procnotices") {
+            if notices.len() > max_parse_rows {
+                return Err(ConnectorError::RowLimitExceeded(format!(
+                    "World Bank procnotices exceeds maximum allowed row cap ({max_parse_rows})."
+                )));
+            }
+            let records = parse_worldbank_procnotices(notices, source_ref);
+            return Ok(ParsedJson {
+                records,
+                preview,
+                payload: Some(payload),
+                format: "worldbank_procnotices_json".to_string(),
+            });
+        }
+
+        // Standard array containers
+        for key in ["records", "data", "items", "paras", "tenders", "rows"] {
+            if let Some(Value::Array(rows)) = obj.get(key) {
+                if rows.len() > max_parse_rows {
+                    return Err(ConnectorError::RowLimitExceeded(format!(
+                        "JSON dataset '{key}' exceeds maximum allowed row cap ({max_parse_rows})."
+                    )));
+                }
+                let records = rows
+                    .iter()
+                    .filter_map(Value::as_object)
+                    .cloned()
+                    .collect();
+                return Ok(ParsedJson {
+                    records,
+                    preview,
+                    payload: Some(payload),
+                    format: "json".to_string(),
+                });
+            }
+        }
+
+        // Single OCDS release
+        if looks_like_ocds_release(obj) {
+            let explicit_jur = val_to_str(obj.get("jurisdiction"));
+            let jur = if !explicit_jur.is_empty() {
+                explicit_jur
+            } else {
+                infer_ocds_jurisdiction(source_ref, None)
+            };
+            let su = val_to_str(obj.get("source_url"));
+            let pkg_meta = build_package_meta(
+                source_ref,
+                Some(jur),
+                Some(val_to_str(obj.get("fiscal_year"))),
+                (!su.is_empty()).then_some(su),
+            );
+            let rec = flatten_ocds_release(obj, &pkg_meta, 1);
+            return Ok(ParsedJson {
+                records: vec![rec],
+                preview,
+                payload: Some(payload),
+                format: "ocds_json".to_string(),
+            });
+        }
+
+        let single = obj.clone();
+        return Ok(ParsedJson {
+            records: vec![single],
+            preview,
+            payload: Some(payload),
+            format: "json".to_string(),
+        });
+    }
+
+    Ok(ParsedJson {
+        records: Vec::new(),
+        preview,
+        payload: Some(payload),
+        format: "json".to_string(),
+    })
+}
+
+fn wb_norm_bidder_name(name: &str) -> String {
+    collapse_ws(name).to_ascii_lowercase()
+}
+
+fn dedupe_wb_bidders(
+    bidders: &[(String, String)],
+    exclude_ids: &HashSet<String>,
+    exclude_names: &HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut seen_ids = exclude_ids.clone();
+    let mut seen_names = exclude_names.clone();
+    let mut out = Vec::new();
+    for (name, sid) in bidders {
+        let norm_id = sid.trim().to_string();
+        let norm_name = wb_norm_bidder_name(name);
+        if norm_id.is_empty() && norm_name.is_empty() {
+            continue;
+        }
+        if (!norm_id.is_empty() && seen_ids.contains(&norm_id))
+            || (!norm_name.is_empty() && seen_names.contains(&norm_name))
+        {
+            continue;
+        }
+        if !norm_id.is_empty() {
+            seen_ids.insert(norm_id);
+        }
+        if !norm_name.is_empty() {
+            seen_names.insert(norm_name);
+        }
+        out.push((name.clone(), sid.clone()));
+    }
+    out
+}
+
+fn extract_wb_bidders(section_lines: &[String]) -> Vec<(String, String)> {
+    let mut bidders = Vec::new();
+    for ln in section_lines {
+        if let Some(caps) = WB_NAME_LINE_RE.captures(ln) {
+            let cand = caps[1].trim_matches(|c: char| c.is_whitespace() || c == '|');
+            if !cand.is_empty() && !WB_META_PREFIX_RE.is_match(cand) {
+                if let Some(id_caps) = WB_SUPPLIER_ID_RE.captures(cand) {
+                    bidders.push((id_caps[1].trim().to_string(), id_caps[2].trim().to_string()));
+                } else {
+                    bidders.push((cand.to_string(), String::new()));
+                }
+            }
+        }
+    }
+    let empty = HashSet::new();
+    if !bidders.is_empty() {
+        return dedupe_wb_bidders(&bidders, &empty, &empty);
+    }
+
+    for ln in section_lines {
+        if WB_META_PREFIX_RE.is_match(ln) {
+            continue;
+        }
+        let first_cell = ln.split(" | ").next().unwrap_or(ln).trim();
+        if let Some(id_caps) = WB_SUPPLIER_ID_RE.captures(first_cell) {
+            let nm = id_caps[1].trim();
+            if !nm.is_empty() {
+                bidders.push((nm.to_string(), id_caps[2].trim().to_string()));
+            }
+        }
+    }
+    dedupe_wb_bidders(&bidders, &empty, &empty)
+}
+
+fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<String, Value>> {
+    let mut records = Vec::new();
+    for (idx, item_val) in notices.iter().enumerate() {
+        let Some(item) = item_val.as_object() else {
+            continue;
+        };
+        let notice_id = val_to_str(item.get("id"));
+        let bid_ref = val_to_str(item.get("bid_reference_no"));
+        let raw_html = val_to_str(item.get("notice_text"));
+
+        let visible = extract_html_visible_text(raw_html.as_bytes(), DEFAULT_MAX_PDF_CHARS);
+        let lines: Vec<String> = visible
+            .lines()
+            .map(|ln| collapse_ws(ln).trim_matches(|c: char| c == ' ' || c == '|').to_string())
+            .filter(|ln| !ln.is_empty())
+            .collect();
+        let plain_text = lines.join("\n");
+        if plain_text.trim().is_empty() {
+            continue;
+        }
+        if !bid_ref.is_empty()
+            && !collapse_ws(&plain_text)
+                .to_ascii_lowercase()
+                .contains(&collapse_ws(&bid_ref).to_ascii_lowercase())
+        {
+            continue;
+        }
+
+        let mut sec_awarded: Vec<String> = Vec::new();
+        let mut sec_evaluated: Vec<String> = Vec::new();
+        let mut sec_rejected: Vec<String> = Vec::new();
+        let mut has_evaluated_section = false;
+        let mut has_rejected_section = false;
+        let mut active_sec: Option<&'static str> = None;
+
+        for ln in &lines {
+            if let Some(m) = WB_AWARDED_HEAD_RE.find(ln) {
+                active_sec = Some("awarded");
+                let rem = ln[m.end()..].trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '-'));
+                if !rem.is_empty() {
+                    sec_awarded.push(rem.to_string());
+                }
+                continue;
+            }
+            if let Some(m) = WB_EVALUATED_HEAD_RE.find(ln) {
+                active_sec = Some("evaluated");
+                has_evaluated_section = true;
+                let rem = ln[m.end()..].trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '-'));
+                if !rem.is_empty() {
+                    sec_evaluated.push(rem.to_string());
+                }
+                continue;
+            }
+            if let Some(m) = WB_REJECTED_HEAD_RE.find(ln) {
+                active_sec = Some("rejected");
+                has_rejected_section = true;
+                let rem = ln[m.end()..].trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '-'));
+                if !rem.is_empty() {
+                    sec_rejected.push(rem.to_string());
+                }
+                continue;
+            }
+            if WB_STOP_HEAD_RE.is_match(ln) {
+                active_sec = None;
+                continue;
+            }
+            match active_sec {
+                Some("awarded") => sec_awarded.push(ln.clone()),
+                Some("evaluated") => sec_evaluated.push(ln.clone()),
+                Some("rejected") => sec_rejected.push(ln.clone()),
+                _ => {}
+            }
+        }
+
+        let awarded_bidders = extract_wb_bidders(&sec_awarded);
+        let raw_evaluated = extract_wb_bidders(&sec_evaluated);
+        let raw_rejected = extract_wb_bidders(&sec_rejected);
+
+        let awarded_ids: HashSet<String> = awarded_bidders
+            .iter()
+            .filter(|(_, sid)| !sid.trim().is_empty())
+            .map(|(_, sid)| sid.trim().to_string())
+            .collect();
+        let awarded_names: HashSet<String> = awarded_bidders
+            .iter()
+            .filter_map(|(n, _)| {
+                let nn = wb_norm_bidder_name(n);
+                (!nn.is_empty()).then_some(nn)
+            })
+            .collect();
+        let evaluated_bidders = dedupe_wb_bidders(&raw_evaluated, &awarded_ids, &awarded_names);
+
+        let mut seen_eval_ids = awarded_ids.clone();
+        for (_, sid) in &evaluated_bidders {
+            if !sid.trim().is_empty() {
+                seen_eval_ids.insert(sid.trim().to_string());
+            }
+        }
+        let mut seen_eval_names = awarded_names.clone();
+        for (n, _) in &evaluated_bidders {
+            let nn = wb_norm_bidder_name(n);
+            if !nn.is_empty() {
+                seen_eval_names.insert(nn);
+            }
+        }
+        let rejected_bidders = dedupe_wb_bidders(&raw_rejected, &seen_eval_ids, &seen_eval_names);
+
+        let winner_name = awarded_bidders
+            .first()
+            .map(|(n, _)| n.clone())
+            .unwrap_or_default();
+        let vendor_id = awarded_bidders
+            .first()
+            .map(|(_, i)| i.clone())
+            .unwrap_or_default();
+
+        let awarded_text = sec_awarded.join("\n");
+        let mut award_value_inr: Option<f64> = None;
+        for blob in [awarded_text.as_str(), plain_text.as_str()] {
+            if blob.is_empty() {
+                continue;
+            }
+            for rx in [&*WB_SIGNED_INR_RE_1, &*WB_SIGNED_INR_RE_2] {
+                if let Some(caps) = rx.captures(blob) {
+                    let parsed_v = to_float_safe(Some(&Value::String(caps[1].to_string())), 0.0);
+                    if parsed_v > 0.0 {
+                        award_value_inr = Some(parsed_v);
+                        break;
+                    }
+                }
+            }
+            if award_value_inr.is_some() {
+                break;
+            }
+        }
+
+        let mut award_date = String::new();
+        if let Some(caps) = WB_AWARD_DATE_RE.captures(&plain_text) {
+            if let Some(dt) = parse_datetime_flex(caps[1].trim()) {
+                award_date = dt.date().format("%Y-%m-%d").to_string();
+            }
+        }
+        let noticedate = {
+            let n = val_to_str(item.get("noticedate"));
+            if !n.is_empty() {
+                n
+            } else {
+                val_to_str(item.get("submission_date"))
+            }
+        };
+        if award_date.is_empty() && !noticedate.is_empty() {
+            if let Some(dt) = parse_datetime_flex(&noticedate) {
+                award_date = dt.date().format("%Y-%m-%d").to_string();
+            }
+        }
+
+        let method_code = val_to_str(item.get("procurement_method_code")).to_ascii_uppercase();
+        let method_name = val_to_str(item.get("procurement_method_name"));
+        let method_lower = method_name.to_ascii_lowercase();
+        let is_direct = matches!(method_code.as_str(), "DIR" | "CDS" | "SSS")
+            || method_lower.contains("direct selection")
+            || method_lower.contains("single source");
+
+        let n_awd = awarded_bidders.len();
+        let raw_n_eval = raw_evaluated.len();
+        let raw_n_rej = raw_rejected.len();
+        let n_eval = evaluated_bidders.len();
+        let n_rej = rejected_bidders.len();
+
+        let (proc_method, bid_count, qualified_bid_count) = if is_direct {
+            if !awarded_bidders.is_empty() {
+                let base = n_awd.max(1);
+                ("direct", Some((base + n_eval + n_rej) as i64), Some((base + n_eval) as i64))
+            } else {
+                ("direct", None, None)
+            }
+        } else if has_evaluated_section && raw_n_eval == 0 {
+            ("open", None, None)
+        } else if (has_evaluated_section || has_rejected_section) && (raw_n_eval + raw_n_rej) > 0 {
+            let base = n_awd.max(1);
+            ("open", Some((base + n_eval + n_rej) as i64), Some((base + n_eval) as i64))
+        } else {
+            ("open", None, None)
+        };
+
+        let method_details = if !method_code.is_empty() && !method_name.is_empty() {
+            format!("{method_code} ({method_name})")
+        } else if !method_code.is_empty() {
+            method_code
+        } else {
+            method_name
+        };
+
+        let buyer_name = [
+            "agency_name",
+            "contact_organization",
+            "implementing_agency",
+            "borrower",
+            "project_name",
+        ]
+        .into_iter()
+        .map(|k| val_to_str(item.get(k)))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+
+        let title = [
+            "bid_description",
+            "noticetitle",
+            "notice_description",
+            "project_name",
+        ]
+        .into_iter()
+        .map(|k| val_to_str(item.get(k)))
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if !bid_ref.is_empty() {
+                bid_ref.clone()
+            } else {
+                notice_id.clone()
+            }
+        });
+
+        let category = {
+            let c1 = val_to_str(item.get("procurement_group_desc"));
+            if !c1.is_empty() {
+                c1
+            } else {
+                let c2 = val_to_str(item.get("procurement_group"));
+                if !c2.is_empty() {
+                    c2
+                } else {
+                    "Public Procurement".to_string()
+                }
+            }
+        };
+
+        let detail_url = if !notice_id.is_empty() {
+            format!("https://projects.worldbank.org/en/projects-operations/procurement-detail/{notice_id}")
+        } else if is_http_url(source_ref) {
+            source_ref.to_string()
+        } else {
+            "https://projects.worldbank.org".to_string()
+        };
+
+        let explicit_fy = val_to_str(item.get("fiscal_year"));
+        let fy_fb = if !award_date.is_empty() {
+            award_date.as_str()
+        } else {
+            noticedate.as_str()
+        };
+        let fiscal_year = normalize_fy(
+            (!explicit_fy.is_empty()).then_some(explicit_fy.as_str()),
+            fy_fb,
+        );
+        let project_name = val_to_str(item.get("project_name"));
+        let jur_hint = format!("{buyer_name} {project_name}");
+
+        let mut rec = Map::new();
+        rec.insert("id".into(), Value::String(notice_id.clone()));
+        rec.insert("ocid".into(), Value::String(notice_id.clone()));
+        rec.insert(
+            "tender_id".into(),
+            Value::String(if !bid_ref.is_empty() {
+                bid_ref.clone()
+            } else {
+                notice_id.clone()
+            }),
+        );
+        rec.insert("bid_reference_no".into(), Value::String(bid_ref));
+        rec.insert("project_id".into(), Value::String(val_to_str(item.get("project_id"))));
+        rec.insert("project_name".into(), Value::String(project_name));
+        rec.insert("tender_title".into(), Value::String(title));
+        rec.insert("buyer_name".into(), Value::String(buyer_name));
+        rec.insert("vendor_name".into(), Value::String(winner_name.clone()));
+        rec.insert("vendor_id".into(), Value::String(vendor_id));
+        rec.insert("procurement_method".into(), Value::String(proc_method.to_string()));
+        rec.insert("procurement_method_details".into(), Value::String(method_details));
+        rec.insert("exemption_reason".into(), Value::String(String::new()));
+        rec.insert(
+            "bid_count".into(),
+            bid_count
+                .map(|n| Value::Number(n.into()))
+                .unwrap_or(Value::Null),
+        );
+        rec.insert(
+            "qualified_bid_count".into(),
+            qualified_bid_count
+                .map(|n| Value::Number(n.into()))
+                .unwrap_or(Value::Null),
+        );
+        rec.insert("evaluated_bidder_count".into(), Value::Number((n_eval as u64).into()));
+        rec.insert("rejected_bidder_count".into(), Value::Number((n_rej as u64).into()));
+        rec.insert(
+            "has_award".into(),
+            Value::Bool(award_value_inr.is_some() || !winner_name.is_empty()),
+        );
+        let aw_val = award_value_inr
+            .and_then(Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null);
+        rec.insert("award_value_inr".into(), aw_val.clone());
+        rec.insert("award_amount_inr".into(), aw_val);
+        rec.insert(
+            "tender_estimate_inr".into(),
+            Number::from_f64(0.0).map(Value::Number).unwrap_or(Value::Null),
+        );
+        rec.insert(
+            "tender_value_inr".into(),
+            Number::from_f64(0.0).map(Value::Number).unwrap_or(Value::Null),
+        );
+        rec.insert(
+            "amount_type".into(),
+            Value::String(if award_value_inr.is_some() {
+                "award_value".to_string()
+            } else {
+                "unrecorded".to_string()
+            }),
+        );
+        rec.insert("award_date".into(), Value::String(award_date));
+        rec.insert("release_date".into(), Value::String(noticedate));
+        rec.insert("tender_published_date".into(), Value::String(String::new()));
+        rec.insert("bid_window_days".into(), Value::Null);
+        rec.insert("item_category".into(), Value::String(category));
+        rec.insert(
+            "jurisdiction".into(),
+            Value::String(infer_ocds_jurisdiction(&jur_hint, None)),
+        );
+        rec.insert("fiscal_year".into(), Value::String(fiscal_year));
+        rec.insert("source_url".into(), Value::String(detail_url.clone()));
+        rec.insert("record_url".into(), Value::String(detail_url));
+        rec.insert("source_row_index".into(), Value::Number(((idx + 1) as u64).into()));
+        records.push(rec);
+    }
+    records
+}
+
+// ============================================================================
+// 6. HTML visible text, table parser, and narrowed Access Denied WAF heuristic
+// ============================================================================
+
+fn is_skip_html_tag(tag: &str) -> bool {
+    matches!(tag, "script" | "style" | "noscript" | "svg" | "template")
+}
+
+fn is_break_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "br" | "p"
+            | "div"
+            | "li"
+            | "tr"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "hr"
+            | "dd"
+            | "dt"
+    )
+}
+
+fn walk_visible_element(el_ref: ElementRef<'_>, out: &mut String, max_chars: usize) {
+    if out.len() >= max_chars {
+        return;
+    }
+    let tag = el_ref.value().name().to_ascii_lowercase();
+    if is_skip_html_tag(&tag) {
+        return;
+    }
+    if is_break_html_tag(&tag) && out.len() < max_chars {
+        out.push('\n');
+    }
+    for child in el_ref.children() {
+        if out.len() >= max_chars {
+            return;
+        }
+        match child.value() {
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    walk_visible_element(child_el, out, max_chars);
+                }
+            }
+            Node::Text(txt) => {
+                let rem = max_chars.saturating_sub(out.len());
+                if rem > 0 {
+                    let s: &str = txt;
+                    if s.len() <= rem {
+                        out.push_str(s);
+                    } else {
+                        for ch in s.chars() {
+                            if out.len() + ch.len_utf8() > max_chars {
+                                break;
+                            }
+                            out.push(ch);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.len() < max_chars {
+        if is_break_html_tag(&tag) {
+            out.push('\n');
+        } else if matches!(tag.as_str(), "td" | "th") {
+            out.push_str(" | ");
+        }
+    }
+}
+
+/// Extract clean visible text from an HTML page using `scraper`, skipping `<script>`/`<style>`/`<svg>`.
+pub fn extract_html_visible_text(raw_bytes: &[u8], max_chars: usize) -> String {
+    let html_str = String::from_utf8_lossy(raw_bytes);
+    let document = Html::parse_document(&html_str);
+    let mut raw_out = String::new();
+    walk_visible_element(document.root_element(), &mut raw_out, max_chars);
+
+    let normalized = raw_out.replace('\u{00a0}', " ");
+    normalized
+        .lines()
+        .map(collapse_ws)
+        .filter(|ln| !ln.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Narrow heuristic for HTTP/WAF "Access Denied" block pages that avoids false positives on
+/// legitimate court/RTI public documents discussing "access denied" in body prose.
+pub fn is_access_denied_block_page(raw_bytes: &[u8], snippet_lower: &str) -> bool {
+    if !snippet_lower.contains("access denied") {
+        return false;
+    }
+    if ACCESS_DENIED_TITLE_H1_RE.is_match(snippet_lower) {
+        return true;
+    }
+    if raw_bytes.len() <= 4096 {
+        if ACCESS_DENIED_WAF_CUES
+            .iter()
+            .any(|cue| snippet_lower.contains(cue))
+        {
+            return true;
+        }
+        let visible = extract_html_visible_text(raw_bytes, 2048);
+        if visible.chars().count() <= 400 && visible.to_ascii_lowercase().contains("access denied")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn month_num(m3: &str) -> i32 {
+    match m3 {
+        "JAN" => 1,
+        "FEB" => 2,
+        "MAR" => 3,
+        "APR" => 4,
+        "MAY" => 5,
+        "JUN" => 6,
+        "JUL" => 7,
+        "AUG" => 8,
+        "SEP" => 9,
+        "OCT" => 10,
+        "NOV" => 11,
+        "DEC" => 12,
+        _ => 3,
+    }
+}
+
+fn extract_table_rows_scraper(
+    html_str: &str,
+    max_rows: usize,
+    source_ref: &str,
+) -> Result<Vec<Vec<String>>, ConnectorError> {
+    static TR_SEL: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("tr").expect("valid tr selector"));
+
+    let doc = Html::parse_document(html_str);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    const MAX_CELL_CHARS: usize = 8192;
+
+    for tr in doc.select(&TR_SEL) {
+        let mut cells: Vec<String> = Vec::new();
+        // Collect direct td/th children (avoiding nested-table cell duplication)
+        for child in tr.children() {
+            if let Some(el) = ElementRef::wrap(child) {
+                let tag = el.value().name();
+                if tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th") {
+                    let raw_text: String = el.text().collect();
+                    let bounded = truncate_chars(&raw_text, MAX_CELL_CHARS);
+                    cells.push(collapse_ws(&bounded));
+                }
+            }
+        }
+        if cells.iter().any(|c| !c.is_empty()) {
+            if rows.len() >= max_rows {
+                return Err(ConnectorError::RowLimitExceeded(format!(
+                    "HTML table in {source_ref} exceeds maximum row cap ({max_rows})."
+                )));
+            }
+            rows.push(cells);
+        }
+    }
+    Ok(rows)
+}
+
+/// Extract structured tables (CGA monthly accounts or generic HTML tables) from official HTML pages.
+pub fn parse_html_bytes(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_parse_rows: usize,
+) -> Result<ParsedFormatTuple, ConnectorError> {
+    let text = String::from_utf8_lossy(raw_bytes);
+    let preview = truncate_chars(&text, 8192);
+    let rows_cells = extract_table_rows_scraper(&text, max_parse_rows, source_ref)?;
+
+    let header_probe: String = rows_cells
+        .iter()
+        .take(25)
+        .map(|r| r.join(" "))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let fy_caps = CGA_FY_RE.captures(&header_probe);
+    let fy_label = if let Some(ref c) = fy_caps {
+        let end = &c[2];
+        let suffix = &end[end.len().saturating_sub(2)..];
+        format!("FY {}-{suffix}", &c[1])
+    } else {
+        "FY 2024-25".to_string()
+    };
+
+    let mut months_elapsed_fy: i32 = 12;
+    let mut report_month_label = "March".to_string();
+    if let Some(c) = CGA_UPTO_RE.captures(&header_probe) {
+        let m_word = c[1].trim();
+        let m_key: String = m_word.chars().take(3).collect::<String>().to_ascii_uppercase();
+        let cal_month = month_num(&m_key);
+        let mut titled = m_word.to_ascii_lowercase();
+        if let Some(first) = titled.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        report_month_label = format!("{titled} {}", &c[2]);
+        months_elapsed_fy = if cal_month >= 4 {
+            cal_month - 3
+        } else {
+            cal_month + 9
+        };
+    }
+
+    let is_cga = source_ref.to_ascii_lowercase().contains("cga")
+        || (fy_caps.is_some()
+            && rows_cells
+                .iter()
+                .any(|r| r.join(" ").contains("Revenue Expenditure")));
+    let source_url = if is_http_url(source_ref) {
+        source_ref.to_string()
+    } else {
+        "https://cga.nic.in".to_string()
+    };
+
+    if is_cga {
+        let mut cga_records = Vec::new();
+        for (idx, cells) in rows_cells.iter().enumerate() {
+            if cells.len() < 4 {
+                continue;
+            }
+            let mut desc = String::new();
+            let mut desc_idx: Option<usize> = None;
+            for (ci, cell) in cells.iter().take(3).enumerate() {
+                let low = cell.to_ascii_lowercase();
+                if ALPHA3_RE.is_match(cell)
+                    && !matches!(low.as_str(), "(details)" | "rs." | "current" | "coppy**")
+                {
+                    desc = cell.clone();
+                    desc_idx = Some(ci);
+                    break;
+                }
+            }
+            let Some(di) = desc_idx else {
+                continue;
+            };
+            let desc_low = desc.to_ascii_lowercase();
+            if desc_low.starts_with("budget estimates") || desc_low.starts_with("actuals") {
+                continue;
+            }
+
+            let mut num_vals: Vec<f64> = Vec::new();
+            let mut pct_vals: Vec<f64> = Vec::new();
+            for cell in &cells[di + 1..] {
+                let c = cell.trim();
+                if c.is_empty() || c.eq_ignore_ascii_case("(details)") {
+                    continue;
+                }
+                if c.contains('%') {
+                    let cleaned_pct = c.replace(['(', ')', '%', ' '], "");
+                    if let Ok(v) = cleaned_pct.parse::<f64>() {
+                        if v.is_finite() {
+                            pct_vals.push(v);
+                        }
+                    }
+                } else {
+                    let cleaned_num = c.replace([',', ' '], "");
+                    if NUM_RE.is_match(&cleaned_num) {
+                        if let Ok(v) = cleaned_num.parse::<f64>() {
+                            if v.is_finite() {
+                                num_vals.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+            if num_vals.len() < 2 {
+                continue;
+            }
+            let be_cr = num_vals[0];
+            let actual_cr = num_vals[1];
+            let actual_pct = pct_vals
+                .first()
+                .copied()
+                .unwrap_or_else(|| if be_cr != 0.0 { actual_cr / be_cr * 100.0 } else { 0.0 });
+            let coppy_pct = pct_vals.get(1).copied();
+
+            let demand_suffix = if !cells[0].is_empty() && cells[0] != "." {
+                cells[0].clone()
+            } else {
+                (idx + 1).to_string()
+            };
+
+            let mut rec = Map::new();
+            rec.insert("record_type".into(), Value::String("cga_monthly_account".into()));
+            rec.insert("demand_no".into(), Value::String(format!("CGA-{demand_suffix}")));
+            rec.insert("ministry_name".into(), Value::String(desc.clone()));
+            rec.insert("entity_name".into(), Value::String(desc));
+            rec.insert(
+                "be_crore".into(),
+                Number::from_f64(be_cr).map(Value::Number).unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "re_crore".into(),
+                Number::from_f64(be_cr).map(Value::Number).unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "actual_crore".into(),
+                Number::from_f64(actual_cr).map(Value::Number).unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "actual_to_be_pct".into(),
+                Number::from_f64((actual_pct * 100.0).round() / 100.0)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "coppy_pct".into(),
+                coppy_pct
+                    .and_then(|v| Number::from_f64((v * 100.0).round() / 100.0))
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
+            );
+            rec.insert("months_elapsed_fy".into(), Value::Number(months_elapsed_fy.into()));
+            rec.insert("report_period".into(), Value::String(report_month_label.clone()));
+            rec.insert("fiscal_year".into(), Value::String(fy_label.clone()));
+            rec.insert("jurisdiction".into(), Value::String("Union of India".into()));
+            rec.insert("source_url".into(), Value::String(source_url.clone()));
+            rec.insert("source_row_index".into(), Value::Number(((idx + 1) as u64).into()));
+            cga_records.push(rec);
+        }
+        if !cga_records.is_empty() {
+            return Ok((cga_records, preview, "html_table".to_string()));
+        }
+    }
+
+    let mut generic_records = Vec::new();
+    let mut headers: Vec<String> = Vec::new();
+    for (idx, cells) in rows_cells.iter().enumerate() {
+        let row_no = idx + 1;
+        if headers.is_empty()
+            && cells.len() >= 3
+            && cells.iter().filter(|c| ALPHA_RE.is_match(c)).count() >= 2
+        {
+            headers = cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    if c.is_empty() {
+                        format!("col_{i}")
+                    } else {
+                        c.clone()
+                    }
+                })
+                .collect();
+            continue;
+        }
+        if !headers.is_empty() && cells.len() == headers.len() {
+            let mut row_map = Map::new();
+            for (h, c) in headers.iter().zip(cells.iter()) {
+                row_map.insert(h.clone(), Value::String(c.clone()));
+            }
+            row_map
+                .entry("source_url".to_string())
+                .or_insert_with(|| Value::String(source_url.clone()));
+            row_map
+                .entry("source_row_index".to_string())
+                .or_insert_with(|| Value::Number((row_no as u64).into()));
+            generic_records.push(row_map);
+        }
+    }
+
+    Ok((generic_records, preview, "html_table".to_string()))
+}
+
+// ============================================================================
+// 7. PDF text extraction (pure Rust `lopdf` + optional `pdftotext` fallback)
+// ============================================================================
+
+/// Pure-Rust page-by-page PDF text extractor using `lopdf`.
+pub fn extract_pdf_pages_pure_rust(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_pdf_pages: usize,
+    max_pdf_chars: usize,
+) -> Result<Vec<PdfPage>, ConnectorError> {
+    let doc = PdfDocument::load_mem(raw_bytes)
+        .map_err(|e| ConnectorError::Parse(format!("Failed to parse PDF {source_ref}: {e}")))?;
+
+    let pages_map = doc.get_pages();
+    let num_pages = pages_map.len();
+    if num_pages > max_pdf_pages {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} has {num_pages} pages, exceeding cap of {max_pdf_pages} pages."
+        )));
+    }
+
+    let mut out = Vec::with_capacity(num_pages);
+    let mut total_chars = 0usize;
+    for (idx, (&page_num, _)) in pages_map.iter().enumerate() {
+        let page_text = doc
+            .extract_text(&[page_num])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        total_chars = total_chars.saturating_add(page_text.chars().count());
+        if total_chars > max_pdf_chars {
+            return Err(ConnectorError::PdfLimitExceeded(format!(
+                "PDF document {source_ref} extracted text exceeded cap of {max_pdf_chars} characters."
+            )));
+        }
+        out.push(PdfPage {
+            page: idx + 1,
+            raw_text: page_text,
+        });
+    }
+    Ok(out)
+}
+
+fn pdftotext_fallback_enabled(explicit: Option<bool>) -> bool {
+    if let Some(flag) = explicit {
+        return flag;
+    }
+    match std::env::var("AIWATCHDOGS_PDFTOTEXT_FALLBACK") {
+        Ok(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
+fn pdf_text_looks_empty_or_garbled(pages: &[PdfPage]) -> bool {
+    let mut total_chars = 0usize;
+    let mut bad_chars = 0usize;
+    let mut alnum_chars = 0usize;
+    for p in pages {
+        for ch in p.raw_text.chars() {
+            total_chars += 1;
+            if ch == '\u{fffd}' || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
+                bad_chars += 1;
+            }
+            if ch.is_alphanumeric() {
+                alnum_chars += 1;
+            }
+        }
+    }
+    if total_chars == 0 || alnum_chars == 0 {
+        return true;
+    }
+    (bad_chars * 100) / total_chars >= 25
+}
+
+fn run_pdftotext_fallback(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_pdf_pages: usize,
+    max_pdf_chars: usize,
+) -> Result<Vec<PdfPage>, ConnectorError> {
+    let mut tmp = NamedTempFile::new()?;
+    tmp.write_all(raw_bytes)?;
+    tmp.flush()?;
+
+    // Safe direct exec with no shell interpolation; `--` guards filename parsing.
+    let mut child = Command::new("pdftotext")
+        .arg("-layout")
+        .arg("-enc")
+        .arg("UTF-8")
+        .arg("--")
+        .arg(tmp.path())
+        .arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let max_stdout_bytes = (max_pdf_chars.saturating_mul(4)).saturating_add(4096) as u64;
+    let mut stdout_buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout.take(max_stdout_bytes).read_to_end(&mut stdout_buf)?;
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(ConnectorError::Parse(format!(
+            "pdftotext failed with exit status {status} on {source_ref}"
+        )));
+    }
+
+    let full_text = String::from_utf8_lossy(&stdout_buf);
+    // pdftotext separates pages with ASCII form-feed `\x0c` (and emits a trailing `\x0c`).
+    let mut raw_pages: Vec<&str> = full_text.split('\u{000c}').collect();
+    if raw_pages.len() > 1 && raw_pages.last().is_some_and(|p| p.trim().is_empty()) {
+        raw_pages.pop();
+    }
+    if raw_pages.len() > max_pdf_pages {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} has {} pages, exceeding cap of {max_pdf_pages} pages.",
+            raw_pages.len()
+        )));
+    }
+
+    let mut pages = Vec::with_capacity(raw_pages.len());
+    let mut total_chars = 0usize;
+    for (idx, p) in raw_pages.into_iter().enumerate() {
+        let cleaned = p.trim().to_string();
+        total_chars = total_chars.saturating_add(cleaned.chars().count());
+        if total_chars > max_pdf_chars {
+            return Err(ConnectorError::PdfLimitExceeded(format!(
+                "PDF document {source_ref} extracted text exceeded cap of {max_pdf_chars} characters."
+            )));
+        }
+        pages.push(PdfPage {
+            page: idx + 1,
+            raw_text: cleaned,
+        });
+    }
+    Ok(pages)
+}
+
+/// Extract PDF text page-by-page using pure Rust `lopdf`, optionally falling back to external
+/// `pdftotext -layout` (no shell!) when `lopdf` yields empty/garbled text on CID-font PDFs.
+pub fn extract_pdf_pages_with_fallback(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_pdf_pages: usize,
+    max_pdf_chars: usize,
+    allow_pdftotext_fallback: Option<bool>,
+) -> Result<Vec<PdfPage>, ConnectorError> {
+    let pure_res = extract_pdf_pages_pure_rust(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars);
+    let fallback_allowed = pdftotext_fallback_enabled(allow_pdftotext_fallback);
+
+    match pure_res {
+        Ok(pages) => {
+            if fallback_allowed && pdf_text_looks_empty_or_garbled(&pages) {
+                match run_pdftotext_fallback(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars) {
+                    Ok(fb_pages) if !pdf_text_looks_empty_or_garbled(&fb_pages) => {
+                        tracing::debug!(
+                            source = source_ref,
+                            pages = fb_pages.len(),
+                            "Used pdftotext fallback for complex PDF"
+                        );
+                        return Ok(fb_pages);
+                    }
+                    Err(ConnectorError::PdfLimitExceeded(msg)) => {
+                        return Err(ConnectorError::PdfLimitExceeded(msg));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(pages)
+        }
+        Err(ConnectorError::PdfLimitExceeded(msg)) => Err(ConnectorError::PdfLimitExceeded(msg)),
+        Err(pure_err) => {
+            if fallback_allowed && raw_bytes.starts_with(b"%PDF-") {
+                match run_pdftotext_fallback(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars) {
+                    Ok(fb_pages) => {
+                        tracing::debug!(
+                            source = source_ref,
+                            pages = fb_pages.len(),
+                            "Recovered PDF via pdftotext fallback"
+                        );
+                        return Ok(fb_pages);
+                    }
+                    Err(ConnectorError::PdfLimitExceeded(msg)) => {
+                        return Err(ConnectorError::PdfLimitExceeded(msg));
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(pure_err)
+        }
+    }
+}
+
+/// Extract PDF `/Info` dictionary string values for pre-cache PII inspection.
+pub(crate) fn extract_pdf_metadata_strings(raw_bytes: &[u8]) -> Vec<String> {
+    let Ok(doc) = PdfDocument::load_mem(raw_bytes) else {
+        return Vec::new();
+    };
+    let Ok(info_ref) = doc.trailer.get(b"Info") else {
+        return Vec::new();
+    };
+    let info_dict = match info_ref {
+        lopdf::Object::Dictionary(d) => Some(d),
+        lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        _ => None,
+    };
+    let Some(dict) = info_dict else {
+        return Vec::new();
+    };
+    let mut vals = Vec::new();
+    for (_, obj) in dict.iter() {
+        match obj {
+            lopdf::Object::String(bytes, _) => {
+                if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+                    vals.push(decode_utf16_be(rest));
+                } else if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+                    vals.push(decode_utf16_le(rest));
+                } else {
+                    vals.push(String::from_utf8_lossy(bytes).into_owned());
+                }
+            }
+            lopdf::Object::Name(bytes) => {
+                vals.push(String::from_utf8_lossy(bytes).into_owned());
+            }
+            _ => {}
+        }
+    }
+    vals
+}
+
+/// Convert extracted PDF pages into canonical dataset records, preview text, and `pages=1-N` locator.
+pub fn parse_pdf_bytes(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_pdf_pages: usize,
+    max_pdf_chars: usize,
+    allow_pdftotext_fallback: Option<bool>,
+) -> Result<ParsedFormatTuple, ConnectorError> {
+    let pages = extract_pdf_pages_with_fallback(
+        raw_bytes,
+        source_ref,
+        max_pdf_pages,
+        max_pdf_chars,
+        allow_pdftotext_fallback,
+    )?;
+    let num_pages = pages.len();
+    let source_url = if is_http_url(source_ref) {
+        source_ref.to_string()
+    } else {
+        "https://cag.gov.in".to_string()
+    };
+    let jurisdiction = infer_ocds_jurisdiction(source_ref, None);
+
+    let mut records = Vec::with_capacity(num_pages);
+    let mut preview_chunks = Vec::new();
+    let mut preview_chars = 0usize;
+
+    for p in pages {
+        if preview_chars < 65_536 {
+            let take_n = 65_536 - preview_chars;
+            let snippet = truncate_chars(&p.raw_text, take_n);
+            preview_chars += snippet.chars().count();
+            preview_chunks.push(snippet);
+        }
+        let mut rec = Map::new();
+        rec.insert("page".into(), Value::Number((p.page as u64).into()));
+        rec.insert("raw_text".into(), Value::String(p.raw_text));
+        rec.insert("source_ref".into(), Value::String(source_ref.to_string()));
+        rec.insert("source_url".into(), Value::String(source_url.clone()));
+        rec.insert("jurisdiction".into(), Value::String(jurisdiction.clone()));
+        records.push(rec);
+    }
+
+    Ok((
+        records,
+        preview_chunks.join("\n\n"),
+        format!("pages=1-{num_pages}"),
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn build_minimal_test_pdf(text: &str) -> Vec<u8> {
+    use lopdf::{dictionary, Object, Stream};
+
+    let mut doc = PdfDocument::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! {
+            "F1" => font_id,
+        },
+    });
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+    let content_bytes = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET").into_bytes();
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    let pages = dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![page_id.into()],
+        "Count" => 1,
+    };
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut buf = Vec::new();
+    doc.save_to(&mut buf).expect("save test pdf");
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decompress::{
+        DEFAULT_MAX_COMPRESSION_RATIO, DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_ZIP_MEMBERS,
+    };
+    use serde_json::json;
+    use zip::write::SimpleFileOptions;
+
+    fn make_xlsx(sheets: &[(&str, &str)], rel_target_prefix: &str) -> Vec<u8> {
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let pkg_rns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+
+            let mut wb_sheets = String::new();
+            let mut rels = String::new();
+            for (idx, (name, xml)) in sheets.iter().enumerate() {
+                let n = idx + 1;
+                wb_sheets.push_str(&format!(
+                    r#"<sheet name="{name}" sheetId="{n}" r:id="rId{n}"/>"#
+                ));
+                rels.push_str(&format!(
+                    r#"<Relationship Id="rId{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{rel_target_prefix}sheet{n}.xml"/>"#
+                ));
+                zw.start_file(format!("xl/worksheets/sheet{n}.xml"), opts)
+                    .expect("sheet");
+                zw.write_all(xml.as_bytes()).expect("write sheet");
+            }
+            let wb = format!(
+                r#"<?xml version="1.0"?><workbook xmlns="{ns}" xmlns:r="{rns}"><sheets>{wb_sheets}</sheets></workbook>"#
+            );
+            let rels_xml = format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{pkg_rns}">{rels}</Relationships>"#
+            );
+            zw.start_file("xl/workbook.xml", opts).expect("wb");
+            zw.write_all(wb.as_bytes()).expect("write wb");
+            zw.start_file("xl/_rels/workbook.xml.rels", opts)
+                .expect("rels");
+            zw.write_all(rels_xml.as_bytes()).expect("write rels");
+            zw.start_file("[Content_Types].xml", opts).expect("ct");
+            zw.write_all(b"<Types/>").expect("write ct");
+            zw.finish().expect("finish xlsx");
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn csv_hash_headers_comments_multiline_and_tabs() {
+        let (r1, _) = parse_csv_bytes(b"#,Name,Amount\n1,Alpha,100\n", "test.csv", 100).expect("ok");
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].get("#"), Some(&json!("1")));
+        assert_eq!(r1[0].get("Name"), Some(&json!("Alpha")));
+
+        let (r2, _) =
+            parse_csv_bytes(b"#ID,Name,Amount\n42,Beta,200\n", "test.csv", 100).expect("ok");
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].get("#ID"), Some(&json!("42")));
+
+        let (r3, _) = parse_csv_bytes(
+            b"# Exported by NIC portal on Jan 1, 2026\nID,Name,Amount\n7,Gamma,300\n",
+            "test.csv",
+            100,
+        )
+        .expect("ok");
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3[0].get("ID"), Some(&json!("7")));
+
+        let (r4, _) = parse_csv_bytes(
+            b"\"Sl.\nNo.\",Name,Amount\n1,Delta,400\n",
+            "test.csv",
+            100,
+        )
+        .expect("ok");
+        assert_eq!(r4.len(), 1);
+        assert_eq!(r4[0].get("Name"), Some(&json!("Delta")));
+        assert_eq!(r4[0].get("Amount"), Some(&json!("400")));
+
+        // Tab-delimited sniffing
+        let (r5, _) =
+            parse_csv_bytes(b"Dept\tScheme\tAmount\nHealth\tClinic\t500\n", "primary-source", 100)
+                .expect("ok");
+        assert_eq!(r5.len(), 1);
+        assert_eq!(r5[0].get("Dept"), Some(&json!("Health")));
+        assert_eq!(r5[0].get("Amount"), Some(&json!("500")));
+    }
+
+    #[test]
+    fn xlsx_missing_r_attribute_and_relative_target_normalization() {
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let no_r_sheet = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+            <row><c t="inlineStr"><is><t>Dept</t></is></c><c t="inlineStr"><is><t>Spend</t></is></c></row>
+            <row><c t="inlineStr"><is><t>Education</t></is></c><c><v>750</v></c></row>
+            </sheetData></worksheet>"#
+        );
+        let xlsx = make_xlsx(&[("Data", &no_r_sheet)], "../xl/worksheets/");
+        let parsed = parse_xlsx_bytes(
+            &xlsx,
+            "test.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect("parse xlsx");
+        assert_eq!(parsed.format, "xlsx");
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(parsed.records[0].get("Dept"), Some(&json!("Education")));
+        assert_eq!(parsed.records[0].get("Spend"), Some(&json!("750")));
+
+        // Reject escaping archive root!
+        assert_eq!(resolve_xlsx_rel_target("../../etc/passwd"), None);
+        assert_eq!(
+            resolve_xlsx_rel_target("../xl/worksheets/sheet1.xml"),
+            Some("xl/worksheets/sheet1.xml".to_string())
+        );
+        assert_eq!(
+            resolve_xlsx_rel_target("/xl/worksheets/sheet2.xml"),
+            Some("xl/worksheets/sheet2.xml".to_string())
+        );
+    }
+
+    #[test]
+    fn xml_doctype_entity_billion_laughs_and_utf16_rejected() {
+        let payloads: Vec<Vec<u8>> = vec![
+            b"<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><root>&xxe;</root>".to_vec(),
+            b"<?xml version=\"1.0\"?><!DOCTYPE lolz [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;\">]><lolz>&lol2;</lolz>".to_vec(),
+            // UTF-16LE with BOM
+            {
+                let mut out = vec![0xff, 0xfe];
+                for u in "<?xml version=\"1.0\" encoding=\"UTF-16\"?><!DOCTYPE foo><root/>".encode_utf16() {
+                    out.extend_from_slice(&u.to_le_bytes());
+                }
+                out
+            },
+            // UTF-16BE with BOM
+            {
+                let mut out = vec![0xfe, 0xff];
+                for u in "<?xml version=\"1.0\" encoding=\"UTF-16\"?><!ENTITY x \"y\"><root/>".encode_utf16() {
+                    out.extend_from_slice(&u.to_be_bytes());
+                }
+                out
+            },
+        ];
+
+        for p in &payloads {
+            let err = check_xml_safe(p, "evil.xml").expect_err("must reject unsafe xml");
+            assert!(matches!(err, ConnectorError::UnsafeXml(_)));
+        }
+
+        // Benign XML with predefined entities passes
+        assert!(check_xml_safe(b"<?xml version=\"1.0\"?><root a=\"1 &amp; 2\">ok &lt;3&gt;</root>", "ok.xml").is_ok());
+    }
+
+    #[test]
+    fn format_sniffing_extensionless_and_soft_404() {
+        assert_eq!(
+            infer_format(b"dept,scheme,amount\nHealth,Clinic,50000\n", "primary-source", "", ""),
+            "csv"
+        );
+        assert_eq!(
+            infer_format(b"dept\tscheme\tamount\nHealth\tClinic\t50000\n", "primary-source", "", ""),
+            "csv"
+        );
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let sheet = format!(r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData/></worksheet>"#);
+        let xlsx = make_xlsx(&[("Sheet1", &sheet)], "worksheets/");
+        assert_eq!(infer_format(&xlsx, "primary-source", "", ""), "xlsx");
+        assert_eq!(infer_format(b"%PDF-1.7\n...", "primary-source", "", ""), "pdf");
+        assert_eq!(
+            infer_format(b"<?xml version=\"1.0\"?><root/>", "primary-source", "", ""),
+            "xml"
+        );
+        assert_eq!(
+            infer_format(b"<!DOCTYPE html><html></html>", "primary-source", "", ""),
+            "html"
+        );
+        // Soft-404 HTML is NEVER overridden by .csv/.json URL extension
+        let soft_404 = b"<!DOCTYPE html><html><head><title>404</title></head><body>Not found</body></html>";
+        assert_eq!(
+            infer_format(soft_404, "https://portal.gov.in/report.csv", "text/html; charset=utf-8", ""),
+            "html"
+        );
+        assert_eq!(
+            infer_format(soft_404, "https://portal.gov.in/data.json", "text/html", ""),
+            "html"
+        );
+    }
+
+    #[test]
+    fn access_denied_heuristic_allows_rti_prose_blocks_waf() {
+        let mut rti_html = String::from(
+            "<!DOCTYPE html><html><head><title>CIC Order Appeal 1234/2025</title></head><body>\
+             <h1>Central Information Commission Order</h1>\
+             <p>The appellant challenged the CPIO order in which access denied under Section 8(1)(j) was cited. ",
+        );
+        for _ in 0..200 {
+            rti_html.push_str("Public accountability context. ");
+        }
+        rti_html.push_str("</p></body></html>");
+        assert!(!is_access_denied_block_page(
+            rti_html.as_bytes(),
+            &rti_html.to_ascii_lowercase()
+        ));
+
+        let waf_html = "<!DOCTYPE html><html><head><title>Access Denied</title></head><body>\
+                        <h1>Access Denied</h1><p>You don't have permission to access this server. Reference #18.abc</p>\
+                        </body></html>";
+        assert!(is_access_denied_block_page(
+            waf_html.as_bytes(),
+            &waf_html.to_ascii_lowercase()
+        ));
+    }
+
+    #[test]
+    fn pdf_pure_rust_and_fallback_extraction() {
+        let pdf_bytes = build_minimal_test_pdf("CAG Audit Report FY 2024-25 Total Rs 500 Crore");
+        let pages_pure =
+            extract_pdf_pages_pure_rust(&pdf_bytes, "cag.pdf", 100, 100_000).expect("pure rust pdf");
+        assert_eq!(pages_pure.len(), 1);
+        assert!(
+            pages_pure[0].raw_text.contains("CAG Audit Report"),
+            "extracted: {:?}",
+            pages_pure[0].raw_text
+        );
+
+        let pages_fb = extract_pdf_pages_with_fallback(&pdf_bytes, "cag.pdf", 100, 100_000, Some(true))
+            .expect("with fallback");
+        assert_eq!(pages_fb.len(), 1);
+        assert!(pages_fb[0].raw_text.contains("CAG Audit Report"));
+
+        // Page cap enforced
+        let err = extract_pdf_pages_pure_rust(&pdf_bytes, "cag.pdf", 0, 100_000)
+            .expect_err("page cap 0 must fail");
+        assert!(matches!(err, ConnectorError::PdfLimitExceeded(_)));
+
+        // Explicit fallback disabled works cleanly
+        let pages_no_fb = extract_pdf_pages_with_fallback(&pdf_bytes, "cag.pdf", 100, 100_000, Some(false))
+            .expect("no fallback");
+        assert_eq!(pages_no_fb.len(), 1);
+    }
+
+    #[test]
+    fn xlsx_shared_strings_and_tenders_awards_auto_join() {
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let pkg_rns = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+        let sst = format!(
+            r#"<?xml version="1.0"?><sst xmlns="{ns}"><si><t>ocid</t></si><si><t>tender/id</t></si><si><t>buyer/name</t></si><si><t>awards/0/value/amount</t></si><si><t>ocds-hp-1</t></si><si><t>HP-T1</t></si><si><t>HP Health</t></si></sst>"#
+        );
+        let tenders = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+            <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row>
+            <row r="2"><c r="A2" t="s"><v>4</v></c><c r="B2" t="s"><v>5</v></c><c r="C2" t="s"><v>6</v></c></row>
+            </sheetData></worksheet>"#
+        );
+        let awards = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData>
+            <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>3</v></c></row>
+            <row r="2"><c r="A2" t="s"><v>4</v></c><c r="B2"><v>925000</v></c></row>
+            </sheetData></worksheet>"#
+        );
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(sst.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(tenders.as_bytes()).unwrap();
+            zw.start_file("xl/worksheets/sheet2.xml", opts).unwrap();
+            zw.write_all(awards.as_bytes()).unwrap();
+            let wb = format!(
+                r#"<?xml version="1.0"?><workbook xmlns="{ns}" xmlns:r="{rns}"><sheets><sheet name="tenders" sheetId="1" r:id="rId1"/><sheet name="awards" sheetId="2" r:id="rId2"/></sheets></workbook>"#
+            );
+            let rels = format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="{pkg_rns}"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>"#
+            );
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(wb.as_bytes()).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(rels.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let parsed = parse_xlsx_bytes(
+            &cursor.into_inner(),
+            "https://hptenders.gov.in/hp_health.xlsx",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            DEFAULT_MAX_ZIP_MEMBERS,
+            DEFAULT_MAX_PARSE_ROWS,
+            None,
+        )
+        .expect("parse xlsx ocds");
+        assert_eq!(parsed.format, "xlsx_ocds");
+        assert_eq!(parsed.source_locator, "sheets=tenders+awards");
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(parsed.records[0].get("buyer_name"), Some(&json!("HP Health")));
+        assert_eq!(parsed.records[0].get("award_value_inr"), Some(&json!(925000.0)));
+        assert_eq!(
+            parsed.records[0].get("jurisdiction"),
+            Some(&json!("State:Himachal Pradesh"))
+        );
+    }
+
+    #[test]
+    fn worldbank_procnotices_and_cga_html_table_parsing() {
+        let wb_json = serde_json::to_vec(&json!({
+            "procnotices": [
+                {
+                    "id": "OP001",
+                    "bid_reference_no": "IN-ROAD-01",
+                    "procurement_method_code": "RFB",
+                    "procurement_method_name": "Request for Bids",
+                    "agency_name": "Assam PWD",
+                    "notice_text": "<div>Ref: IN-ROAD-01</div><h3>Awarded Bidder(s)</h3><p>Name: Alpha Civil (123456)</p><p>Signed Contract Price: INR 5,000,000</p><h3>Evaluated Bidder(s)</h3><p>Name: Beta Infra (654321)</p><h3>Rejected Bidder(s)</h3><p>Name: Gamma Works (999999)</p>"
+                },
+                {
+                    "id": "OP002",
+                    "bid_reference_no": "IN-ROAD-02",
+                    "procurement_method_code": "RFB",
+                    "notice_text": "<div>Ref: IN-ROAD-02</div><h3>Awarded Bidder(s)</h3><p>Name: Solo Co (111111)</p>"
+                },
+                {
+                    "id": "OP003",
+                    "bid_reference_no": "MISSING-REF",
+                    "notice_text": "<div>Corrupt unrelated notice</div>"
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed = parse_json_bytes(&wb_json, "https://projects.worldbank.org/api", 100).unwrap();
+        assert_eq!(parsed.format, "worldbank_procnotices_json");
+        assert_eq!(parsed.records.len(), 2, "corrupt OP003 must be dropped");
+        assert_eq!(parsed.records[0].get("bid_count"), Some(&json!(3)));
+        assert_eq!(parsed.records[0].get("qualified_bid_count"), Some(&json!(2)));
+        assert_eq!(parsed.records[0].get("award_value_inr"), Some(&json!(5_000_000.0)));
+        // Awarded-only RFB must NOT be misclassified as 1 bid!
+        assert_eq!(parsed.records[1].get("bid_count"), Some(&Value::Null));
+
+        let cga_html = b"<table><tr><td>Budget Estimates 2024-25</td><td>Actuals upto January, 2025</td><td>%</td><td>COPPY**</td></tr>\
+            <tr><td>1</td><td>Revenue Expenditure</td><td>37,00,000</td><td>28,00,000</td><td>75.68%</td><td>74.10%</td></tr></table>";
+        let (cga_recs, _, fmt) = parse_html_bytes(cga_html, "https://cga.nic.in/monthly.html", 100).unwrap();
+        assert_eq!(fmt, "html_table");
+        assert_eq!(cga_recs.len(), 1);
+        assert_eq!(cga_recs[0].get("fiscal_year"), Some(&json!("FY 2024-25")));
+        assert_eq!(cga_recs[0].get("months_elapsed_fy"), Some(&json!(10)));
+        assert_eq!(cga_recs[0].get("be_crore"), Some(&json!(3700000.0)));
+    }
+}

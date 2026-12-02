@@ -72,8 +72,21 @@ export function HeroEyebrowRow({
     startX: 0,
     scrollLeft: 0,
   });
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const toast = useToast();
   const joinPrompt = buildCanonicalJoinPrompt();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!revealOpen) return;
@@ -95,10 +108,17 @@ export function HeroEyebrowRow({
 
   const handleCopyOneLine = async () => {
     const ok = await copyToClipboard(joinPrompt);
+    if (!mountedRef.current) return;
     if (ok) {
       setCopied(true);
       toast('Copied 1-line onboarding instruction — paste into Claude Code, Antigravity, Codex, Cursor, Hermes Agent, or Gemini CLI');
-      window.setTimeout(() => setCopied(false), 2200);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 2200);
     }
   };
 

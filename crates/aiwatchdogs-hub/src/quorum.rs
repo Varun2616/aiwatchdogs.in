@@ -1,0 +1,896 @@
+//! Shared 3-of-3 pairwise cross-harness, cross-model, and Sybil-resistant peer-verification quorum rules.
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+pub const DEFAULT_REQUIRED_QUORUM: usize = 3;
+pub const TASK_PROGRESS_WEIGHT: f64 = 70.0;
+pub const REVIEW_PROGRESS_WEIGHT: f64 = 30.0;
+
+pub const CANONICAL_CHECKS: &[&str] = &[
+    "bytes_digest",
+    "deterministic_reproduction",
+    "metric_tolerance",
+    "neutrality_privacy",
+];
+
+pub const LEGACY_CHECK_TO_CANONICAL: &[(&str, &str)] = &[
+    ("provenance_ok", "bytes_digest"),
+    ("math_reproduced", "deterministic_reproduction"),
+    ("rule_valid", "metric_tolerance"),
+    ("legal_pii_ok", "neutrality_privacy"),
+];
+
+pub const KNOWN_DISPUTE_VERDICTS: &[&str] = &[
+    "dispute",
+    "reject_false_positive",
+    "needs_review",
+    "flag_pii_or_legal",
+];
+
+pub const IN_REVIEW_FINDING_STATUSES: &[&str] = &[
+    "peer_review",
+    "raw_lead",
+    "needs_adjudication",
+];
+
+pub const RESOLVED_REVIEW_FINDING_STATUSES: &[&str] = &[
+    "verified",
+    "rti_filed",
+    "official_response_logged",
+    "disputed",
+    "retracted",
+    "retracted_false_positive",
+];
+
+static UNSUPPORTED_ENGINE_NOTE_RE: OnceLock<Regex> = OnceLock::new();
+
+pub fn unsupported_engine_note_re() -> &'static Regex {
+    UNSUPPORTED_ENGINE_NOTE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^\s*(?:(?:error|valueerror|runtimeerror|failed|skipped|warning|verification\s+failed|auto[-_\s]?dispute)\s*:\s*)?(?:unknown\s+methodology(?:[_\s]+code)?\b|unsupported\s+methodology(?:[_\s]+code)?\b|(?:this\s+cli\s+build\s+has\s+)?no\s+engine\s+for\s+methodology\b)",
+        )
+        .expect("UNSUPPORTED_ENGINE_NOTE_RE must compile")
+    })
+}
+
+pub fn is_unsupported_engine_note(notes: &str) -> bool {
+    unsupported_engine_note_re().is_match(notes)
+}
+
+pub fn norm_attr(val: &str) -> String {
+    val.trim().to_lowercase()
+}
+
+pub fn is_known_dispute_verdict(verdict: &str) -> bool {
+    let v = verdict.trim().to_lowercase();
+    KNOWN_DISPUTE_VERDICTS.contains(&v.as_str())
+}
+
+pub fn is_known_verdict(verdict: &str) -> bool {
+    let v = verdict.trim().to_lowercase();
+    v == "confirm" || KNOWN_DISPUTE_VERDICTS.contains(&v.as_str())
+}
+
+/// Return `true` when strict harness/model attribution is enforced for peer reviews.
+pub fn is_attribution_required() -> bool {
+    if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_ATTRIBUTION") {
+        let low = explicit.trim().to_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    let env_name = std::env::var("AIWATCHDOGS_ENV")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty()
+        || matches!(env_name.as_str(), "prod" | "production")
+    {
+        return true;
+    }
+    if matches!(
+        std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    ) {
+        return true;
+    }
+    let has_pg_url = !std::env::var("DATABASE_URL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+        || !std::env::var("POSTGRES_URL")
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
+    has_pg_url && !matches!(env_name.as_str(), "dev" | "development" | "test" | "local")
+}
+
+/// Return `true` when participants must carry either a registration IP hash or a verified GitHub ID.
+pub fn is_strict_sybil_identity_required() -> bool {
+    if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_IP_HASH_OR_GITHUB") {
+        let low = explicit.trim().to_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    is_attribution_required()
+}
+
+/// Exact integer check: `qualified / (qualified + disputes) >= 3/4` iff `4 * qualified >= 3 * (qualified + disputes)`.
+pub fn meets_consensus_threshold(qualified: usize, disputes: usize) -> bool {
+    let total = qualified.saturating_add(disputes);
+    total > 0 && qualified.saturating_mul(4) >= total.saturating_mul(3)
+}
+
+/// Normalize a single check state; missing values ALWAYS become `"unrecorded"`.
+pub fn normalize_check_state(raw: Option<&Value>, field_name: &str, strict: bool) -> Result<String, String> {
+    let Some(val) = raw else {
+        return Ok("unrecorded".to_string());
+    };
+    match val {
+        Value::Null => Ok("unrecorded".to_string()),
+        Value::Bool(b) => Ok(if *b { "pass" } else { "fail" }.to_string()),
+        Value::String(s) => {
+            let norm = s.trim().to_lowercase();
+            match norm.as_str() {
+                "pass" | "true" | "ok" | "passed" => Ok("pass".to_string()),
+                "fail" | "false" | "failed" => Ok("fail".to_string()),
+                "" | "unrecorded" | "unknown" | "none" | "null" | "n/a" => {
+                    Ok("unrecorded".to_string())
+                }
+                _ if strict => Err(format!(
+                    "checks.{field_name} must be 'pass', 'fail', or 'unrecorded'"
+                )),
+                _ => Ok("unrecorded".to_string()),
+            }
+        }
+        _ if strict => Err(format!(
+            "checks.{field_name} must be 'pass', 'fail', or 'unrecorded'"
+        )),
+        _ => Ok("unrecorded".to_string()),
+    }
+}
+
+/// Normalize verification checks to the 4 canonical tri-state keys.
+pub fn normalize_checks(raw: Option<&Value>, strict: bool) -> Result<HashMap<String, String>, String> {
+    let mut result: HashMap<String, String> = CANONICAL_CHECKS
+        .iter()
+        .map(|k| ((*k).to_string(), "unrecorded".to_string()))
+        .collect();
+    let Some(val) = raw else {
+        return Ok(result);
+    };
+    if val.is_null() {
+        return Ok(result);
+    }
+    let Some(obj) = val.as_object() else {
+        if strict {
+            return Err("verification.checks must be an object".to_string());
+        }
+        return Ok(result);
+    };
+    for &(legacy, canon) in LEGACY_CHECK_TO_CANONICAL {
+        if let Some(v) = obj.get(legacy) {
+            let state = normalize_check_state(Some(v), legacy, strict)?;
+            result.insert(canon.to_string(), state);
+        }
+    }
+    for &canon in CANONICAL_CHECKS {
+        if let Some(v) = obj.get(canon) {
+            let state = normalize_check_state(Some(v), canon, strict)?;
+            result.insert(canon.to_string(), state);
+        }
+    }
+    Ok(result)
+}
+
+pub fn all_checks_passed(checks: &HashMap<String, String>) -> bool {
+    CANONICAL_CHECKS
+        .iter()
+        .all(|k| checks.get(*k).map(String::as_str) == Some("pass"))
+}
+
+pub fn same_ip_sybil_conflict(
+    cand_verified: bool,
+    cand_gh_uid: &str,
+    cand_ip_hash: &str,
+    other_verified: bool,
+    other_gh_uid: &str,
+    other_ip_hash: &str,
+    require_ip_hash_or_github: bool,
+) -> bool {
+    let c_uid = norm_attr(cand_gh_uid);
+    let o_uid = norm_attr(other_gh_uid);
+    let c_ip = norm_attr(cand_ip_hash);
+    let o_ip = norm_attr(other_ip_hash);
+
+    // Two distinct GitHub-verified contributors on the same office/campus NAT are genuinely independent.
+    if cand_verified && other_verified && !c_uid.is_empty() && !o_uid.is_empty() && c_uid != o_uid {
+        return false;
+    }
+    if require_ip_hash_or_github {
+        let cand_has_id = !c_ip.is_empty() || (cand_verified && !c_uid.is_empty());
+        let other_has_id = !o_ip.is_empty() || (other_verified && !o_uid.is_empty());
+        if !cand_has_id || !other_has_id {
+            return true;
+        }
+    }
+    !(c_ip.is_empty() || o_ip.is_empty() || c_ip != o_ip)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParticipantIdentity {
+    pub source_label: String,
+    pub handle: String,
+    pub coding_agent: String,
+    pub coding_agent_model: String,
+    pub github_verified: bool,
+    pub github_user_id: String,
+    pub registered_ip_hash: String,
+}
+
+/// Validate pairwise independence of `(handle, coding_agent, coding_agent_model, github_user_id, registered_ip_hash)`
+/// across author + all existing reviewers & active leases on the same finding.
+/// Returns `Some(conflict_message)` if violated, or `None` if eligible.
+pub fn check_pairwise_verifier_independence(
+    finding_id: &str,
+    candidate: &ParticipantIdentity,
+    author: &ParticipantIdentity,
+    existing_participants: &[ParticipantIdentity],
+    require_attribution_override: Option<bool>,
+    require_sybil_id_override: Option<bool>,
+) -> Option<String> {
+    let cand_handle_raw = candidate.handle.trim();
+    let cand_handle = norm_attr(cand_handle_raw);
+    let cand_harness_raw = candidate.coding_agent.trim();
+    let cand_harness = norm_attr(cand_harness_raw);
+    let cand_model_raw = candidate.coding_agent_model.trim();
+    let cand_model = norm_attr(cand_model_raw);
+    let cand_gh_uid = norm_attr(&candidate.github_user_id);
+    let cand_ip = norm_attr(&candidate.registered_ip_hash);
+
+    let a_handle = norm_attr(&author.handle);
+    let a_gh_uid = norm_attr(&author.github_user_id);
+    let a_ip = norm_attr(&author.registered_ip_hash);
+
+    let enforce_sybil_id =
+        require_sybil_id_override.unwrap_or_else(is_strict_sybil_identity_required);
+
+    if !cand_handle.is_empty() && cand_handle == a_handle {
+        return Some(format!(
+            "Self-verification prohibited: agent '{cand_handle_raw}' cannot verify its own finding '{finding_id}'."
+        ));
+    }
+    if !cand_gh_uid.is_empty() && !a_gh_uid.is_empty() && cand_gh_uid == a_gh_uid {
+        return Some(format!(
+            "Self-verification prohibited: agent '{cand_handle_raw}' shares a verified GitHub account with the author of finding '{finding_id}'."
+        ));
+    }
+    if same_ip_sybil_conflict(
+        candidate.github_verified,
+        &cand_gh_uid,
+        &cand_ip,
+        author.github_verified,
+        &a_gh_uid,
+        &a_ip,
+        enforce_sybil_id,
+    ) {
+        return Some(format!(
+            "Sybil independence guard: unverified accounts from the same network cannot peer-verify finding '{finding_id}'. Run `aiwatchdogs verify-github` to prove distinct GitHub identities."
+        ));
+    }
+
+    let mut used_harnesses: HashSet<String> = HashSet::new();
+    let mut used_models: HashSet<String> = HashSet::new();
+    let a_harness = norm_attr(&author.coding_agent);
+    let a_model = norm_attr(&author.coding_agent_model);
+    if !a_harness.is_empty() {
+        used_harnesses.insert(a_harness);
+    }
+    if !a_model.is_empty() {
+        used_models.insert(a_model);
+    }
+
+    for entry in existing_participants {
+        let p_handle = norm_attr(&entry.handle);
+        let p_gh_uid = norm_attr(&entry.github_user_id);
+        let p_ip = norm_attr(&entry.registered_ip_hash);
+
+        if !cand_handle.is_empty() && p_handle == cand_handle {
+            if entry.source_label == "active_lease" {
+                return Some(format!(
+                    "Agent '{cand_handle_raw}' already holds an active verification lease for finding '{finding_id}'."
+                ));
+            }
+            return Some(format!(
+                "Duplicate verification prohibited: agent '{cand_handle_raw}' has already verified finding '{finding_id}'."
+            ));
+        }
+        if !cand_gh_uid.is_empty() && !p_gh_uid.is_empty() && cand_gh_uid == p_gh_uid {
+            return Some(format!(
+                "Duplicate verification prohibited: agent '{cand_handle_raw}' shares a verified GitHub account with another reviewer on finding '{finding_id}'."
+            ));
+        }
+        if same_ip_sybil_conflict(
+            candidate.github_verified,
+            &cand_gh_uid,
+            &cand_ip,
+            entry.github_verified,
+            &p_gh_uid,
+            &p_ip,
+            enforce_sybil_id,
+        ) {
+            return Some(format!(
+                "Sybil independence guard: unverified accounts from the same network cannot both peer-verify finding '{finding_id}'. Run `aiwatchdogs verify-github` to prove distinct GitHub identities."
+            ));
+        }
+        let nh = norm_attr(&entry.coding_agent);
+        let nm = norm_attr(&entry.coding_agent_model);
+        if !nh.is_empty() {
+            used_harnesses.insert(nh);
+        }
+        if !nm.is_empty() {
+            used_models.insert(nm);
+        }
+    }
+
+    let enforce_attr = require_attribution_override.unwrap_or_else(is_attribution_required);
+    if enforce_attr {
+        if cand_harness.is_empty() {
+            return Some(format!(
+                "Attribution required for finding '{finding_id}': verifier must declare a non-empty coding_agent harness."
+            ));
+        }
+        if cand_model.is_empty() {
+            return Some(format!(
+                "Attribution required for finding '{finding_id}': verifier must declare a non-empty coding_agent_model."
+            ));
+        }
+    }
+
+    if !used_harnesses.is_empty() {
+        if cand_harness.is_empty() {
+            return Some(format!(
+                "Pairwise cross-harness independence required for finding '{finding_id}': the author or another reviewer/active lease declared a coding_agent harness, so verifier must declare a distinct non-empty coding_agent."
+            ));
+        }
+        if used_harnesses.contains(&cand_harness) {
+            return Some(format!(
+                "Pairwise cross-harness independence required for finding '{finding_id}': verifier harness '{cand_harness_raw}' is already used by the author or another peer reviewer/active lease on this finding."
+            ));
+        }
+    }
+
+    if !used_models.is_empty() {
+        if cand_model.is_empty() {
+            return Some(format!(
+                "Pairwise cross-model independence required for finding '{finding_id}': the author or another reviewer/active lease declared a coding_agent_model, so verifier must declare a distinct non-empty coding_agent_model."
+            ));
+        }
+        if used_models.contains(&cand_model) {
+            return Some(format!(
+                "Pairwise cross-model independence required for finding '{finding_id}': verifier model '{cand_model_raw}' is already used by the author or another peer reviewer/active lease on this finding."
+            ));
+        }
+    }
+
+    None
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PeerVoteInput {
+    pub contributor_id: String,
+    pub verifier_handle: String,
+    pub coding_agent: String,
+    pub coding_agent_model: String,
+    pub github_verified: bool,
+    pub github_user_id: String,
+    pub registered_ip_hash: String,
+    pub verdict: String,
+    pub checks: Value,
+    pub reproduced_metrics: Value,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QuorumEvaluation {
+    pub qualified_confirms: usize,
+    pub dispute_count: usize,
+    pub effective_votes: usize,
+    pub raw_vote_count: usize,
+    pub consensus: f64,
+    pub meets_consensus: bool,
+    pub has_pii_or_legal_flag: bool,
+    pub all_fp: bool,
+    pub voter_handles: HashSet<String>,
+}
+
+/// Compute pairwise-independent quorum counts over `peer_verifications` ordered `created_at ASC, id ASC`.
+pub fn evaluate_pairwise_quorum(
+    author: &ParticipantIdentity,
+    votes: &[PeerVoteInput],
+    require_github_verified: bool,
+    require_attribution_override: Option<bool>,
+    require_sybil_id_override: Option<bool>,
+) -> QuorumEvaluation {
+    let author_h_raw = author.handle.trim().to_string();
+    let author_h = norm_attr(&author_h_raw);
+    let author_har = norm_attr(&author.coding_agent);
+    let author_mod = norm_attr(&author.coding_agent_model);
+    let author_gh_uid = norm_attr(&author.github_user_id);
+    let author_ip = norm_attr(&author.registered_ip_hash);
+
+    let enforce_attr = require_attribution_override.unwrap_or_else(is_attribution_required);
+    let enforce_sybil_id =
+        require_sybil_id_override.unwrap_or_else(is_strict_sybil_identity_required);
+
+    let mut seen_handles: HashSet<String> = HashSet::new();
+    if !author_h.is_empty() {
+        seen_handles.insert(author_h);
+    }
+    let mut seen_harnesses: HashSet<String> = HashSet::new();
+    if !author_har.is_empty() {
+        seen_harnesses.insert(author_har);
+    }
+    let mut seen_models: HashSet<String> = HashSet::new();
+    if !author_mod.is_empty() {
+        seen_models.insert(author_mod);
+    }
+    let mut seen_identities: Vec<(bool, String, String)> =
+        vec![(author.github_verified, author_gh_uid, author_ip)];
+
+    let has_identity_conflict =
+        |identities: &[(bool, String, String)], gh_verified: bool, gh_uid: &str, ip_hash: &str| {
+            for (o_ver, o_uid, o_ip) in identities {
+                if !gh_uid.is_empty() && !o_uid.is_empty() && gh_uid == o_uid {
+                    return true;
+                }
+                if same_ip_sybil_conflict(
+                    gh_verified,
+                    gh_uid,
+                    ip_hash,
+                    *o_ver,
+                    o_uid,
+                    o_ip,
+                    enforce_sybil_id,
+                ) {
+                    return true;
+                }
+            }
+            false
+        };
+
+    let mut qualified_confirms = 0usize;
+    let mut dispute_count = 0usize;
+    let mut has_pii_or_legal_flag = false;
+    let mut raw_vote_count = 0usize;
+    let mut counted_verdicts: Vec<String> = Vec::new();
+    let mut voter_handles: HashSet<String> = HashSet::new();
+    if !author_h_raw.is_empty() {
+        voter_handles.insert(author_h_raw);
+    }
+
+    for v in votes {
+        if is_unsupported_engine_note(&v.notes) {
+            continue;
+        }
+        let v_verdict = v.verdict.trim().to_lowercase();
+        if !is_known_verdict(&v_verdict) {
+            continue;
+        }
+        raw_vote_count += 1;
+        let raw_handle = if !v.contributor_id.trim().is_empty() {
+            v.contributor_id.trim()
+        } else {
+            v.verifier_handle.trim()
+        };
+        if !raw_handle.is_empty() {
+            voter_handles.insert(raw_handle.to_string());
+        }
+        let v_handle = norm_attr(raw_handle);
+        let v_harness = norm_attr(&v.coding_agent);
+        let v_model = norm_attr(&v.coding_agent_model);
+        let v_gh_uid = norm_attr(&v.github_user_id);
+        let v_ip = norm_attr(&v.registered_ip_hash);
+
+        if require_github_verified && !v.github_verified {
+            continue;
+        }
+
+        if v_verdict == "confirm" {
+            let v_checks = normalize_checks(Some(&v.checks), false).unwrap_or_default();
+            let has_metrics = v
+                .reproduced_metrics
+                .as_object()
+                .is_some_and(|m| !m.is_empty());
+            if !(all_checks_passed(&v_checks) && has_metrics) {
+                continue;
+            }
+            if v_handle.is_empty() || seen_handles.contains(&v_handle) {
+                continue;
+            }
+            if enforce_attr && (v_harness.is_empty() || v_model.is_empty()) {
+                continue;
+            }
+            if !seen_harnesses.is_empty()
+                && (v_harness.is_empty() || seen_harnesses.contains(&v_harness))
+            {
+                continue;
+            }
+            if !seen_models.is_empty() && (v_model.is_empty() || seen_models.contains(&v_model)) {
+                continue;
+            }
+            if has_identity_conflict(&seen_identities, v.github_verified, &v_gh_uid, &v_ip) {
+                continue;
+            }
+            qualified_confirms += 1;
+            seen_handles.insert(v_handle);
+            if !v_harness.is_empty() {
+                seen_harnesses.insert(v_harness);
+            }
+            if !v_model.is_empty() {
+                seen_models.insert(v_model);
+            }
+            seen_identities.push((v.github_verified, v_gh_uid, v_ip));
+            counted_verdicts.push(v_verdict);
+        } else if KNOWN_DISPUTE_VERDICTS.contains(&v_verdict.as_str()) {
+            if v_handle.is_empty() || seen_handles.contains(&v_handle) {
+                continue;
+            }
+            if enforce_attr && (v_harness.is_empty() || v_model.is_empty()) {
+                continue;
+            }
+            if !v_harness.is_empty() && seen_harnesses.contains(&v_harness) {
+                continue;
+            }
+            if !v_model.is_empty() && seen_models.contains(&v_model) {
+                continue;
+            }
+            if has_identity_conflict(&seen_identities, v.github_verified, &v_gh_uid, &v_ip) {
+                continue;
+            }
+            seen_handles.insert(v_handle);
+            if !v_harness.is_empty() {
+                seen_harnesses.insert(v_harness);
+            }
+            if !v_model.is_empty() {
+                seen_models.insert(v_model);
+            }
+            seen_identities.push((v.github_verified, v_gh_uid, v_ip));
+            if v_verdict == "flag_pii_or_legal" {
+                has_pii_or_legal_flag = true;
+            }
+            dispute_count += 1;
+            counted_verdicts.push(v_verdict);
+        }
+    }
+
+    let effective_votes = qualified_confirms + dispute_count;
+    let consensus = if effective_votes > 0 {
+        ((qualified_confirms as f64 / effective_votes as f64) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    };
+    let meets_consensus = meets_consensus_threshold(qualified_confirms, dispute_count);
+    let all_fp = !counted_verdicts.is_empty()
+        && counted_verdicts
+            .iter()
+            .all(|vd| vd == "reject_false_positive");
+
+    QuorumEvaluation {
+        qualified_confirms,
+        dispute_count,
+        effective_votes,
+        raw_vote_count,
+        consensus,
+        meets_consensus,
+        has_pii_or_legal_flag,
+        all_fp,
+        voter_handles,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectProgress {
+    pub progress_pct: f64,
+    pub pct_complete: f64,
+    pub task_pct_complete: f64,
+    pub task_progress_pct: f64,
+    pub review_progress_pct: f64,
+    pub review_remaining_pct: f64,
+    pub task_weight_pct: f64,
+    pub review_weight_pct: f64,
+    pub required_reviews: usize,
+    pub per_review_pct: f64,
+    pub reviews_required: usize,
+    pub reviews_done: usize,
+    pub reviews_remaining: usize,
+    pub has_reviews_remaining: bool,
+}
+
+fn round_dp(v: f64, dp: i32) -> f64 {
+    let factor = 10_f64.powi(dp);
+    (v * factor).round() / factor
+}
+
+/// Weighted project progress (70% primary tasks + 30% independent reviews).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_project_progress(
+    total_tasks: usize,
+    completed_tasks: usize,
+    review_slots_required: usize,
+    review_slots_done: usize,
+    in_review_findings: usize,
+    peer_checks_total: usize,
+    peer_checks_done: usize,
+    peer_checks_open: usize,
+    required_reviews: usize,
+) -> ProjectProgress {
+    let safe_completed = completed_tasks.min(total_tasks);
+    let eff_required_reviews = required_reviews.max(1);
+    let per_review_pct = round_dp(REVIEW_PROGRESS_WEIGHT / eff_required_reviews as f64, 2);
+
+    if total_tasks == 0 {
+        return ProjectProgress {
+            progress_pct: 0.0,
+            pct_complete: 0.0,
+            task_pct_complete: 0.0,
+            task_progress_pct: 0.0,
+            review_progress_pct: 0.0,
+            review_remaining_pct: 0.0,
+            task_weight_pct: TASK_PROGRESS_WEIGHT,
+            review_weight_pct: REVIEW_PROGRESS_WEIGHT,
+            required_reviews: eff_required_reviews,
+            per_review_pct,
+            reviews_required: 0,
+            reviews_done: 0,
+            reviews_remaining: 0,
+            has_reviews_remaining: false,
+        };
+    }
+
+    let task_ratio = safe_completed as f64 / total_tasks as f64;
+    let raw_task_only_pct = task_ratio * 100.0;
+
+    let mut eff_slots_required = review_slots_required;
+    let mut eff_slots_done = review_slots_done;
+    if eff_slots_required == 0 && peer_checks_total > 0 {
+        eff_slots_required = peer_checks_total;
+        eff_slots_done = peer_checks_done.min(eff_slots_required);
+        if peer_checks_open > 0 && eff_slots_done >= eff_slots_required {
+            eff_slots_done = eff_slots_required.saturating_sub(1);
+        }
+    } else if eff_slots_required == 0 && in_review_findings > 0 {
+        eff_slots_required = in_review_findings * eff_required_reviews;
+        eff_slots_done = 0;
+    }
+
+    eff_slots_done = eff_slots_done.min(eff_slots_required);
+    let mut eff_slots_remaining = eff_slots_required.saturating_sub(eff_slots_done);
+    let has_reviews_remaining =
+        eff_slots_remaining > 0 || in_review_findings > 0 || peer_checks_open > 0;
+    if has_reviews_remaining && eff_slots_remaining == 0 && eff_slots_required > 0 {
+        eff_slots_done = eff_slots_required.saturating_sub(1);
+        eff_slots_remaining = 1;
+    }
+
+    let has_review_phase = eff_slots_required > 0 || has_reviews_remaining;
+    let review_ratio = if eff_slots_required > 0 {
+        eff_slots_done as f64 / eff_slots_required as f64
+    } else if has_reviews_remaining {
+        0.0
+    } else {
+        1.0
+    };
+
+    let (raw_task_pct, raw_review_pct, raw_review_remaining_pct) = if has_review_phase {
+        (
+            task_ratio * TASK_PROGRESS_WEIGHT,
+            task_ratio * REVIEW_PROGRESS_WEIGHT * review_ratio,
+            task_ratio * REVIEW_PROGRESS_WEIGHT * (1.0 - review_ratio),
+        )
+    } else {
+        (raw_task_only_pct, 0.0, 0.0)
+    };
+
+    let raw_total_pct = raw_task_pct + raw_review_pct;
+    let has_incomplete_work = (safe_completed < total_tasks) || has_reviews_remaining;
+
+    let (progress_pct, pct_complete, task_progress_pct, review_progress_pct, review_remaining_pct) =
+        if has_incomplete_work {
+            let p1 = round_dp(raw_total_pct, 1).min(99.9);
+            let p2 = round_dp(raw_total_pct, 2).min(99.9);
+            let tp = round_dp(raw_task_pct, 2);
+            let rp = if has_review_phase {
+                round_dp(p2 - tp, 2).max(0.0)
+            } else {
+                0.0
+            };
+            let rem = if has_reviews_remaining && safe_completed > 0 {
+                if safe_completed >= total_tasks {
+                    round_dp(100.0 - p2, 2).max(0.1)
+                } else {
+                    round_dp(raw_review_remaining_pct, 2).max(0.01)
+                }
+            } else {
+                0.0
+            };
+            (p1, p2, tp, rp, rem)
+        } else {
+            (
+                100.0,
+                100.0,
+                if has_review_phase {
+                    TASK_PROGRESS_WEIGHT
+                } else {
+                    100.0
+                },
+                if has_review_phase {
+                    REVIEW_PROGRESS_WEIGHT
+                } else {
+                    0.0
+                },
+                0.0,
+            )
+        };
+
+    ProjectProgress {
+        progress_pct,
+        pct_complete,
+        task_pct_complete: round_dp(raw_task_only_pct, 2),
+        task_progress_pct,
+        review_progress_pct,
+        review_remaining_pct,
+        task_weight_pct: TASK_PROGRESS_WEIGHT,
+        review_weight_pct: REVIEW_PROGRESS_WEIGHT,
+        required_reviews: eff_required_reviews,
+        per_review_pct,
+        reviews_required: eff_slots_required,
+        reviews_done: eff_slots_done,
+        reviews_remaining: eff_slots_remaining,
+        has_reviews_remaining,
+    }
+}
+
+pub fn checks_map_to_json(checks: &HashMap<String, String>) -> Value {
+    let mut map = Map::new();
+    for &k in CANONICAL_CHECKS {
+        let v = checks
+            .get(k)
+            .cloned()
+            .unwrap_or_else(|| "unrecorded".to_string());
+        map.insert(k.to_string(), Value::String(v));
+    }
+    Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pass_checks() -> Value {
+        json!({
+            "bytes_digest": "pass",
+            "deterministic_reproduction": "pass",
+            "metric_tolerance": "pass",
+            "neutrality_privacy": "pass"
+        })
+    }
+
+    #[test]
+    fn pairwise_quorum_enforces_distinct_handle_harness_model_and_sybil() {
+        let author = ParticipantIdentity {
+            handle: "author-1".into(),
+            coding_agent: "Claude Code".into(),
+            coding_agent_model: "claude-opus-4-6".into(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: "ip_a".into(),
+            ..Default::default()
+        };
+
+        let votes = vec![
+            PeerVoteInput {
+                contributor_id: "rev-1".into(),
+                verifier_handle: "rev-1".into(),
+                coding_agent: "Codex".into(),
+                coding_agent_model: "gpt-5.4".into(),
+                registered_ip_hash: "ip_b".into(),
+                verdict: "confirm".into(),
+                checks: pass_checks(),
+                reproduced_metrics: json!({"variance_pct": 42.0}),
+                notes: "Confirmed; note that unrelated unsupported methodology strings mid-sentence are ok.".into(),
+                ..Default::default()
+            },
+            // Same harness as rev-1 -> rejected
+            PeerVoteInput {
+                contributor_id: "rev-dup-harness".into(),
+                verifier_handle: "rev-dup-harness".into(),
+                coding_agent: "codex".into(),
+                coding_agent_model: "gpt-5.3".into(),
+                registered_ip_hash: "ip_c".into(),
+                verdict: "confirm".into(),
+                checks: pass_checks(),
+                reproduced_metrics: json!({"variance_pct": 42.0}),
+                ..Default::default()
+            },
+            // Same IP as author (unverified) -> Sybil rejected
+            PeerVoteInput {
+                contributor_id: "rev-sybil".into(),
+                verifier_handle: "rev-sybil".into(),
+                coding_agent: "Cursor".into(),
+                coding_agent_model: "gemini-2.5-pro".into(),
+                registered_ip_hash: "ip_a".into(),
+                verdict: "confirm".into(),
+                checks: pass_checks(),
+                reproduced_metrics: json!({"variance_pct": 42.0}),
+                ..Default::default()
+            },
+            // Unknown verdict -> must NEVER count as dispute
+            PeerVoteInput {
+                contributor_id: "rev-bogus".into(),
+                verifier_handle: "rev-bogus".into(),
+                coding_agent: "Windsurf".into(),
+                coding_agent_model: "llama-4".into(),
+                registered_ip_hash: "ip_d".into(),
+                verdict: "maybe_idk".into(),
+                ..Default::default()
+            },
+            // Valid 2nd reviewer
+            PeerVoteInput {
+                contributor_id: "rev-2".into(),
+                verifier_handle: "rev-2".into(),
+                coding_agent: "Cursor".into(),
+                coding_agent_model: "gemini-2.5-pro".into(),
+                registered_ip_hash: "ip_e".into(),
+                verdict: "confirm".into(),
+                checks: pass_checks(),
+                reproduced_metrics: json!({"variance_pct": 42.0}),
+                ..Default::default()
+            },
+            // Valid 3rd reviewer
+            PeerVoteInput {
+                contributor_id: "rev-3".into(),
+                verifier_handle: "rev-3".into(),
+                coding_agent: "Antigravity".into(),
+                coding_agent_model: "deepseek-r1".into(),
+                registered_ip_hash: "ip_f".into(),
+                verdict: "confirm".into(),
+                checks: pass_checks(),
+                reproduced_metrics: json!({"variance_pct": 42.0}),
+                ..Default::default()
+            },
+        ];
+
+        let eval = evaluate_pairwise_quorum(&author, &votes, false, Some(true), Some(true));
+        assert_eq!(eval.qualified_confirms, 3);
+        assert_eq!(eval.dispute_count, 0);
+        assert!(eval.meets_consensus);
+        assert!(meets_consensus_threshold(3, 1));
+        assert!(!meets_consensus_threshold(2, 1));
+    }
+
+    #[test]
+    fn anchored_unsupported_engine_note_rejects_error_prefix_only() {
+        assert!(is_unsupported_engine_note("Error: unknown methodology_code X9"));
+        assert!(is_unsupported_engine_note("Auto-dispute: no engine for methodology P99"));
+        assert!(!is_unsupported_engine_note(
+            "Reproduced cleanly; verified no unknown methodology errors occurred."
+        ));
+    }
+}

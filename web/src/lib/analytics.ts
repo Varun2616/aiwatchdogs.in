@@ -20,21 +20,6 @@ export function analyticsEnabled(): boolean {
   return VALID_ID.test(MEASUREMENT_ID) && typeof window !== 'undefined';
 }
 
-function getSanitizedLocation(): string {
-  try {
-    const url = new URL(window.location.href);
-    const finding = url.searchParams.get('finding');
-    const cleanParams = new URLSearchParams();
-    if (finding) {
-      cleanParams.set('finding', finding);
-    }
-    const qs = cleanParams.toString();
-    return `${url.origin}${url.pathname}${qs ? `?${qs}` : ''}`;
-  } catch {
-    return `${window.location.origin}${window.location.pathname}`;
-  }
-}
-
 export function initAnalytics(): void {
   if (initialised || !analyticsEnabled()) return;
   initialised = true;
@@ -47,13 +32,12 @@ export function initAnalytics(): void {
   window.gtag('js', new Date());
   // GA4 sends the first page view itself, and its Enhanced Measurement ("page changes
   // based on browser history events", on by default) counts every in-app navigation.
-  // Sending our own page_view as well would count each page twice, so we don't.
-  const sanitizedLocation = getSanitizedLocation();
+  // Do NOT pin `page_location` in gtag('config', ...), which freezes subsequent SPA
+  // pushState page_view events onto the initial landing URL.
   window.gtag('config', MEASUREMENT_ID, {
     cookie_flags: 'SameSite=Lax;Secure',
     allow_google_signals: false,
     allow_ad_personalization_signals: false,
-    page_location: sanitizedLocation,
   });
   const script = document.createElement('script');
   script.async = true;

@@ -61,12 +61,19 @@ function buildHeatmap(activity: ContributorActivity | undefined) {
   return { weeks, monthLabels, total, activeDays };
 }
 
-function longestStreak(activity: ContributorActivity | undefined): number {
-  const days = (activity?.daily ?? []).filter((d) => d.checks > 0).map((d) => Date.parse(`${d.date}T00:00:00Z`));
+export function longestStreak(activity: ContributorActivity | undefined): number {
+  const uniqueSortedDays = Array.from(
+    new Set(
+      (activity?.daily ?? [])
+        .filter((d) => Number(d.checks) > 0 && typeof d.date === 'string')
+        .map((d) => Date.parse(`${d.date}T00:00:00Z`))
+        .filter((ms) => Number.isFinite(ms)),
+    ),
+  ).sort((a, b) => a - b);
   let best = 0;
   let run = 0;
   let prev = NaN;
-  for (const ms of days) {
+  for (const ms of uniqueSortedDays) {
     run = ms - prev === DAY_MS ? run + 1 : 1;
     best = Math.max(best, run);
     prev = ms;

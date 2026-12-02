@@ -309,7 +309,7 @@ test('P6 drawer and card headline metrics show recorded status ahead of monetary
   };
   assert.deepEqual(utilsMod.resolveFindingDrawerMetric(nonP6Zero), {
     label: 'Reported Figure',
-    value: '₹0',
+    value: 'Disclosure Lead',
   });
   assert.deepEqual(utilsMod.resolveFindingCardMetric(nonP6Zero), {
     value: 'Disclosure lead',

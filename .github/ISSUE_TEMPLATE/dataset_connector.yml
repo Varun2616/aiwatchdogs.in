@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Propose a new public dataset source for `src/aiwatchdogs/connectors/`.
+        Propose a new public dataset source for `crates/aiwatchdogs-connectors/`.
         Please review our 3-tier legality matrix in [`METHODOLOGY.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/METHODOLOGY.md) and **IT Act 2000 Section 43** Zero Bypass Policy in [`LEGAL_AND_ETHICS.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/LEGAL_AND_ETHICS.md).
 
         **Zero Bypass Rule:** We never accept CAPTCHA solvers, credentialed scrapers, or paywall workarounds. CAPTCHA-gated portals belong in **Tier 3** (human-downloaded local files via `aiwatchdogs audit-file`).

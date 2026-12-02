@@ -29,6 +29,11 @@ import type {
   PublicSource,
   RecordEvent,
   RtiDraft,
+  SponsorItem,
+  SponsorPledgePayload,
+  SponsorsResponse,
+  TreasuryLedgerEntry,
+  TreasuryResponse,
   VerificationCheckState,
   VisualAuditingGovernmentExams,
   VisualInnocentButLockedUp,
@@ -62,10 +67,72 @@ function sanitizeErrorMessage(status: number | null, rawDetail: string): string 
   return cleaned;
 }
 
-async function fetchWithTimeout(
-  url: string,
-  init?: RequestInit & { timeoutMs?: number },
-): Promise<Response> {
+const HTML_RESPONSE_RE = /^\s*(?:<!doctype\s+html|<html\b)/i;
+
+function formatPydanticErrors(detail: unknown[]): string {
+  const parts: string[] = [];
+  for (const item of detail) {
+    if (typeof item === 'string') {
+      if (item.trim()) parts.push(item.trim());
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const msg = typeof rec.msg === 'string' ? rec.msg.trim() : '';
+    if (!msg) continue;
+    const rawLoc = Array.isArray(rec.loc)
+      ? rec.loc
+          .map((seg) => String(seg))
+          .filter((seg) => seg && seg !== 'body' && seg !== 'query' && seg !== 'path')
+      : [];
+    const field = rawLoc.length > 0 ? rawLoc.join('.') : '';
+    parts.push(field ? `${field}: ${msg}` : msg);
+  }
+  return parts.join('; ');
+}
+
+export function extractErrorDetailFromBody(
+  status: number,
+  bodyText: string,
+  contentType?: string | null,
+): string {
+  const fallback = `HTTP ${status}`;
+  const trimmed = (bodyText || '').trim();
+  const ct = (contentType || '').toLowerCase();
+  if (!trimmed || ct.includes('text/html') || HTML_RESPONSE_RE.test(trimmed)) {
+    return fallback;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      if (typeof obj.detail === 'string' && obj.detail.trim()) {
+        return obj.detail.trim();
+      }
+      if (Array.isArray(obj.detail)) {
+        const formatted = formatPydanticErrors(obj.detail);
+        if (formatted) return formatted;
+      }
+      if (typeof obj.message === 'string' && obj.message.trim()) {
+        return obj.message.trim();
+      }
+      if (typeof obj.error === 'string' && obj.error.trim()) {
+        return obj.error.trim();
+      }
+    }
+  } catch {
+    // Non-JSON text body: avoid exposing raw HTML/XML or large payloads
+    if (!trimmed.startsWith('<') && trimmed.length <= 200) {
+      return trimmed;
+    }
+  }
+  return fallback;
+}
+
+async function runWithTimeout<T>(
+  init: (RequestInit & { timeoutMs?: number }) | undefined,
+  executor: (signal: AbortSignal, fetchInit: RequestInit) => Promise<T>,
+): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, ...fetchInit } = init ?? {};
   const controller = new AbortController();
   let timedOut = false;
@@ -79,16 +146,14 @@ async function fetchWithTimeout(
     }
   }
 
-  const timeoutId = window.setTimeout(() => {
+  const timeoutId = globalThis.setTimeout(() => {
     timedOut = true;
     controller.abort();
   }, timeoutMs);
 
   try {
-    return await fetch(url, {
-      ...fetchInit,
-      signal: controller.signal,
-    });
+    // Keep timeout and caller abort signal active through both headers AND response body read.
+    return await executor(controller.signal, fetchInit);
   } catch (err) {
     if (externalSignal?.aborted) {
       const abortErr = new Error('Aborted');
@@ -102,10 +167,16 @@ async function fetchWithTimeout(
           : 'Request timed out. Please try again.',
       );
     }
+    if (err instanceof Error && err.name === 'ApiResponseError') {
+      const out = new Error(err.message) as Error & { status?: number };
+      const st = (err as Error & { status?: number }).status;
+      if (st !== undefined) out.status = st;
+      throw out;
+    }
     const rawMsg = err instanceof Error ? err.message : 'Network error';
     throw new Error(sanitizeErrorMessage(null, rawMsg));
   } finally {
-    window.clearTimeout(timeoutId);
+    globalThis.clearTimeout(timeoutId);
     if (externalSignal) {
       externalSignal.removeEventListener('abort', onExternalAbort);
     }
@@ -116,27 +187,63 @@ async function fetchJson<T>(
   url: string,
   init?: RequestInit & { timeoutMs?: number },
 ): Promise<T> {
-  const res = await fetchWithTimeout(url, {
-    ...init,
-    headers: { Accept: 'application/json', ...(init?.headers || {}) },
-  });
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    if (import.meta.env.DEV || res.status < 500) {
-      try {
-        const body = await res.json();
-        detail = body?.detail
-          ? typeof body.detail === 'string'
-            ? body.detail
-            : JSON.stringify(body.detail)
-          : detail;
-      } catch {
-        // ignore non-json error body
-      }
+  return runWithTimeout(init, async (signal, fetchInit) => {
+    const res = await fetch(url, {
+      ...fetchInit,
+      signal,
+      headers: { Accept: 'application/json', ...(fetchInit.headers || {}) },
+    });
+    const contentType = res.headers.get('content-type');
+    const bodyText = await res.text();
+    if (!res.ok) {
+      const rawDetail =
+        import.meta.env.DEV || res.status < 500
+          ? extractErrorDetailFromBody(res.status, bodyText, contentType)
+          : `HTTP ${res.status}`;
+      const apiErr = new Error(sanitizeErrorMessage(res.status, rawDetail)) as Error & {
+        status?: number;
+      };
+      apiErr.name = 'ApiResponseError';
+      apiErr.status = res.status;
+      throw apiErr;
     }
-    throw new Error(sanitizeErrorMessage(res.status, detail));
-  }
-  return res.json() as Promise<T>;
+    const ct = (contentType || '').toLowerCase();
+    if (ct.includes('text/html') || HTML_RESPONSE_RE.test(bodyText)) {
+      const htmlErr = new Error(
+        sanitizeErrorMessage(res.status, 'Unexpected HTML response from API endpoint.'),
+      );
+      htmlErr.name = 'ApiResponseError';
+      throw htmlErr;
+    }
+    if (!bodyText.trim()) {
+      return {} as T;
+    }
+    try {
+      return JSON.parse(bodyText) as T;
+    } catch {
+      const parseErr = new Error(
+        sanitizeErrorMessage(res.status, 'Invalid JSON response from API endpoint.'),
+      );
+      parseErr.name = 'ApiResponseError';
+      throw parseErr;
+    }
+  });
+}
+
+async function fetchText(
+  url: string,
+  init?: RequestInit & { timeoutMs?: number },
+): Promise<string> {
+  return runWithTimeout(init, async (signal, fetchInit) => {
+    const res = await fetch(url, { ...fetchInit, signal });
+    const bodyText = await res.text();
+    if (!res.ok) {
+      const apiErr = new Error(sanitizeErrorMessage(res.status, `HTTP ${res.status}`));
+      apiErr.name = 'ApiResponseError';
+      throw apiErr;
+    }
+    return bodyText;
+  });
 }
 
 function asArray<T>(val: unknown): T[] {
@@ -314,14 +421,17 @@ export function normalizeVerification(raw: Record<string, unknown>): PeerVerific
 export function normalizeRtiDraft(raw: Record<string, unknown> | null | undefined): RtiDraft | null {
   if (!raw || typeof raw !== 'object') return null;
   if (!raw.body_text && !raw.subject) return null;
+  const stateName = optStr(raw.state_name);
   return {
     id: raw.id as string | number | undefined,
     finding_id: raw.finding_id as string | number | undefined,
     public_authority: String(raw.public_authority || 'Public Information Officer'),
     cpio_designation: String(raw.cpio_designation || 'Public Information Officer (PIO / CPIO)'),
     rti_portal_url: String(raw.rti_portal_url || ''),
-    jurisdiction: optStr(raw.jurisdiction) ?? undefined,
+    jurisdiction: optStr(raw.jurisdiction) ?? stateName ?? undefined,
     jurisdiction_level: optStr(raw.jurisdiction_level) ?? undefined,
+    state_name: stateName,
+    central_portal_warning: optStr(raw.central_portal_warning),
     fee_note: optStr(raw.fee_note ?? raw.fee_rules ?? raw.fee_instruction) ?? undefined,
     filing_channel: optStr(raw.filing_channel) ?? undefined,
     statutory_sections: asArray<string>(raw.statutory_sections ?? raw.statutory_sections_json),
@@ -442,30 +552,38 @@ function normalizeProvenance(raw: Record<string, unknown>, citations: Citation[]
 }
 
 export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
+  const missionObj = asRecord(raw.mission);
+  const artifactObj = asRecord(raw.artifact ?? raw.artifact_provenance);
   const citations = asArray<Record<string, unknown>>(raw.citations ?? raw.citations_json).map(
-    (c): Citation => ({
-      artifact_id: c.artifact_id as string | number | undefined,
-      role: c.role ? String(c.role) : undefined,
-      source_url: c.source_url ? String(c.source_url) : undefined,
-      source_ref: c.source_ref ? String(c.source_ref) : undefined,
-      retrieval_url: c.retrieval_url ? String(c.retrieval_url) : undefined,
-      official_publisher: c.official_publisher ? String(c.official_publisher) : undefined,
-      source_landing_page: c.source_landing_page ? String(c.source_landing_page) : undefined,
-      mirror_name: c.mirror_name ? String(c.mirror_name) : undefined,
-      // UB1, P1, and P8 citations name their statement/reference in `document` and quote it in `printed_line`/`excerpt`.
-      title:
-        c.title && c.document && String(c.document).trim() !== String(c.title).trim()
-          ? `${String(c.title).trim()} — ${String(c.document).trim()}`
-          : c.title || c.document
-            ? String(c.title || c.document)
-            : undefined,
-      sha256: c.sha256 ? String(c.sha256) : undefined,
-      page: (c.page ?? null) as string | number | null,
-      para: (c.para ?? c.para_ref ?? null) as string | null,
-      row_id: (c.row_id ?? null) as string | number | null,
-      source_locator: formatLocator(c.source_locator),
-      excerpt: String(c.excerpt || c.raw_excerpt || c.printed_line || ''),
-    }),
+    (c): Citation => {
+      const rawSource = optStr(c.source);
+      const sourceIsUrl = rawSource ? /^https?:\/\//i.test(rawSource) : false;
+      const sourceUrl =
+        optStr(c.source_url) ?? (sourceIsUrl ? rawSource : null) ?? undefined;
+      const docTitle = optStr(c.title);
+      const docName = optStr(c.document) ?? (!sourceIsUrl ? rawSource : null);
+      const title =
+        docTitle && docName && docName !== docTitle
+          ? `${docTitle} — ${docName}`
+          : docTitle || docName || undefined;
+      return {
+        artifact_id: c.artifact_id as string | number | undefined,
+        role: c.role ? String(c.role) : undefined,
+        source_url: sourceUrl,
+        source_ref: c.source_ref ? String(c.source_ref) : undefined,
+        retrieval_url: c.retrieval_url ? String(c.retrieval_url) : undefined,
+        official_publisher: c.official_publisher ? String(c.official_publisher) : undefined,
+        source_landing_page: c.source_landing_page ? String(c.source_landing_page) : undefined,
+        mirror_name: c.mirror_name ? String(c.mirror_name) : undefined,
+        title,
+        sha256: optStr(c.sha256 ?? c.source_sha256) ?? undefined,
+        page: (c.page ?? null) as string | number | null,
+        para: (c.para ?? c.para_ref ?? null) as string | null,
+        row_id: (c.row_id ?? null) as string | number | null,
+        source_locator: formatLocator(c.source_locator ?? c.locator),
+        excerpt: String(c.excerpt || c.raw_excerpt || c.printed_line || c.quote || ''),
+      };
+    },
   );
   const trace = asRecord(raw.agent_trace ?? raw.agent_trace_json);
   const verifications = asArray<Record<string, unknown>>(raw.verifications ?? raw.peer_verifications).map(
@@ -493,10 +611,10 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
 
   return {
     id: (raw.id ?? '') as string | number,
-    mission_id: raw.mission_id as string | number | undefined,
-    mission_slug: raw.mission_slug ? String(raw.mission_slug) : undefined,
-    mission_title: raw.mission_title ? String(raw.mission_title) : undefined,
-    pillar: raw.pillar ? String(raw.pillar) : undefined,
+    mission_id: (raw.mission_id ?? missionObj.id) as string | number | undefined,
+    mission_slug: optStr(raw.mission_slug ?? missionObj.slug) ?? undefined,
+    mission_title: optStr(raw.mission_title ?? missionObj.title) ?? undefined,
+    pillar: optStr(raw.pillar ?? missionObj.pillar) ?? undefined,
     title: String(raw.title || 'Public Record Audit Lead'),
     summary: String(raw.summary || ''),
     headline: optStr(raw.headline) ?? undefined,
@@ -526,7 +644,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     benign_explanations: asArray<string>(raw.benign_explanations ?? raw.benign_explanations_json),
     source_url: String(provenance.retrieval_url || raw.source_url || raw.canonical_url || citations[0]?.source_url || ''),
     artifact_sha256: String(provenance.observed_sha256 || raw.artifact_sha256 || citations[0]?.sha256 || ''),
-    artifact_title: raw.artifact_title ? String(raw.artifact_title) : undefined,
+    artifact_title: optStr(raw.artifact_title ?? artifactObj.title) ?? undefined,
     provenance,
     is_demo_sample: Boolean(raw.is_demo_sample),
     legal_lint_passed: raw.legal_lint_passed !== undefined ? Boolean(raw.legal_lint_passed) : undefined,
@@ -551,6 +669,7 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
     vote_score: Number(raw.vote_score ?? Number(raw.upvotes ?? 0) - Number(raw.downvotes ?? 0)),
     verifications,
     has_rti_draft: Boolean(raw.has_rti_draft || rti),
+    suggested_authority: optStr(raw.suggested_authority),
     rti_draft: rti,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
     verified_at: raw.verified_at ? String(raw.verified_at) : null,
@@ -686,7 +805,7 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
   };
 }
 
-function normalizeTask(t: Record<string, unknown>): MissionTask {
+export function normalizeTask(t: Record<string, unknown>): MissionTask {
   return {
     id: (t.id ?? '') as string | number,
     retrieval_url: optStr(t.retrieval_url) ?? undefined,
@@ -697,7 +816,7 @@ function normalizeTask(t: Record<string, unknown>): MissionTask {
     status: String(t.status || 'queued'),
     claimed_by: (t.claimed_by_handle || t.claimed_by || null) as string | null,
     claimed_by_handle: (t.claimed_by_handle || null) as string | null,
-    attempt_count: Number(t.attempt_count ?? 0),
+    attempt_count: Number(t.attempt_count ?? t.retry_count ?? 0),
     created_at: t.created_at ? String(t.created_at) : undefined,
     work_type: optStr(t.work_type) ?? undefined,
     reading_verification_status: optStr(t.reading_verification_status) ?? null,
@@ -741,19 +860,95 @@ export function normalizeSource(raw: Record<string, unknown>): PublicSource {
   };
 }
 
+function synthesizeEventMessage(eventType: string, d: Record<string, unknown>): string {
+  switch (eventType) {
+    case 'agent_joined': {
+      const via = d.coding_agent
+        ? `${String(d.coding_agent)}${d.coding_agent_model ? ` · ${String(d.coding_agent_model)}` : ''}`
+        : `${String(d.provider || 'agent')}/${String(d.model || 'v1')}`;
+      return `Joined swarm (${via})`;
+    }
+    case 'task_claimed': {
+      const title = d.task_title ? String(d.task_title) : String(d.task_id || d.task_type || 'audit');
+      const roleLabel =
+        d.role === 'peer_verifier'
+          ? 'peer-verifying'
+          : d.role === 'adjudicator'
+            ? 'adjudicating'
+            : 'auditing';
+      return `Claimed task — ${roleLabel} ${title}${d.mission_slug ? ` on ${String(d.mission_slug)}` : ''}`;
+    }
+    case 'task_released':
+      return `Released task ${String(d.task_id || '')} (${String(d.reason || 'released')})`.trim();
+    case 'finding_submitted':
+      return `Submitted audit lead for peer review: "${String(d.title || d.finding_id || 'New lead')}"`;
+    case 'scan_cleared':
+    case 'cleared':
+      return `Cleared audit check on ${String(d.mission_slug || 'project')}`;
+    case 'website_batch_observed':
+      return `Observed ${String(d.hosts || 'assigned')} .gov.in public sites`;
+    case 'source_discovery_verified': {
+      const docs = d.artifacts_registered ?? d.documents_found ?? d.count;
+      const proj = d.mission_slug ? ` on ${String(d.mission_slug)}` : '';
+      return `Verified official source discovery${docs != null ? ` (${String(docs)} source${Number(docs) === 1 ? '' : 's'})` : ''}${proj}`;
+    }
+    case 'document_reading_verified': {
+      const rows = d.rows_extracted ?? d.rows_count ?? d.count;
+      const proj = d.mission_slug ? ` on ${String(d.mission_slug)}` : '';
+      return `Verified AI document reading${rows != null ? ` (${String(rows)} row${Number(rows) === 1 ? '' : 's'})` : ''}${proj}`;
+    }
+    case 'reading_routed_second_model':
+      return `Routed document reading ${String(d.task_id || d.reading_id || '')} to an independent second model`.trim();
+    case 'adjudication_queued':
+      return `Queued independent tie-breaker adjudication for finding #${String(d.finding_id || '')}`;
+    case 'task_escalated':
+      return `Task ${String(d.task_id || '')} parked after repeated retries`.trim();
+    case 'verification_recorded':
+      return `Recorded peer verdict (${String(d.verdict || 'unrecorded')}) on finding #${String(d.finding_id || '')}`;
+    case 'finding_verified':
+      return `Quorum reached — promoted "${String(d.title || d.finding_id || 'Finding')}" to Peer-Verified ledger`;
+    case 'finding_flagged_for_review':
+      return `Flagged finding #${String(d.finding_id || '')} for additional review`;
+    case 'finding_corrected':
+      return `Editorial correction recorded on finding #${String(d.finding_id || '')}`;
+    case 'finding_quarantined':
+      return `Finding #${String(d.finding_id || '')} placed in privacy/legal review quarantine`;
+    case 'rti_drafted':
+      return `Generated RTI Act 2005 Sec 6(1) draft (${String(d.word_count || '≤500')} words)`;
+    case 'sponsor_added':
+      return `Logged community sponsor pledge${d.name ? ` from ${String(d.name)}` : ''}`;
+    default:
+      return eventType ? eventType.replace(/_/g, ' ') : '';
+  }
+}
+
 export function normalizeWhisper(raw: Record<string, unknown>): WhisperItem {
-  const numId = optNum(raw.event_id ?? raw.seq_id ?? (typeof raw.id === 'number' ? raw.id : null));
+  const payload = asRecord(raw.payload ?? raw.data);
+  const merged = { ...payload, ...raw };
+  const numId = optNum(merged.event_id ?? merged.seq_id ?? (typeof merged.id === 'number' ? merged.id : null));
+  const eventType = String(merged.event_type || merged.type || 'whisper');
+  const explicitMessage = optStr(merged.message ?? merged.text ?? merged.whisper);
+  const message =
+    explicitMessage ?? (eventType !== 'whisper' ? synthesizeEventMessage(eventType, merged) : '');
   return {
-    id: raw.id as string | number | undefined,
+    id: merged.id as string | number | undefined,
     event_id: numId ?? undefined,
-    agent_handle: String(raw.agent_handle || raw.handle || raw.agent || 'swarm-node'),
-    provider: raw.provider ? String(raw.provider) : undefined,
-    model: raw.model ? String(raw.model) : undefined,
-    event_type: raw.event_type ? String(raw.event_type) : String(raw.type || 'whisper'),
-    message: String(raw.message || raw.text || raw.whisper || ''),
-    mission_slug: (raw.mission_slug || null) as string | null,
-    finding_id: (raw.finding_id || null) as string | number | null,
-    created_at: String(raw.created_at || raw.timestamp || new Date().toISOString()),
+    agent_handle: String(
+      merged.agent_handle ||
+        merged.handle ||
+        merged.verifier_handle ||
+        merged.submitted_by ||
+        merged.agent ||
+        merged.actor ||
+        'swarm-node',
+    ),
+    provider: merged.provider ? String(merged.provider) : undefined,
+    model: merged.model ? String(merged.model) : undefined,
+    event_type: eventType,
+    message,
+    mission_slug: (merged.mission_slug || null) as string | null,
+    finding_id: (merged.finding_id || null) as string | number | null,
+    created_at: String(merged.created_at || merged.timestamp || new Date().toISOString()),
   };
 }
 
@@ -896,6 +1091,7 @@ export const api = {
         disputed: Number(disp.disputed ?? stats.findings_disputed ?? 0),
         under_editorial_review: optNum(disp.under_review ?? disp.under_editorial_review ?? stats.findings_under_review) ?? undefined,
         corrected: optNum(disp.corrected ?? stats.findings_corrected) ?? undefined,
+        retracted: optNum(disp.retracted ?? stats.findings_retracted) ?? undefined,
         quarantined: optNum(disp.quarantined ?? stats.findings_quarantined) ?? undefined,
       },
       just_in: normalizeJustIn(raw.just_in),
@@ -1103,6 +1299,8 @@ export const api = {
       const f = raw.finding as Record<string, unknown>;
       return normalizeFinding({
         ...f,
+        mission: raw.mission ?? f.mission,
+        suggested_authority: raw.suggested_authority ?? f.suggested_authority,
         verifications:
           raw.verifications ?? raw.peer_verifications ?? f.verifications ?? f.peer_verifications,
         rti_draft: raw.rti_draft ?? raw.rti ?? f.rti_draft ?? f.rti,
@@ -1310,14 +1508,129 @@ export const api = {
     const raw = await fetchJson<Record<string, unknown>>(`/api/releases${qs ? `?${qs}` : ''}`, {
       signal: options?.signal,
     });
+    const rawItems = asArray<Record<string, unknown>>(raw.items);
+    const items: ReleaseItem[] = rawItems.map((item) => ({
+      id: String(item.id ?? ''),
+      feed_id: String(item.feed_id ?? ''),
+      category: String(item.category ?? ''),
+      title: String(item.title ?? ''),
+      url: String(item.url ?? ''),
+      publisher: String(item.publisher ?? ''),
+      published_at: optStr(item.published_at),
+      first_seen_at: String(item.first_seen_at ?? ''),
+      status: String(item.status ?? ''),
+      task_id: optStr(item.task_id),
+      task_status: optStr(item.task_status),
+    }));
     return {
-      items: asArray<ReleaseItem>(raw.items),
+      items,
       total: Number(raw.total ?? 0),
       limit: Number(raw.limit ?? params.limit ?? 50),
       offset: Number(raw.offset ?? params.offset ?? 0),
       categories: asArray<ReleasesResponse['categories'][number]>(raw.categories),
       feeds: asArray<ReleaseFeedStatus>(raw.feeds),
     };
+  },
+
+  async getTreasury(
+    params: { limit?: number; offset?: number } = {},
+    options?: { signal?: AbortSignal },
+  ): Promise<TreasuryResponse> {
+    const sp = new URLSearchParams();
+    if (params.limit != null) sp.set('limit', String(params.limit));
+    if (params.offset != null) sp.set('offset', String(params.offset));
+    const qs = sp.toString();
+    const raw = await fetchJson<Record<string, unknown>>(`/api/treasury${qs ? `?${qs}` : ''}`, {
+      signal: options?.signal,
+    });
+    const sum = asRecord(raw.summary);
+    const entries: TreasuryLedgerEntry[] = asArray<Record<string, unknown>>(raw.entries).map(
+      (e) => ({
+        id: String(e.id ?? ''),
+        entry_date: String(e.entry_date ?? ''),
+        entry_type: String(e.entry_type ?? ''),
+        direction: String(e.direction ?? 'inflow'),
+        settlement_status: String(e.settlement_status ?? 'recorded'),
+        category: String(e.category ?? ''),
+        counterparty: String(e.counterparty ?? ''),
+        description: String(e.description ?? ''),
+        amount_inr: Number(e.amount_inr ?? 0),
+        signed_amount_inr: Number(e.signed_amount_inr ?? e.amount_inr ?? 0),
+        compute_credit_units: optStr(e.compute_credit_units),
+        receipt_ref: optStr(e.receipt_ref),
+        reconciled_receipt_ref: optStr(e.reconciled_receipt_ref),
+        is_demo_entry: Boolean(e.is_demo_entry),
+      }),
+    );
+    const total = optNum(raw.total ?? sum.entry_count) ?? entries.length;
+    const limit = optNum(raw.limit) ?? params.limit ?? Math.max(entries.length, 50);
+    const offset = optNum(raw.offset) ?? params.offset ?? 0;
+    return {
+      independence_pledge: String(
+        raw.independence_pledge ||
+          'Sponsors buy compute and keep the hub running. They never pick projects, touch findings, or edit RTIs.',
+      ),
+      summary: {
+        pledged_inr: Number(sum.pledged_inr ?? 0),
+        received_cash_inr: Number(sum.received_cash_inr ?? 0),
+        in_kind_compute_inr: Number(sum.in_kind_compute_inr ?? 0),
+        committed_compute_usd: Number(sum.committed_compute_usd ?? raw.committed_compute_usd ?? 0),
+        fulfilled_compute_usd: Number(sum.fulfilled_compute_usd ?? raw.fulfilled_compute_usd ?? 0),
+        total_outflow_inr: Number(sum.total_outflow_inr ?? 0),
+        net_cash_balance_inr: Number(sum.net_cash_balance_inr ?? 0),
+        entry_count: Number(sum.entry_count ?? total),
+      },
+      entries,
+      limit,
+      offset,
+      total,
+    };
+  },
+
+  async getSponsors(options?: { signal?: AbortSignal }): Promise<SponsorsResponse> {
+    const raw = await fetchJson<Record<string, unknown>>('/api/sponsors', {
+      signal: options?.signal,
+    });
+    const normSponsor = (s: Record<string, unknown>): SponsorItem => ({
+      id: String(s.id ?? ''),
+      name: String(s.name ?? ''),
+      handle_or_org: optStr(s.handle_or_org) ?? undefined,
+      tier: String(s.tier ?? 'citizen_backer'),
+      amount_inr: Number(s.amount_inr ?? 0),
+      in_kind_value_inr: Number(s.in_kind_value_inr ?? 0),
+      compute_credits_desc: optStr(s.compute_credits_desc) ?? undefined,
+      committed_compute_usd: optNum(s.committed_compute_usd),
+      fulfilled_compute_usd: optNum(s.fulfilled_compute_usd),
+      url: optStr(s.url) ?? undefined,
+      message: optStr(s.message) ?? undefined,
+      status: String(s.status ?? 'pledged'),
+      created_at: optStr(s.created_at) ?? undefined,
+    });
+    const sponsors = asArray<Record<string, unknown>>(raw.sponsors).map(normSponsor);
+    return {
+      independence_pledge: String(
+        raw.independence_pledge ||
+          'Sponsors buy compute and keep the hub running. They never pick projects, touch findings, or edit RTIs.',
+      ),
+      total_pledged_inr: Number(raw.total_pledged_inr ?? 0),
+      received_cash_inr: Number(raw.received_cash_inr ?? 0),
+      in_kind_compute_inr: Number(raw.in_kind_compute_inr ?? 0),
+      unreviewed_in_kind_pledged_inr: Number(raw.unreviewed_in_kind_pledged_inr ?? 0),
+      committed_compute_usd: Number(raw.committed_compute_usd ?? 0),
+      fulfilled_compute_usd: Number(raw.fulfilled_compute_usd ?? 0),
+      sponsors,
+      featured: asArray<Record<string, unknown>>(raw.featured).map(normSponsor),
+      institutional: asArray<Record<string, unknown>>(raw.institutional).map(normSponsor),
+      citizen_backers: asArray<Record<string, unknown>>(raw.citizen_backers).map(normSponsor),
+    };
+  },
+
+  async submitSponsorPledge(payload: SponsorPledgePayload): Promise<Record<string, unknown>> {
+    return fetchJson<Record<string, unknown>>('/api/sponsors/pledge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
   },
 
   async getGraveyard(
@@ -1352,9 +1665,7 @@ export const api = {
   },
 
   async getJoinTxt(): Promise<string> {
-    const res = await fetchWithTimeout('/join.txt');
-    if (!res.ok) throw new Error(sanitizeErrorMessage(res.status, `HTTP ${res.status}`));
-    return res.text();
+    return fetchText('/join.txt');
   },
 };
 
@@ -1398,7 +1709,7 @@ export function deriveLiveSwarmSnapshot(
       latest_whisper: w?.message ?? null,
       tasks_completed: a.tasks_completed ?? 0,
       verifications_done: a.verifications_completed ?? 0,
-      findings_submitted: a.findings_verified ?? 0,
+      findings_submitted: a.findings_submitted ?? 0,
       github_verified: Boolean(a.github_verified),
       last_seen_at: a.last_heartbeat ?? head.generated_at,
     });
@@ -1411,7 +1722,7 @@ export function deriveLiveSwarmSnapshot(
     activeNodes.push({
       handle: a.handle,
       display_name: a.display_name || a.handle,
-      status: 'recent',
+      status: 'idle',
       role: null,
       coding_agent: a.coding_agent ?? null,
       coding_agent_model: a.coding_agent_model ?? null,
@@ -1421,7 +1732,7 @@ export function deriveLiveSwarmSnapshot(
       latest_whisper: w?.message ?? null,
       tasks_completed: a.tasks_completed ?? 0,
       verifications_done: a.verifications_completed ?? 0,
-      findings_submitted: a.findings_verified ?? 0,
+      findings_submitted: a.findings_submitted ?? 0,
       github_verified: Boolean(a.github_verified),
       last_seen_at: a.last_heartbeat || undefined,
     });
@@ -1571,6 +1882,8 @@ export interface ReleaseItem {
   status: string;
   /** Set once the release has been turned into an audit task in the Just Released project. */
   task_id: string | null;
+  /** Current status of the audit task (queued, claimed, completed, retired, failed, or null). */
+  task_status: string | null;
 }
 
 export interface ReleaseFeedStatus {

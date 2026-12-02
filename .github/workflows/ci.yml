@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  python-tests:
-    name: Python 3.14, Locked Deps & Pytest
+  rust-tests:
+    name: Rust Stable, Clippy, Workspace Tests & Validation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -19,55 +19,35 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv and Python 3.14
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Install Rust stable toolchain (clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.14"
-          enable-cache: true
+          components: clippy, rustfmt
 
-      - name: Verify lockfile consistency & install dependencies
-        run: uv sync --locked
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
 
-      - name: Run unit, hub, CLI, and audit regression suite
-        run: uv run pytest -v
+      - name: Verify Cargo.lock consistency
+        run: cargo fetch --locked
 
-      - name: Validate project files (projects/*.json)
-        run: uv run aiwatchdogs project validate
+      - name: Lint Rust workspace with Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace test suite
+        run: cargo test --workspace
+
+      - name: Validate project manifests (projects/*.json)
+        run: cargo run --release --bin aiwatchdogs -- project validate
 
       - name: Verify canonical changelog JSON parity & schema
-        run: python3 scripts/update_changelog.py --check
-
-      - name: Validate rendered /join.sh POSIX syntax & pinned git install
-        run: |
-          uv run python -c "from aiwatchdogs.hub.templates import render_join_sh; s = render_join_sh('https://aiwatchdogs.in'); assert 'git+https://github.com/aiwatchdogsindia/aiwatchdogs.in.git' in s and 'uvx aiwatchdogs' not in s and 'exec </dev/tty' in s; print(s)" | sh -n
-
-  python-minimum-version:
-    name: Python 3.11 (minimum supported) Pytest
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install uv and Python 3.11
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
-        with:
-          python-version: "3.11"
-          enable-cache: true
-
-      - name: Install locked dependencies on the lowest requires-python
-        run: uv sync --locked
-
-      - name: Run the test suite on Python 3.11
-        run: uv run pytest -q
+        run: cargo run --release --bin aiwatchdogs -- changelog-check
 
   postgres-integration:
-    name: PostgreSQL 16 Migrations & Concurrency
+    name: PostgreSQL 16 Migrations & Concurrency (Rust Hub)
     runs-on: ubuntu-latest
     services:
       postgres:
-        # Refresh pinned digest via: docker buildx imagetools inspect postgres:16-alpine
+        # Intentionally tracks latest PostgreSQL 16 Alpine patch releases for CI migration/concurrency testing (major version pinned to 16).
         image: postgres:16-alpine
         env:
           POSTGRES_USER: postgres
@@ -86,22 +66,47 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv and Python 3.14
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
-        with:
-          python-version: "3.14"
-          enable-cache: true
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install locked Python dependencies
-        run: uv sync --locked
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
 
-      - name: Run real PostgreSQL migration & concurrency tests
+      - name: Run Rust Hub PostgreSQL integration tests
         env:
           TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/aiwatchdogs_test
-        run: uv run pytest -v tests/test_postgres_integration.py tests/test_purge_legacy.py tests/test_project_upgrade_backends.py
+        run: cargo test -p aiwatchdogs-hub -- --nocapture
+
+      - name: Verify live PostgreSQL 16 schema bootstrap & /health via aiwatchdogs-hub
+        shell: bash
+        env:
+          TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/aiwatchdogs_test
+          AIWATCHDOGS_ENV: development
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin aiwatchdogs-hub
+          ./target/release/aiwatchdogs-hub \
+            --host 127.0.0.1 \
+            --port 18001 \
+            --database-url "$TEST_POSTGRES_URL" \
+            --projects-dir ./projects \
+            > hub-pg.log 2>&1 &
+          HUB_PID=$!
+          trap 'kill "$HUB_PID" 2>/dev/null || true; wait "$HUB_PID" 2>/dev/null || true; cat hub-pg.log || true' EXIT
+          for i in $(seq 1 90); do
+            if HEALTH="$(curl -fsS http://127.0.0.1:18001/health 2>/dev/null)"; then
+              if printf '%s' "$HEALTH" | grep -q '"db_ok":true' && printf '%s' "$HEALTH" | grep -q '"backend":"postgres"'; then
+                curl -fsS http://127.0.0.1:18001/v1/projects | grep -q '"projects"'
+                exit 0
+              fi
+            fi
+            sleep 1
+          done
+          echo "Rust Hub failed PostgreSQL 16 /health readiness check"
+          exit 1
 
   web-build:
-    name: Web Dashboard Typecheck & Build (Node 26)
+    name: Web Dashboard Typecheck, Build & Tests (Node 22)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -112,21 +117,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node 26
+      - name: Setup Node 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "26"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: web/package-lock.json
 
-      - name: Install frontend dependencies, typecheck, and build
-        run: npm ci && npx tsc --noEmit && npm run build
-
-      - name: Web regression tests
-        run: node --test tests/*.test.mjs
+      - name: Install frontend dependencies, typecheck, build, and test
+        run: npm ci && npx tsc --noEmit && npm run build && node --test tests/*.test.mjs
 
   security-audit:
-    name: Dependency Security Audit (pip-audit & npm audit)
+    name: Dependency Security Audit (cargo-audit & npm audit)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -134,29 +136,27 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv and Python 3.14
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Audit Cargo.lock dependencies (RustSec)
+        uses: rustsec/audit-check@v2
         with:
-          python-version: "3.14"
-          enable-cache: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # RUSTSEC-2023-0071: uncompiled optional sqlx-mysql -> rsa 0.9 feature in sqlx 0.8 (we only enable postgres)
+          # RUSTSEC-2026-0459: local SQLite WAL page-size advisory in crowdsourcecompute 1.2.1 -> rusqlite 0.32 (prod uses Neon PG; local SQLite is 0700/0600)
+          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0459
 
-      - name: Setup Node 26
+      - name: Setup Node 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "26"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: web/package-lock.json
-
-      - name: Audit Python locked dependencies (pip-audit)
-        shell: bash
-        run: uvx pip-audit==2.9.0 -r <(uv export --frozen --format requirements-txt --no-hashes --no-emit-project)
 
       - name: Audit web npm dependencies (npm audit)
         working-directory: web
         run: npm audit --audit-level=moderate
 
   container-smoke:
-    name: Docker Build & /health Startup Check
+    name: Native Rust Docker Build & /health Startup Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -164,29 +164,37 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Dockerfile pins base images and has no missing datasets/ copy
+      - name: Verify Dockerfile pins base images, ships zero Python, and has no missing datasets/ copy
         run: |
           ! grep -E '^FROM .*:latest' Dockerfile
-          ! grep -E 'uv:latest' Dockerfile
+          ! grep -Ei '^FROM .*python' Dockerfile
           ! grep -E 'COPY[[:space:]]+datasets/' Dockerfile
 
-      - name: Build production Docker image
+      - name: Build production native Rust Docker image
         run: docker build -t aiwatchdogs-hub:ci .
 
-      - name: Boot container and verify /health db_ok & /join.sh
+      - name: Boot hardened container and verify /health, /join.sh & CrowdsourceCompute endpoints
+        shell: bash
         run: |
+          set -euo pipefail
           docker run -d --name awd-ci-hub -p 18000:8000 \
             --read-only \
             --tmpfs /tmp:noexec,nosuid,size=64m \
-            --memory 1536m \
+            --memory 768m \
             -v /app/data \
+            -e AIWATCHDOGS_ENV=production \
+            -e AIWATCHDOGS_TOKEN_PEPPER=ci-smoke-token-pepper-0123456789abcdef \
+            -e AIWATCHDOGS_IP_HASH_SECRET=ci-smoke-ip-hash-secret-0123456789abcdef \
+            -e AIWATCHDOGS_VOTE_SALT=ci-smoke-vote-salt-0123456789abcdef \
             aiwatchdogs-hub:ci
           trap 'docker logs awd-ci-hub || true; docker rm -fv awd-ci-hub || true' EXIT
-          # A fresh container seeds SQLite and validates every project file (PII-scans ~2.5M strings)
-          # before it serves; allow a minute rather than 20 s so slower runners don't fail the smoke test.
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:18000/health | grep -q '"db_ok":true'; then
-              curl -fsS http://127.0.0.1:18000/join.sh | sh -n
+              JOIN_SH="$(curl -fsS http://127.0.0.1:18000/join.sh)"
+              test -n "$JOIN_SH"
+              printf '%s\n' "$JOIN_SH" | sh -n
+              curl -fsS http://127.0.0.1:18000/.well-known/crowdsourcecompute.json | grep -q '"protocol"'
+              curl -fsS http://127.0.0.1:18000/v1/projects | grep -q '"projects"'
               exit 0
             fi
             sleep 1

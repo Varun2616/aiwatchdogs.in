@@ -3,17 +3,17 @@ name: Deterministic Release Verification
 on:
   pull_request:
     paths:
-      - "src/aiwatchdogs/engines/**"
-      - "src/aiwatchdogs/projects.py"
-      - "src/aiwatchdogs/cli/main.py"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "projects/**"
       - ".github/workflows/deterministic-verify.yml"
   push:
     branches: [main]
     paths:
-      - "src/aiwatchdogs/engines/**"
-      - "src/aiwatchdogs/projects.py"
-      - "src/aiwatchdogs/cli/main.py"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "projects/**"
       - ".github/workflows/deterministic-verify.yml"
   workflow_dispatch:
@@ -39,7 +39,7 @@ permissions:
 
 jobs:
   deterministic-manifest:
-    name: Execute Deterministic Engines & Publish Release Fingerprint
+    name: Execute Deterministic Rust Engines & Publish Release Fingerprint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -47,24 +47,26 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv and Python 3.14
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
-        with:
-          python-version: "3.14"
-          enable-cache: true
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install locked dependencies
-        run: uv sync --locked
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Cargo.lock consistency
+        run: cargo fetch --locked
 
       - name: Validate all project manifests
-        run: uv run aiwatchdogs project validate
+        run: cargo run --release --bin aiwatchdogs -- project validate
 
-      - name: Execute deterministic engine suite & verify repeatable outputs
+      - name: Execute deterministic Rust engine suite twice & assert identical hashes
+        shell: bash
         env:
           INPUT_PROJECT: ${{ inputs.project }}
           INPUT_EXECUTE_LIVE: ${{ inputs.execute_live }}
           INPUT_LIVE_LIMIT: ${{ inputs.live_limit }}
         run: |
+          set -euo pipefail
           ARGS=()
           if [ -n "$INPUT_PROJECT" ]; then
             ARGS+=(--project "$INPUT_PROJECT")
@@ -72,11 +74,17 @@ jobs:
           if [ "$INPUT_EXECUTE_LIVE" = "true" ]; then
             ARGS+=(--execute-live --live-limit "${INPUT_LIVE_LIMIT:-2}")
           fi
-          uv run aiwatchdogs reproduce "${ARGS[@]}" --json-out release-verification-hash-1.json
-          uv run aiwatchdogs reproduce "${ARGS[@]}" --json-out release-verification-hash-2.json
+          cargo run --release --bin aiwatchdogs -- reproduce "${ARGS[@]}" --json-out release-verification-hash-1.json | tee reproduce-1.log
+          cargo run --release --bin aiwatchdogs -- reproduce "${ARGS[@]}" --json-out release-verification-hash-2.json | tee reproduce-2.log
           diff -u release-verification-hash-1.json release-verification-hash-2.json
+          RH1="$(grep -m1 '^Release hash:' reproduce-1.log || true)"
+          RH2="$(grep -m1 '^Release hash:' reproduce-2.log || true)"
+          EH1="$(grep -m1 '^Engine outputs hash:' reproduce-1.log || true)"
+          EH2="$(grep -m1 '^Engine outputs hash:' reproduce-2.log || true)"
+          test -n "$RH1" && test "$RH1" = "$RH2"
+          test -n "$EH1" && test "$EH1" = "$EH2"
           mv release-verification-hash-1.json release-verification-hash.json
-          rm -f release-verification-hash-2.json
+          rm -f release-verification-hash-2.json reproduce-1.log reproduce-2.log
           cat release-verification-hash.json
 
       - name: Upload release verification fingerprint

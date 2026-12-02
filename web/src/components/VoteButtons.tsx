@@ -39,7 +39,10 @@ function tallyFrom(up?: number, down?: number): VoteTally {
  */
 export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }: VoteButtonsProps) {
   const id = String(findingId);
-  const [tally, setTally] = useState<VoteTally>(() => latestTally(id) ?? tallyFrom(upvotes, downvotes));
+  const [tally, setTally] = useState<VoteTally>(() => {
+    const serverTally = tallyFrom(upvotes, downvotes);
+    return latestTally(id, serverTally) ?? serverTally;
+  });
   const [mine, setMine] = useState<VoteValue>(() => getMyVote(id));
   const [busy, setBusy] = useState(() => isVoteInFlight(id));
   const [error, setError] = useState<string | null>(null);
@@ -55,7 +58,8 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
   }, []);
 
   useEffect(() => {
-    setTally(latestTally(id) ?? tallyFrom(upvotes, downvotes));
+    const serverTally = tallyFrom(upvotes, downvotes);
+    setTally(latestTally(id, serverTally) ?? serverTally);
   }, [id, upvotes, downvotes]);
 
   useEffect(() => {

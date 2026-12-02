@@ -70,6 +70,7 @@ const RTI_ACT_PDF_URL =
 const TASK_INITIAL_SIZE = 6;
 const TASK_TABLE_PAGE_SIZE = 25;
 const FINDINGS_PAGE_SIZE = 6;
+const MAX_TASK_SEARCH_LENGTH = 120;
 
 function webMcpFormAttrs(toolname: string, tooldescription: string): Record<string, string> {
   return { toolname, tooldescription };
@@ -91,6 +92,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
 
   const [missions, setMissions] = useState<MissionItem[]>([]);
   const [detail, setDetail] = useState<MissionItem | null>(null);
+  const [resolvedForSlug, setResolvedForSlug] = useState<string | null>(null);
   const [pillarFilter, setPillarFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -114,7 +116,6 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
     let cancelled = false;
     setLoading(true);
     setError(null);
-    setShowAllFindings(false);
 
     if (slug) {
       setDetail((prev) =>
@@ -123,11 +124,19 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
       api
         .getMissionDetail(slug)
         .then((d) => {
-          if (!cancelled) setDetail(d);
+          if (cancelled) return;
+          setDetail(d);
+          setResolvedForSlug(slug);
+          // Accept canonical slug redirects (e.g. metro-police-finances -> police-finances)
+          // and replace the browser URL cleanly instead of showing a blank page.
+          if (d.slug && d.slug.toLowerCase() !== slug.toLowerCase()) {
+            navigate(`/projects/${encodeURIComponent(d.slug)}`, { replace: true });
+          }
         })
         .catch((err) => {
           if (!cancelled) {
             setDetail(null);
+            setResolvedForSlug(null);
             setError(err instanceof Error ? err.message : 'Project not found');
           }
         })
@@ -136,6 +145,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
         });
     } else {
       setDetail(null);
+      setResolvedForSlug(null);
       api
         .getMissions()
         .then((list) => {
@@ -154,10 +164,11 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
     return () => {
       cancelled = true;
     };
-  }, [slug, refreshTick]);
+  }, [slug, refreshTick, navigate]);
 
   useEffect(() => {
     setTaskFilterRequest(null);
+    setShowAllFindings(false);
   }, [slug]);
 
   const handleFilterTasks = useCallback((text: string) => {
@@ -206,7 +217,12 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
   // =========================================================================
   if (slug) {
     const activeDetail =
-      !error && detail && detail.slug.toLowerCase() === slug.toLowerCase() ? detail : null;
+      !error &&
+      detail &&
+      (detail.slug.toLowerCase() === slug.toLowerCase() ||
+        (resolvedForSlug !== null && resolvedForSlug.toLowerCase() === slug.toLowerCase()))
+        ? detail
+        : null;
     const methodInfo = activeDetail ? METHODOLOGY_DESCRIPTIONS[activeDetail.methodology_code] : null;
     const isWebsiteAudit = activeDetail?.methodology_code === WEBSITE_METHOD;
     const isUnionBudget = activeDetail?.methodology_code === UNION_BUDGET_METHOD;
@@ -247,6 +263,15 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
       (activeDetail?.project_sources?.length ?? 0) + (activeDetail?.sources?.length ?? 0);
 
     const allFindings = activeDetail?.findings ?? [];
+    const totalProjectFindings = activeDetail
+      ? Math.max(
+          allFindings.length,
+          (activeDetail.verified_findings_count ?? 0) +
+            (activeDetail.peer_review_count ?? 0) +
+            (activeDetail.cleared_count ?? 0),
+        )
+      : allFindings.length;
+    const findingsTruncated = totalProjectFindings > allFindings.length;
     const visibleFindings = showAllFindings
       ? allFindings
       : allFindings.slice(0, FINDINGS_PAGE_SIZE);
@@ -552,24 +577,40 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
             {!isWebsiteAudit && allFindings.length > 0 && (
               <section aria-label="Findings and audit leads">
                 <div className="section-kicker">
-                  Findings &amp; audit leads ({allFindings.length})
+                  Findings &amp; audit leads (
+                  {findingsTruncated
+                    ? `showing ${allFindings.length.toLocaleString('en-IN')} of ${totalProjectFindings.toLocaleString('en-IN')} total`
+                    : allFindings.length.toLocaleString('en-IN')}
+                  )
                 </div>
                 <div className="grid-2">
                   {visibleFindings.map((f) => (
                     <FindingCard key={f.id} finding={f} onSelect={onSelectFinding} />
                   ))}
                 </div>
-                {allFindings.length > FINDINGS_PAGE_SIZE && (
-                  <div className="task-more">
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => setShowAllFindings((prev) => !prev)}
-                    >
-                      {showAllFindings
-                        ? 'Show fewer findings'
-                        : `Show all ${allFindings.length} findings`}
-                    </button>
+                {(allFindings.length > FINDINGS_PAGE_SIZE || findingsTruncated) && (
+                  <div className="task-more" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {allFindings.length > FINDINGS_PAGE_SIZE && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setShowAllFindings((prev) => !prev)}
+                      >
+                        {showAllFindings
+                          ? 'Show fewer findings'
+                          : findingsTruncated
+                            ? `Show all ${allFindings.length.toLocaleString('en-IN')} loaded findings`
+                            : `Show all ${allFindings.length.toLocaleString('en-IN')} findings`}
+                      </button>
+                    )}
+                    {findingsTruncated && (
+                      <Link
+                        to={`/findings?mission=${encodeURIComponent(detail.slug)}`}
+                        className="btn btn-secondary btn-sm"
+                      >
+                        Browse all {totalProjectFindings.toLocaleString('en-IN')} findings on Findings wall →
+                      </Link>
+                    )}
                   </div>
                 )}
               </section>
@@ -1200,8 +1241,9 @@ function TaskPicker({
           className="input-field project-task-picker-filter"
           placeholder={pickerFilterPlaceholder(detail.methodology_code)}
           aria-label="Filter open tasks in picker"
+          maxLength={MAX_TASK_SEARCH_LENGTH}
           value={pickerQuery}
-          onChange={(e) => setPickerQuery(e.target.value)}
+          onChange={(e) => setPickerQuery(e.target.value.slice(0, MAX_TASK_SEARCH_LENGTH))}
         />
       )}
       <select
@@ -1546,13 +1588,26 @@ function ClientFilteredTasks({ detail, copiedTaskId, onCopyTask, filterRequest }
             className="input-field task-search"
             placeholder={search.placeholder}
             aria-label={search.label}
+            maxLength={MAX_TASK_SEARCH_LENGTH}
             value={query}
             onChange={(e) => {
-              setQuery(e.target.value);
+              setQuery(e.target.value.slice(0, MAX_TASK_SEARCH_LENGTH));
               setTablePage(0);
             }}
             {...webMcpFieldAttrs('Search term matching task title, task ID, or agent handle')}
           />
+          {query.length >= MAX_TASK_SEARCH_LENGTH - 25 && (
+            <span
+              className="font-mono tabular"
+              aria-live="polite"
+              style={{
+                fontSize: 11,
+                color: query.length >= MAX_TASK_SEARCH_LENGTH ? 'var(--ep-disputed-fg)' : 'var(--ink-3)',
+              }}
+            >
+              {query.length}/{MAX_TASK_SEARCH_LENGTH}
+            </span>
+          )}
           {query.trim().length > 0 && (
             <button
               type="button"
@@ -1843,10 +1898,23 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
           className="input-field task-search"
           placeholder={search.placeholder}
           aria-label={search.label}
+          maxLength={MAX_TASK_SEARCH_LENGTH}
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => setQuery(e.target.value.slice(0, MAX_TASK_SEARCH_LENGTH))}
           {...webMcpFieldAttrs('Search term matching task title or task ID')}
         />
+        {query.length >= MAX_TASK_SEARCH_LENGTH - 25 && (
+          <span
+            className="font-mono tabular"
+            aria-live="polite"
+            style={{
+              fontSize: 11,
+              color: query.length >= MAX_TASK_SEARCH_LENGTH ? 'var(--ep-disputed-fg)' : 'var(--ink-3)',
+            }}
+          >
+            {query.length}/{MAX_TASK_SEARCH_LENGTH}
+          </span>
+        )}
         {query.trim().length > 0 && (
           <button
             type="button"
@@ -1902,7 +1970,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         </table>
       </div>
 
-      {total > TASK_TABLE_PAGE_SIZE && (
+      {(total > TASK_TABLE_PAGE_SIZE || page > 0) && (
         <nav className="task-more task-pagination" aria-label="Tasks pagination">
           <div className="task-pagination-bar">
             <button
@@ -1916,12 +1984,12 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
             </button>
             <span className="font-mono tabular task-pagination-status">
               Page <strong>{(page + 1).toLocaleString('en-IN')}</strong> of{' '}
-              <strong>{Math.ceil(total / TASK_TABLE_PAGE_SIZE).toLocaleString('en-IN')}</strong>
+              <strong>{Math.max(1, Math.ceil(total / TASK_TABLE_PAGE_SIZE)).toLocaleString('en-IN')}</strong>
             </span>
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              disabled={loading || pageEnd >= total}
+              disabled={loading || rows.length === 0 || pageEnd >= total}
               onClick={() => setPage((p) => p + 1)}
             >
               <span>Next</span>

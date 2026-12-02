@@ -1,0 +1,1238 @@
+//! SSRF-safe, DNS-pinned, compression-bomb-immune, Slow-Loris-hardened HTTP fetcher,
+//! RFC 9309 `robots.txt` parser, and per-host polite rate limiter.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use parking_lot::Mutex;
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+use url::Url;
+
+use aiwatchdogs_core::safety::{compute_sha256, is_public_ip, validate_safe_http_url_opts};
+
+use crate::formats::is_access_denied_block_page;
+use crate::ConnectorError;
+
+/// Identifies the project honestly. Bare domain contact avoids WAFs (e.g. indiabudget.gov.in)
+/// that reject `https://` embedded inside User-Agent strings.
+pub const USER_AGENT: &str = "AIWatchdogs-India-OpenAudit/0.1 (aiwatchdogs.in; lawful-public-audit)";
+
+/// Default maximum remote download size (100 MiB).
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 100 * 1024 * 1024;
+/// Default maximum manual redirect hops validated per fetch.
+pub const DEFAULT_MAX_REDIRECTS: usize = 5;
+/// Default per-request / total timeout in seconds.
+pub const DEFAULT_TIMEOUT_SECS: f64 = 60.0;
+/// Maximum allowed `robots.txt` body size (512 KiB).
+pub const MAX_ROBOTS_BYTES: usize = 512 * 1024;
+/// Default polite spacing interval (seconds) when `strict-polite-1rps` applies.
+pub const DEFAULT_POLITE_INTERVAL_SECS: f64 = 1.0;
+
+const CAPTCHA_MARKERS: &[&str] = &[
+    "recaptcha",
+    "hcaptcha",
+    "cf-turnstile",
+    "verify you are human",
+    "enter captcha",
+    "captcha image",
+];
+
+const REDIRECT_STATUSES: &[u16] = &[301, 302, 303, 307, 308];
+const RETRYABLE_STATUSES: &[u16] = &[429, 500, 502, 503, 504];
+
+static RATE_LIMIT_MAP: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Result of a validated, bounded HTTP fetch.
+#[derive(Debug, Clone)]
+pub struct FetchedBytes {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub final_url: String,
+    pub sha256: String,
+    pub status_code: u16,
+}
+
+/// Configuration for SSRF-safe HTTP fetching.
+#[derive(Debug, Clone)]
+pub struct FetchOptions {
+    pub max_download_bytes: usize,
+    pub timeout: Duration,
+    pub total_timeout: Option<Duration>,
+    pub max_redirects: usize,
+    pub require_https: bool,
+    pub allow_private: bool,
+    pub respect_robots: bool,
+    pub min_request_interval: Duration,
+    pub user_agent: String,
+    pub check_captcha_and_waf: bool,
+    pub max_retries: usize,
+}
+
+impl Default for FetchOptions {
+    fn default() -> Self {
+        Self {
+            max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
+            timeout: Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS),
+            total_timeout: None,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            require_https: true,
+            allow_private: false,
+            respect_robots: false,
+            min_request_interval: Duration::ZERO,
+            user_agent: USER_AGENT.to_string(),
+            check_captcha_and_waf: true,
+            max_retries: 2,
+        }
+    }
+}
+
+/// Enforce polite per-host request spacing without holding the lock across `.await`.
+pub async fn polite_wait(host: &str, min_interval: Duration) {
+    if min_interval.is_zero() {
+        return;
+    }
+    let key = host.trim().to_ascii_lowercase();
+    let sleep_until = {
+        let mut guard = RATE_LIMIT_MAP.lock();
+        let now = Instant::now();
+        let target = match guard.get(&key).copied() {
+            Some(last) if last + min_interval > now => last + min_interval,
+            _ => now,
+        };
+        guard.insert(key, target);
+        target
+    };
+    let now = Instant::now();
+    if sleep_until > now {
+        tokio::time::sleep(sleep_until.duration_since(now)).await;
+    }
+}
+
+/// Validate URL syntax/policy and resolve DNS via `tokio::net::lookup_host`, verifying ALL
+/// resolved IP addresses pass [`is_public_ip`] unless `allow_private` is `true`.
+///
+/// Returns `(parsed_url, normalized_host, validated_socket_addrs)` with IPv4 addresses sorted first.
+pub async fn resolve_and_validate_url(
+    url: &str,
+    require_https: bool,
+    allow_private: bool,
+) -> Result<(Url, String, Vec<SocketAddr>), ConnectorError> {
+    let cleaned = validate_safe_http_url_opts(url, require_https, allow_private, 2048)
+        .map_err(ConnectorError::SsrfBlocked)?;
+    let parsed = Url::parse(&cleaned).map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?;
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| ConnectorError::InvalidUrl("URL missing hostname".to_string()))?;
+    let host_clean = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .to_ascii_lowercase();
+    let host_nodot = host_clean.trim_end_matches('.').to_string();
+    if host_nodot.is_empty() {
+        return Err(ConnectorError::InvalidUrl("URL missing hostname".to_string()));
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    if let Ok(ip) = host_nodot.parse::<IpAddr>() {
+        if !allow_private && !is_public_ip(ip) {
+            return Err(ConnectorError::SsrfBlocked(format!(
+                "Refused non-public IP address '{ip}' in {url:?}."
+            )));
+        }
+        return Ok((parsed, host_nodot, vec![SocketAddr::new(ip, port)]));
+    }
+
+    let lookup_iter = tokio::net::lookup_host((host_nodot.as_str(), port))
+        .await
+        .map_err(|e| {
+            ConnectorError::SsrfBlocked(format!(
+                "Could not resolve hostname '{host_nodot}' for {url:?}: {e}"
+            ))
+        })?;
+
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for addr in lookup_iter {
+        if !allow_private && !is_public_ip(addr.ip()) {
+            return Err(ConnectorError::SsrfBlocked(format!(
+                "Refused URL {url:?}: hostname '{host_nodot}' resolved to non-public IP address '{}'.",
+                addr.ip()
+            )));
+        }
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    if addrs.is_empty() {
+        return Err(ConnectorError::SsrfBlocked(format!(
+            "Could not resolve any IP address for hostname '{host_nodot}' in {url:?}."
+        )));
+    }
+    // Prefer IPv4 addresses first (matches Python transport pinning).
+    addrs.sort_by_key(|a| a.is_ipv6());
+    Ok((parsed, host_nodot, addrs))
+}
+
+fn build_pinned_client(
+    parsed: &Url,
+    host_nodot: &str,
+    addrs: &[SocketAddr],
+    user_agent: &str,
+    hop_timeout: Duration,
+) -> Result<reqwest::Client, ConnectorError> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(hop_timeout.max(Duration::from_millis(10)))
+        .user_agent(user_agent);
+
+    if host_nodot.parse::<IpAddr>().is_err() {
+        if let Some(raw_host) = parsed.host_str() {
+            builder = builder.resolve_to_addrs(raw_host, addrs);
+            if raw_host != host_nodot {
+                builder = builder.resolve_to_addrs(host_nodot, addrs);
+            }
+        } else {
+            builder = builder.resolve_to_addrs(host_nodot, addrs);
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| ConnectorError::Http(format!("Failed building pinned HTTP client: {e}")))
+}
+
+// ============================================================================
+// Lightweight RFC 9309 robots.txt parser
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct RobotsDirective {
+    allow: bool,
+    pattern: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RobotsGroup {
+    agents: Vec<String>,
+    directives: Vec<RobotsDirective>,
+    crawl_delay: Option<f64>,
+    request_rate: Option<(u32, u32)>,
+}
+
+/// Lightweight, ReDoS-free `robots.txt` parser supporting `User-agent`, `Allow`,
+/// `Disallow`, `Crawl-delay`, and `Request-rate`.
+#[derive(Debug, Clone, Default)]
+pub struct RobotsRules {
+    groups: Vec<RobotsGroup>,
+}
+
+impl RobotsRules {
+    /// Parse a `robots.txt` document body.
+    pub fn parse(body: &str) -> Self {
+        let mut groups: Vec<RobotsGroup> = Vec::new();
+        let mut current = RobotsGroup::default();
+        let mut seen_non_agent = false;
+
+        for raw_line in body.lines() {
+            let line = match raw_line.find('#') {
+                Some(idx) => &raw_line[..idx],
+                None => raw_line,
+            }
+            .trim();
+            if line.is_empty() {
+                if !current.agents.is_empty() {
+                    groups.push(std::mem::take(&mut current));
+                    seen_non_agent = false;
+                }
+                continue;
+            }
+            let Some((raw_field, raw_val)) = line.split_once(':') else {
+                continue;
+            };
+            let field = raw_field.trim().to_ascii_lowercase();
+            let val = raw_val.trim();
+
+            match field.as_str() {
+                "user-agent" => {
+                    if seen_non_agent && !current.agents.is_empty() {
+                        groups.push(std::mem::take(&mut current));
+                        seen_non_agent = false;
+                    }
+                    if !val.is_empty() {
+                        current.agents.push(val.to_ascii_lowercase());
+                    }
+                }
+                "disallow" => {
+                    seen_non_agent = true;
+                    if !current.agents.is_empty() && !val.is_empty() {
+                        current.directives.push(RobotsDirective {
+                            allow: false,
+                            pattern: val.to_string(),
+                        });
+                    }
+                }
+                "allow" => {
+                    seen_non_agent = true;
+                    if !current.agents.is_empty() && !val.is_empty() {
+                        current.directives.push(RobotsDirective {
+                            allow: true,
+                            pattern: val.to_string(),
+                        });
+                    }
+                }
+                "crawl-delay" => {
+                    seen_non_agent = true;
+                    if !current.agents.is_empty() {
+                        if let Ok(d) = val.parse::<f64>() {
+                            if d.is_finite() && d >= 0.0 {
+                                current.crawl_delay = Some(d);
+                            }
+                        }
+                    }
+                }
+                "request-rate" => {
+                    seen_non_agent = true;
+                    if !current.agents.is_empty() {
+                        if let Some((req_s, sec_s)) = val.split_once('/') {
+                            let req_tok = req_s.trim();
+                            let sec_tok = sec_s.split_whitespace().next().unwrap_or("").trim();
+                            if let (Ok(r), Ok(s)) = (req_tok.parse::<u32>(), sec_tok.parse::<u32>())
+                            {
+                                if r > 0 && s > 0 {
+                                    current.request_rate = Some((r, s));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !current.agents.is_empty() {
+            groups.push(current);
+        }
+
+        Self { groups }
+    }
+
+    fn matching_groups(&self, user_agent: &str) -> Vec<&RobotsGroup> {
+        let ua_lower = user_agent.trim().to_ascii_lowercase();
+        let product_token = ua_lower
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or(&ua_lower);
+
+        let mut best_len: usize = 0;
+        let mut matched: Vec<&RobotsGroup> = Vec::new();
+        let mut wildcards: Vec<&RobotsGroup> = Vec::new();
+
+        for group in &self.groups {
+            let mut group_best = 0usize;
+            let mut has_wildcard = false;
+            for agent in &group.agents {
+                if agent == "*" {
+                    has_wildcard = true;
+                } else if !agent.is_empty()
+                    && (ua_lower.contains(agent.as_str()) || product_token.starts_with(agent.as_str()))
+                {
+                    group_best = group_best.max(agent.len());
+                }
+            }
+            if group_best > 0 {
+                if group_best > best_len {
+                    best_len = group_best;
+                    matched.clear();
+                    matched.push(group);
+                } else if group_best == best_len {
+                    matched.push(group);
+                }
+            } else if has_wildcard {
+                wildcards.push(group);
+            }
+        }
+
+        if !matched.is_empty() {
+            matched
+        } else {
+            wildcards
+        }
+    }
+
+    /// Return `true` if `url_or_path` is permitted to be fetched by `user_agent`.
+    pub fn can_fetch(&self, url_or_path: &str, user_agent: &str) -> bool {
+        let path_and_query = if let Ok(u) = Url::parse(url_or_path) {
+            match u.query() {
+                Some(q) => format!("{}?{q}", u.path()),
+                None => u.path().to_string(),
+            }
+        } else if url_or_path.starts_with('/') {
+            url_or_path.to_string()
+        } else {
+            format!("/{url_or_path}")
+        };
+
+        let groups = self.matching_groups(user_agent);
+        if groups.is_empty() {
+            return true;
+        }
+
+        let mut best_match_len: Option<usize> = None;
+        let mut best_allow = true;
+
+        for group in groups {
+            for dir in &group.directives {
+                if robots_pattern_matches(&dir.pattern, &path_and_query) {
+                    let pat_len = dir.pattern.len();
+                    let replace = match best_match_len {
+                        None => true,
+                        Some(prev) if pat_len > prev => true,
+                        Some(prev) if pat_len == prev => dir.allow && !best_allow,
+                        _ => false,
+                    };
+                    if replace {
+                        best_match_len = Some(pat_len);
+                        best_allow = dir.allow;
+                    }
+                }
+            }
+        }
+
+        best_allow
+    }
+
+    /// Return the configured `Crawl-delay` in seconds for `user_agent`, if any.
+    pub fn crawl_delay(&self, user_agent: &str) -> Option<f64> {
+        let mut max_delay: Option<f64> = None;
+        for g in self.matching_groups(user_agent) {
+            if let Some(d) = g.crawl_delay {
+                max_delay = Some(max_delay.map_or(d, |cur| cur.max(d)));
+            }
+        }
+        max_delay
+    }
+
+    /// Return the configured `Request-rate` `(requests, seconds)` for `user_agent`, if any.
+    pub fn request_rate(&self, user_agent: &str) -> Option<(u32, u32)> {
+        self.matching_groups(user_agent)
+            .into_iter()
+            .find_map(|g| g.request_rate)
+    }
+}
+
+/// Linear-time wildcard matcher for RFC 9309 `robots.txt` path patterns (`*` and trailing `$`).
+fn robots_pattern_matches(pattern: &str, path: &str) -> bool {
+    let (anchored_end, core) = match pattern.strip_suffix('$') {
+        Some(stripped) => (true, stripped),
+        None => (false, pattern),
+    };
+    let segments: Vec<&str> = core.split('*').collect();
+    let mut pos = 0usize;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx == 0 {
+            if !path.starts_with(seg) {
+                return false;
+            }
+            pos = seg.len();
+        } else if seg.is_empty() {
+            continue;
+        } else if let Some(rel) = path[pos..].find(seg) {
+            pos += rel + seg.len();
+        } else {
+            return false;
+        }
+    }
+
+    if anchored_end {
+        if let Some(last) = segments.last() {
+            if last.is_empty() {
+                true
+            } else {
+                path.ends_with(last) && pos <= path.len()
+            }
+        } else {
+            path.is_empty()
+        }
+    } else {
+        true
+    }
+}
+
+/// Fetch and verify `/robots.txt` for `url` using the pinned SSRF-safe client, failing closed
+/// on HTTP errors, HTML responses, or disallowed paths. Returns the required polite wait duration.
+pub async fn check_robots_permission<F>(
+    target_url: &str,
+    opts: &FetchOptions,
+    deadline: Instant,
+    robots_cache: &mut HashMap<String, RobotsRules>,
+    url_validator: &mut F,
+) -> Result<Duration, ConnectorError>
+where
+    F: FnMut(&str) -> Result<(), ConnectorError>,
+{
+    let parsed_target =
+        Url::parse(target_url).map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?;
+    let host_raw = parsed_target
+        .host_str()
+        .ok_or_else(|| ConnectorError::InvalidUrl("URL missing host".to_string()))?
+        .to_ascii_lowercase();
+    let host_key = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_string();
+
+    if !robots_cache.contains_key(&host_key) {
+        let port_part = parsed_target
+            .port()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default();
+        let mut current_robots = format!("{}://{host_raw}{port_part}/robots.txt", parsed_target.scheme());
+        let mut body = String::new();
+        let mut fetched_ok = false;
+
+        for _hop in 0..=opts.max_redirects {
+            if Instant::now() >= deadline {
+                return Err(ConnectorError::Timeout(format!(
+                    "robots.txt fetch for '{host_key}' exceeded wall-clock deadline."
+                )));
+            }
+            url_validator(&current_robots)?;
+            let tokio_deadline = tokio::time::Instant::from_std(deadline);
+            let (parsed_r, host_r, addrs_r) = tokio::time::timeout_at(
+                tokio_deadline,
+                resolve_and_validate_url(&current_robots, opts.require_https, opts.allow_private),
+            )
+            .await
+            .map_err(|_| {
+                ConnectorError::Timeout(format!(
+                    "robots.txt DNS resolution for '{host_key}' exceeded wall-clock deadline."
+                ))
+            })??;
+
+            polite_wait(&host_r, opts.min_request_interval).await;
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ConnectorError::Timeout(format!(
+                    "robots.txt fetch for '{host_key}' exceeded wall-clock deadline."
+                )));
+            }
+            let client = build_pinned_client(&parsed_r, &host_r, &addrs_r, &opts.user_agent, remaining)?;
+            let resp = tokio::time::timeout_at(
+                tokio_deadline,
+                client
+                    .get(current_robots.as_str())
+                    .header(ACCEPT_ENCODING, "identity")
+                    .send(),
+            )
+            .await
+            .map_err(|_| {
+                ConnectorError::Timeout(format!(
+                    "robots.txt request for '{host_key}' exceeded wall-clock deadline."
+                ))
+            })?
+            .map_err(|e| {
+                ConnectorError::AccessDenied(format!(
+                    "Unable to fetch robots.txt for '{host_key}': {e}; failing closed."
+                ))
+            })?;
+
+            let status = resp.status().as_u16();
+            if REDIRECT_STATUSES.contains(&status) {
+                let location = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if location.is_empty() {
+                    return Err(ConnectorError::AccessDenied(format!(
+                        "robots.txt redirect from {current_robots} missing Location header."
+                    )));
+                }
+                let next_url = parsed_r
+                    .join(location)
+                    .map_err(|e| ConnectorError::InvalidRedirect(e.to_string()))?;
+                if next_url.path() != "/robots.txt" {
+                    return Err(ConnectorError::AccessDenied(format!(
+                        "Refused non-robots.txt redirect target '{}'.",
+                        next_url.as_str()
+                    )));
+                }
+                current_robots = next_url.to_string();
+                continue;
+            }
+            if matches!(status, 404 | 410) {
+                body.clear();
+                fetched_ok = true;
+                break;
+            }
+            if status != 200 {
+                return Err(ConnectorError::AccessDenied(format!(
+                    "Unable to verify robots.txt for '{host_key}' (HTTP {status}); failing closed."
+                )));
+            }
+            let ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let raw_robots = read_bounded_stream(resp, MAX_ROBOTS_BYTES, deadline, &current_robots)
+                .await
+                .map_err(|e| match e {
+                    ConnectorError::Timeout(m) => ConnectorError::Timeout(m),
+                    other => ConnectorError::AccessDenied(format!(
+                        "robots.txt for '{host_key}' failed validation: {other}"
+                    )),
+                })?;
+            let decoded = String::from_utf8_lossy(&raw_robots).into_owned();
+            if ct.contains("html") || decoded.trim_start().starts_with('<') {
+                return Err(ConnectorError::AccessDenied(format!(
+                    "robots.txt for '{host_key}' returned HTML instead of robots directives; failing closed."
+                )));
+            }
+            body = decoded;
+            fetched_ok = true;
+            break;
+        }
+
+        if !fetched_ok {
+            return Err(ConnectorError::AccessDenied(format!(
+                "robots.txt for '{host_key}' exceeded maximum redirects."
+            )));
+        }
+
+        robots_cache.insert(host_key.clone(), RobotsRules::parse(&body));
+    }
+
+    let rules = robots_cache.get(&host_key);
+    if let Some(r) = rules {
+        if !r.can_fetch(target_url, &opts.user_agent) {
+            return Err(ConnectorError::AccessDenied(format!(
+                "robots.txt on '{host_key}' disallows fetching {target_url:?} for {}.",
+                opts.user_agent
+            )));
+        }
+        let mut delay_secs = opts.min_request_interval.as_secs_f64();
+        if let Some(cd) = r.crawl_delay(&opts.user_agent) {
+            delay_secs = delay_secs.max(cd);
+        }
+        if let Some((reqs, secs)) = r.request_rate(&opts.user_agent) {
+            if reqs > 0 {
+                delay_secs = delay_secs.max(f64::from(secs) / f64::from(reqs));
+            }
+        }
+        return Ok(Duration::from_secs_f64(delay_secs.max(0.0)));
+    }
+
+    Ok(opts.min_request_interval)
+}
+
+async fn read_bounded_stream(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    deadline: Instant,
+    url_label: &str,
+) -> Result<Vec<u8>, ConnectorError> {
+    if let Some(cl_val) = resp.headers().get(CONTENT_LENGTH) {
+        if let Ok(cl_str) = cl_val.to_str() {
+            if let Ok(cl_num) = cl_str.trim().parse::<u64>() {
+                if cl_num > max_bytes as u64 {
+                    return Err(ConnectorError::SizeLimitExceeded(format!(
+                        "Remote artifact {url_label} declares Content-Length={cl_num} bytes, exceeding limit of {max_bytes} bytes."
+                    )));
+                }
+            }
+        }
+    }
+
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err(ConnectorError::Timeout(format!(
+                "Remote download {url_label} exceeded total wall-clock deadline."
+            )));
+        }
+        let next_item = tokio::time::timeout_at(tokio_deadline, stream.next())
+            .await
+            .map_err(|_| {
+                ConnectorError::Timeout(format!(
+                    "Remote download {url_label} exceeded total wall-clock deadline."
+                ))
+            })?;
+        match next_item {
+            None => break,
+            Some(Ok(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(ConnectorError::SizeLimitExceeded(format!(
+                        "Remote artifact {url_label} exceeded maximum allowed download size of {max_bytes} bytes."
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Some(Err(err)) => {
+                if err.is_timeout() || Instant::now() >= deadline {
+                    return Err(ConnectorError::Timeout(format!(
+                        "Remote download {url_label} exceeded total wall-clock deadline: {err}"
+                    )));
+                }
+                return Err(ConnectorError::Http(format!(
+                    "Stream read error for {url_label}: {err}"
+                )));
+            }
+        }
+    }
+
+    Ok(buf)
+}
+
+/// Fetch a URL using full SSRF protection, DNS IP pinning, manual redirect validation,
+/// `Accept-Encoding: identity`, streaming byte cap, and Slow-Loris wall-clock deadline.
+pub async fn fetch_url(url: &str, opts: &FetchOptions) -> Result<FetchedBytes, ConnectorError> {
+    fetch_url_with_validator(url, opts, |_| Ok(())).await
+}
+
+/// Same as [`fetch_url`], additionally invoking `url_validator` on the initial URL,
+/// every redirect target (including `robots.txt` redirects), and the final URL.
+pub async fn fetch_url_with_validator<F>(
+    url: &str,
+    opts: &FetchOptions,
+    mut url_validator: F,
+) -> Result<FetchedBytes, ConnectorError>
+where
+    F: FnMut(&str) -> Result<(), ConnectorError>,
+{
+    let effective_total = opts
+        .total_timeout
+        .unwrap_or(opts.timeout)
+        .max(Duration::from_millis(10));
+    let deadline = Instant::now() + effective_total;
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+
+    // Pre-validate URL syntax/policy & custom validator before any retries or network I/O.
+    url_validator(url)?;
+    let _ = validate_safe_http_url_opts(url, opts.require_https, opts.allow_private, 2048)
+        .map_err(ConnectorError::SsrfBlocked)?;
+
+    let accept_header = "application/json, text/csv, application/pdf, application/zip, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, text/html;q=0.9, text/plain;q=0.8, */*;q=0.5";
+
+    let max_attempts = opts.max_retries.saturating_add(1);
+    let mut robots_cache: HashMap<String, RobotsRules> = HashMap::new();
+
+    for attempt in 0..max_attempts {
+        if Instant::now() >= deadline {
+            return Err(ConnectorError::Timeout(format!(
+                "Remote download {url} exceeded total wall-clock deadline ({:.2}s).",
+                effective_total.as_secs_f64()
+            )));
+        }
+
+        let attempt_res: Result<FetchedBytes, ConnectorError> = async {
+            let mut current_url = url.to_string();
+
+            for _hop in 0..=opts.max_redirects {
+                if Instant::now() >= deadline {
+                    return Err(ConnectorError::Timeout(format!(
+                        "Remote download {current_url} exceeded total wall-clock deadline ({:.2}s).",
+                        effective_total.as_secs_f64()
+                    )));
+                }
+
+                url_validator(&current_url)?;
+                let (parsed, host_nodot, addrs) = tokio::time::timeout_at(
+                    tokio_deadline,
+                    resolve_and_validate_url(&current_url, opts.require_https, opts.allow_private),
+                )
+                .await
+                .map_err(|_| {
+                    ConnectorError::Timeout(format!(
+                        "DNS lookup for {current_url} exceeded total wall-clock deadline."
+                    ))
+                })??;
+
+                if opts.respect_robots {
+                    let delay = check_robots_permission(
+                        &current_url,
+                        opts,
+                        deadline,
+                        &mut robots_cache,
+                        &mut url_validator,
+                    )
+                    .await?;
+                    polite_wait(&host_nodot, delay).await;
+                } else if !opts.min_request_interval.is_zero() {
+                    polite_wait(&host_nodot, opts.min_request_interval).await;
+                }
+
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ConnectorError::Timeout(format!(
+                        "Remote download {current_url} exceeded total wall-clock deadline."
+                    )));
+                }
+                let hop_timeout = remaining.min(opts.timeout);
+                let client =
+                    build_pinned_client(&parsed, &host_nodot, &addrs, &opts.user_agent, hop_timeout)?;
+
+                let resp = tokio::time::timeout_at(
+                    tokio_deadline,
+                    client
+                        .get(current_url.as_str())
+                        .header(ACCEPT, accept_header)
+                        .header(ACCEPT_ENCODING, "identity")
+                        .send(),
+                )
+                .await
+                .map_err(|_| {
+                    ConnectorError::Timeout(format!(
+                        "Remote download {current_url} exceeded total wall-clock deadline."
+                    ))
+                })?
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        ConnectorError::Timeout(format!("HTTP timeout for {current_url}: {e}"))
+                    } else {
+                        ConnectorError::Http(format!("HTTP request failed for {current_url}: {e}"))
+                    }
+                })?;
+
+                let status = resp.status().as_u16();
+                if REDIRECT_STATUSES.contains(&status) {
+                    let location = resp
+                        .headers()
+                        .get(LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if location.is_empty() {
+                        return Err(ConnectorError::InvalidRedirect(format!(
+                            "Redirect response from {current_url} missing Location header."
+                        )));
+                    }
+                    let next_parsed = parsed
+                        .join(location)
+                        .map_err(|e| ConnectorError::InvalidRedirect(e.to_string()))?;
+                    let next_url = next_parsed.to_string();
+                    // Validate next hop URL immediately before continuing loop
+                    let _ = validate_safe_http_url_opts(
+                        &next_url,
+                        opts.require_https,
+                        opts.allow_private,
+                        2048,
+                    )
+                    .map_err(ConnectorError::SsrfBlocked)?;
+                    url_validator(&next_url)?;
+                    current_url = next_url;
+                    continue;
+                }
+
+                if matches!(status, 401 | 403) {
+                    return Err(ConnectorError::AccessDenied(format!(
+                        "Remote source {current_url} returned HTTP {status}. AI Watchdogs does not bypass authentication walls or access controls (IT Act Sec 43)."
+                    )));
+                }
+
+                if !(200..300).contains(&status) {
+                    return Err(ConnectorError::HttpStatus {
+                        url: current_url.clone(),
+                        status,
+                    });
+                }
+
+                let content_type = resp
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+
+                let raw_bytes =
+                    read_bounded_stream(resp, opts.max_download_bytes, deadline, &current_url)
+                        .await?;
+
+                if opts.check_captcha_and_waf {
+                    let head_low = String::from_utf8_lossy(&raw_bytes[..raw_bytes.len().min(512)])
+                        .trim_start()
+                        .to_ascii_lowercase();
+                    if content_type.to_ascii_lowercase().contains("text/html")
+                        || head_low.starts_with("<!doctype html")
+                        || head_low.starts_with("<html")
+                    {
+                        let snippet_lower =
+                            String::from_utf8_lossy(&raw_bytes[..raw_bytes.len().min(8192)])
+                                .to_ascii_lowercase();
+                        for marker in CAPTCHA_MARKERS {
+                            if snippet_lower.contains(marker) {
+                                return Err(ConnectorError::AccessDenied(format!(
+                                    "Remote source {url} is gated by a CAPTCHA/anti-bot check ('{marker}'). Per IT Act Sec 43 policy, please download the official file manually and audit locally."
+                                )));
+                            }
+                        }
+                        if is_access_denied_block_page(&raw_bytes, &snippet_lower) {
+                            return Err(ConnectorError::AccessDenied(format!(
+                                "Remote source {url} is gated by a CAPTCHA/anti-bot check ('access denied'). Per IT Act Sec 43 policy, please download the official file manually and audit locally."
+                            )));
+                        }
+                    }
+                }
+
+                let sha256 = compute_sha256(&raw_bytes);
+                return Ok(FetchedBytes {
+                    bytes: raw_bytes,
+                    content_type,
+                    final_url: current_url,
+                    sha256,
+                    status_code: status,
+                });
+            }
+
+            Err(ConnectorError::TooManyRedirects(opts.max_redirects))
+        }
+        .await;
+
+        match attempt_res {
+            Ok(fetched) => return Ok(fetched),
+            Err(err) => {
+                let retryable = match &err {
+                    ConnectorError::HttpStatus { status, .. } => {
+                        RETRYABLE_STATUSES.contains(status)
+                    }
+                    ConnectorError::Http(_) => true,
+                    _ => false,
+                };
+                if retryable && attempt + 1 < max_attempts && Instant::now() < deadline {
+                    let backoff_secs = (1.5_f64 * (1u32 << attempt.min(4)) as f64)
+                        .min(deadline.saturating_duration_since(Instant::now()).as_secs_f64());
+                    if backoff_secs > 0.0 {
+                        tracing::debug!(
+                            url,
+                            attempt = attempt + 1,
+                            backoff_secs,
+                            "Retrying transient HTTP fetch error"
+                        );
+                        tokio::time::sleep(Duration::from_secs_f64(backoff_secs)).await;
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(ConnectorError::Http(format!(
+        "Exhausted retries fetching {url}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_one_shot_http<F, Fut>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Vec<u8>> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let handler = std::sync::Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                    let resp = h(req_str).await;
+                    let _ = sock.write_all(&resp).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn ssrf_blocks_private_loopback_metadata_and_plain_http() {
+        let opts = FetchOptions::default(); // require_https=true, allow_private=false
+        for bad in [
+            "http://example.com/a.csv",
+            "https://127.0.0.1/secret",
+            "https://localhost/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/internal",
+            "https://[::1]/secret",
+            "https://user:pass@example.com/a.csv",
+            "https://0x7f000001/a.csv",
+        ] {
+            let err = fetch_url(bad, &opts)
+                .await
+                .expect_err(&format!("must block {bad}"));
+            assert!(
+                matches!(err, ConnectorError::SsrfBlocked(_)),
+                "unexpected error for {bad}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_encoding_identity_enforced_on_wire() {
+        let seen_req = std::sync::Arc::new(Mutex::new(String::new()));
+        let seen_clone = seen_req.clone();
+        let (addr, _h) = spawn_one_shot_http(move |req| {
+            let s = seen_clone.clone();
+            async move {
+                *s.lock() = req;
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: 8\r\nConnection: close\r\n\r\na,b\n1,2\n".to_vec()
+            }
+        })
+        .await;
+
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let fetched = fetch_url(&format!("http://{addr}/data.csv"), &opts)
+            .await
+            .expect("fetch ok");
+        assert_eq!(fetched.bytes, b"a,b\n1,2\n");
+        let captured = seen_req.lock().to_ascii_lowercase();
+        assert!(
+            captured.contains("accept-encoding: identity"),
+            "missing Accept-Encoding: identity in {captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_loris_drip_aborted_by_wall_clock_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nConnection: close\r\n\r\na,b\n")
+                    .await;
+                let _ = sock.flush().await;
+                // Drip slowly far past total_timeout
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    if sock.write_all(b"1,2\n").await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                }
+            }
+        });
+
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            timeout: Duration::from_secs(10),
+            total_timeout: Some(Duration::from_millis(250)),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let err = fetch_url(&format!("http://{addr}/slow.csv"), &opts)
+            .await
+            .expect_err("must timeout on Slow-Loris drip");
+        assert!(matches!(err, ConnectorError::Timeout(_)), "got: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn streaming_size_cap_and_redirect_limit_enforced() {
+        let (addr, _h) = spawn_one_shot_http(|req| async move {
+            if req.starts_with("GET /big ") {
+                let body = vec![b'x'; 2000];
+                let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n".to_vec();
+                resp.extend_from_slice(&body);
+                resp
+            } else if req.starts_with("GET /loop ") {
+                b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        })
+        .await;
+
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            max_download_bytes: 500,
+            max_redirects: 3,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let err_big = fetch_url(&format!("http://{addr}/big"), &opts)
+            .await
+            .expect_err("oversized stream must fail");
+        assert!(matches!(err_big, ConnectorError::SizeLimitExceeded(_)));
+
+        let err_loop = fetch_url(&format!("http://{addr}/loop"), &opts)
+            .await
+            .expect_err("redirect loop must fail");
+        assert!(matches!(err_loop, ConnectorError::TooManyRedirects(3)));
+    }
+
+    #[tokio::test]
+    async fn robots_txt_disallow_and_crawl_delay_honored() {
+        let rules = RobotsRules::parse(
+            "User-agent: *\nDisallow: /private/\nAllow: /private/public.csv\nCrawl-delay: 2.5\nRequest-rate: 1/4\n",
+        );
+        assert!(!rules.can_fetch("https://example.gov.in/private/secret.csv", USER_AGENT));
+        assert!(rules.can_fetch("https://example.gov.in/private/public.csv", USER_AGENT));
+        assert!(rules.can_fetch("https://example.gov.in/open/data.csv", USER_AGENT));
+        assert_eq!(rules.crawl_delay(USER_AGENT), Some(2.5));
+        assert_eq!(rules.request_rate(USER_AGENT), Some((1, 4)));
+
+        // Live wire test against local HTTP server with robots.txt disallowing /blocked
+        let (addr, _h) = spawn_one_shot_http(|req| async move {
+            if req.starts_with("GET /robots.txt ") {
+                let b = b"User-agent: *\nDisallow: /blocked\n";
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len())
+                    .into_bytes()
+                    .into_iter()
+                    .chain(b.iter().copied())
+                    .collect()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+            }
+        })
+        .await;
+
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            respect_robots: true,
+            min_request_interval: Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let err = fetch_url(&format!("http://{addr}/blocked"), &opts)
+            .await
+            .expect_err("robots.txt disallow must fail closed");
+        assert!(matches!(err, ConnectorError::AccessDenied(_)));
+
+        let ok = fetch_url(&format!("http://{addr}/allowed"), &opts)
+            .await
+            .expect("allowed path succeeds");
+        assert_eq!(ok.bytes, b"ok");
+    }
+
+    #[tokio::test]
+    async fn waf_access_denied_blocked_but_rti_prose_allowed() {
+        let (addr, _h) = spawn_one_shot_http(|req| async move {
+            if req.starts_with("GET /waf ") {
+                let body = "<!DOCTYPE html><html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>You don't have permission. Reference #123</p></body></html>";
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+            } else {
+                let mut body = String::from("<!DOCTYPE html><html><head><title>CIC Order</title></head><body><h1>CIC Order</h1><p>Appellant challenged access denied under Sec 8(1)(j). ");
+                for _ in 0..200 {
+                    body.push_str("Public record detail. ");
+                }
+                body.push_str("</p></body></html>");
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+            }
+        })
+        .await;
+
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let err = fetch_url(&format!("http://{addr}/waf"), &opts)
+            .await
+            .expect_err("WAF block page must be rejected");
+        assert!(matches!(err, ConnectorError::AccessDenied(_)));
+
+        let ok = fetch_url(&format!("http://{addr}/rti"), &opts)
+            .await
+            .expect("legitimate RTI order must pass");
+        assert!(String::from_utf8_lossy(&ok.bytes).contains("CIC Order"));
+    }
+
+    #[tokio::test]
+    async fn redirect_blocked_before_connecting_and_403_and_html_robots_fail_closed() {
+        let hit_forbidden_target = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_clone = hit_forbidden_target.clone();
+        let (addr, _h) = spawn_one_shot_http(move |req| {
+            let hit = hit_clone.clone();
+            async move {
+                if req.starts_with("GET /redir-evil ") {
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                } else if req.starts_with("GET /evil ") {
+                    hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil".to_vec()
+                } else if req.starts_with("GET /auth ") {
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                } else if req.starts_with("GET /robots.txt ") {
+                    let b = b"<html><body>Not robots</body></html>";
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len())
+                        .into_bytes()
+                        .into_iter()
+                        .chain(b.iter().copied())
+                        .collect()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+                }
+            }
+        })
+        .await;
+
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        // 1. Custom validator blocks redirect hop BEFORE connecting to /evil
+        let err_redir = fetch_url_with_validator(&format!("http://{addr}/redir-evil"), &opts, |u| {
+            if u.contains("/evil") {
+                return Err(ConnectorError::SsrfBlocked("off-host redirect blocked".into()));
+            }
+            Ok(())
+        })
+        .await
+        .expect_err("redirect to /evil must be blocked");
+        assert!(matches!(err_redir, ConnectorError::SsrfBlocked(_)));
+        assert!(!hit_forbidden_target.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2. HTTP 403 fails closed with AccessDenied
+        let err_403 = fetch_url(&format!("http://{addr}/auth"), &opts)
+            .await
+            .expect_err("403 must return AccessDenied");
+        assert!(matches!(err_403, ConnectorError::AccessDenied(_)));
+
+        // 3. HTML robots.txt fails closed with AccessDenied
+        let opts_robots = FetchOptions {
+            respect_robots: true,
+            ..opts
+        };
+        let err_robots = fetch_url(&format!("http://{addr}/ok"), &opts_robots)
+            .await
+            .expect_err("HTML robots.txt must fail closed");
+        assert!(matches!(err_robots, ConnectorError::AccessDenied(_)));
+    }
+}

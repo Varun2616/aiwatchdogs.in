@@ -1,4 +1,4 @@
-# Caddy reverse proxy configuration for aiwatchdogs.in
+# Caddy reverse proxy configuration for aiwatchdogs.in (native Rust aiwatchdogs-hub on hub:8000)
 # Provides automatic HTTPS via Let's Encrypt / ZeroSSL and unbuffered SSE streaming.
 
 {
@@ -7,7 +7,8 @@
 		timeouts {
 			read_header 10s
 			read_body 30s
-			idle 120s
+			# Align idle timeout (>= 310s) with Hub SSE stream max_duration (300s).
+			idle 315s
 		}
 	}
 }
@@ -48,13 +49,19 @@ aiwatchdogs.in {
 			header_up -CF-Connecting-IP
 			header_up X-Forwarded-Proto {scheme}
 			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				# Align upstream SSE read timeout (>= 310s) with Hub SSE max_duration (300s).
+				read_timeout 315s
+			}
 		}
 	}
 
 	# API, onboarding endpoints (/join.txt, /join.sh), and built React SPA
 	handle {
+		# Allow >= 1 MiB (1,048,576 B) /api/reading/verify JSON payloads without premature 413 at 1MB SI (1,000,000 B).
 		request_body {
-			max_size 1MB
+			max_size 2MB
 		}
 		encode zstd gzip
 		reverse_proxy hub:8000 {

@@ -10,6 +10,7 @@ web/.env*
 .vercel
 web/node_modules
 web/dist
+target
 data
 tests
 **/__pycache__

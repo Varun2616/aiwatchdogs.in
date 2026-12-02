@@ -1,0 +1,370 @@
+//! Which AI coding agent (Claude Code, Codex, Antigravity, ...) ran a contributor node.
+//!
+//! Self-reported at registration (`coding_agent` / `coding_agent_model`) and snapshotted
+//! onto every finding and peer verification so the public record attributes compute accurately.
+
+use std::env;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
+
+use crate::safety::{scrub_pii, truncate_preserving_redaction_tokens};
+
+const EDGE_PUNCT: &[char] = &[
+    ' ', '<', '>', '[', ']', '{', '}', '!', '?', ',', '.', ';', ':', '\'', '"', '`', '~', '@', '#',
+    '$', '%', '^', '&', '*',
+];
+
+const PLACEHOLDER_AGENTS: &[&str] = &[
+    "your product name",
+    "product name",
+    "your agent",
+    "your coding agent",
+    "coding agent",
+    "agent",
+    "agent name",
+    "rule engine",
+    "deterministic python v1",
+    "deterministic cpu v1",
+    "unknown",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "auto",
+];
+
+const PLACEHOLDER_MODELS: &[&str] = &[
+    "your model",
+    "model",
+    "model name",
+    "your model name",
+    "coding agent model",
+    "rule engine",
+    "deterministic python v1",
+    "deterministic cpu v1",
+    "unknown",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "auto",
+];
+
+fn canonical_agent_name(key: &str) -> Option<&'static str> {
+    match key {
+        "claude code" | "claudecode" => Some("Claude Code"),
+        "codex" | "codex cli" | "openai codex" => Some("Codex"),
+        "gemini cli" | "gemini" | "google gemini" | "google gemini cli" => Some("Gemini CLI"),
+        "antigravity" | "antigravity cli" | "google antigravity" | "agy" => Some("Antigravity"),
+        "cursor" | "cursor agent" | "cursor cli" => Some("Cursor"),
+        "github copilot" | "github copilot cli" | "copilot" => Some("GitHub Copilot"),
+        "windsurf" | "windsurf ide" => Some("Windsurf"),
+        "aider" => Some("Aider"),
+        "cline" => Some("Cline"),
+        "opencode" | "open code" => Some("OpenCode"),
+        "roo code" | "roocode" => Some("Roo Code"),
+        "devin" => Some("Devin"),
+        "amp" | "amp cli" => Some("Amp"),
+        "kiro" | "kiro agent" => Some("Kiro"),
+        "hermes agent" | "hermes" => Some("Hermes Agent"),
+        "chatgpt" => Some("ChatGPT"),
+        _ => None,
+    }
+}
+
+fn safe_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[^\w .+()/-]").expect("valid safe_re"))
+}
+
+fn redaction_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[REDACTED_[A-Z_]+\]").expect("valid redaction_token_re"))
+}
+
+fn sep_collapse_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[-_\s]+").expect("valid sep_collapse_re"))
+}
+
+fn hyphen_collapse_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[-_]+").expect("valid hyphen_collapse_re"))
+}
+
+fn ws_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s+").expect("valid ws_re"))
+}
+
+fn canonical_key(raw: &str) -> String {
+    let nfkc: String = raw.nfkc().collect();
+    let lower = nfkc.to_lowercase();
+    let trimmed = lower.trim_matches(EDGE_PUNCT);
+    sep_collapse_re()
+        .replace_all(trimmed, " ")
+        .trim_matches([' ', '-', '_'])
+        .to_string()
+}
+
+fn clean_preserving_redactions(text: &str, underscores_to_hyphens: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+
+    for m in redaction_token_re().find_iter(text) {
+        let part = &text[last..m.start()];
+        let stripped = safe_re().replace_all(part, "");
+        if underscores_to_hyphens {
+            out.push_str(&hyphen_collapse_re().replace_all(&stripped, "-"));
+        } else {
+            out.push_str(&stripped);
+        }
+        out.push_str(m.as_str());
+        last = m.end();
+    }
+
+    let tail = &text[last..];
+    let stripped = safe_re().replace_all(tail, "");
+    if underscores_to_hyphens {
+        out.push_str(&hyphen_collapse_re().replace_all(&stripped, "-"));
+    } else {
+        out.push_str(&stripped);
+    }
+
+    ws_re().replace_all(&out, " ").trim().to_string()
+}
+
+/// Map common coding-agent spellings to canonical product names; preserve other names
+/// PII-scrubbed, separator/punctuation-invariant, short (`<= 40` chars), and strictly idempotent.
+///
+/// Runs `scrub_pii` BEFORE stripping `@` so emails never leak as `rahul.sharmagmail.com`.
+pub fn normalize_coding_agent(raw: &str) -> String {
+    let nfkc: String = raw.nfkc().collect();
+    let trimmed: String = nfkc.trim().chars().take(256).collect();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        return String::new();
+    }
+    let key = canonical_key(&trimmed);
+    if key.is_empty() || PLACEHOLDER_AGENTS.contains(&key.as_str()) {
+        return String::new();
+    }
+    if let Some(canon) = canonical_agent_name(&key) {
+        return canon.to_string();
+    }
+
+    let scrubbed = scrub_pii(&trimmed);
+    let mut cleaned = clean_preserving_redactions(&scrubbed, false);
+    if !redaction_token_re().is_match(&cleaned) {
+        cleaned = cleaned.trim_matches([' ', '-', '_', '.']).to_string();
+    } else {
+        cleaned = cleaned.trim().to_string();
+    }
+
+    let mut out = truncate_preserving_redaction_tokens(&cleaned, 40);
+    if !redaction_token_re().is_match(&out) {
+        out = out.trim_matches([' ', '-', '_', '.']).to_string();
+    }
+
+    let post_key = canonical_key(&out);
+    if post_key.is_empty() || PLACEHOLDER_AGENTS.contains(&post_key.as_str()) {
+        return String::new();
+    }
+    if let Some(canon) = canonical_agent_name(&post_key) {
+        return canon.to_string();
+    }
+    out
+}
+
+/// Canonicalize model IDs (`claude-opus-4-5` == `claude_opus_4_5`), PII-scrubbed BEFORE
+/// stripping `@`, short (`<= 60` chars), and strictly idempotent.
+pub fn normalize_coding_agent_model(raw: &str) -> String {
+    let nfkc: String = raw.nfkc().collect();
+    let trimmed: String = nfkc.trim().chars().take(256).collect();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        return String::new();
+    }
+    let key = canonical_key(&trimmed);
+    if key.is_empty() || PLACEHOLDER_MODELS.contains(&key.as_str()) {
+        return String::new();
+    }
+
+    let scrubbed = scrub_pii(&trimmed);
+    let mut cleaned = clean_preserving_redactions(&scrubbed, true);
+    if !redaction_token_re().is_match(&cleaned) {
+        cleaned = cleaned.trim_matches([' ', '-', '.']).to_string();
+    } else {
+        cleaned = cleaned.trim().to_string();
+    }
+
+    let mut out = truncate_preserving_redaction_tokens(&cleaned, 60);
+    if !redaction_token_re().is_match(&out) {
+        out = out.trim_matches([' ', '-', '.']).to_string();
+    }
+
+    let post_key = canonical_key(&out);
+    if post_key.is_empty() || PLACEHOLDER_MODELS.contains(&post_key.as_str()) {
+        return String::new();
+    }
+    out
+}
+
+fn env_truthy(name: &str) -> bool {
+    let val = env::var(name).unwrap_or_default().trim().to_ascii_lowercase();
+    !val.is_empty() && !matches!(val.as_str(), "0" | "false" | "no" | "off")
+}
+
+fn env_nonempty(name: &str) -> bool {
+    env::var(name).is_ok_and(|v| !v.trim().is_empty())
+}
+
+/// Best-effort detection of the active coding agent from non-secret environment variables.
+pub fn detect_coding_agent() -> String {
+    if let Ok(explicit_raw) = env::var("AIWATCHDOGS_CODING_AGENT") {
+        let explicit = normalize_coding_agent(&explicit_raw);
+        if !explicit.is_empty() {
+            return explicit;
+        }
+    }
+    if env_truthy("CLAUDECODE") || env_nonempty("CLAUDE_CODE_ENTRYPOINT") {
+        return "Claude Code".to_string();
+    }
+    if env_nonempty("CODEX_THREAD_ID")
+        || env_nonempty("CODEX_SANDBOX")
+        || env_truthy("CODEX_CI")
+        || env_truthy("CODEX_MANAGED_BY_NPM")
+        || env_nonempty("CODEX_SHELL")
+    {
+        return "Codex".to_string();
+    }
+    if env_truthy("ANTIGRAVITY_AGENT")
+        || env_nonempty("ANTIGRAVITY_CLI_ALIAS")
+        || env_nonempty("AGY_SESSION_ID")
+    {
+        return "Antigravity".to_string();
+    }
+    if env_truthy("GEMINI_CLI") {
+        return "Gemini CLI".to_string();
+    }
+    if env_truthy("CURSOR_AGENT") || env_nonempty("CURSOR_TRACE_ID") || env_truthy("CURSOR_CLI") {
+        return "Cursor".to_string();
+    }
+    if env_truthy("HERMES_AGENT") || env_nonempty("HERMES_SESSION_ID") {
+        return "Hermes Agent".to_string();
+    }
+    if env_truthy("OPENCODE") || env_nonempty("OPENCODE_CLIENT") {
+        return "OpenCode".to_string();
+    }
+    if env_truthy("WINDSURF_SESSION") || env_nonempty("CODEIUM_EDITOR") {
+        return "Windsurf".to_string();
+    }
+    if env_truthy("CLINE_ACTIVE") || env_nonempty("CLINE_TASK_ID") {
+        return "Cline".to_string();
+    }
+    if env_truthy("COPILOT_CLI") || env_truthy("GITHUB_COPILOT_CLI") {
+        return "GitHub Copilot".to_string();
+    }
+    if env_nonempty("AMP_THREAD_ID") || env_truthy("AMP_CLI") {
+        return "Amp".to_string();
+    }
+    if env_truthy("KIRO_AGENT") {
+        return "Kiro".to_string();
+    }
+    if env_nonempty("AIDER_MODEL") {
+        return "Aider".to_string();
+    }
+    String::new()
+}
+
+/// Best-effort detection of the active coding agent's model from non-secret environment variables.
+pub fn detect_coding_agent_model() -> String {
+    for var_name in [
+        "AIWATCHDOGS_CODING_AGENT_MODEL",
+        "CODEX_MODEL",
+        "ANTHROPIC_MODEL",
+        "CLAUDE_MODEL",
+        "GEMINI_MODEL",
+        "OPENAI_MODEL",
+        "OPENCODE_MODEL",
+        "CURSOR_MODEL",
+        "AIDER_MODEL",
+    ] {
+        if let Ok(raw) = env::var(var_name) {
+            let candidate = normalize_coding_agent_model(&raw);
+            if !candidate.is_empty() {
+                return candidate;
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrubs_email_before_stripping_at_sign() {
+        let agent_out = normalize_coding_agent("rahul.sharma@gmail.com");
+        let model_out = normalize_coding_agent_model("rahul.sharma@gmail.com");
+        assert!(!agent_out.contains("rahul.sharma"), "got {agent_out}");
+        assert!(!agent_out.contains("gmail"), "got {agent_out}");
+        assert!(!model_out.contains("rahul.sharma"), "got {model_out}");
+        assert!(!model_out.contains("gmail"), "got {model_out}");
+    }
+
+    #[test]
+    fn q4_q4b_canonicalization_and_strict_idempotency() {
+        assert_eq!(normalize_coding_agent("Claude Code"), "Claude Code");
+        assert_eq!(normalize_coding_agent("Claude_Code"), "Claude Code");
+        assert_eq!(normalize_coding_agent("claude-code!"), "Claude Code");
+        assert_eq!(normalize_coding_agent("Gemini CLI"), "Gemini CLI");
+        assert_eq!(normalize_coding_agent("gemini"), "Gemini CLI");
+        assert_eq!(normalize_coding_agent("Codex"), "Codex");
+        assert_eq!(normalize_coding_agent("codex-cli"), "Codex");
+        assert_eq!(normalize_coding_agent("devin"), "Devin");
+        assert_eq!(normalize_coding_agent("<your agent>"), "");
+        assert_eq!(normalize_coding_agent("unknown!"), "");
+
+        assert_eq!(
+            normalize_coding_agent_model("claude-opus-4-5"),
+            normalize_coding_agent_model("claude_opus_4_5")
+        );
+        assert_eq!(
+            normalize_coding_agent_model("claude-opus-4-5!"),
+            "claude-opus-4-5"
+        );
+
+        let samples = [
+            "Claude_Code",
+            "claude-code!",
+            "\u{ff23}\u{ff4c}\u{ff41}\u{ff55}\u{ff44}\u{ff45}\u{3000}\u{ff23}\u{ff4f}\u{ff44}\u{ff45}",
+            "gemini",
+            "codex-cli",
+            "Some New Agent!",
+            "rahul.sharma@gmail.com",
+            "unknown!",
+            "claude_opus_4_5",
+            "Claude Opus",
+            "roo_code",
+            "agy",
+        ];
+        for s in samples {
+            let a1 = normalize_coding_agent(s);
+            assert_eq!(normalize_coding_agent(&a1), a1, "agent not idempotent for {s:?}");
+            let m1 = normalize_coding_agent_model(s);
+            assert_eq!(
+                normalize_coding_agent_model(&m1),
+                m1,
+                "model not idempotent for {s:?}"
+            );
+        }
+    }
+}

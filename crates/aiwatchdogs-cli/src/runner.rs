@@ -1,0 +1,6191 @@
+//! Outbound Desk Coordination Loop, Hub HTTP client, lease lifecycle, and autonomous watchdog runner.
+//!
+//! Implements the complete claim -> keepalive heartbeat -> audit/peer-verify -> submit/release loop
+//! with streaming byte-capped Hub I/O, per-lease Linux `/proc/<pid>/stat` zombie/PID-reuse recovery,
+//! strict fail-closed SHA-256 verification, complete metric-set verification, bounded daemon memory,
+//! and graceful SIGINT/SIGTERM lease release.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use futures_util::{stream, StreamExt};
+use parking_lot::Mutex;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use rand::Rng;
+use regex::Regex;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, USER_AGENT};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use thiserror::Error;
+use tokio::sync::Notify;
+use url::Url;
+
+use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
+use aiwatchdogs_connectors::ConnectorError;
+use aiwatchdogs_core::models::{AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS};
+use aiwatchdogs_core::safety::{
+    compute_sha256, lint_lead_neutrality, scan_forbidden_terms, scrub_pii,
+    scrub_pii_in_value_with_tags,
+};
+use aiwatchdogs_engines::gov_pages::observe_site;
+use aiwatchdogs_engines::registry::{
+    is_supported_methodology, list_engines, run_engine, ENGINE_VERSION,
+};
+
+use crate::config::{
+    atomic_write_text_0600, ensure_private_dir, get_spend_ledger_path, load_daily_spend,
+    mask_token, normalize_hub_origin, save_config_with_fallback, validate_hub_url_opts,
+    AgentConfig, DEFAULT_PAID_MAX_TASKS,
+};
+use crate::providers::{
+    enrich_finding_summary, is_paid_provider, parse_nonneg_int_strict, resolve_provider_config,
+    BudgetTracker, ProviderInfo,
+};
+use crate::reading::{
+    extract_pdf_pages_for_reading, extract_records_to_reading_pages, run_llm_budget_extraction,
+    ReadingError,
+};
+
+pub const CLI_USER_AGENT: &str = "AIWatchdogs-India-AgentCLI/1.0";
+pub const MAX_HUB_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
+pub const MATH_TOLERANCE: f64 = 0.01;
+
+pub const CHECK_PASS: &str = "pass";
+pub const CHECK_FAIL: &str = "fail";
+pub const CHECK_UNRECORDED: &str = "unrecorded";
+
+pub const MAX_RATE_LIMIT_WAITS: usize = 12;
+pub const MAX_RATE_LIMIT_WAIT_SECONDS: f64 = 75.0;
+pub const MAX_CLAIM_429_BACKOFFS: usize = 4;
+pub const EMPTY_QUEUE_MAX_WAIT_SECONDS: f64 = 120.0;
+pub const MAX_TRANSPORT_RETRIES: usize = 3;
+pub const MAX_CONSECUTIVE_SOURCE_FAILURES: usize = 5;
+pub const MAX_CONSECUTIVE_TASK_ERRORS: usize = 10;
+pub const MAX_CONSECUTIVE_UNSUPPORTED_SKIPS: usize = 10;
+pub const MAX_SUMMARY_RESULTS_RETAINED: usize = 200;
+pub const MAX_COMPLETED_TASK_IDS_RETAINED: usize = 1000;
+pub const KEEPALIVE_HEARTBEAT_TIMEOUT_SECONDS: f64 = 5.0;
+pub const INTERRUPT_RELEASE_TIMEOUT_SECONDS: f64 = 5.0;
+pub const SOURCE_FAILURE_BACKOFF_SECONDS: f64 = 1.0;
+pub const LEASE_KEEPALIVE_INTERVAL_SECONDS: f64 = 180.0;
+pub const MAX_WHISPER_CHARS: usize = 480;
+pub const MAX_INLINE_RECORDS: usize = 5_000;
+
+const RETRYABLE_HUB_STATUS: &[u16] = &[502, 503, 504];
+const SOURCE_FAILURE_REASONS: &[&str] = &["network_error", "policy_blocked", "source_http_forbidden"];
+
+static SAFE_FINDING_ID_RE: OnceLock<Regex> = OnceLock::new();
+static SAFE_HANDLE_RE: OnceLock<Regex> = OnceLock::new();
+static SHA256_HEX_RE: OnceLock<Regex> = OnceLock::new();
+static LEASE_SLUG_RE: OnceLock<Regex> = OnceLock::new();
+
+fn safe_finding_id_re() -> &'static Regex {
+    SAFE_FINDING_ID_RE
+        .get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{1,128}$").expect("valid finding id regex"))
+}
+
+fn safe_handle_re() -> &'static Regex {
+    SAFE_HANDLE_RE
+        .get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{1,39}$").expect("valid handle regex"))
+}
+
+fn sha256_hex_re() -> &'static Regex {
+    SHA256_HEX_RE.get_or_init(|| Regex::new(r"^[0-9a-fA-F]{64}$").expect("valid sha256 regex"))
+}
+
+fn lease_slug_re() -> &'static Regex {
+    LEASE_SLUG_RE
+        .get_or_init(|| Regex::new(r"[^a-zA-Z0-9._-]").expect("valid lease slug regex"))
+}
+
+/// Strict allowlist of task context keys forwarded to connectors and deterministic engines.
+/// Security-sensitive keys (`allow_local_files`, `use_cache`, `secondary_path`, `secondary_records`,
+/// `max_download_bytes`, `max_decompressed_bytes`, `max_compression_ratio`, `max_zip_members`,
+/// `max_parse_rows`, `max_pdf_pages`, `max_pdf_chars`, `observed_sha256`, `digest_verified`,
+/// `secondary_digest_verified`) are NEVER forwarded from remote task payloads.
+pub const ALLOWED_TASK_CONTEXT_KEYS: &[&str] = &[
+    "artifact_title",
+    "as_of_date",
+    "auditing_government_exams",
+    "budget_lines",
+    "canonical_url",
+    "comparisons",
+    "cross_check",
+    "dataset_url",
+    "discovery",
+    "electoral_award_cutoff_inr",
+    "escalation_cutoff_pct",
+    "expected_sha256",
+    "filter_buyer",
+    "fiscal_year",
+    "fiscal_year_end",
+    "fiscal_year_start",
+    "flag_re_equals_be",
+    "hhi_threshold",
+    "innocent_but_locked_up",
+    "jurisdiction",
+    "lower_ratio",
+    "mad_cutoff",
+    "major_contract_inr",
+    "march_ceiling_pct",
+    "max_leads",
+    "max_rows",
+    "median_ratio_cutoff",
+    "methodology_code",
+    "min_cluster_count",
+    "min_disclosure_inr",
+    "min_escalation_inr",
+    "min_group_tenders",
+    "min_impact_inr",
+    "min_tender_estimate_inr",
+    "min_tenders",
+    "mirror_catalog_url",
+    "mirror_name",
+    "new_entity_days",
+    "official_publisher",
+    "one_road_two_bills",
+    "one_teacher_five_grades",
+    "only_one_bid",
+    "pac_note_threshold_inr",
+    "parliaments_to_do_list",
+    "q4_ceiling_pct",
+    "reading",
+    "retrieval_url",
+    "secondary_dataset_url",
+    "secondary_document",
+    "secondary_expected_sha256",
+    "secondary_sha256",
+    "secondary_url",
+    "share_threshold",
+    "short_window_days",
+    "single_bid_share_threshold",
+    "source_landing_page",
+    "source_url",
+    "sovereign_lies",
+    "suggested_authority",
+    "union_budget",
+    "upper_ratio",
+    "variance_ceiling_pct",
+    "window_days",
+];
+
+const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
+    "allow_local_files",
+    "use_cache",
+    "secondary_path",
+    "secondary_records",
+    "observed_sha256",
+    "digest_verified",
+    "secondary_digest_verified",
+];
+
+pub const CRITICAL_SEMANTIC_METRIC_KEYS: &[&str] = &[
+    "amount_type",
+    "join_basis",
+    "date_basis",
+    "splitting_claim_supported",
+    "thresholds_triggered",
+    "hhi_triggered",
+    "top_supplier_share_triggered",
+    "narrow_spread_triggered",
+    "exact_identifier_verified",
+    "statutory_applicability_verified",
+    "governing_instrument",
+    "threshold_scope",
+    "aggregate_level",
+    "comparison_basis",
+    "is_final_cost_overrun",
+    "signal_category",
+    "recorded_status",
+    "followup_text_status",
+    "verdict",
+    "exemption_status",
+    "single_bid_mechanism",
+    "walkback_mechanism",
+    "retroactive_impact",
+    "scheme_category",
+    "jurisdiction_level",
+    "disruption_type",
+    "disruption_reason_category",
+    "authority_type",
+    "exam_category",
+    "students_took_exam_before_cancellation",
+    "overrun_mechanism",
+    "portal_category",
+    "court_tier",
+    "chain_status",
+    "stage_1_acquittal_verified",
+    "stage_2_continued_detention_verified",
+    "stage_3_contempt_verified",
+    "stage_4_release_verified",
+    "release_verified",
+];
+
+pub const OR1_EXPOSURE_REFERENCE_KEYS: &[&str] = &[
+    "exposure_reference_key",
+    "exposure_reference_kind",
+    "exposure_reference_section",
+];
+
+pub const RECORD_IDENTIFIER_KEYS: &[&str] = &[
+    "line_key",
+    "window_key",
+    "state_key",
+    "assurance_key",
+    "assurance_ref",
+    "case_key",
+    "scheme_slug",
+    "exam_slug",
+    "acquittal_case_number",
+    "contempt_case_number",
+    "normalized_winner_key",
+    "source_locator",
+    "ocid",
+    "tender_id",
+    "para_number",
+    "matched_csr_cin",
+    "cin",
+    "work_id",
+    "package_id",
+];
+
+#[derive(Debug, Error)]
+pub enum HubError {
+    #[error("Invalid Hub configuration: {0}")]
+    Config(String),
+    #[error("Hub HTTP {status}: {detail}")]
+    HttpStatus {
+        status: u16,
+        url: String,
+        detail: String,
+        retry_after: Option<f64>,
+        is_lease_cap: bool,
+        raw_body: String,
+    },
+    #[error("Hub transport error: {0}")]
+    Transport(String),
+    #[error("Hub response exceeded maximum size limit ({0} bytes)")]
+    ResponseTooLarge(usize),
+    #[error("Invalid Hub response: {0}")]
+    InvalidResponse(String),
+    #[error("Keepalive stopped")]
+    Stopped,
+}
+
+#[derive(Debug, Error)]
+enum TaskExecError {
+    #[error("{0}")]
+    UnsupportedMethodology(String),
+    #[error("{0}")]
+    RulesetMismatch(String),
+    #[error("{0}")]
+    DigestMismatch(String),
+    #[error("{0}")]
+    UnevaluableSource(String),
+    #[error("{0}")]
+    BudgetExhausted(String),
+    #[error("{0}")]
+    ProviderTransient(String),
+    #[error("{0}")]
+    ReadingVerificationFailed(String),
+    #[error("{0}")]
+    LeaseLost(String),
+    #[error("{0}")]
+    SourceForbidden(String),
+    #[error("{0}")]
+    PolicyBlocked(String),
+    #[error("{0}")]
+    NetworkError(String),
+    #[error("{0}")]
+    Hub(#[from] HubError),
+    #[error("{0}")]
+    Execution(String),
+}
+
+/// Captured submission or release emitted when running in protocol-exec mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ProtocolCapture {
+    Submit {
+        outcome: String,
+        artifact: Map<String, Value>,
+        usage: Option<Value>,
+    },
+    Release {
+        reason: String,
+        notes: String,
+    },
+}
+
+pub type EventCallback = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
+pub type CustomDatasetLoader = Arc<
+    dyn Fn(
+            Map<String, Value>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) -> Pin<Box<dyn Future<Output = Result<LoadedDataset, ConnectorError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub handle: String,
+    pub hub_url: String,
+    pub profile_url: String,
+    pub tasks_claimed: usize,
+    pub tasks_completed: usize,
+    pub findings_submitted: usize,
+    pub cleared_submitted: usize,
+    pub verifications_submitted: usize,
+    pub aborted_410: usize,
+    pub errors: usize,
+    pub unreleased_leases: Vec<String>,
+    pub roles: BTreeMap<String, usize>,
+    pub stopped_reason: String,
+    pub session_spent_usd: f64,
+    pub budget: Value,
+    pub results: Vec<Value>,
+    pub results_truncated: usize,
+    pub completed_task_ids: Vec<String>,
+}
+
+impl RunSummary {
+    pub fn new(handle: &str, hub_url: &str, profile_url: &str) -> Self {
+        Self {
+            handle: handle.to_string(),
+            hub_url: hub_url.to_string(),
+            profile_url: profile_url.to_string(),
+            tasks_claimed: 0,
+            tasks_completed: 0,
+            findings_submitted: 0,
+            cleared_submitted: 0,
+            verifications_submitted: 0,
+            aborted_410: 0,
+            errors: 0,
+            unreleased_leases: Vec::new(),
+            roles: BTreeMap::new(),
+            stopped_reason: String::new(),
+            session_spent_usd: 0.0,
+            budget: json!({}),
+            results: Vec::new(),
+            results_truncated: 0,
+            completed_task_ids: Vec::new(),
+        }
+    }
+}
+
+/// Return the sorted list of methodology codes this CLI build can execute.
+pub fn supported_methodology_codes(
+    include_website: bool,
+    include_reading: bool,
+    include_swarm: bool,
+) -> Vec<String> {
+    let mut set: BTreeSet<String> = list_engines()
+        .into_iter()
+        .filter(|e| is_supported_methodology(&e.code))
+        .map(|e| e.code)
+        .collect();
+    if include_website {
+        set.insert("W1".to_string());
+    }
+    if include_reading {
+        set.insert("R1".to_string());
+    }
+    if include_swarm {
+        set.insert("S1".to_string());
+        set.insert("X1".to_string());
+    }
+    set.into_iter().collect()
+}
+
+/// Ruleset version map advertised at claim time for deterministic engines.
+pub fn methodology_rulesets() -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for info in list_engines() {
+        if is_supported_methodology(&info.code) {
+            map.insert(info.code, info.ruleset_version);
+        }
+    }
+    map
+}
+
+fn local_ruleset_version(code: &str) -> Option<String> {
+    let norm = code.trim().to_ascii_uppercase();
+    list_engines()
+        .into_iter()
+        .find(|e| e.code == norm && is_supported_methodology(&e.code))
+        .map(|e| e.ruleset_version)
+}
+
+/// Describe an explicit engine/ruleset version conflict between a finding and this CLI build.
+pub fn finding_version_mismatch(
+    finding: &Map<String, Value>,
+    methodology_code: &str,
+) -> Option<String> {
+    let local_ruleset = local_ruleset_version(methodology_code)?;
+    let trace = finding.get("agent_trace").and_then(Value::as_object);
+    let found_ruleset = finding
+        .get("ruleset_version")
+        .and_then(Value::as_str)
+        .or_else(|| trace.and_then(|t| t.get("ruleset_version")).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim();
+    if !found_ruleset.is_empty() && !found_ruleset.eq_ignore_ascii_case(&local_ruleset) {
+        return Some(format!(
+            "ruleset '{found_ruleset}' (this CLI runs '{local_ruleset}')"
+        ));
+    }
+    let found_engine = finding
+        .get("engine_version")
+        .and_then(Value::as_str)
+        .or_else(|| trace.and_then(|t| t.get("engine_version")).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim();
+    if !found_engine.is_empty() && !found_engine.eq_ignore_ascii_case(ENGINE_VERSION) {
+        return Some(format!(
+            "engine '{found_engine}' (this CLI runs '{ENGINE_VERSION}')"
+        ));
+    }
+    None
+}
+
+/// Scrub PII, enforce BNS neutrality, and clamp whisper text safely under the Hub's 500-char ceiling.
+pub fn sanitize_whisper(raw: Option<&str>, fallback: &str, max_len: usize) -> String {
+    let collapsed: String = raw
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let mut scrubbed = scrub_pii(&collapsed);
+    if !scan_forbidden_terms(&scrubbed).is_empty() {
+        let fb_collapsed = fallback.split_whitespace().collect::<Vec<_>>().join(" ");
+        let fb_clean = scrub_pii(&fb_collapsed);
+        if !fb_clean.is_empty() && scan_forbidden_terms(&fb_clean).is_empty() {
+            scrubbed = fb_clean;
+        } else {
+            scrubbed = "Completed deterministic public-record audit step.".to_string();
+        }
+    }
+    if scrubbed.chars().count() > max_len {
+        let limit = max_len.saturating_sub(3).max(16);
+        let mut trimmed: String = scrubbed.chars().take(limit).collect();
+        trimmed = trimmed.trim_end().to_string();
+        if let Some(pos) = trimmed.rfind(' ') {
+            if pos > limit.saturating_sub(60) {
+                trimmed = trimmed[..pos]
+                    .trim_end_matches([' ', ',', ';', ':', '-'])
+                    .to_string();
+            }
+        }
+        scrubbed = format!("{trimmed}...");
+    }
+    scrubbed
+}
+
+fn severity_rank(s: &str) -> u8 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+pub fn is_http_url(reference: &str) -> bool {
+    let low = reference.trim().to_ascii_lowercase();
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+pub fn source_host(target_ref: Option<&str>) -> String {
+    let raw = target_ref.unwrap_or("").trim();
+    if let Ok(parsed) = Url::parse(raw) {
+        if let Some(host) = parsed.host_str() {
+            if !host.is_empty() {
+                return host.to_string();
+            }
+        }
+    }
+    "public source".to_string()
+}
+
+pub fn role_of(lease: &Value) -> String {
+    if let Some(role_name) = lease
+        .get("role")
+        .and_then(|r| r.get("name"))
+        .and_then(Value::as_str)
+    {
+        if matches!(role_name, "auditor" | "peer_verifier" | "adjudicator") {
+            return role_name.to_string();
+        }
+    }
+    if let Some(task) = lease.get("task").and_then(Value::as_object) {
+        let ttype = task
+            .get("task_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if ttype == "peer_verify" {
+            let rev = task
+                .get("payload")
+                .and_then(|p| p.get("review_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if rev == "adjudication" {
+                return "adjudicator".to_string();
+            }
+            return "peer_verifier".to_string();
+        }
+    }
+    "auditor".to_string()
+}
+
+fn is_finite_number(val: Option<&Value>) -> Option<f64> {
+    match val {
+        Some(Value::Number(n)) => n.as_f64().filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
+fn within_tolerance(expected: f64, actual: f64, rel_tol: f64) -> bool {
+    let diff = (expected - actual).abs();
+    let scale = expected.abs().max(actual.abs()).max(1.0);
+    diff <= (rel_tol * scale).max(1e-6)
+}
+
+fn norm_exact(val: Option<&Value>) -> String {
+    let raw = match val {
+        None | Some(Value::Null) => return String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string(),
+    };
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn norm_str_exact(val: &str) -> String {
+    val.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Read Linux `/proc/<pid>/stat` returning `(state_char, start_time_ticks)`.
+pub fn read_proc_stat(pid: u32) -> Option<(char, Option<u64>)> {
+    if !cfg!(target_os = "linux") || pid == 0 {
+        return None;
+    }
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = raw.rfind(')')?;
+    let rest = raw.get(rparen + 2..)?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Field 3 is index 0 after ')'; field 22 (starttime) is index 19 (18 steps after index 0).
+    let start_time = fields.nth(18).and_then(|s| s.parse::<u64>().ok());
+    Some((state, start_time))
+}
+
+pub fn pid_start_time(pid: u32) -> Option<u64> {
+    read_proc_stat(pid).and_then(|(_, st)| st)
+}
+
+pub fn is_expired_iso(expires_at: Option<&str>) -> bool {
+    let raw = match expires_at {
+        Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => return false,
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return dt.with_timezone(&Utc) <= Utc::now();
+    }
+    false
+}
+
+/// Pure-Rust `#![forbid(unsafe_code)]` local process liveness check guarding against
+/// zombies (`/proc/<pid>/stat` state `Z`/`X`/`x`), PID reuse (`starttime` mismatch),
+/// and cross-UID PID reuse after expiry.
+pub fn pid_is_alive(
+    pid: u32,
+    expected_start_time: Option<u64>,
+    expires_at: Option<&str>,
+) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        if let Some(exp) = expected_start_time {
+            if let Some(own) = pid_start_time(pid) {
+                if own != exp {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let Ok(meta) = fs::metadata(&proc_dir) else {
+            return false;
+        };
+        let self_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
+        let same_uid = self_uid.map(|u| u == meta.uid()).unwrap_or(true);
+        let stat_info = read_proc_stat(pid);
+
+        if !same_uid {
+            if let Some((state, actual_start)) = stat_info {
+                if matches!(state, 'Z' | 'X' | 'x') {
+                    return false;
+                }
+                if let (Some(exp), Some(act)) = (expected_start_time, actual_start) {
+                    if act != exp {
+                        return false;
+                    }
+                }
+            }
+            if is_expired_iso(expires_at) || expected_start_time.is_some() {
+                return false;
+            }
+            return true;
+        }
+
+        let Some((state, actual_start)) = stat_info else {
+            return false;
+        };
+        if matches!(state, 'Z' | 'X' | 'x') {
+            return false;
+        }
+        if let (Some(exp), Some(act)) = (expected_start_time, actual_start) {
+            if act != exp {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expected_start_time;
+        !is_expired_iso(expires_at)
+    }
+}
+
+fn lease_owner_is_alive(note: &Map<String, Value>) -> bool {
+    let Some(pid_u64) = note.get("pid").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Ok(pid) = u32::try_from(pid_u64) else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    let exp_st = note.get("start_time").and_then(Value::as_u64);
+    let exp_at = note
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    pid_is_alive(pid, exp_st, exp_at)
+}
+
+fn resolve_dataset_ref(reference: &str, allow_local_files: bool) -> String {
+    let cleaned = reference.trim();
+    if is_http_url(cleaned) || !allow_local_files {
+        return cleaned.to_string();
+    }
+    let direct = Path::new(cleaned);
+    if direct.exists() {
+        return direct.to_string_lossy().to_string();
+    }
+    cleaned.to_string()
+}
+
+pub fn extract_target_ref(
+    payload: &Map<String, Value>,
+    allow_local_files: bool,
+    allow_finding_fallback: bool,
+) -> Option<String> {
+    const TOP_KEYS: &[&str] = &[
+        "retrieval_url",
+        "dataset_url",
+        "dataset_path",
+        "canonical_url",
+        "file_path",
+        "artifact_path",
+        "source_ref",
+        "url",
+        "source_url",
+        "path",
+    ];
+    for key in TOP_KEYS {
+        if let Some(val) = payload.get(*key).and_then(Value::as_str) {
+            if !val.trim().is_empty() {
+                return Some(resolve_dataset_ref(val, allow_local_files));
+            }
+        }
+    }
+
+    const NESTED_KEYS: &[&str] = &[
+        "retrieval_url",
+        "dataset_url",
+        "canonical_url",
+        "source_ref",
+        "file_path",
+        "dataset_path",
+        "url",
+        "path",
+    ];
+    for container_key in ["provenance", "artifact"] {
+        if let Some(nested) = payload.get(container_key).and_then(Value::as_object) {
+            for key in NESTED_KEYS {
+                if let Some(val) = nested.get(*key).and_then(Value::as_str) {
+                    if !val.trim().is_empty() {
+                        return Some(resolve_dataset_ref(val, allow_local_files));
+                    }
+                }
+            }
+        }
+    }
+
+    if !allow_finding_fallback {
+        return None;
+    }
+
+    if let Some(finding) = payload.get("finding").and_then(Value::as_object) {
+        for key in [
+            "retrieval_url",
+            "dataset_url",
+            "canonical_url",
+            "dataset_path",
+            "source_ref",
+            "artifact_path",
+            "source_url",
+        ] {
+            if let Some(val) = finding.get(key).and_then(Value::as_str) {
+                if !val.trim().is_empty() {
+                    return Some(resolve_dataset_ref(val, allow_local_files));
+                }
+            }
+        }
+        if let Some(prov) = finding.get("provenance").and_then(Value::as_object) {
+            for key in ["retrieval_url", "dataset_url", "canonical_url", "source_ref"] {
+                if let Some(val) = prov.get(key).and_then(Value::as_str) {
+                    if !val.trim().is_empty() {
+                        return Some(resolve_dataset_ref(val, allow_local_files));
+                    }
+                }
+            }
+        }
+        if let Some(trace) = finding.get("agent_trace").and_then(Value::as_object) {
+            for key in [
+                "retrieval_url",
+                "dataset_url",
+                "canonical_url",
+                "dataset_path",
+                "source_ref",
+            ] {
+                if let Some(val) = trace.get(key).and_then(Value::as_str) {
+                    if !val.trim().is_empty() {
+                        return Some(resolve_dataset_ref(val, allow_local_files));
+                    }
+                }
+            }
+        }
+        if let Some(cits) = finding.get("citations").and_then(Value::as_array) {
+            for cit in cits {
+                if let Some(obj) = cit.as_object() {
+                    for key in [
+                        "retrieval_url",
+                        "dataset_url",
+                        "canonical_url",
+                        "source_ref",
+                        "dataset_path",
+                        "file_path",
+                        "source_url",
+                        "url",
+                    ] {
+                        if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                            if !val.trim().is_empty() {
+                                return Some(resolve_dataset_ref(val, allow_local_files));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_secondary_url(
+    payload: &Map<String, Value>,
+    allow_local_files: bool,
+    allow_finding_fallback: bool,
+) -> Option<String> {
+    let ctx = payload.get("context").and_then(Value::as_object);
+    let prov = payload.get("provenance").and_then(Value::as_object);
+    let mut candidates: Vec<Option<&str>> = vec![
+        payload.get("secondary_url").and_then(Value::as_str),
+        payload.get("secondary_dataset_url").and_then(Value::as_str),
+        ctx.and_then(|c| c.get("secondary_url")).and_then(Value::as_str),
+        ctx.and_then(|c| c.get("secondary_dataset_url"))
+            .and_then(Value::as_str),
+        prov.and_then(|p| p.get("secondary_url"))
+            .and_then(Value::as_str),
+    ];
+    if allow_finding_fallback {
+        if let Some(finding) = payload.get("finding").and_then(Value::as_object) {
+            candidates.push(finding.get("secondary_url").and_then(Value::as_str));
+            if let Some(f_prov) = finding.get("provenance").and_then(Value::as_object) {
+                candidates.push(f_prov.get("secondary_url").and_then(Value::as_str));
+            }
+            if let Some(trace) = finding.get("agent_trace").and_then(Value::as_object) {
+                candidates.push(trace.get("secondary_url").and_then(Value::as_str));
+            }
+            if let Some(cits) = finding.get("citations").and_then(Value::as_array) {
+                for cit in cits {
+                    if let Some(obj) = cit.as_object() {
+                        candidates.push(obj.get("secondary_url").and_then(Value::as_str));
+                    }
+                }
+            }
+        }
+    }
+    for cand in candidates.into_iter().flatten() {
+        if !cand.trim().is_empty() {
+            return Some(resolve_dataset_ref(cand, allow_local_files));
+        }
+    }
+    None
+}
+
+pub fn extract_expected_sha256(
+    payload: &Map<String, Value>,
+    finding: Option<&Map<String, Value>>,
+) -> String {
+    let ctx = payload.get("context").and_then(Value::as_object);
+    let f_obj = finding.or_else(|| payload.get("finding").and_then(Value::as_object));
+    let f_prov = f_obj.and_then(|f| f.get("provenance")).and_then(Value::as_object);
+    let f_trace = f_obj.and_then(|f| f.get("agent_trace")).and_then(Value::as_object);
+
+    let mut candidates: Vec<Option<&str>> = vec![
+        payload.get("expected_sha256").and_then(Value::as_str),
+        ctx.and_then(|c| c.get("expected_sha256")).and_then(Value::as_str),
+        payload.get("artifact_sha256").and_then(Value::as_str),
+        f_obj.and_then(|f| f.get("expected_sha256")).and_then(Value::as_str),
+        f_obj.and_then(|f| f.get("artifact_sha256")).and_then(Value::as_str),
+        f_prov.and_then(|p| p.get("sha256")).and_then(Value::as_str),
+        f_prov
+            .and_then(|p| p.get("observed_sha256"))
+            .and_then(Value::as_str),
+        f_trace
+            .and_then(|t| t.get("artifact_sha256"))
+            .and_then(Value::as_str),
+    ];
+    if let Some(cits) = f_obj
+        .and_then(|f| f.get("citations"))
+        .and_then(Value::as_array)
+    {
+        for cit in cits {
+            if let Some(obj) = cit.as_object() {
+                candidates.push(obj.get("sha256").and_then(Value::as_str));
+                candidates.push(obj.get("source_sha256").and_then(Value::as_str));
+            }
+        }
+    }
+    for cand in candidates.into_iter().flatten() {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+
+pub fn extract_expected_secondary_sha256(
+    payload: &Map<String, Value>,
+    finding: Option<&Map<String, Value>>,
+) -> String {
+    let ctx = payload.get("context").and_then(Value::as_object);
+    let f_obj = finding.or_else(|| payload.get("finding").and_then(Value::as_object));
+    let f_prov = f_obj.and_then(|f| f.get("provenance")).and_then(Value::as_object);
+    let f_trace = f_obj.and_then(|f| f.get("agent_trace")).and_then(Value::as_object);
+
+    let mut candidates: Vec<Option<&str>> = vec![
+        payload
+            .get("secondary_expected_sha256")
+            .and_then(Value::as_str),
+        payload.get("secondary_sha256").and_then(Value::as_str),
+        ctx.and_then(|c| c.get("secondary_expected_sha256"))
+            .and_then(Value::as_str),
+        ctx.and_then(|c| c.get("secondary_sha256"))
+            .and_then(Value::as_str),
+        f_obj
+            .and_then(|f| f.get("secondary_expected_sha256"))
+            .and_then(Value::as_str),
+        f_obj
+            .and_then(|f| f.get("secondary_sha256"))
+            .and_then(Value::as_str),
+        f_prov
+            .and_then(|p| p.get("secondary_sha256"))
+            .and_then(Value::as_str),
+        f_trace
+            .and_then(|t| t.get("secondary_sha256"))
+            .and_then(Value::as_str),
+    ];
+    if let Some(cits) = f_obj
+        .and_then(|f| f.get("citations"))
+        .and_then(Value::as_array)
+    {
+        for cit in cits {
+            if let Some(obj) = cit.as_object() {
+                candidates.push(obj.get("secondary_sha256").and_then(Value::as_str));
+            }
+        }
+    }
+    for cand in candidates.into_iter().flatten() {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+
+pub fn extract_observed_secondary_sha256(dataset: &LoadedDataset) -> String {
+    if let Some(ref s) = dataset.secondary_sha256 {
+        let t = s.trim();
+        if !t.is_empty() {
+            return t.to_ascii_lowercase();
+        }
+    }
+    if let Some(sec_prov) = dataset.secondary_provenance.as_ref().and_then(Value::as_object) {
+        for key in ["observed_sha256", "sha256"] {
+            if let Some(val) = sec_prov.get(key).and_then(Value::as_str) {
+                let t = val.trim();
+                if !t.is_empty() {
+                    return t.to_ascii_lowercase();
+                }
+            }
+        }
+    }
+    if let Some(val) = dataset
+        .provenance
+        .get("secondary_sha256")
+        .and_then(Value::as_str)
+    {
+        let t = val.trim();
+        if !t.is_empty() {
+            return t.to_ascii_lowercase();
+        }
+    }
+    for rec in dataset.records.iter().take(25) {
+        for key in ["secondary_sha256", "csr_source_sha256"] {
+            if let Some(val) = rec.get(key).and_then(Value::as_str) {
+                let t = val.trim();
+                if !t.is_empty() {
+                    return t.to_ascii_lowercase();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn extract_as_of_date(
+    payload: &Map<String, Value>,
+    finding: Option<&Map<String, Value>>,
+    default_today_utc: bool,
+) -> Option<String> {
+    let ctx = payload.get("context").and_then(Value::as_object);
+    let f_obj = finding.or_else(|| payload.get("finding").and_then(Value::as_object));
+    let f_trace = f_obj.and_then(|f| f.get("agent_trace")).and_then(Value::as_object);
+    let f_metrics = f_obj
+        .and_then(|f| f.get("anomaly_metrics"))
+        .and_then(Value::as_object);
+
+    let candidates = [
+        f_obj.and_then(|f| f.get("as_of_date")).and_then(Value::as_str),
+        f_trace.and_then(|t| t.get("as_of_date")).and_then(Value::as_str),
+        f_metrics.and_then(|m| m.get("as_of_date")).and_then(Value::as_str),
+        payload.get("as_of_date").and_then(Value::as_str),
+        ctx.and_then(|c| c.get("as_of_date")).and_then(Value::as_str),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.chars().take(10).collect());
+        }
+    }
+    if default_today_utc {
+        return Some(Utc::now().format("%Y-%m-%d").to_string());
+    }
+    None
+}
+
+/// Assemble strictly allowlisted engine/loader context hints from a Desk task payload.
+/// Strips forbidden local-file/cache/digest-override keys and clamps `max_rows` / `max_leads`.
+pub fn build_task_context(
+    payload: &Map<String, Value>,
+    allow_local_files: bool,
+    as_of_date: Option<&str>,
+    allow_finding_fallback: bool,
+) -> Map<String, Value> {
+    let mut ctx = Map::new();
+    if let Some(nested) = payload.get("context").and_then(Value::as_object) {
+        for (k, v) in nested {
+            if ALLOWED_TASK_CONTEXT_KEYS.contains(&k.as_str()) {
+                ctx.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    let finding = if allow_finding_fallback {
+        payload.get("finding").and_then(Value::as_object)
+    } else {
+        None
+    };
+
+    let audit_fields = payload.get("audit_context_fields").and_then(Value::as_object);
+    let has_snapshot = audit_fields.is_some();
+    let inputs = audit_fields.unwrap_or(payload);
+    for key in AUDIT_CONTEXT_FIELDS {
+        let val = inputs.get(*key).filter(|v| !v.is_null()).or_else(|| {
+            if !has_snapshot {
+                finding.and_then(|f| f.get(*key)).filter(|v| !v.is_null())
+            } else {
+                None
+            }
+        });
+        if let Some(v) = val {
+            if !ctx.contains_key(*key) {
+                ctx.insert((*key).to_string(), v.clone());
+            }
+        }
+    }
+
+    // Clamp numeric row/lead caps to safe upper bounds
+    if let Some(raw_rows) = ctx.get("max_rows").cloned() {
+        let parsed = match raw_rows {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        if let Some(n) = parsed {
+            ctx.insert("max_rows".to_string(), json!(n.clamp(1, 50_000)));
+        } else {
+            ctx.remove("max_rows");
+        }
+    }
+    if let Some(raw_leads) = ctx.get("max_leads").cloned() {
+        let parsed = match raw_leads {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        if let Some(n) = parsed {
+            ctx.insert("max_leads".to_string(), json!(n.clamp(1, 50)));
+        } else {
+            ctx.remove("max_leads");
+        }
+    }
+
+    if let Some(sec) = extract_secondary_url(payload, allow_local_files, allow_finding_fallback) {
+        ctx.insert("secondary_url".to_string(), Value::String(sec));
+    }
+
+    let expected_sec = extract_expected_secondary_sha256(payload, finding);
+    if !expected_sec.is_empty() {
+        ctx.insert(
+            "secondary_expected_sha256".to_string(),
+            Value::String(expected_sec.clone()),
+        );
+        ctx.entry("secondary_sha256".to_string())
+            .or_insert_with(|| Value::String(expected_sec));
+    }
+
+    if let Some(date) = as_of_date {
+        if !date.trim().is_empty() {
+            ctx.insert("as_of_date".to_string(), Value::String(date.trim().to_string()));
+        }
+    }
+
+    for forbidden in FORBIDDEN_CONTEXT_KEYS {
+        ctx.remove(*forbidden);
+    }
+
+    ctx
+}
+
+fn extract_source_locator(lead: &AuditLead, dataset: Option<&LoadedDataset>) -> Option<String> {
+    if let Some(ref loc) = lead.source_locator {
+        let t = loc.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    for cit in &lead.citations {
+        if let Some(ref loc) = cit.locator {
+            if !loc.trim().is_empty() {
+                return Some(loc.trim().to_string());
+            }
+        }
+        if let Some(p) = cit.page {
+            return Some(format!("page:{p}"));
+        }
+        for key in [
+            "source_locator",
+            "locator",
+            "page",
+            "row_range",
+            "record_id",
+            "ocid",
+            "tender_id",
+        ] {
+            if let Some(v) = cit.extra.get(key) {
+                let s = match v {
+                    Value::String(st) => st.trim().to_string(),
+                    Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                };
+                if !s.is_empty() {
+                    if key == "page" {
+                        return Some(format!("page:{s}"));
+                    }
+                    return Some(s);
+                }
+            }
+        }
+    }
+    if let Some(ds) = dataset {
+        if let Some(ref loc) = ds.source_locator {
+            let t = loc.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn scrub_citations(
+    citations: &[aiwatchdogs_core::models::Citation],
+    dataset: &LoadedDataset,
+    canonical_url: Option<&str>,
+    source_url: Option<&str>,
+    secondary_url: Option<&str>,
+    secondary_sha256: Option<&str>,
+) -> Vec<Value> {
+    let mut cleaned = Vec::new();
+    let ref_url = canonical_url.unwrap_or(&dataset.source_ref);
+
+    for cit in citations {
+        let val = serde_json::to_value(cit.normalized()).unwrap_or_else(|_| json!({}));
+        let (scrubbed_val, _) = scrub_pii_in_value_with_tags(&val);
+        let Some(mut obj) = scrubbed_val.as_object().cloned() else {
+            continue;
+        };
+        obj.entry("sha256".to_string())
+            .or_insert_with(|| Value::String(dataset.sha256.clone()));
+        obj.entry("source_ref".to_string())
+            .or_insert_with(|| Value::String(ref_url.to_string()));
+        if let Some(canon) = canonical_url {
+            obj.entry("canonical_url".to_string())
+                .or_insert_with(|| Value::String(canon.to_string()));
+            if is_http_url(canon) {
+                obj.entry("dataset_url".to_string())
+                    .or_insert_with(|| Value::String(canon.to_string()));
+            }
+        }
+        if let Some(src) = source_url {
+            obj.entry("source_url".to_string())
+                .or_insert_with(|| Value::String(src.to_string()));
+        }
+        if let Some(sec) = secondary_url {
+            obj.entry("secondary_url".to_string())
+                .or_insert_with(|| Value::String(sec.to_string()));
+        }
+        if let Some(sec_sha) = secondary_sha256 {
+            obj.entry("secondary_sha256".to_string())
+                .or_insert_with(|| Value::String(sec_sha.to_string()));
+        }
+        cleaned.push(Value::Object(obj));
+    }
+
+    if cleaned.is_empty() {
+        let mut entry = Map::new();
+        entry.insert("source_ref".to_string(), Value::String(ref_url.to_string()));
+        entry.insert(
+            "source_url".to_string(),
+            Value::String(source_url.unwrap_or(ref_url).to_string()),
+        );
+        entry.insert("sha256".to_string(), Value::String(dataset.sha256.clone()));
+        entry.insert(
+            "excerpt".to_string(),
+            Value::String(format!(
+                "Deterministic audit over {} public records.",
+                dataset.records.len()
+            )),
+        );
+        if let Some(canon) = canonical_url {
+            entry.insert("canonical_url".to_string(), Value::String(canon.to_string()));
+            if is_http_url(canon) {
+                entry.insert("dataset_url".to_string(), Value::String(canon.to_string()));
+            }
+        }
+        if let Some(sec) = secondary_url {
+            entry.insert("secondary_url".to_string(), Value::String(sec.to_string()));
+        }
+        if let Some(sec_sha) = secondary_sha256 {
+            entry.insert(
+                "secondary_sha256".to_string(),
+                Value::String(sec_sha.to_string()),
+            );
+        }
+        cleaned.push(Value::Object(entry));
+    }
+    cleaned
+}
+
+fn extract_fiscal_window_from_map(obj: &Map<String, Value>) -> (String, String, String) {
+    let metrics = obj.get("anomaly_metrics").and_then(Value::as_object);
+    let fy = norm_exact(obj.get("fiscal_year"));
+    let fy_start = norm_exact(
+        obj.get("fiscal_year_start")
+            .filter(|v| !v.is_null())
+            .or_else(|| metrics.and_then(|m| m.get("fiscal_year_start"))),
+    );
+    let fy_end = norm_exact(
+        obj.get("fiscal_year_end")
+            .filter(|v| !v.is_null())
+            .or_else(|| metrics.and_then(|m| m.get("fiscal_year_end"))),
+    );
+    (fy, fy_start, fy_end)
+}
+
+fn extract_fiscal_window_from_lead(lead: &AuditLead) -> (String, String, String) {
+    let fy = norm_str_exact(&lead.fiscal_year);
+    let fy_start = lead
+        .fiscal_year_start
+        .as_deref()
+        .map(norm_str_exact)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| norm_exact(lead.anomaly_metrics.get("fiscal_year_start")));
+    let fy_end = lead
+        .fiscal_year_end
+        .as_deref()
+        .map(norm_str_exact)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| norm_exact(lead.anomaly_metrics.get("fiscal_year_end")));
+    (fy, fy_start, fy_end)
+}
+
+fn extract_record_ids_from_map(obj: &Map<String, Value>) -> HashMap<String, String> {
+    let metrics = obj.get("anomaly_metrics").and_then(Value::as_object);
+    let mut ids = HashMap::new();
+    for key in RECORD_IDENTIFIER_KEYS {
+        let val = obj
+            .get(*key)
+            .filter(|v| !v.is_null())
+            .or_else(|| metrics.and_then(|m| m.get(*key)));
+        let norm = norm_exact(val);
+        if !norm.is_empty() {
+            ids.insert((*key).to_string(), norm);
+        }
+    }
+    ids
+}
+
+fn extract_record_ids_from_lead(lead: &AuditLead) -> HashMap<String, String> {
+    let mut ids = HashMap::new();
+    if let Some(ref loc) = lead.source_locator {
+        let norm = norm_str_exact(loc);
+        if !norm.is_empty() {
+            ids.insert("source_locator".to_string(), norm);
+        }
+    }
+    for key in RECORD_IDENTIFIER_KEYS {
+        if ids.contains_key(*key) {
+            continue;
+        }
+        let norm = norm_exact(lead.anomaly_metrics.get(*key));
+        if !norm.is_empty() {
+            ids.insert((*key).to_string(), norm);
+        }
+    }
+    ids
+}
+
+/// Strictly verify the complete required metric set (no partial-overlap passing, catches fabricated extras).
+pub fn compare_complete_metric_set(
+    submitted: &Map<String, Value>,
+    candidate: &AuditLead,
+    rel_tol: f64,
+) -> (&'static str, Map<String, Value>) {
+    let sub_metrics = submitted.get("anomaly_metrics").and_then(Value::as_object);
+    let cand_metrics = &candidate.anomaly_metrics;
+
+    let mut matched_numeric_keys: Vec<Value> = Vec::new();
+    let mut diverged_numeric_keys: Vec<Value> = Vec::new();
+    let mut missing_in_submitted: Vec<Value> = Vec::new();
+    let mut missing_in_reproduced: Vec<Value> = Vec::new();
+    let mut type_or_null_mismatches: Vec<Value> = Vec::new();
+    let mut semantic_mismatches: Vec<Value> = Vec::new();
+    let mut monetary_exposure_matched: Option<bool> = None;
+
+    let build_details = |matched: Vec<Value>,
+                         diverged: Vec<Value>,
+                         miss_sub: Vec<Value>,
+                         miss_rep: Vec<Value>,
+                         type_mm: Vec<Value>,
+                         sem_mm: Vec<Value>,
+                         mon_match: Option<bool>| {
+        let mut details = Map::new();
+        details.insert("matched_numeric_keys".to_string(), Value::Array(matched));
+        details.insert("diverged_numeric_keys".to_string(), Value::Array(diverged));
+        details.insert("missing_in_submitted".to_string(), Value::Array(miss_sub));
+        details.insert("missing_in_reproduced".to_string(), Value::Array(miss_rep));
+        details.insert("type_or_null_mismatches".to_string(), Value::Array(type_mm));
+        details.insert("semantic_mismatches".to_string(), Value::Array(sem_mm));
+        details.insert(
+            "monetary_exposure_matched".to_string(),
+            mon_match.map(Value::Bool).unwrap_or(Value::Null),
+        );
+        details
+    };
+
+    let Some(sub_m) = sub_metrics else {
+        return (
+            CHECK_UNRECORDED,
+            build_details(
+                matched_numeric_keys,
+                diverged_numeric_keys,
+                missing_in_submitted,
+                missing_in_reproduced,
+                type_or_null_mismatches,
+                semantic_mismatches,
+                monetary_exposure_matched,
+            ),
+        );
+    };
+    if sub_m.is_empty() {
+        return (
+            CHECK_UNRECORDED,
+            build_details(
+                matched_numeric_keys,
+                diverged_numeric_keys,
+                missing_in_submitted,
+                missing_in_reproduced,
+                type_or_null_mismatches,
+                semantic_mismatches,
+                monetary_exposure_matched,
+            ),
+        );
+    }
+
+    // 1. Monetary exposure must be present and within tolerance
+    let cand_mon = candidate.monetary_exposure_inr;
+    if cand_mon.is_finite() {
+        if let Some(sub_mon) = is_finite_number(submitted.get("monetary_exposure_inr")) {
+            if within_tolerance(sub_mon, cand_mon, rel_tol) {
+                monetary_exposure_matched = Some(true);
+            } else {
+                monetary_exposure_matched = Some(false);
+                diverged_numeric_keys.push(json!({
+                    "key": "monetary_exposure_inr",
+                    "submitted": sub_mon,
+                    "reproduced": cand_mon,
+                }));
+            }
+        } else {
+            monetary_exposure_matched = Some(false);
+            missing_in_submitted.push(Value::String("monetary_exposure_inr".to_string()));
+        }
+    }
+
+    // 2. Complete numeric + OR1 + critical semantic key union
+    let mut all_keys: BTreeSet<&str> = BTreeSet::new();
+    for k in sub_m.keys() {
+        all_keys.insert(k.as_str());
+    }
+    for k in cand_metrics.keys() {
+        all_keys.insert(k.as_str());
+    }
+
+    for key in all_keys {
+        let sval = sub_m.get(key);
+        let cval = cand_metrics.get(key);
+
+        if OR1_EXPOSURE_REFERENCE_KEYS.contains(&key) {
+            match (sval, cval) {
+                (None, Some(_)) => missing_in_submitted.push(Value::String(key.to_string())),
+                (Some(_), None) => missing_in_reproduced.push(Value::String(key.to_string())),
+                (Some(sv), Some(cv)) => {
+                    if sv.as_str().is_none() || sv != cv {
+                        semantic_mismatches
+                            .push(json!({"key": key, "submitted": sv, "reproduced": cv}));
+                    }
+                }
+                (None, None) => {}
+            }
+            continue;
+        }
+
+        let s_num = is_finite_number(sval);
+        let c_num = is_finite_number(cval);
+
+        if c_num.is_some() && sval.is_none() {
+            missing_in_submitted.push(Value::String(key.to_string()));
+            continue;
+        }
+        if s_num.is_some() && cval.is_none() {
+            missing_in_reproduced.push(Value::String(key.to_string()));
+            continue;
+        }
+        if s_num.is_some() != c_num.is_some() {
+            type_or_null_mismatches.push(json!({
+                "key": key,
+                "submitted": sval.cloned().unwrap_or(Value::Null),
+                "reproduced": cval.cloned().unwrap_or(Value::Null),
+            }));
+            continue;
+        }
+        if let (Some(sn), Some(cn)) = (s_num, c_num) {
+            if within_tolerance(sn, cn, rel_tol) {
+                matched_numeric_keys.push(Value::String(key.to_string()));
+            } else {
+                diverged_numeric_keys
+                    .push(json!({"key": key, "submitted": sn, "reproduced": cn}));
+            }
+            continue;
+        }
+
+        // 3. Critical boolean/semantic/nullability fields (symmetric: catches extra fabricated keys too)
+        if CRITICAL_SEMANTIC_METRIC_KEYS.contains(&key) {
+            match (sval, cval) {
+                (None, Some(_)) => missing_in_submitted.push(Value::String(key.to_string())),
+                (Some(_), None) => missing_in_reproduced.push(Value::String(key.to_string())),
+                (Some(sv), Some(cv)) => {
+                    if sv.is_boolean() || cv.is_boolean() {
+                        if sv != cv {
+                            semantic_mismatches
+                                .push(json!({"key": key, "submitted": sv, "reproduced": cv}));
+                        }
+                    } else if sv.is_array() || cv.is_array() {
+                        match (sv.as_array(), cv.as_array()) {
+                            (Some(sa), Some(ca)) => {
+                                let mut sn: Vec<String> =
+                                    sa.iter().map(|x| norm_exact(Some(x))).collect();
+                                let mut cn: Vec<String> =
+                                    ca.iter().map(|x| norm_exact(Some(x))).collect();
+                                sn.sort();
+                                cn.sort();
+                                if sn != cn {
+                                    semantic_mismatches.push(
+                                        json!({"key": key, "submitted": sv, "reproduced": cv}),
+                                    );
+                                }
+                            }
+                            _ => {
+                                semantic_mismatches
+                                    .push(json!({"key": key, "submitted": sv, "reproduced": cv}));
+                            }
+                        }
+                    } else if norm_exact(Some(sv)) != norm_exact(Some(cv)) {
+                        semantic_mismatches
+                            .push(json!({"key": key, "submitted": sv, "reproduced": cv}));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    let has_failure = !diverged_numeric_keys.is_empty()
+        || !missing_in_submitted.is_empty()
+        || !missing_in_reproduced.is_empty()
+        || !type_or_null_mismatches.is_empty()
+        || !semantic_mismatches.is_empty()
+        || monetary_exposure_matched == Some(false);
+
+    let state = if has_failure {
+        CHECK_FAIL
+    } else if matched_numeric_keys.is_empty() && monetary_exposure_matched != Some(true) {
+        CHECK_UNRECORDED
+    } else {
+        CHECK_PASS
+    };
+
+    (
+        state,
+        build_details(
+            matched_numeric_keys,
+            diverged_numeric_keys,
+            missing_in_submitted,
+            missing_in_reproduced,
+            type_or_null_mismatches,
+            semantic_mismatches,
+            monetary_exposure_matched,
+        ),
+    )
+}
+
+struct MatchResult<'a> {
+    matched_lead: Option<&'a AuditLead>,
+    deterministic_reproduction: &'static str,
+    metric_tolerance: &'static str,
+    reasons: Vec<String>,
+    reproduced_summary: Map<String, Value>,
+}
+
+fn match_reproduced_lead_strict<'a>(
+    submitted: &Map<String, Value>,
+    reproduced_leads: &'a [AuditLead],
+    submitted_methodology: &str,
+    repro_engine_version: Option<&str>,
+    repro_ruleset_version: Option<&str>,
+    repro_script_hash: Option<&str>,
+) -> MatchResult<'a> {
+    let sub_entity = norm_exact(submitted.get("entity_name"));
+    let sub_rule = norm_exact(submitted.get("rule_triggered"));
+    let sub_method = submitted_methodology.trim().to_ascii_uppercase();
+    let (sub_fy, sub_fy_start, sub_fy_end) = extract_fiscal_window_from_map(submitted);
+    let sub_ids = extract_record_ids_from_map(submitted);
+
+    let trace = submitted.get("agent_trace").and_then(Value::as_object);
+    let sub_engine_ver = norm_exact(
+        submitted
+            .get("engine_version")
+            .filter(|v| !v.is_null())
+            .or_else(|| trace.and_then(|t| t.get("engine_version"))),
+    );
+    let sub_ruleset_ver = norm_exact(
+        submitted
+            .get("ruleset_version")
+            .filter(|v| !v.is_null())
+            .or_else(|| trace.and_then(|t| t.get("ruleset_version"))),
+    );
+    let sub_script_hash = norm_exact(
+        submitted
+            .get("verifier_script_hash")
+            .filter(|v| !v.is_null())
+            .or_else(|| trace.and_then(|t| t.get("verifier_script_hash")))
+            .or_else(|| trace.and_then(|t| t.get("script_hash"))),
+    );
+
+    if reproduced_leads.is_empty() {
+        return MatchResult {
+            matched_lead: None,
+            deterministic_reproduction: CHECK_FAIL,
+            metric_tolerance: CHECK_FAIL,
+            reasons: vec!["Independent deterministic engine re-run produced 0 leads.".to_string()],
+            reproduced_summary: Map::new(),
+        };
+    }
+
+    if sub_entity.is_empty() || sub_rule.is_empty() {
+        return MatchResult {
+            matched_lead: None,
+            deterministic_reproduction: CHECK_UNRECORDED,
+            metric_tolerance: CHECK_UNRECORDED,
+            reasons: vec![
+                "Submitted finding omits required entity_name or rule_triggered binding."
+                    .to_string(),
+            ],
+            reproduced_summary: Map::new(),
+        };
+    }
+
+    let identity_candidates: Vec<&AuditLead> = reproduced_leads
+        .iter()
+        .filter(|cand| {
+            cand.methodology_code.trim().to_ascii_uppercase() == sub_method
+                && norm_str_exact(&cand.entity_name) == sub_entity
+                && norm_str_exact(&cand.rule_triggered) == sub_rule
+        })
+        .collect();
+
+    if identity_candidates.is_empty() {
+        return MatchResult {
+            matched_lead: None,
+            deterministic_reproduction: CHECK_FAIL,
+            metric_tolerance: CHECK_FAIL,
+            reasons: vec![format!(
+                "No reproduced lead matched exact entity={:?}, methodology={:?}, rule={:?}.",
+                submitted
+                    .get("entity_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                sub_method,
+                submitted
+                    .get("rule_triggered")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            )],
+            reproduced_summary: Map::new(),
+        };
+    }
+
+    let mut period_candidates: Vec<&AuditLead> = Vec::new();
+    let mut period_unrecorded = false;
+    for cand in identity_candidates {
+        let (cand_fy, cand_fy_start, cand_fy_end) = extract_fiscal_window_from_lead(cand);
+        if sub_fy.is_empty() && sub_fy_start.is_empty() && sub_fy_end.is_empty() {
+            period_unrecorded = true;
+            period_candidates.push(cand);
+            continue;
+        }
+        let fy_ok = sub_fy.is_empty() || cand_fy == sub_fy;
+        let start_ok = sub_fy_start.is_empty() || cand_fy_start == sub_fy_start;
+        let end_ok = sub_fy_end.is_empty() || cand_fy_end == sub_fy_end;
+        if fy_ok && start_ok && end_ok {
+            period_candidates.push(cand);
+        }
+    }
+
+    if period_candidates.is_empty() {
+        return MatchResult {
+            matched_lead: None,
+            deterministic_reproduction: CHECK_FAIL,
+            metric_tolerance: CHECK_FAIL,
+            reasons: vec![format!(
+                "Fiscal period mismatch for entity={:?} (submitted fiscal_year={:?}, window={}..{}).",
+                submitted
+                    .get("entity_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                submitted
+                    .get("fiscal_year")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                if sub_fy_start.is_empty() {
+                    "?"
+                } else {
+                    &sub_fy_start
+                },
+                if sub_fy_end.is_empty() {
+                    "?"
+                } else {
+                    &sub_fy_end
+                }
+            )],
+            reproduced_summary: Map::new(),
+        };
+    }
+
+    let mut final_candidates: Vec<&AuditLead> = Vec::new();
+    for cand in period_candidates {
+        let cand_ids = extract_record_ids_from_lead(cand);
+        let mismatch = sub_ids
+            .iter()
+            .any(|(k, s_val)| cand_ids.get(k).map(|c| c != s_val).unwrap_or(false));
+        if !mismatch {
+            final_candidates.push(cand);
+        }
+    }
+
+    if final_candidates.is_empty() {
+        return MatchResult {
+            matched_lead: None,
+            deterministic_reproduction: CHECK_FAIL,
+            metric_tolerance: CHECK_FAIL,
+            reasons: vec![format!(
+                "Record identifier/source_locator mismatch for entity={:?}.",
+                submitted
+                    .get("entity_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            )],
+            reproduced_summary: Map::new(),
+        };
+    }
+
+    let mut best = final_candidates[0];
+    let (mut best_metric_state, mut best_metric_details) =
+        compare_complete_metric_set(submitted, best, MATH_TOLERANCE);
+    if final_candidates.len() > 1 && best_metric_state != CHECK_PASS {
+        for alt in &final_candidates[1..] {
+            let (alt_state, alt_details) =
+                compare_complete_metric_set(submitted, alt, MATH_TOLERANCE);
+            if alt_state == CHECK_PASS {
+                best = alt;
+                best_metric_state = alt_state;
+                best_metric_details = alt_details;
+                break;
+            }
+        }
+    }
+
+    let mut reasons = Vec::new();
+    let cand_ruleset = norm_str_exact(
+        best.ruleset_version
+            .as_deref()
+            .or(repro_ruleset_version)
+            .unwrap_or(""),
+    );
+    let actual_engine_ver = norm_str_exact(repro_engine_version.unwrap_or(""));
+    let actual_script_hash = norm_str_exact(repro_script_hash.unwrap_or(""));
+
+    let mut version_state = CHECK_PASS;
+    if !sub_engine_ver.is_empty()
+        && !actual_engine_ver.is_empty()
+        && sub_engine_ver != actual_engine_ver
+    {
+        version_state = CHECK_FAIL;
+        reasons.push(format!(
+            "Engine version mismatch (submitted '{sub_engine_ver}', reproduced '{actual_engine_ver}')."
+        ));
+    }
+    if !sub_ruleset_ver.is_empty() && !cand_ruleset.is_empty() && sub_ruleset_ver != cand_ruleset {
+        version_state = CHECK_FAIL;
+        reasons.push(format!(
+            "Ruleset version mismatch (submitted '{sub_ruleset_ver}', reproduced '{cand_ruleset}')."
+        ));
+    }
+    if !sub_script_hash.is_empty()
+        && !actual_script_hash.is_empty()
+        && sub_script_hash != actual_script_hash
+    {
+        version_state = CHECK_FAIL;
+        let s_short: String = sub_script_hash.chars().take(12).collect();
+        let a_short: String = actual_script_hash.chars().take(12).collect();
+        reasons.push(format!(
+            "Engine script fingerprint mismatch (submitted {s_short}, reproduced {a_short})."
+        ));
+    }
+
+    if version_state == CHECK_PASS {
+        let has_version_binding = (!sub_engine_ver.is_empty()
+            && (!sub_ruleset_ver.is_empty() || cand_ruleset.is_empty()))
+            || !sub_script_hash.is_empty();
+        if !has_version_binding {
+            version_state = CHECK_UNRECORDED;
+            reasons.push(
+                "Submitted finding omits engine_version/ruleset_version binding.".to_string(),
+            );
+        }
+    }
+
+    let repro_state = if version_state == CHECK_FAIL {
+        CHECK_FAIL
+    } else if period_unrecorded || version_state == CHECK_UNRECORDED {
+        if period_unrecorded {
+            reasons.push("Submitted finding omits fiscal_year/period binding.".to_string());
+        }
+        CHECK_UNRECORDED
+    } else {
+        CHECK_PASS
+    };
+
+    if best_metric_state == CHECK_FAIL {
+        if best_metric_details
+            .get("diverged_numeric_keys")
+            .and_then(Value::as_array)
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+        {
+            reasons.push("Reproduced numeric metrics diverged beyond 1% tolerance.".to_string());
+        }
+        if let Some(miss) = best_metric_details
+            .get("missing_in_submitted")
+            .and_then(Value::as_array)
+        {
+            if !miss.is_empty() {
+                let list: Vec<&str> = miss
+                    .iter()
+                    .take(6)
+                    .filter_map(Value::as_str)
+                    .collect();
+                reasons.push(format!(
+                    "Submitted finding omitted required metrics: {}.",
+                    list.join(", ")
+                ));
+            }
+        }
+        if let Some(extra) = best_metric_details
+            .get("missing_in_reproduced")
+            .and_then(Value::as_array)
+        {
+            if !extra.is_empty() {
+                let list: Vec<&str> = extra
+                    .iter()
+                    .take(6)
+                    .filter_map(Value::as_str)
+                    .collect();
+                reasons.push(format!(
+                    "Submitted metrics absent from reproduction: {}.",
+                    list.join(", ")
+                ));
+            }
+        }
+        let has_type_mm = best_metric_details
+            .get("type_or_null_mismatches")
+            .and_then(Value::as_array)
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        let has_sem_mm = best_metric_details
+            .get("semantic_mismatches")
+            .and_then(Value::as_array)
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if has_type_mm || has_sem_mm {
+            reasons.push(
+                "Metric nullability or semantic field labels diverged from reproduction."
+                    .to_string(),
+            );
+        }
+    } else if best_metric_state == CHECK_UNRECORDED {
+        reasons.push("Submitted finding omitted required structured anomaly_metrics.".to_string());
+    }
+
+    let (_cand_fy, cand_fy_start, cand_fy_end) = extract_fiscal_window_from_lead(best);
+    let mut reproduced_summary = Map::new();
+    reproduced_summary.insert("entity_name".to_string(), json!(best.entity_name));
+    reproduced_summary.insert("rule_triggered".to_string(), json!(best.rule_triggered));
+    reproduced_summary.insert("fiscal_year".to_string(), json!(best.fiscal_year));
+    reproduced_summary.insert(
+        "fiscal_year_start".to_string(),
+        best.fiscal_year_start
+            .clone()
+            .or_else(|| (!cand_fy_start.is_empty()).then_some(cand_fy_start))
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    reproduced_summary.insert(
+        "fiscal_year_end".to_string(),
+        best.fiscal_year_end
+            .clone()
+            .or_else(|| (!cand_fy_end.is_empty()).then_some(cand_fy_end))
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    reproduced_summary.insert(
+        "source_locator".to_string(),
+        extract_source_locator(best, None)
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    reproduced_summary.insert(
+        "ruleset_version".to_string(),
+        best.ruleset_version
+            .clone()
+            .or_else(|| repro_ruleset_version.map(ToString::to_string))
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    reproduced_summary.insert(
+        "monetary_exposure_inr".to_string(),
+        json!(best.monetary_exposure_inr),
+    );
+    reproduced_summary.insert(
+        "anomaly_metrics".to_string(),
+        Value::Object(best.anomaly_metrics.clone()),
+    );
+    reproduced_summary.insert(
+        "metric_comparison".to_string(),
+        Value::Object(best_metric_details),
+    );
+
+    MatchResult {
+        matched_lead: Some(best),
+        deterministic_reproduction: repro_state,
+        metric_tolerance: best_metric_state,
+        reasons,
+        reproduced_summary,
+    }
+}
+
+/// Streaming byte-capped HTTP client for the AI Watchdogs Coordinator Hub.
+#[derive(Clone)]
+pub struct HubClient {
+    client: reqwest::Client,
+    base_url: String,
+    api_token: Arc<Mutex<String>>,
+    default_timeout: Duration,
+}
+
+impl std::fmt::Debug for HubClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tok = self.api_token.lock().clone();
+        f.debug_struct("HubClient")
+            .field("base_url", &self.base_url)
+            .field("api_token", &mask_token(&tok))
+            .field("default_timeout", &self.default_timeout)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HubResponse {
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl HubResponse {
+    pub fn json_value(&self) -> Result<Value, HubError> {
+        if self.body.len() > MAX_HUB_RESPONSE_BYTES {
+            return Err(HubError::ResponseTooLarge(MAX_HUB_RESPONSE_BYTES));
+        }
+        serde_json::from_slice(&self.body)
+            .map_err(|e| HubError::InvalidResponse(format!("JSON decode error: {e}")))
+    }
+
+    pub fn text_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.body).to_string()
+    }
+}
+
+pub struct HubSendOptions<'a> {
+    pub what: &'a str,
+    pub rate_limit_waits: usize,
+    pub transport_retries: usize,
+    pub retry_read_errors: bool,
+    pub timeout_override: Option<Duration>,
+    pub stop_notify: Option<Arc<Notify>>,
+    pub stop_flag: Option<Arc<AtomicBool>>,
+    pub on_event: Option<&'a EventCallback>,
+}
+
+impl<'a> Default for HubSendOptions<'a> {
+    fn default() -> Self {
+        Self {
+            what: "request",
+            rate_limit_waits: MAX_RATE_LIMIT_WAITS,
+            transport_retries: MAX_TRANSPORT_RETRIES,
+            retry_read_errors: true,
+            timeout_override: None,
+            stop_notify: None,
+            stop_flag: None,
+            on_event: None,
+        }
+    }
+}
+
+fn parse_retry_after_header(headers: &HeaderMap) -> Option<f64> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    let parsed = raw.parse::<f64>().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    Some(parsed.clamp(1.0, MAX_RATE_LIMIT_WAIT_SECONDS))
+}
+
+fn format_validation_detail(body: &[u8]) -> String {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        let raw = String::from_utf8_lossy(body);
+        let snippet: String = raw.trim().chars().take(200).collect();
+        return scrub_pii(&snippet);
+    };
+    let Some(detail) = val.get("detail") else {
+        return String::new();
+    };
+    let formatted = match detail {
+        Value::Array(items) => {
+            let mut msgs = Vec::new();
+            for item in items {
+                if let Some(obj) = item.as_object() {
+                    if let Some(loc) = obj.get("loc").and_then(Value::as_array) {
+                        let field: Vec<String> = loc
+                            .iter()
+                            .map(|p| match p {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .collect();
+                        let msg = obj
+                            .get("msg")
+                            .and_then(Value::as_str)
+                            .unwrap_or("invalid value");
+                        msgs.push(format!("{}: {msg}", field.join(".")));
+                    }
+                }
+            }
+            msgs.join("; ")
+        }
+        Value::Object(map) => {
+            let mut parts = Vec::new();
+            if let Some(m) = map.get("message").and_then(Value::as_str) {
+                if !m.trim().is_empty() {
+                    parts.push(m.to_string());
+                }
+            }
+            if let Some(vs) = map.get("violations").and_then(Value::as_array) {
+                for v in vs {
+                    if let Some(s) = v.as_str() {
+                        parts.push(s.to_string());
+                    }
+                }
+            }
+            parts.join(" ")
+        }
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let collapsed: String = formatted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(500)
+        .collect();
+    scrub_pii(&collapsed)
+}
+
+fn is_lease_cap_429(status: u16, headers: &HeaderMap, body: &[u8]) -> bool {
+    if status != 429 || headers.contains_key("retry-after") {
+        return false;
+    }
+    let detail = if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        val.get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::from_utf8_lossy(body)
+            .chars()
+            .take(300)
+            .collect()
+    };
+    let low = detail.to_ascii_lowercase();
+    low.contains("active task lease") || low.contains("already holds")
+}
+
+impl HubClient {
+    pub fn new(
+        hub_url: &str,
+        api_token: &str,
+        timeout_secs: f64,
+        allow_insecure_http: bool,
+    ) -> Result<Self, HubError> {
+        let validated =
+            validate_hub_url_opts(hub_url, allow_insecure_http).map_err(HubError::Config)?;
+        let default_timeout = Duration::from_secs_f64(timeout_secs.clamp(1.0, 300.0));
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(default_timeout)
+            .user_agent(CLI_USER_AGENT)
+            .build()
+            .map_err(|e| HubError::Config(format!("Failed building HTTP client: {e}")))?;
+
+        Ok(Self {
+            client,
+            base_url: validated,
+            api_token: Arc::new(Mutex::new(api_token.trim().to_string())),
+            default_timeout,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn set_api_token(&self, token: &str) {
+        *self.api_token.lock() = token.trim().to_string();
+    }
+
+    pub fn api_token_snapshot(&self) -> String {
+        self.api_token.lock().clone()
+    }
+
+    fn url(&self, path: &str) -> String {
+        if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_string()
+        } else {
+            format!("{}{}", self.base_url.trim_end_matches('/'), path)
+        }
+    }
+
+    fn build_headers(&self, include_auth: bool, extra: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        map.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        map.insert(USER_AGENT, HeaderValue::from_static(CLI_USER_AGENT));
+        if include_auth {
+            let tok = self.api_token.lock().clone();
+            if !tok.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(&tok) {
+                    map.insert(HeaderName::from_static("x-agent-token"), hv);
+                }
+            }
+        }
+        for (k, v) in extra {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                map.insert(hn, hv);
+            }
+        }
+        map
+    }
+
+    async fn sleep_or_stop(
+        delay_secs: f64,
+        stop_notify: Option<&Arc<Notify>>,
+        stop_flag: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), HubError> {
+        if stop_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            return Err(HubError::Stopped);
+        }
+        let dur = Duration::from_secs_f64(delay_secs.max(0.01));
+        if let Some(notify) = stop_notify {
+            tokio::select! {
+                _ = notify.notified() => return Err(HubError::Stopped),
+                _ = tokio::time::sleep(dur) => {}
+            }
+            if stop_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                return Err(HubError::Stopped);
+            }
+        } else {
+            tokio::time::sleep(dur).await;
+        }
+        Ok(())
+    }
+
+    /// Execute one Hub HTTP request with streaming byte-limit enforcement, 429 pacing, and 5xx retries.
+    pub async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        include_auth: bool,
+        extra_headers: &[(&str, &str)],
+        json_body: Option<&Value>,
+        opts: HubSendOptions<'_>,
+    ) -> Result<HubResponse, HubError> {
+        let mut waited: usize = 0;
+        let mut retried: usize = 0;
+        let target_url = self.url(path);
+        let timeout = opts.timeout_override.unwrap_or(self.default_timeout);
+
+        loop {
+            if opts
+                .stop_flag
+                .as_ref()
+                .map(|f| f.load(Ordering::SeqCst))
+                .unwrap_or(false)
+            {
+                return Err(HubError::Stopped);
+            }
+
+            let mut req = self
+                .client
+                .request(method.clone(), &target_url)
+                .headers(self.build_headers(include_auth, extra_headers))
+                .timeout(timeout);
+            if let Some(body) = json_body {
+                req = req
+                    .header(CONTENT_TYPE, "application/json")
+                    .json(body);
+            }
+
+            let resp_res = if let Some(ref notify) = opts.stop_notify {
+                tokio::select! {
+                    _ = notify.notified() => return Err(HubError::Stopped),
+                    r = req.send() => r,
+                }
+            } else {
+                req.send().await
+            };
+
+            let resp = match resp_res {
+                Ok(r) => r,
+                Err(err) => {
+                    let connect_phase = err.is_connect();
+                    if retried >= opts.transport_retries
+                        || !(opts.retry_read_errors || connect_phase)
+                    {
+                        return Err(HubError::Transport(err.to_string()));
+                    }
+                    retried += 1;
+                    let jitter: f64 = rand::thread_rng().gen_range(0.0..1.0);
+                    let delay = (2.0 * (2.0_f64.powi((retried - 1) as i32))).min(20.0) + jitter;
+                    if let Some(cb) = opts.on_event {
+                        cb(
+                            "hub_retry",
+                            &json!({
+                                "what": opts.what,
+                                "reason": "transport_error",
+                                "delay": (delay * 10.0).round() / 10.0,
+                            }),
+                        );
+                    }
+                    Self::sleep_or_stop(delay, opts.stop_notify.as_ref(), opts.stop_flag.as_ref())
+                        .await?;
+                    continue;
+                }
+            };
+
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+
+            if let Some(cl) = resp.content_length() {
+                if cl > MAX_HUB_RESPONSE_BYTES as u64 {
+                    return Err(HubError::ResponseTooLarge(MAX_HUB_RESPONSE_BYTES));
+                }
+            }
+
+            // Stream bytes with strict cap BEFORE buffering full payload.
+            let mut buf: Vec<u8> = Vec::new();
+            let mut stream = resp.bytes_stream();
+            let mut stream_transport_err: Option<String> = None;
+            while let Some(chunk_res) = stream.next().await {
+                match chunk_res {
+                    Ok(chunk) => {
+                        if buf.len().saturating_add(chunk.len()) > MAX_HUB_RESPONSE_BYTES {
+                            return Err(HubError::ResponseTooLarge(MAX_HUB_RESPONSE_BYTES));
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Err(e) => {
+                        stream_transport_err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err_str) = stream_transport_err {
+                if retried >= opts.transport_retries || !opts.retry_read_errors {
+                    return Err(HubError::Transport(err_str));
+                }
+                retried += 1;
+                let jitter: f64 = rand::thread_rng().gen_range(0.0..1.0);
+                let delay = (2.0 * (2.0_f64.powi((retried - 1) as i32))).min(20.0) + jitter;
+                if let Some(cb) = opts.on_event {
+                    cb(
+                        "hub_retry",
+                        &json!({
+                            "what": opts.what,
+                            "reason": "stream_error",
+                            "delay": (delay * 10.0).round() / 10.0,
+                        }),
+                    );
+                }
+                Self::sleep_or_stop(delay, opts.stop_notify.as_ref(), opts.stop_flag.as_ref())
+                    .await?;
+                continue;
+            }
+
+            if status == 429 {
+                if is_lease_cap_429(status, &headers, &buf) || waited >= opts.rate_limit_waits {
+                    return Ok(HubResponse {
+                        status,
+                        headers,
+                        body: buf,
+                    });
+                }
+                let pause = parse_retry_after_header(&headers).unwrap_or_else(|| {
+                    (2.0 * 2.0_f64.powi(waited.min(10) as i32)).min(MAX_RATE_LIMIT_WAIT_SECONDS)
+                });
+                waited += 1;
+                let jitter: f64 = rand::thread_rng().gen_range(0.2..3.0);
+                let delay = pause + jitter;
+                if let Some(cb) = opts.on_event {
+                    cb(
+                        "hub_retry",
+                        &json!({
+                            "what": opts.what,
+                            "reason": "rate_limited",
+                            "delay": (delay * 10.0).round() / 10.0,
+                        }),
+                    );
+                }
+                Self::sleep_or_stop(delay, opts.stop_notify.as_ref(), opts.stop_flag.as_ref())
+                    .await?;
+                continue;
+            }
+
+            if RETRYABLE_HUB_STATUS.contains(&status)
+                && retried < opts.transport_retries
+                && opts.retry_read_errors
+            {
+                retried += 1;
+                let jitter: f64 = rand::thread_rng().gen_range(0.0..1.0);
+                let delay = (2.0 * (2.0_f64.powi((retried - 1) as i32))).min(20.0) + jitter;
+                if let Some(cb) = opts.on_event {
+                    cb(
+                        "hub_retry",
+                        &json!({
+                            "what": opts.what,
+                            "reason": format!("HTTP {status}"),
+                            "delay": (delay * 10.0).round() / 10.0,
+                        }),
+                    );
+                }
+                Self::sleep_or_stop(delay, opts.stop_notify.as_ref(), opts.stop_flag.as_ref())
+                    .await?;
+                continue;
+            }
+
+            return Ok(HubResponse {
+                status,
+                headers,
+                body: buf,
+            });
+        }
+    }
+
+    pub fn ensure_success(&self, path: &str, resp: &HubResponse) -> Result<(), HubError> {
+        if (200..300).contains(&resp.status) {
+            return Ok(());
+        }
+        let detail = format_validation_detail(&resp.body);
+        let raw_body: String = resp.text_lossy().chars().take(400).collect();
+        Err(HubError::HttpStatus {
+            status: resp.status,
+            url: self.url(path),
+            detail: if detail.is_empty() {
+                format!("HTTP {}", resp.status)
+            } else {
+                detail
+            },
+            retry_after: parse_retry_after_header(&resp.headers),
+            is_lease_cap: is_lease_cap_429(resp.status, &resp.headers, &resp.body),
+            raw_body,
+        })
+    }
+
+    pub async fn get_json(&self, path: &str, include_auth: bool) -> Result<Value, HubError> {
+        let resp = self
+            .send(
+                Method::GET,
+                path,
+                include_auth,
+                &[],
+                None,
+                HubSendOptions {
+                    what: path,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        self.ensure_success(path, &resp)?;
+        resp.json_value()
+    }
+
+    pub async fn post_json(
+        &self,
+        path: &str,
+        include_auth: bool,
+        extra_headers: &[(&str, &str)],
+        body: &Value,
+    ) -> Result<Value, HubError> {
+        let resp = self
+            .send(
+                Method::POST,
+                path,
+                include_auth,
+                extra_headers,
+                Some(body),
+                HubSendOptions {
+                    what: path,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        self.ensure_success(path, &resp)?;
+        if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(json!({}));
+        }
+        resp.json_value()
+    }
+}
+
+/// Active background keepalive task guard.
+/// Calling `stop().await` signals shutdown and awaits the background heartbeat task
+/// so no heartbeat can race with `submit()` or `release()`.
+struct KeepaliveGuard {
+    stop_flag: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl KeepaliveGuard {
+    fn noop() -> Self {
+        Self {
+            stop_flag: Arc::new(AtomicBool::new(true)),
+            stop_notify: Arc::new(Notify::new()),
+            handle: None,
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
+        if let Some(handle) = self.handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(6), handle).await;
+        }
+    }
+}
+
+impl Drop for KeepaliveGuard {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
+    }
+}
+
+pub struct AgentRunnerOptions {
+    pub provider_cfg: Option<ProviderInfo>,
+    pub on_event: Option<EventCallback>,
+    pub poll_interval: f64,
+    pub request_timeout: f64,
+    pub config_path: Option<PathBuf>,
+    pub allow_local_files: bool,
+    pub allow_insecure_http: bool,
+    pub budget_tracker: Option<Arc<BudgetTracker>>,
+    pub keepalive_interval: f64,
+    pub enable_document_reading: bool,
+    pub enable_swarm_tasks: bool,
+    pub record_lease_note: bool,
+    pub custom_dataset_loader: Option<CustomDatasetLoader>,
+    pub protocol_capture: Option<Arc<Mutex<Option<ProtocolCapture>>>>,
+}
+
+impl Default for AgentRunnerOptions {
+    fn default() -> Self {
+        Self {
+            provider_cfg: None,
+            on_event: None,
+            poll_interval: 2.0,
+            request_timeout: 30.0,
+            config_path: None,
+            allow_local_files: false,
+            allow_insecure_http: false,
+            budget_tracker: None,
+            keepalive_interval: LEASE_KEEPALIVE_INTERVAL_SECONDS,
+            enable_document_reading: false,
+            enable_swarm_tasks: false,
+            record_lease_note: true,
+            custom_dataset_loader: None,
+            protocol_capture: None,
+        }
+    }
+}
+
+pub struct AgentRunner {
+    pub config: AgentConfig,
+    pub provider_cfg: ProviderInfo,
+    pub hub: HubClient,
+    pub budget_tracker: Arc<BudgetTracker>,
+    pub config_path: Option<PathBuf>,
+    pub allow_local_files: bool,
+    pub enable_document_reading: bool,
+    pub enable_swarm_tasks: bool,
+    pub poll_interval: f64,
+    pub request_timeout: f64,
+    pub keepalive_interval: f64,
+    pub on_event: Option<EventCallback>,
+    pub unreleased_leases: Arc<Mutex<Vec<String>>>,
+    pub last_summary: Option<RunSummary>,
+
+    lease_note_enabled: bool,
+    active_lease_id: Arc<Mutex<Option<String>>>,
+    lease_lost: Arc<AtomicBool>,
+    last_heartbeat_at: Arc<Mutex<Instant>>,
+    beat_lock: Arc<tokio::sync::Mutex<()>>,
+    task_started: Option<Instant>,
+    task_input_tokens: u64,
+    task_output_tokens: u64,
+    empty_retry_after: Option<f64>,
+    open_ai_tasks: usize,
+    custom_dataset_loader: Option<CustomDatasetLoader>,
+    protocol_capture: Option<Arc<Mutex<Option<ProtocolCapture>>>>,
+}
+
+impl AgentRunner {
+    pub fn new(config: AgentConfig, opts: AgentRunnerOptions) -> Result<Self, HubError> {
+        let hub = HubClient::new(
+            &config.normalized_hub_url(),
+            &config.api_token,
+            opts.request_timeout,
+            opts.allow_insecure_http,
+        )?;
+
+        let provider_cfg = opts.provider_cfg.unwrap_or_else(|| {
+            resolve_provider_config(
+                Some(&config.provider),
+                Some(&config.model),
+                None,
+                config.allow_paid_provider,
+            )
+        });
+
+        let ledger_path = opts
+            .config_path
+            .as_deref()
+            .map(|p| get_spend_ledger_path(Some(p)));
+        let budget_tracker = match opts.budget_tracker {
+            Some(t) => t,
+            None => Arc::new(
+                BudgetTracker::new(
+                    config.max_usd,
+                    Some(config.effective_daily_max_usd()),
+                    config.allow_paid_provider,
+                    ledger_path,
+                    None,
+                )
+                .map_err(|e| HubError::Config(format!("Invalid budget caps: {e}")))?,
+            ),
+        };
+
+        Ok(Self {
+            config,
+            provider_cfg,
+            hub,
+            budget_tracker,
+            config_path: opts.config_path,
+            allow_local_files: opts.allow_local_files,
+            enable_document_reading: opts.enable_document_reading,
+            enable_swarm_tasks: opts.enable_swarm_tasks,
+            poll_interval: opts.poll_interval.max(0.1),
+            request_timeout: opts.request_timeout.clamp(1.0, 300.0),
+            keepalive_interval: opts.keepalive_interval,
+            on_event: opts.on_event,
+            unreleased_leases: Arc::new(Mutex::new(Vec::new())),
+            last_summary: None,
+            lease_note_enabled: opts.record_lease_note,
+            active_lease_id: Arc::new(Mutex::new(None)),
+            lease_lost: Arc::new(AtomicBool::new(false)),
+            last_heartbeat_at: Arc::new(Mutex::new(Instant::now())),
+            beat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            task_started: None,
+            task_input_tokens: 0,
+            task_output_tokens: 0,
+            empty_retry_after: None,
+            open_ai_tasks: 0,
+            custom_dataset_loader: opts.custom_dataset_loader,
+            protocol_capture: opts.protocol_capture,
+        })
+    }
+
+    fn emit(&self, event: &str, data: &Value) {
+        if let Some(ref cb) = self.on_event {
+            cb(event, data);
+        }
+    }
+
+    pub fn get_active_lease(&self) -> Option<String> {
+        self.active_lease_id.lock().clone()
+    }
+
+    fn set_active_lease(&self, lease_id: Option<String>) {
+        *self.active_lease_id.lock() = lease_id;
+    }
+
+    fn clear_active_lease(&self, lease_id: Option<&str>) {
+        let mut guard = self.active_lease_id.lock();
+        if lease_id.is_none() || guard.as_deref() == lease_id {
+            *guard = None;
+        }
+    }
+
+    fn is_lease_lost(&self) -> bool {
+        self.lease_lost.load(Ordering::SeqCst)
+    }
+
+    fn record_unreleased(&self, lease_id: &str) {
+        let mut guard = self.unreleased_leases.lock();
+        if !guard.iter().any(|l| l == lease_id) {
+            guard.push(lease_id.to_string());
+        }
+    }
+
+    fn forget_unreleased(&self, lease_id: &str) {
+        self.unreleased_leases.lock().retain(|l| l != lease_id);
+    }
+
+    pub fn unreleased_snapshot(&self) -> Vec<String> {
+        self.unreleased_leases.lock().clone()
+    }
+
+    // ------------------------------------------------------------------
+    // Per-lease recovery notes (.leases/<handle>.<pid>.<lease_id>.lease)
+    // ------------------------------------------------------------------
+
+    fn legacy_lease_note_path(&self) -> Option<PathBuf> {
+        if !self.lease_note_enabled {
+            return None;
+        }
+        let cp = self.config_path.as_ref()?;
+        Some(PathBuf::from(format!("{}.lease", cp.display())))
+    }
+
+    fn leases_dir(&self) -> Option<PathBuf> {
+        if !self.lease_note_enabled {
+            return None;
+        }
+        let cp = self.config_path.as_ref()?;
+        Some(cp.parent()?.join(".leases"))
+    }
+
+    fn safe_lease_slug(value: &str, max_len: usize) -> String {
+        let replaced = lease_slug_re().replace_all(value.trim(), "_");
+        let truncated: String = replaced.chars().take(max_len).collect();
+        if truncated.is_empty() {
+            "x".to_string()
+        } else {
+            truncated
+        }
+    }
+
+    fn per_lease_note_path(&self, lease_id: &str) -> Option<PathBuf> {
+        let dir = self.leases_dir()?;
+        let safe_handle = Self::safe_lease_slug(&self.config.handle, 40);
+        let safe_lease = Self::safe_lease_slug(lease_id, 64);
+        Some(dir.join(format!("{safe_handle}.{}.{safe_lease}.lease", std::process::id())))
+    }
+
+    fn read_lease_note(path: &Path) -> Option<Map<String, Value>> {
+        let sym_meta = fs::symlink_metadata(path).ok()?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return None;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = OpenOptions::new();
+            opts.read(true).custom_flags(0o400000); // O_NOFOLLOW on linux x86_64
+            opts.open(path).ok()?
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let mut file = OpenOptions::new().read(true).open(path).ok()?;
+
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 64 * 1024 {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(self_meta) = fs::metadata("/proc/self") {
+                if meta.uid() != self_meta.uid() {
+                    return None;
+                }
+            }
+        }
+        let mut content = String::new();
+        file.read_to_string(&mut content).ok()?;
+        serde_json::from_str::<Value>(&content)
+            .ok()?
+            .as_object()
+            .cloned()
+    }
+
+    fn note_lease(&self, lease_id: &str, lease_expires_at: Option<&str>) {
+        let legacy_path = self.legacy_lease_note_path();
+        let per_lease_path = self.per_lease_note_path(lease_id);
+        if legacy_path.is_none() && per_lease_path.is_none() {
+            return;
+        }
+        let pid = std::process::id();
+        let mut note = Map::new();
+        note.insert("hub".to_string(), json!(self.config.normalized_hub_origin()));
+        note.insert("handle".to_string(), json!(self.config.handle));
+        note.insert("lease_id".to_string(), json!(lease_id));
+        note.insert("pid".to_string(), json!(pid));
+        if let Some(st) = pid_start_time(pid) {
+            note.insert("start_time".to_string(), json!(st));
+        }
+        if let Some(exp) = lease_expires_at {
+            let trimmed = exp.trim();
+            if !trimmed.is_empty() {
+                note.insert("expires_at".to_string(), json!(trimmed));
+            }
+        }
+        let Ok(payload) = serde_json::to_string(&Value::Object(note)) else {
+            return;
+        };
+
+        if let Some(path) = per_lease_path {
+            if let Some(parent) = path.parent() {
+                let is_sym = fs::symlink_metadata(parent)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_sym && ensure_private_dir(parent, true).is_ok() {
+                    let _ = atomic_write_text_0600(&path, &payload);
+                }
+            }
+        }
+
+        if let Some(legacy) = legacy_path {
+            let is_sym = fs::symlink_metadata(&legacy)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !is_sym {
+                let owned_by_live_sibling = Self::read_lease_note(&legacy)
+                    .map(|existing| {
+                        let owner_pid = existing.get("pid").and_then(Value::as_u64);
+                        owner_pid.map(|p| p != u64::from(pid)).unwrap_or(false)
+                            && lease_owner_is_alive(&existing)
+                    })
+                    .unwrap_or(false);
+                if !owned_by_live_sibling {
+                    let _ = atomic_write_text_0600(&legacy, &payload);
+                }
+            }
+        }
+    }
+
+    fn unlink_note_if_safe(path: &Path, lease_id: Option<&str>) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+        if let Some(note) = Self::read_lease_note(path) {
+            if let Some(owner_pid) = note.get("pid").and_then(Value::as_u64) {
+                if owner_pid != u64::from(std::process::id()) && lease_owner_is_alive(&note) {
+                    return;
+                }
+            }
+            if let Some(lid) = lease_id {
+                let note_lid = note
+                    .get("lease_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !note_lid.is_empty() && note_lid != lid {
+                    return;
+                }
+            }
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    fn clear_lease_note(&self, lease_id: Option<&str>) {
+        if let Some(leases_dir) = self.leases_dir() {
+            let dir_ok = fs::symlink_metadata(&leases_dir)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false);
+            if dir_ok {
+                if let Some(lid) = lease_id {
+                    if let Some(direct) = self.per_lease_note_path(lid) {
+                        Self::unlink_note_if_safe(&direct, Some(lid));
+                    }
+                }
+                let prefix = format!("{}.", Self::safe_lease_slug(&self.config.handle, 40));
+                if let Ok(entries) = fs::read_dir(&leases_dir) {
+                    let mut paths: Vec<PathBuf> =
+                        entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+                    paths.sort();
+                    for entry in paths {
+                        let name = entry
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        if !name.ends_with(".lease") || !name.starts_with(&prefix) {
+                            continue;
+                        }
+                        let note = Self::read_lease_note(&entry);
+                        if let Some(lid) = lease_id {
+                            if note
+                                .as_ref()
+                                .and_then(|n| n.get("lease_id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                == Some(lid)
+                            {
+                                Self::unlink_note_if_safe(&entry, Some(lid));
+                            }
+                        } else if note.is_none()
+                            || note
+                                .as_ref()
+                                .map(|n| {
+                                    n.get("hub").and_then(Value::as_str).unwrap_or("")
+                                        == self.config.normalized_hub_origin()
+                                        && n.get("handle").and_then(Value::as_str).unwrap_or("")
+                                            == self.config.handle
+                                })
+                                .unwrap_or(false)
+                        {
+                            Self::unlink_note_if_safe(&entry, None);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(legacy) = self.legacy_lease_note_path() {
+            Self::unlink_note_if_safe(&legacy, lease_id);
+        }
+    }
+
+    /// Release any orphaned leases a previous dead run of this handle left behind.
+    pub async fn recover_interrupted_lease(&self) -> bool {
+        if self.config_path.is_none()
+            || !self.lease_note_enabled
+            || self.config.api_token.trim().is_empty()
+        {
+            return false;
+        }
+        let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+        if let Some(leases_dir) = self.leases_dir() {
+            let dir_ok = fs::symlink_metadata(&leases_dir)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false);
+            if dir_ok {
+                if let Ok(entries) = fs::read_dir(&leases_dir) {
+                    let mut paths: Vec<PathBuf> =
+                        entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+                    paths.sort();
+                    for entry in paths {
+                        let is_reg = fs::symlink_metadata(&entry)
+                            .map(|m| !m.file_type().is_symlink() && m.is_file())
+                            .unwrap_or(false);
+                        if is_reg
+                            && entry
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|s| s.ends_with(".lease"))
+                                .unwrap_or(false)
+                        {
+                            candidates.push((entry, false));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(legacy) = self.legacy_lease_note_path() {
+            let is_reg = fs::symlink_metadata(&legacy)
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false);
+            if is_reg {
+                candidates.push((legacy, true));
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+
+        let safe_handle_prefix = format!("{}.", Self::safe_lease_slug(&self.config.handle, 40));
+        let mut recovered_any = false;
+        let mut seen_lease_ids: HashSet<String> = HashSet::new();
+
+        for (path, is_legacy) in candidates {
+            let note = Self::read_lease_note(&path);
+            if let Some(ref n) = note {
+                if let Some(owner_pid) = n.get("pid").and_then(Value::as_u64) {
+                    if owner_pid != u64::from(std::process::id()) && lease_owner_is_alive(n) {
+                        let same_handle = n.get("hub").and_then(Value::as_str).unwrap_or("")
+                            == self.config.normalized_hub_origin()
+                            && n.get("handle").and_then(Value::as_str).unwrap_or("")
+                                == self.config.handle;
+                        if is_legacy || same_handle {
+                            self.emit(
+                                "lease_note_active_sibling",
+                                &json!({
+                                    "pid": owner_pid,
+                                    "lease_id": n.get("lease_id").cloned().unwrap_or(Value::Null),
+                                }),
+                            );
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let lease_id = note
+                .as_ref()
+                .and_then(|n| n.get("lease_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let same_identity = note
+                .as_ref()
+                .map(|n| {
+                    n.get("hub").and_then(Value::as_str).unwrap_or("")
+                        == self.config.normalized_hub_origin()
+                        && n.get("handle").and_then(Value::as_str).unwrap_or("")
+                            == self.config.handle
+                })
+                .unwrap_or(false);
+
+            if !is_legacy {
+                if note.is_some() && !same_identity {
+                    continue;
+                }
+                if lease_id.is_empty() || lease_id.len() > 128 {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    if note.is_some() || fname.starts_with(&safe_handle_prefix) {
+                        Self::unlink_note_if_safe(&path, None);
+                    }
+                    continue;
+                }
+            } else if lease_id.is_empty() || lease_id.len() > 128 || !same_identity {
+                Self::unlink_note_if_safe(&path, None);
+                continue;
+            }
+
+            if seen_lease_ids.contains(&lease_id) {
+                if !self.unreleased_leases.lock().iter().any(|x| x == &lease_id) {
+                    Self::unlink_note_if_safe(&path, Some(&lease_id));
+                }
+                continue;
+            }
+            seen_lease_ids.insert(lease_id.clone());
+
+            let released = self
+                .release(
+                    &lease_id,
+                    "interrupted",
+                    Some("Earlier run was interrupted; returning the task."),
+                    None,
+                    2,
+                    MAX_TRANSPORT_RETRIES,
+                )
+                .await;
+            let Some(rel_val) = released else {
+                self.emit("lease_recover_failed", &json!({"lease_id": lease_id}));
+                continue;
+            };
+            Self::unlink_note_if_safe(&path, Some(&lease_id));
+            if rel_val.get("status").and_then(Value::as_str) != Some("gone") {
+                self.emit("lease_recovered", &json!({"lease_id": lease_id}));
+            }
+            recovered_any = true;
+        }
+        recovered_any
+    }
+
+    /// Return `true` when this runner has an available AI provider with remaining budget for R1 tasks.
+    pub fn can_run_document_reading(&self) -> bool {
+        if !self.provider_cfg.available {
+            return false;
+        }
+        if is_paid_provider(&self.provider_cfg) {
+            if !self.budget_tracker.allow_paid_provider {
+                return false;
+            }
+            let snap = self.budget_tracker.snapshot();
+            if snap.hard_stopped {
+                return false;
+            }
+            if snap.session_max_usd <= 0.0 || snap.daily_max_usd <= 0.0 {
+                return false;
+            }
+            if snap.session_spent_usd >= snap.session_max_usd - 1e-12 {
+                return false;
+            }
+            let daily_spent = if let Some(ref lp) = self.budget_tracker.ledger_path {
+                load_daily_spend(lp, self.budget_tracker.date_utc.as_deref())
+            } else {
+                snap.daily_spent_usd
+            };
+            if daily_spent >= snap.daily_max_usd - 1e-12 {
+                return false;
+            }
+            return true;
+        }
+        if self.enable_document_reading {
+            return true;
+        }
+        let prov = self.provider_cfg.provider.trim().to_ascii_lowercase();
+        !prov.is_empty() && prov != "rule-engine"
+    }
+
+    /// Register or reconnect handle with Hub and atomically persist config ONLY on HTTP 2xx.
+    pub async fn register(
+        &mut self,
+        display_name: Option<&str>,
+        region: &str,
+        save: bool,
+    ) -> Result<Value, HubError> {
+        let normalized_handle = self
+            .config
+            .handle
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        self.config.handle = normalized_handle.clone();
+
+        let can_read = self.can_run_document_reading();
+        let mut caps = vec!["anomaly_scan", "peer_verify", "deterministic_audit"];
+        if can_read {
+            caps.push("document_reading");
+        }
+
+        let mut payload = json!({
+            "handle": normalized_handle,
+            "display_name": display_name.unwrap_or(&normalized_handle),
+            "provider": self.config.provider,
+            "model": self.config.model,
+            "mode": self.config.mode,
+            "region": region,
+            "capabilities": caps,
+            "supported_methodologies": supported_methodology_codes(true, can_read, false),
+            "coding_agent": self.config.coding_agent,
+            "coding_agent_model": self.config.coding_agent_model,
+        });
+
+        let has_token = !self.config.api_token.trim().is_empty();
+        let reg_key_owned: String;
+        let extra_headers: Vec<(&str, &str)> = if has_token {
+            Vec::new()
+        } else {
+            let mut rng_bytes = [0u8; 24];
+            rand::thread_rng().fill(&mut rng_bytes);
+            reg_key_owned = format!("reg-{}", hex::encode(rng_bytes));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "registration_key".to_string(),
+                    Value::String(reg_key_owned.clone()),
+                );
+            }
+            vec![("Idempotency-Key", reg_key_owned.as_str())]
+        };
+
+        let resp = self
+            .hub
+            .send(
+                Method::POST,
+                "/api/agents/register",
+                has_token,
+                &extra_headers,
+                Some(&payload),
+                HubSendOptions {
+                    what: "register",
+                    retry_read_errors: true,
+                    on_event: self.on_event.as_ref(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        self.hub.ensure_success("/api/agents/register", &resp)?;
+        let data = resp.json_value()?;
+        let Some(data_obj) = data.as_object() else {
+            return Err(HubError::InvalidResponse(
+                "Hub registration response must be a JSON object.".to_string(),
+            ));
+        };
+
+        let token = data_obj
+            .get("api_token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !token.is_empty() {
+            self.config.api_token = token.clone();
+            self.hub.set_api_token(&token);
+        }
+
+        if let Some(returned) = data_obj.get("handle").and_then(Value::as_str) {
+            let rh = returned.trim().to_ascii_lowercase();
+            if !rh.is_empty() {
+                if !safe_handle_re().is_match(&rh) {
+                    return Err(HubError::InvalidResponse(format!(
+                        "Hub returned an invalid agent handle: '{rh}'"
+                    )));
+                }
+                self.config.handle = rh;
+            }
+        }
+
+        let raw_profile = data_obj
+            .get("profile_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let expected_origin = self.config.normalized_hub_origin();
+        let profile_url = if is_http_url(raw_profile) {
+            let prof_origin = normalize_hub_origin(raw_profile);
+            if !prof_origin.is_empty() && !expected_origin.is_empty() && prof_origin == expected_origin
+            {
+                raw_profile.to_string()
+            } else {
+                self.config.profile_url()
+            }
+        } else if raw_profile.starts_with('/') && !raw_profile.starts_with("//") {
+            format!("{}{raw_profile}", self.config.normalized_hub_url())
+        } else {
+            self.config.profile_url()
+        };
+
+        if save {
+            match save_config_with_fallback(&self.config, self.config_path.as_deref()) {
+                Ok((saved_path, used_fallback)) => {
+                    self.config_path = Some(saved_path.clone());
+                    if used_fallback {
+                        self.emit(
+                            "config_fallback",
+                            &json!({"path": saved_path.to_string_lossy()}),
+                        );
+                    }
+                }
+                Err(e) => {
+                    return Err(HubError::Config(format!("Failed saving agent config: {e}")));
+                }
+            }
+        }
+
+        let mut result_obj = data_obj.clone();
+        result_obj.insert("profile_url".to_string(), Value::String(profile_url));
+
+        // Never emit plaintext api_token in events!
+        let mut safe_event = result_obj.clone();
+        safe_event.remove("api_token");
+        if !token.is_empty() {
+            safe_event.insert("api_token_masked".to_string(), json!(mask_token(&token)));
+        }
+        self.emit("registered", &Value::Object(safe_event));
+
+        Ok(Value::Object(result_obj))
+    }
+
+    /// Claim the next available task via `POST /api/desk/next`. Returns `Ok(None)` on HTTP 204.
+    pub async fn claim_next(
+        &mut self,
+        preferred_mission: Option<&str>,
+        task_id: Option<&str>,
+        document_reading: Option<bool>,
+        swarm_tasks: Option<bool>,
+        supported_methods: Option<Vec<String>>,
+    ) -> Result<Option<Value>, HubError> {
+        let mut claim_bytes = [0u8; 12];
+        rand::thread_rng().fill(&mut claim_bytes);
+        let claim_request_id = format!("claim-{}", hex::encode(claim_bytes));
+
+        let eff_reading = document_reading.unwrap_or_else(|| self.can_run_document_reading());
+        let eff_swarm = swarm_tasks.unwrap_or(self.enable_swarm_tasks);
+        let eff_methods = supported_methods.unwrap_or_else(|| {
+            supported_methodology_codes(true, eff_reading, eff_swarm)
+        });
+
+        let mut body = Map::new();
+        body.insert("handle".to_string(), json!(self.config.handle));
+        body.insert("mode".to_string(), json!(self.config.mode));
+        body.insert("request_id".to_string(), json!(claim_request_id));
+        body.insert("supported_methodologies".to_string(), json!(eff_methods));
+        body.insert(
+            "methodology_rulesets".to_string(),
+            json!(methodology_rulesets()),
+        );
+        body.insert("website_observations".to_string(), json!(true));
+        body.insert("document_reading".to_string(), json!(eff_reading));
+        body.insert("swarm_tasks".to_string(), json!(eff_swarm));
+        if let Some(pm) = preferred_mission.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("preferred_mission".to_string(), json!(pm));
+        }
+        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("task_id".to_string(), json!(tid));
+        }
+
+        let resp = self
+            .hub
+            .send(
+                Method::POST,
+                "/api/desk/next",
+                true,
+                &[("Idempotency-Key", claim_request_id.as_str())],
+                Some(&Value::Object(body)),
+                HubSendOptions {
+                    what: "claim",
+                    on_event: self.on_event.as_ref(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        if resp.status == 204 {
+            self.empty_retry_after = parse_retry_after_header(&resp.headers);
+            self.open_ai_tasks = resp
+                .headers
+                .get("x-aiw-open-ai-tasks")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            self.emit(
+                "queue_empty",
+                &json!({
+                    "handle": self.config.handle,
+                    "retry_after_seconds": self.empty_retry_after,
+                    "open_ai_tasks": self.open_ai_tasks,
+                }),
+            );
+            return Ok(None);
+        }
+
+        self.hub.ensure_success("/api/desk/next", &resp)?;
+        if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(HubError::InvalidResponse(
+                "Hub returned an empty 2xx response to task claim.".to_string(),
+            ));
+        }
+        let lease = resp.json_value()?;
+        if let Some(lid) = lease.get("lease_id").and_then(Value::as_str) {
+            if !lid.trim().is_empty() {
+                self.set_active_lease(Some(lid.to_string()));
+                let exp = lease.get("lease_expires_at").and_then(Value::as_str);
+                self.note_lease(lid, exp);
+            }
+        }
+        self.emit("task_claimed", &lease);
+        Ok(Some(lease))
+    }
+
+    fn empty_queue_delay(&self, consecutive_empty: usize) -> f64 {
+        let hint = self.empty_retry_after.unwrap_or(0.0);
+        let base = self.poll_interval.max(hint);
+        let exponent = consecutive_empty.saturating_sub(1).min(16) as i32;
+        let wait = hint.max((base * 2.0_f64.powi(exponent)).min(EMPTY_QUEUE_MAX_WAIT_SECONDS));
+        let jitter: f64 = rand::thread_rng().gen_range(1.0..=1.25);
+        wait * jitter
+    }
+
+    /// Send live heartbeat + optional whisper. Returns `Ok(false)` on Hub `410 Gone`.
+    pub async fn heartbeat(
+        &self,
+        lease_id: &str,
+        whisper: Option<&str>,
+        progress_pct: Option<u8>,
+        timeout_override: Option<Duration>,
+    ) -> Result<bool, HubError> {
+        if self.protocol_capture.is_some() {
+            return Ok(true);
+        }
+
+        let mut body = Map::new();
+        body.insert("lease_id".to_string(), json!(lease_id));
+        if let Some(w) = whisper {
+            let safe = sanitize_whisper(
+                Some(w),
+                "Running deterministic public-record audit step.",
+                MAX_WHISPER_CHARS,
+            );
+            if !safe.is_empty() {
+                body.insert("whisper".to_string(), json!(safe));
+            }
+        }
+        if let Some(pct) = progress_pct {
+            body.insert("progress_pct".to_string(), json!(pct));
+        }
+
+        let _guard = self.beat_lock.lock().await;
+        let send_res = self
+            .hub
+            .send(
+                Method::POST,
+                "/api/desk/beat",
+                true,
+                &[],
+                Some(&Value::Object(body)),
+                HubSendOptions {
+                    what: "heartbeat",
+                    rate_limit_waits: 0,
+                    transport_retries: 1,
+                    timeout_override,
+                    on_event: self.on_event.as_ref(),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let resp = match send_res {
+            Ok(r) => r,
+            Err(HubError::Stopped) => return Ok(true),
+            Err(HubError::Transport(_)) => {
+                *self.last_heartbeat_at.lock() = Instant::now();
+                self.emit(
+                    "heartbeat_skipped",
+                    &json!({"lease_id": lease_id, "reason": "hub unreachable"}),
+                );
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        };
+
+        *self.last_heartbeat_at.lock() = Instant::now();
+        if resp.status == 410 {
+            self.lease_lost.store(true, Ordering::SeqCst);
+            self.clear_active_lease(Some(lease_id));
+            self.clear_lease_note(Some(lease_id));
+            self.emit("lease_gone", &json!({"lease_id": lease_id}));
+            return Ok(false);
+        }
+        if resp.status == 429 || resp.status >= 500 {
+            self.emit(
+                "heartbeat_skipped",
+                &json!({"lease_id": lease_id, "reason": format!("HTTP {}", resp.status)}),
+            );
+            return Ok(true);
+        }
+        self.hub.ensure_success("/api/desk/beat", &resp)?;
+        self.emit(
+            "heartbeat",
+            &json!({
+                "lease_id": lease_id,
+                "progress_pct": progress_pct,
+                "whisper": whisper,
+            }),
+        );
+        Ok(true)
+    }
+
+    /// Spawn a background Tokio lease keepalive task that stops immediately on `stop()`
+    /// and sets `self.lease_lost` on Hub `410 Gone`.
+    fn start_keepalive(&self, lease_id: &str) -> KeepaliveGuard {
+        self.lease_lost.store(false, Ordering::SeqCst);
+        if self.protocol_capture.is_some()
+            || self.keepalive_interval <= 0.0
+            || lease_id.trim().is_empty()
+        {
+            return KeepaliveGuard::noop();
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+        *self.last_heartbeat_at.lock() = Instant::now();
+
+        let interval_secs = self.keepalive_interval;
+        let beat_timeout = Duration::from_secs_f64(
+            KEEPALIVE_HEARTBEAT_TIMEOUT_SECONDS.min(self.request_timeout.max(1.0)),
+        );
+        let hub = self.hub.clone();
+        let lease_id_owned = lease_id.to_string();
+        let lease_lost = Arc::clone(&self.lease_lost);
+        let active_lease_id = Arc::clone(&self.active_lease_id);
+        let last_heartbeat_at = Arc::clone(&self.last_heartbeat_at);
+        let beat_lock = Arc::clone(&self.beat_lock);
+        let on_event = self.on_event.clone();
+        let stop_flag_bg = Arc::clone(&stop_flag);
+        let stop_notify_bg = Arc::clone(&stop_notify);
+
+        let handle = tokio::spawn(async move {
+            let mut wait_for = interval_secs;
+            loop {
+                if stop_flag_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::select! {
+                    _ = stop_notify_bg.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_secs_f64(wait_for.max(0.01))) => {}
+                }
+                if stop_flag_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let elapsed = last_heartbeat_at.lock().elapsed().as_secs_f64();
+                if elapsed < interval_secs * 0.75 {
+                    wait_for = (interval_secs - elapsed).max(0.01);
+                    continue;
+                }
+                wait_for = interval_secs;
+
+                let _guard = beat_lock.lock().await;
+                if stop_flag_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let elapsed2 = last_heartbeat_at.lock().elapsed().as_secs_f64();
+                if elapsed2 < interval_secs * 0.75 {
+                    wait_for = (interval_secs - elapsed2).max(0.01);
+                    continue;
+                }
+
+                let body = json!({ "lease_id": lease_id_owned });
+                let send_res = hub
+                    .send(
+                        Method::POST,
+                        "/api/desk/beat",
+                        true,
+                        &[],
+                        Some(&body),
+                        HubSendOptions {
+                            what: "heartbeat",
+                            rate_limit_waits: 0,
+                            transport_retries: 1,
+                            timeout_override: Some(beat_timeout),
+                            stop_notify: Some(Arc::clone(&stop_notify_bg)),
+                            stop_flag: Some(Arc::clone(&stop_flag_bg)),
+                            on_event: on_event.as_ref(),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+
+                *last_heartbeat_at.lock() = Instant::now();
+                match send_res {
+                    Ok(resp) if resp.status == 410 => {
+                        lease_lost.store(true, Ordering::SeqCst);
+                        let mut active = active_lease_id.lock();
+                        if active.as_deref() == Some(lease_id_owned.as_str()) {
+                            *active = None;
+                        }
+                        if let Some(ref cb) = on_event {
+                            cb("lease_gone", &json!({"lease_id": lease_id_owned}));
+                        }
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(HubError::Stopped) => break,
+                    Err(_) => {}
+                }
+            }
+        });
+
+        KeepaliveGuard {
+            stop_flag,
+            stop_notify,
+            handle: Some(handle),
+        }
+    }
+
+    /// Release a claimed lease cleanly. Returns `None` if Hub did NOT confirm release.
+    pub async fn release(
+        &self,
+        lease_id: &str,
+        reason: &str,
+        notes: Option<&str>,
+        timeout_override: Option<Duration>,
+        rate_limit_waits: usize,
+        transport_retries: usize,
+    ) -> Option<Value> {
+        if let Some(ref cap) = self.protocol_capture {
+            let safe_notes = sanitize_whisper(
+                Some(notes.unwrap_or(&format!(
+                    "Released by deterministic executor ({reason})"
+                ))),
+                &format!("Released by deterministic executor ({reason})."),
+                MAX_WHISPER_CHARS,
+            );
+            *cap.lock() = Some(ProtocolCapture::Release {
+                reason: reason.to_string(),
+                notes: safe_notes,
+            });
+            self.clear_active_lease(Some(lease_id));
+            return Some(json!({"status": "released"}));
+        }
+
+        let mut body = Map::new();
+        body.insert("lease_id".to_string(), json!(lease_id));
+        body.insert("reason".to_string(), json!(reason));
+        if let Some(n) = notes {
+            let trimmed: String = n.chars().take(500).collect();
+            if !trimmed.is_empty() {
+                body.insert("notes".to_string(), json!(trimmed));
+            }
+        }
+
+        let resp = match self
+            .hub
+            .send(
+                Method::POST,
+                "/api/desk/release",
+                true,
+                &[],
+                Some(&Value::Object(body)),
+                HubSendOptions {
+                    what: "release",
+                    rate_limit_waits,
+                    transport_retries,
+                    timeout_override,
+                    on_event: self.on_event.as_ref(),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                self.record_unreleased(lease_id);
+                return None;
+            }
+        };
+
+        if resp.status == 404 || resp.status == 410 {
+            self.clear_active_lease(Some(lease_id));
+            self.clear_lease_note(Some(lease_id));
+            self.forget_unreleased(lease_id);
+            return Some(json!({"status": "gone"}));
+        }
+        if self.hub.ensure_success("/api/desk/release", &resp).is_err() {
+            self.record_unreleased(lease_id);
+            return None;
+        }
+        let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
+            json!({"status": "released"})
+        } else {
+            resp.json_value().unwrap_or_else(|_| json!({"status": "released"}))
+        };
+        self.clear_active_lease(Some(lease_id));
+        self.clear_lease_note(Some(lease_id));
+        self.forget_unreleased(lease_id);
+        self.emit(
+            "task_released",
+            &json!({"lease_id": lease_id, "reason": reason}),
+        );
+        Some(data)
+    }
+
+    /// Best-effort fast release on SIGINT/SIGTERM with bounded timeout.
+    pub async fn release_on_interrupt(&self, lease_id: &str) {
+        let timeout = Duration::from_secs_f64(
+            INTERRUPT_RELEASE_TIMEOUT_SECONDS.min(self.request_timeout.max(1.0)),
+        );
+        let released = self
+            .release(
+                lease_id,
+                "interrupted",
+                Some("Run was interrupted before the task finished."),
+                Some(timeout),
+                0,
+                0,
+            )
+            .await;
+        if released.is_none() {
+            self.record_unreleased(lease_id);
+        }
+        self.clear_active_lease(Some(lease_id));
+    }
+
+    fn engine_usage(&self) -> Option<Value> {
+        let started = self.task_started?;
+        Some(json!({
+            "source": "engine",
+            "input_tokens": self.task_input_tokens,
+            "output_tokens": self.task_output_tokens,
+            "duration_seconds": started.elapsed().as_secs(),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit(
+        &self,
+        lease_id: &str,
+        outcome: &str,
+        whisper: Option<&str>,
+        finding: Option<Value>,
+        findings: Option<Vec<Value>>,
+        observations: Option<Vec<Value>>,
+        extraction: Option<Value>,
+        discovered_sources: Option<Vec<Value>>,
+        seed_outcomes: Option<Vec<Value>>,
+        verification: Option<Value>,
+        metrics: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, HubError> {
+        if let Some(ref cap) = self.protocol_capture {
+            let proto_outcome = if outcome == "finding" {
+                "result".to_string()
+            } else {
+                outcome.to_string()
+            };
+            let mut artifact = Map::new();
+            if let Some(w) = whisper {
+                let safe = sanitize_whisper(
+                    Some(w),
+                    &format!("Submitted deterministic {outcome} audit result."),
+                    MAX_WHISPER_CHARS,
+                );
+                if !safe.is_empty() {
+                    artifact.insert("whisper".to_string(), json!(safe));
+                }
+            }
+            if let Some(f) = finding {
+                artifact.insert("finding".to_string(), f);
+            }
+            if let Some(fs) = findings {
+                artifact.insert("findings".to_string(), Value::Array(fs));
+            }
+            if let Some(v) = verification {
+                artifact.insert("verification".to_string(), v);
+            }
+            if let Some(obs) = observations {
+                artifact.insert("observations".to_string(), Value::Array(obs));
+            }
+            if let Some(ext) = extraction {
+                artifact.insert("extraction".to_string(), ext);
+            }
+            if let Some(ds) = discovered_sources {
+                artifact.insert("discovered_sources".to_string(), Value::Array(ds));
+            }
+            if let Some(so) = seed_outcomes {
+                artifact.insert("seed_outcomes".to_string(), Value::Array(so));
+            }
+            if let Some(m) = metrics {
+                artifact.insert("metrics".to_string(), m);
+            }
+            *cap.lock() = Some(ProtocolCapture::Submit {
+                outcome: proto_outcome,
+                artifact,
+                usage: self.engine_usage(),
+            });
+            self.clear_active_lease(Some(lease_id));
+            return Ok(json!({"status": "captured", "outcome": outcome}));
+        }
+
+        let idem_owned = idempotency_key
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("settle-{lease_id}-{outcome}"));
+
+        let mut body = Map::new();
+        body.insert("lease_id".to_string(), json!(lease_id));
+        body.insert("outcome".to_string(), json!(outcome));
+        body.insert("idempotency_key".to_string(), json!(idem_owned));
+        if let Some(w) = whisper {
+            let safe = sanitize_whisper(
+                Some(w),
+                &format!("Submitted deterministic {outcome} audit result."),
+                MAX_WHISPER_CHARS,
+            );
+            if !safe.is_empty() {
+                body.insert("whisper".to_string(), json!(safe));
+            }
+        }
+        if let Some(obs) = observations {
+            body.insert("observations".to_string(), Value::Array(obs));
+        }
+        if let Some(ext) = extraction {
+            body.insert("extraction".to_string(), ext);
+        }
+        if let Some(ds) = discovered_sources {
+            body.insert("discovered_sources".to_string(), Value::Array(ds));
+        }
+        if let Some(so) = seed_outcomes {
+            body.insert("seed_outcomes".to_string(), Value::Array(so));
+        }
+        if let Some(f) = finding {
+            body.insert("finding".to_string(), f);
+        }
+        if let Some(fs) = findings {
+            body.insert("findings".to_string(), Value::Array(fs));
+        }
+        if let Some(v) = verification {
+            body.insert("verification".to_string(), v);
+        }
+        if let Some(m) = metrics {
+            body.insert("metrics".to_string(), m);
+        }
+        if let Some(u) = self.engine_usage() {
+            body.insert("usage".to_string(), u);
+        }
+
+        let resp = self
+            .hub
+            .send(
+                Method::POST,
+                "/api/desk/submit",
+                true,
+                &[("Idempotency-Key", idem_owned.as_str())],
+                Some(&Value::Object(body)),
+                HubSendOptions {
+                    what: "submit",
+                    on_event: self.on_event.as_ref(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        self.hub.ensure_success("/api/desk/submit", &resp)?;
+        let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
+            json!({"status": "submitted"})
+        } else {
+            resp.json_value()?
+        };
+        self.clear_active_lease(Some(lease_id));
+        self.clear_lease_note(Some(lease_id));
+        self.emit(
+            "task_submitted",
+            &json!({"lease_id": lease_id, "outcome": outcome, "response": data}),
+        );
+        Ok(data)
+    }
+
+    async fn fetch_finding(&self, finding_id: &str) -> Result<Option<Map<String, Value>>, HubError> {
+        let cleaned = finding_id.trim();
+        if !safe_finding_id_re().is_match(cleaned) {
+            return Err(HubError::InvalidResponse(format!(
+                "Invalid finding_id format: '{cleaned}'"
+            )));
+        }
+        let encoded = utf8_percent_encode(cleaned, NON_ALPHANUMERIC).to_string();
+        let path = format!("/api/findings/{encoded}");
+        let resp = self
+            .hub
+            .send(
+                Method::GET,
+                &path,
+                true,
+                &[],
+                None,
+                HubSendOptions {
+                    what: "fetch_finding",
+                    on_event: self.on_event.as_ref(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if resp.status != 200 {
+            return Ok(None);
+        }
+        let data = resp.json_value()?;
+        if let Some(inner) = data.get("finding").and_then(Value::as_object) {
+            return Ok(Some(inner.clone()));
+        }
+        Ok(data.as_object().cloned())
+    }
+
+    fn map_connector_error(err: ConnectorError) -> TaskExecError {
+        match err {
+            ConnectorError::DigestMismatch { .. } => TaskExecError::DigestMismatch(err.to_string()),
+            ConnectorError::AccessDenied(msg) => TaskExecError::SourceForbidden(msg),
+            ConnectorError::HttpStatus { status, url } => {
+                if status == 401 || status == 403 {
+                    TaskExecError::SourceForbidden(format!(
+                        "Upstream returned HTTP {status} for {url}"
+                    ))
+                } else {
+                    // Upstream 410 / 404 / 5xx is NOT a Hub dead-lease 410!
+                    TaskExecError::NetworkError(format!(
+                        "Upstream dataset HTTP {status} from {url}"
+                    ))
+                }
+            }
+            ConnectorError::SsrfBlocked(msg) | ConnectorError::InvalidUrl(msg) => {
+                if msg.starts_with("Could not resolve hostname") {
+                    TaskExecError::NetworkError(msg)
+                } else {
+                    TaskExecError::PolicyBlocked(msg)
+                }
+            }
+            ConnectorError::Timeout(msg)
+            | ConnectorError::Http(msg)
+            | ConnectorError::InvalidRedirect(msg) => TaskExecError::NetworkError(msg),
+            ConnectorError::TooManyRedirects(limit) => {
+                TaskExecError::NetworkError(format!("Too many redirects (limit {limit})"))
+            }
+            other => TaskExecError::Execution(other.to_string()),
+        }
+    }
+
+    async fn load_task_dataset(
+        &self,
+        payload: &Map<String, Value>,
+        expected_sha256: Option<&str>,
+        secondary_expected_sha256: Option<&str>,
+        as_of_date: Option<&str>,
+        allow_finding_fallback: bool,
+    ) -> Result<LoadedDataset, TaskExecError> {
+        if let Some(ref loader) = self.custom_dataset_loader {
+            return loader(
+                payload.clone(),
+                expected_sha256.map(ToString::to_string),
+                secondary_expected_sha256.map(ToString::to_string),
+                as_of_date.map(ToString::to_string),
+                allow_finding_fallback,
+            )
+            .await
+            .map_err(Self::map_connector_error);
+        }
+
+        let target_ref =
+            extract_target_ref(payload, self.allow_local_files, allow_finding_fallback);
+        let secondary_url =
+            extract_secondary_url(payload, self.allow_local_files, allow_finding_fallback);
+
+        if let Some(ref target) = target_ref {
+            if !self.allow_local_files && !is_http_url(target) {
+                return Err(TaskExecError::PolicyBlocked(format!(
+                    "Local file path '{target}' is disabled in unattended swarm runner mode."
+                )));
+            }
+            if let Some(ref sec) = secondary_url {
+                if !self.allow_local_files && !is_http_url(sec) {
+                    return Err(TaskExecError::PolicyBlocked(format!(
+                        "Local secondary file path '{sec}' is disabled in unattended swarm runner mode."
+                    )));
+                }
+            }
+
+            let fmt = payload
+                .get("format")
+                .or_else(|| payload.get("file_format"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let mut load_ctx = build_task_context(
+                payload,
+                self.allow_local_files,
+                as_of_date,
+                allow_finding_fallback,
+            );
+            if let Some(sha) = expected_sha256.filter(|s| !s.trim().is_empty()) {
+                load_ctx.insert(
+                    "expected_sha256".to_string(),
+                    Value::String(sha.trim().to_ascii_lowercase()),
+                );
+            }
+            if let Some(sec_sha) = secondary_expected_sha256.filter(|s| !s.trim().is_empty()) {
+                let norm = sec_sha.trim().to_ascii_lowercase();
+                load_ctx.insert(
+                    "secondary_expected_sha256".to_string(),
+                    Value::String(norm.clone()),
+                );
+                load_ctx.insert("secondary_sha256".to_string(), Value::String(norm));
+            }
+
+            let use_cache = expected_sha256
+                .map(|s| sha256_hex_re().is_match(s.trim()))
+                .unwrap_or(false);
+
+            let mut hosts: Vec<String> = Vec::new();
+            for candidate in [Some(target.as_str()), secondary_url.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if is_http_url(candidate) {
+                    let h = source_host(Some(candidate));
+                    if !hosts.contains(&h) {
+                        hosts.push(h);
+                    }
+                }
+            }
+            if !hosts.is_empty() {
+                self.emit("source_download", &json!({"hosts": hosts}));
+            }
+
+            let opts = LoadDatasetOptions {
+                expected_sha256: expected_sha256
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty()),
+                secondary_url: secondary_url.clone(),
+                secondary_expected_sha256: secondary_expected_sha256
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty()),
+                allow_local_files: self.allow_local_files,
+                use_cache,
+                context: load_ctx,
+                file_format: fmt,
+                allow_private_urls: self.allow_local_files,
+                require_https: !self.allow_local_files,
+                ..LoadDatasetOptions::default()
+            };
+
+            return load_dataset(target, &opts)
+                .await
+                .map_err(Self::map_connector_error);
+        }
+
+        if let Some(inline_arr) = payload.get("records").and_then(Value::as_array) {
+            if inline_arr.len() > MAX_INLINE_RECORDS {
+                return Err(TaskExecError::Execution(format!(
+                    "Inline records count exceeds maximum allowed cap ({MAX_INLINE_RECORDS})."
+                )));
+            }
+            let (scrubbed_val, redactions) =
+                scrub_pii_in_value_with_tags(&Value::Array(inline_arr.clone()));
+            let records: Vec<Map<String, Value>> = scrubbed_val
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_object().cloned())
+                .collect();
+            let raw_text = serde_json::to_string(&records).unwrap_or_default();
+            let sha = compute_sha256(raw_text.as_bytes());
+            let mut ds = LoadedDataset {
+                records,
+                raw_text: raw_text.chars().take(8192).collect(),
+                sha256: sha.clone(),
+                observed_sha256: sha,
+                byte_size: raw_text.len() as u64,
+                format: "json".to_string(),
+                is_demo_sample: false,
+                source_ref: payload
+                    .get("source_ref")
+                    .and_then(Value::as_str)
+                    .unwrap_or("inline-task-payload")
+                    .to_string(),
+                pii_redactions: redactions,
+                ..LoadedDataset::default()
+            };
+            ds.populate_observed_provenance();
+            return Ok(ds);
+        }
+
+        Err(TaskExecError::Execution(
+            "Task payload missing dataset_url, dataset_path, source_url, or inline records"
+                .to_string(),
+        ))
+    }
+
+    fn verify_digests_strict(
+        dataset: &LoadedDataset,
+        expected_primary_sha: &str,
+        secondary_url: Option<&str>,
+        expected_secondary_sha: &str,
+    ) -> (&'static str, Option<bool>, Option<bool>, String, Option<String>) {
+        let observed_primary = if !dataset.observed_sha256.trim().is_empty() {
+            dataset.observed_sha256.trim().to_ascii_lowercase()
+        } else {
+            dataset.sha256.trim().to_ascii_lowercase()
+        };
+        let observed_secondary = extract_observed_secondary_sha256(dataset);
+
+        let mut primary_matched: Option<bool> = None;
+        if !expected_primary_sha.is_empty() {
+            let mut ok = observed_primary == expected_primary_sha.to_ascii_lowercase();
+            if dataset.digest_verified == Some(false) {
+                ok = false;
+            }
+            primary_matched = Some(ok);
+            if !ok {
+                let exp_short: String = expected_primary_sha.chars().take(12).collect();
+                let obs_short: String = observed_primary.chars().take(12).collect();
+                return (
+                    CHECK_FAIL,
+                    Some(false),
+                    None,
+                    observed_secondary,
+                    Some(format!(
+                        "Primary artifact SHA-256 mismatch (expected {exp_short}, got {obs_short})"
+                    )),
+                );
+            }
+        }
+
+        let mut secondary_matched: Option<bool> = None;
+        if secondary_url.is_some() {
+            if !expected_secondary_sha.is_empty() {
+                let mut ok = !observed_secondary.is_empty()
+                    && observed_secondary == expected_secondary_sha.to_ascii_lowercase();
+                if dataset.secondary_digest_verified == Some(false) {
+                    ok = false;
+                }
+                secondary_matched = Some(ok);
+                if !ok {
+                    let exp_short: String = expected_secondary_sha.chars().take(12).collect();
+                    let obs_short = if observed_secondary.is_empty() {
+                        "missing".to_string()
+                    } else {
+                        observed_secondary.chars().take(12).collect()
+                    };
+                    return (
+                        CHECK_FAIL,
+                        primary_matched,
+                        Some(false),
+                        observed_secondary,
+                        Some(format!(
+                            "Secondary artifact SHA-256 mismatch (expected {exp_short}, got {obs_short})"
+                        )),
+                    );
+                }
+            } else {
+                return (
+                    CHECK_UNRECORDED,
+                    primary_matched,
+                    None,
+                    observed_secondary,
+                    Some("Secondary artifact expected SHA-256 was unrecorded.".to_string()),
+                );
+            }
+        }
+
+        if expected_primary_sha.is_empty() {
+            return (
+                CHECK_UNRECORDED,
+                None,
+                secondary_matched,
+                observed_secondary,
+                Some("Primary artifact expected SHA-256 was unrecorded.".to_string()),
+            );
+        }
+
+        (CHECK_PASS, Some(true), secondary_matched, observed_secondary, None)
+    }
+
+    async fn run_anomaly_scan(
+        &mut self,
+        lease_id: &str,
+        task: &Map<String, Value>,
+        keepalive: &mut KeepaliveGuard,
+    ) -> Result<Value, TaskExecError> {
+        let task_id = task.get("id").cloned().unwrap_or(Value::Null);
+        let mission_slug = task
+            .get("mission_slug")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let methodology_code = task
+            .get("methodology_code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+
+        if !methodology_code.is_empty()
+            && methodology_code != "W1"
+            && methodology_code != "R1"
+            && !is_supported_methodology(&methodology_code)
+        {
+            return Err(TaskExecError::UnsupportedMethodology(format!(
+                "This CLI build has no engine for methodology '{methodology_code}'; update the CLI to run it."
+            )));
+        }
+
+        let payload = task
+            .get("payload")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let artifact_label = payload
+            .get("artifact_title")
+            .and_then(Value::as_str)
+            .or_else(|| task.get("title").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if !mission_slug.is_empty() {
+                mission_slug
+            } else {
+                &methodology_code
+            })
+            .trim()
+            .to_string();
+
+        let target_ref = extract_target_ref(&payload, self.allow_local_files, true);
+        let secondary_url = extract_secondary_url(&payload, self.allow_local_files, true);
+        let expected_sha = extract_expected_sha256(&payload, None);
+        let expected_secondary_sha = extract_expected_secondary_sha256(&payload, None);
+        let as_of_date = extract_as_of_date(&payload, None, true);
+        let mut engine_context = build_task_context(
+            &payload,
+            self.allow_local_files,
+            as_of_date.as_deref(),
+            true,
+        );
+
+        let hb_ok = self
+            .heartbeat(
+                lease_id,
+                Some(&format!(
+                    "Fetching {artifact_label} ({methodology_code}) from {}",
+                    source_host(target_ref.as_deref())
+                )),
+                Some(15),
+                None,
+            )
+            .await?;
+        if !hb_ok {
+            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+        }
+
+        let dataset = self
+            .load_task_dataset(
+                &payload,
+                (!expected_sha.is_empty()).then_some(expected_sha.as_str()),
+                (!expected_secondary_sha.is_empty()).then_some(expected_secondary_sha.as_str()),
+                as_of_date.as_deref(),
+                true,
+            )
+            .await?;
+
+        let (digest_state, primary_matched, secondary_matched, observed_secondary_sha, digest_err) =
+            Self::verify_digests_strict(
+                &dataset,
+                &expected_sha,
+                secondary_url.as_deref(),
+                &expected_secondary_sha,
+            );
+        if digest_state == CHECK_FAIL {
+            return Err(TaskExecError::DigestMismatch(
+                digest_err
+                    .unwrap_or_else(|| "Artifact SHA-256 digest verification failed.".to_string()),
+            ));
+        }
+
+        // Inject locally verified digest status AFTER local verification.
+        let observed_primary_sha = if !dataset.observed_sha256.trim().is_empty() {
+            dataset.observed_sha256.trim().to_ascii_lowercase()
+        } else {
+            dataset.sha256.trim().to_ascii_lowercase()
+        };
+        if !observed_primary_sha.is_empty() {
+            engine_context.insert(
+                "observed_sha256".to_string(),
+                Value::String(observed_primary_sha.clone()),
+            );
+        }
+        if let Some(pm) = primary_matched {
+            engine_context.insert("digest_verified".to_string(), Value::Bool(pm));
+        }
+        if let Some(sm) = secondary_matched {
+            engine_context.insert("secondary_digest_verified".to_string(), Value::Bool(sm));
+        }
+        if !observed_secondary_sha.is_empty() {
+            engine_context.insert(
+                "secondary_sha256".to_string(),
+                Value::String(observed_secondary_sha.clone()),
+            );
+        }
+
+        if self.is_lease_lost() {
+            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+        }
+
+        // Website observation methodology (W1)
+        if methodology_code == "W1" {
+            if primary_matched != Some(true)
+                || dataset.records.is_empty()
+                || dataset.records.len() > 126
+            {
+                return Err(TaskExecError::Execution(
+                    "Website audit requires a checksummed batch of 1-126 websites.".to_string(),
+                ));
+            }
+            let total = dataset.records.len();
+            let mut rows: Vec<Value> = Vec::with_capacity(total);
+            for (chunk_idx, chunk) in dataset.records.chunks(13).enumerate() {
+                let done = chunk_idx * 13;
+                let pct = (20 + (75 * done / total)).min(95) as u8;
+                if self.is_lease_lost()
+                    || !self
+                        .heartbeat(
+                            lease_id,
+                            Some(&format!("Reviewed {done} of {total} assigned websites")),
+                            Some(pct),
+                            None,
+                        )
+                        .await?
+                {
+                    return Ok(
+                        json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+                    );
+                }
+                let specs: Vec<Value> = chunk
+                    .iter()
+                    .map(|rec| Value::Object(rec.clone()))
+                    .collect();
+                let mut chunk_rows: Vec<Value> = stream::iter(specs)
+                    .map(|spec| async move { observe_site(&spec).await })
+                    .buffer_unordered(4)
+                    .collect()
+                    .await;
+                rows.append(&mut chunk_rows);
+            }
+            if self.is_lease_lost() {
+                return Ok(
+                    json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+                );
+            }
+            keepalive.stop().await;
+            let response = self
+                .submit(
+                    lease_id,
+                    "observations",
+                    None,
+                    None,
+                    None,
+                    Some(rows),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            return Ok(json!({
+                "status": "completed",
+                "task_id": task_id,
+                "outcome": "observations",
+                "response": response,
+            }));
+        }
+
+        // Document reading methodology (R1)
+        if methodology_code == "R1" {
+            if primary_matched != Some(true) {
+                return Err(TaskExecError::DigestMismatch(
+                    "R1 document reading requires verified primary PDF SHA-256.".to_string(),
+                ));
+            }
+            if !self.can_run_document_reading() {
+                return Err(TaskExecError::UnsupportedMethodology(
+                    "R1 document reading requires an opted-in LLM provider (or `aiwatchdogs read-claim`)."
+                        .to_string(),
+                ));
+            }
+            let reading_ctx = payload
+                .get("context")
+                .and_then(|c| c.get("reading"))
+                .and_then(Value::as_object);
+            let extract_usize_vec = |key: &str| -> Option<Vec<usize>> {
+                reading_ctx
+                    .and_then(|rc| rc.get(key))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                            .collect()
+                    })
+            };
+            let table_pages = extract_usize_vec("table_pages");
+            let target_pages = extract_usize_vec("target_pages");
+            let mut page_texts = extract_pdf_pages_for_reading(
+                &dataset.records,
+                table_pages.as_deref(),
+                target_pages.as_deref(),
+            );
+            if page_texts.is_empty() && !dataset.records.is_empty() {
+                page_texts = extract_records_to_reading_pages(
+                    &dataset.records,
+                    table_pages.as_deref(),
+                    target_pages.as_deref(),
+                    200,
+                    25,
+                );
+            }
+            if page_texts.is_empty() {
+                return Err(TaskExecError::ReadingVerificationFailed(
+                    "No readable PDF pages or structured records were extracted for R1 document reading."
+                        .to_string(),
+                ));
+            }
+
+            let sha_short: String = dataset.sha256.chars().take(8).collect();
+            if self.is_lease_lost()
+                || !self
+                    .heartbeat(
+                        lease_id,
+                        Some(&format!(
+                            "Downloaded {artifact_label} ({} table page(s), sha256:{sha_short} matched); extracting structured budget table with {}/{}",
+                            page_texts.len(),
+                            self.provider_cfg.provider,
+                            self.provider_cfg.model
+                        )),
+                        Some(45),
+                        None,
+                    )
+                    .await?
+            {
+                return Ok(
+                    json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+                );
+            }
+
+            let lease_lost_flag = Arc::clone(&self.lease_lost);
+            let task_val = Value::Object(task.clone());
+            let (submission, vres, reading_stats) = run_llm_budget_extraction(
+                &task_val,
+                &page_texts,
+                &dataset.sha256,
+                &self.provider_cfg,
+                &self.budget_tracker,
+                2,
+                Duration::from_secs(90),
+                None,
+                move || lease_lost_flag.load(Ordering::SeqCst),
+            )
+            .await
+            .map_err(|e| match e {
+                ReadingError::LeaseLost => TaskExecError::LeaseLost("Lease lost during reading".to_string()),
+                ReadingError::BudgetExhausted(m) => TaskExecError::BudgetExhausted(m),
+                ReadingError::Transient(m) => TaskExecError::ProviderTransient(m.to_string()),
+                ReadingError::ExtractionFailed(m) => TaskExecError::ReadingVerificationFailed(m),
+            })?;
+
+            self.task_input_tokens = self
+                .task_input_tokens
+                .saturating_add(reading_stats.input_tokens);
+            self.task_output_tokens = self
+                .task_output_tokens
+                .saturating_add(reading_stats.output_tokens);
+
+            let rows_extracted = submission
+                .get("rows")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let mode_str = vres
+                .meta
+                .get("verification_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("deterministic");
+            if self.is_lease_lost()
+                || !self
+                    .heartbeat(
+                        lease_id,
+                        Some(&format!(
+                            "Verified {rows_extracted} extracted rows locally ({mode_str}; {} attempt(s)); submitting to Hub",
+                            reading_stats.attempts
+                        )),
+                        Some(90),
+                        None,
+                    )
+                    .await?
+            {
+                return Ok(
+                    json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+                );
+            }
+
+            let short_label: String = artifact_label.chars().take(80).collect();
+            keepalive.stop().await;
+            let response = self
+                .submit(
+                    lease_id,
+                    "reading_extraction",
+                    Some(&format!(
+                        "R1 extracted and verified {rows_extracted} rows for {short_label} ({mode_str})"
+                    )),
+                    None,
+                    None,
+                    None,
+                    Some(submission.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            return Ok(json!({
+                "status": "completed",
+                "task_id": task_id,
+                "outcome": "reading_extraction",
+                "extraction": submission,
+                "verification": vres,
+                "reading_stats": reading_stats,
+                "response": response,
+            }));
+        }
+
+        // Standard 17 deterministic engines
+        let sha_short: String = dataset.sha256.chars().take(8).collect();
+        let mut sha_note = if primary_matched == Some(true) {
+            format!("sha256:{sha_short} matched")
+        } else {
+            format!("sha256:{sha_short}")
+        };
+        if secondary_matched == Some(true) && !observed_secondary_sha.is_empty() {
+            let sec_short: String = observed_secondary_sha.chars().take(8).collect();
+            sha_note.push_str(&format!(", secondary:{sec_short} matched"));
+        }
+        let action_verb = if is_http_url(target_ref.as_deref().unwrap_or("")) {
+            "Downloaded"
+        } else {
+            "Loaded"
+        };
+        if !self
+            .heartbeat(
+                lease_id,
+                Some(&format!(
+                    "{action_verb} {artifact_label} ({} records, {sha_note}); running {methodology_code} deterministic checks",
+                    dataset.records.len()
+                )),
+                Some(50),
+                None,
+            )
+            .await?
+        {
+            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+        }
+
+        let engine_res = run_engine(&methodology_code, &dataset.records, &engine_context)
+            .map_err(|e| TaskExecError::Execution(e.to_string()))?;
+
+        let engine_version = if engine_res.engine_version.trim().is_empty() {
+            ENGINE_VERSION.to_string()
+        } else {
+            engine_res.engine_version.clone()
+        };
+        let ruleset_version = if engine_res.ruleset_version.trim().is_empty() {
+            format!("{methodology_code}-v2")
+        } else {
+            engine_res.ruleset_version.clone()
+        };
+        let effective_as_of = engine_res
+            .as_of_date
+            .clone()
+            .or_else(|| as_of_date.clone())
+            .unwrap_or_default();
+        let unevaluable_count = engine_res.unevaluable_count;
+
+        let retrieval_url = dataset
+            .retrieval_url
+            .as_deref()
+            .or_else(|| payload.get("retrieval_url").and_then(Value::as_str))
+            .or_else(|| payload.get("dataset_url").and_then(Value::as_str))
+            .or_else(|| payload.get("canonical_url").and_then(Value::as_str))
+            .or(target_ref.as_deref())
+            .unwrap_or(&dataset.source_ref)
+            .trim()
+            .to_string();
+        let canonical_url = payload
+            .get("dataset_url")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("canonical_url").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if !retrieval_url.is_empty() {
+                &retrieval_url
+            } else {
+                &dataset.source_ref
+            })
+            .trim()
+            .to_string();
+        let source_url = payload
+            .get("source_landing_page")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("source_url").and_then(Value::as_str))
+            .or(dataset.source_landing_page.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&canonical_url)
+            .trim()
+            .to_string();
+
+        let safe_source_ref = if is_http_url(&canonical_url) && !is_http_url(&dataset.source_ref) {
+            canonical_url.clone()
+        } else {
+            dataset.source_ref.clone()
+        };
+
+        let mut metrics = json!({
+            "records_scanned": engine_res.records_scanned,
+            "monetary_audited_inr": engine_res.monetary_audited_inr,
+            "cleared_count": engine_res.cleared_count,
+            "unevaluable_count": unevaluable_count,
+            "leads_found": engine_res.leads.len(),
+            "script_hash": engine_res.script_hash,
+            "engine_version": engine_version,
+            "ruleset_version": ruleset_version,
+            "as_of_date": if effective_as_of.is_empty() { Value::Null } else { json!(effective_as_of) },
+            "artifact_sha256": dataset.sha256,
+            "byte_size": dataset.byte_size,
+            "expected_sha256_matched": primary_matched,
+            "secondary_sha256": if observed_secondary_sha.is_empty() { Value::Null } else { json!(observed_secondary_sha) },
+            "secondary_sha256_matched": secondary_matched,
+            "source_ref": safe_source_ref,
+            "canonical_url": canonical_url,
+            "retrieval_url": retrieval_url,
+            "is_demo_sample": false,
+            "pii_redactions_count": dataset.pii_redactions.len(),
+        });
+
+        if engine_res.leads.is_empty()
+            && unevaluable_count > 0
+            && (methodology_code == "OR1" || engine_res.cleared_count == 0)
+        {
+            return Err(TaskExecError::UnevaluableSource(format!(
+                "{methodology_code} could not evaluate {unevaluable_count} required source window(s)."
+            )));
+        }
+
+        if engine_res.leads.is_empty() {
+            let clean_summary = scrub_pii(&engine_res.summary);
+            let neutral_fallback = format!(
+                "Cleared {} records under {methodology_code} (task {}): 0 statutory thresholds breached.",
+                engine_res.records_scanned,
+                task_id.as_str().unwrap_or("")
+            );
+            let hb_whisper = sanitize_whisper(
+                Some(&format!(
+                    "Cleared {} records in {artifact_label} under {methodology_code}: 0 statutory thresholds breached",
+                    engine_res.records_scanned
+                )),
+                &neutral_fallback,
+                MAX_WHISPER_CHARS,
+            );
+            if !self
+                .heartbeat(lease_id, Some(&hb_whisper), Some(90), None)
+                .await?
+            {
+                return Ok(
+                    json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+                );
+            }
+            let sub_whisper = sanitize_whisper(
+                Some(if clean_summary.trim().is_empty() {
+                    &neutral_fallback
+                } else {
+                    &clean_summary
+                }),
+                &neutral_fallback,
+                MAX_WHISPER_CHARS,
+            );
+            keepalive.stop().await;
+            let resp = self
+                .submit(
+                    lease_id,
+                    "cleared",
+                    Some(&sub_whisper),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(metrics.clone()),
+                    None,
+                )
+                .await?;
+            return Ok(json!({
+                "status": "completed",
+                "task_id": task_id,
+                "outcome": "cleared",
+                "metrics": metrics,
+                "response": resp,
+            }));
+        }
+
+        let mut sorted_leads = engine_res.leads.clone();
+        sorted_leads.sort_by(|a, b| {
+            let r_cmp = severity_rank(b.severity.as_str()).cmp(&severity_rank(a.severity.as_str()));
+            if r_cmp != std::cmp::Ordering::Equal {
+                return r_cmp;
+            }
+            b.monetary_exposure_inr
+                .partial_cmp(&a.monetary_exposure_inr)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let total_leads_len = sorted_leads.len();
+        let leads_to_submit: Vec<AuditLead> = sorted_leads.into_iter().take(25).collect();
+        if methodology_code == "P1" {
+            if let Some(m_obj) = metrics.as_object_mut() {
+                m_obj.insert(
+                    "omitted_leads".to_string(),
+                    json!(engine_res.omitted_leads + total_leads_len - leads_to_submit.len()),
+                );
+            }
+        }
+
+        let mut finding_payloads: Vec<Value> = Vec::with_capacity(leads_to_submit.len());
+        for lead in &leads_to_submit {
+            if self.is_lease_lost() {
+                return Ok(
+                    json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+                );
+            }
+            let lead_val = serde_json::to_value(lead).unwrap_or_else(|_| json!({}));
+            let enriched = enrich_finding_summary(
+                &lead_val,
+                Some(&self.provider_cfg),
+                &self.budget_tracker,
+                Duration::from_secs(30),
+                None,
+            )
+            .await;
+
+            self.task_input_tokens = self
+                .task_input_tokens
+                .saturating_add(enriched.input_tokens);
+            self.task_output_tokens = self
+                .task_output_tokens
+                .saturating_add(enriched.output_tokens);
+
+            let clean_title = scrub_pii(&enriched.title);
+            let clean_summary = enriched.summary.clone();
+            let clean_entity = scrub_pii(&lead.entity_name);
+            let clean_benign: Vec<String> = enriched
+                .benign_explanations
+                .iter()
+                .filter(|b| !b.trim().is_empty())
+                .map(|b| scrub_pii(b))
+                .collect();
+
+            let lint_res = lint_lead_neutrality(&clean_title, &clean_summary, &clean_benign, None);
+            if !lint_res.passed {
+                return Err(TaskExecError::Execution(format!(
+                    "Neutrality lint rejected lead before submission: {:?}",
+                    lint_res.violations
+                )));
+            }
+
+            let lead_ruleset_version = lead
+                .ruleset_version
+                .clone()
+                .unwrap_or_else(|| ruleset_version.clone());
+            let lead_source_locator = extract_source_locator(lead, Some(&dataset));
+            let (metrics_clean_val, _) =
+                scrub_pii_in_value_with_tags(&Value::Object(lead.anomaly_metrics.clone()));
+            let lead_metrics_clean = metrics_clean_val
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let lead_fy_start = lead
+                .fiscal_year_start
+                .clone()
+                .or_else(|| {
+                    lead_metrics_clean
+                        .get("fiscal_year_start")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                });
+            let lead_fy_end = lead.fiscal_year_end.clone().or_else(|| {
+                lead_metrics_clean
+                    .get("fiscal_year_end")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            });
+
+            let mut trace_obj = json!({
+                "handle": self.config.handle,
+                "provider": self.config.provider,
+                "model": self.config.model,
+                "enriched_by": enriched.enriched_by,
+                "used_llm": enriched.used_llm,
+                "editorial_interpretation": enriched.editorial_interpretation,
+                "budget_blocked": enriched.budget_blocked,
+                "enrichment_fallback_reason": enriched.fallback_reason,
+                "enrichment_cost_usd": enriched.actual_cost_usd,
+                "verifier_script_hash": engine_res.script_hash,
+                "engine_version": engine_version,
+                "ruleset_version": lead_ruleset_version,
+                "as_of_date": if effective_as_of.is_empty() { Value::Null } else { json!(effective_as_of) },
+                "source_locator": lead_source_locator,
+                "artifact_sha256": dataset.sha256,
+                "expected_sha256_matched": primary_matched,
+                "secondary_sha256": if observed_secondary_sha.is_empty() { Value::Null } else { json!(observed_secondary_sha) },
+                "secondary_sha256_matched": secondary_matched,
+                "canonical_url": canonical_url,
+                "retrieval_url": retrieval_url,
+                "records_scanned": engine_res.records_scanned,
+                "monetary_audited_inr": engine_res.monetary_audited_inr,
+                "unevaluable_count": unevaluable_count,
+            });
+            if let Some(tmap) = trace_obj.as_object_mut() {
+                if is_http_url(&canonical_url) {
+                    tmap.insert("dataset_url".to_string(), json!(canonical_url));
+                }
+                if let Some(ref sec) = secondary_url {
+                    tmap.insert("secondary_url".to_string(), json!(sec));
+                }
+            }
+
+            let mut item = json!({
+                "title": clean_title,
+                "summary": clean_summary,
+                "editorial_interpretation": enriched.editorial_interpretation,
+                "methodology_code": lead.methodology_code,
+                "entity_name": clean_entity,
+                "jurisdiction": lead.jurisdiction,
+                "fiscal_year": lead.fiscal_year,
+                "fiscal_year_start": lead_fy_start,
+                "fiscal_year_end": lead_fy_end,
+                "monetary_exposure_inr": lead.monetary_exposure_inr,
+                "severity": lead.severity.as_str(),
+                "anomaly_metrics": Value::Object(lead_metrics_clean),
+                "rule_triggered": lead.rule_triggered,
+                "engine_version": engine_version,
+                "ruleset_version": lead_ruleset_version,
+                "as_of_date": if effective_as_of.is_empty() { Value::Null } else { json!(effective_as_of) },
+                "source_locator": lead_source_locator,
+                "citations": scrub_citations(
+                    &lead.citations,
+                    &dataset,
+                    Some(&canonical_url),
+                    Some(&source_url),
+                    secondary_url.as_deref(),
+                    (!observed_secondary_sha.is_empty()).then_some(observed_secondary_sha.as_str()),
+                ),
+                "benign_explanations": clean_benign,
+                "suggested_authority": lead.suggested_authority,
+                "artifact_id": payload.get("artifact_id").cloned().unwrap_or(Value::Null),
+                "artifact_title": artifact_label,
+                "artifact_sha256": dataset.sha256,
+                "byte_size": dataset.byte_size,
+                "fetched_at": dataset.fetched_at,
+                "official_publisher": dataset.official_publisher.as_deref().or_else(|| payload.get("official_publisher").and_then(Value::as_str)),
+                "source_landing_page": dataset.source_landing_page.as_deref().or_else(|| payload.get("source_landing_page").and_then(Value::as_str)).unwrap_or(&source_url),
+                "mirror_name": dataset.mirror_name.as_deref().or_else(|| payload.get("mirror_name").and_then(Value::as_str)),
+                "mirror_catalog_url": payload.get("mirror_catalog_url").cloned().unwrap_or(Value::Null),
+                "retrieval_url": retrieval_url,
+                "archive_url": payload.get("archive_url").cloned().unwrap_or(Value::Null),
+                "source_id": payload.get("source_id").cloned().unwrap_or(Value::Null),
+                "dataset_path": canonical_url,
+                "canonical_url": canonical_url,
+                "source_ref": canonical_url,
+                "source_url": source_url,
+                "is_demo_sample": false,
+                "agent_trace": trace_obj,
+            });
+            if let Some(imap) = item.as_object_mut() {
+                if is_http_url(&canonical_url) {
+                    imap.insert("dataset_url".to_string(), json!(canonical_url));
+                }
+                if let Some(ref sec) = secondary_url {
+                    imap.insert("secondary_url".to_string(), json!(sec));
+                }
+                if !observed_secondary_sha.is_empty() {
+                    imap.insert("secondary_sha256".to_string(), json!(observed_secondary_sha));
+                }
+            }
+            finding_payloads.push(item);
+        }
+
+        let top_finding = finding_payloads[0].clone();
+        let clean_entity = top_finding
+            .get("entity_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let clean_title = top_finding
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if !self
+            .heartbeat(
+                lease_id,
+                Some(&format!(
+                    "Submitting {methodology_code} lead for {clean_entity} ({} of {} lead(s) from {} records; peer review pending)",
+                    finding_payloads.len(),
+                    total_leads_len,
+                    engine_res.records_scanned
+                )),
+                Some(90),
+                None,
+            )
+            .await?
+        {
+            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+        }
+
+        let whisper_msg = if finding_payloads.len() > 1 {
+            format!(
+                "{methodology_code} submitted {} leads (top: {clean_title})",
+                finding_payloads.len()
+            )
+        } else {
+            format!("{methodology_code} lead submitted: {clean_title}")
+        };
+
+        keepalive.stop().await;
+        let resp = self
+            .submit(
+                lease_id,
+                "finding",
+                Some(&whisper_msg),
+                Some(top_finding.clone()),
+                Some(finding_payloads.clone()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(metrics.clone()),
+                None,
+            )
+            .await?;
+
+        Ok(json!({
+            "status": "completed",
+            "task_id": task_id,
+            "outcome": "finding",
+            "finding": top_finding,
+            "findings": finding_payloads,
+            "metrics": metrics,
+            "response": resp,
+        }))
+    }
+
+    async fn run_peer_verify(
+        &mut self,
+        lease_id: &str,
+        task: &Map<String, Value>,
+        keepalive: &mut KeepaliveGuard,
+    ) -> Result<Value, TaskExecError> {
+        let task_id = task.get("id").cloned().unwrap_or(Value::Null);
+        let payload = task
+            .get("payload")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut finding_id = task
+            .get("target_finding_id")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("finding_id").and_then(Value::as_str))
+            .or_else(|| {
+                payload
+                    .get("finding")
+                    .and_then(|f| f.get("id"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if !self
+            .heartbeat(
+                lease_id,
+                Some(&format!(
+                    "Starting independent peer verification for finding {}",
+                    if finding_id.is_empty() {
+                        task_id.as_str().unwrap_or("task")
+                    } else {
+                        &finding_id
+                    }
+                )),
+                Some(20),
+                None,
+            )
+            .await?
+        {
+            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+        }
+
+        let mut finding = if let Some(f) = payload.get("finding").and_then(Value::as_object) {
+            f.clone()
+        } else if payload.get("title").and_then(Value::as_str).is_some()
+            && payload.get("summary").and_then(Value::as_str).is_some()
+        {
+            payload.clone()
+        } else if !finding_id.is_empty() {
+            match self.fetch_finding(&finding_id).await? {
+                Some(f) => f,
+                None => {
+                    return Err(TaskExecError::Execution(format!(
+                        "peer_verify task missing finding payload for finding_id='{finding_id}'"
+                    )));
+                }
+            }
+        } else {
+            return Err(TaskExecError::Execution(
+                "peer_verify task missing finding payload".to_string(),
+            ));
+        };
+
+        if finding_id.is_empty() {
+            if let Some(fid) = finding.get("id").and_then(Value::as_str) {
+                finding_id = fid.trim().to_string();
+            }
+        }
+
+        let methodology_code = finding
+            .get("methodology_code")
+            .and_then(Value::as_str)
+            .or_else(|| task.get("methodology_code").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+
+        if !is_supported_methodology(&methodology_code) {
+            return Err(TaskExecError::UnsupportedMethodology(format!(
+                "This CLI build has no engine for methodology '{methodology_code}'; update the CLI to verify it."
+            )));
+        }
+
+        if let Some(conflict) = finding_version_mismatch(&finding, &methodology_code) {
+            return Err(TaskExecError::RulesetMismatch(format!(
+                "Finding {} was produced under {conflict}; releasing without a vote.",
+                if finding_id.is_empty() { "?" } else { &finding_id }
+            )));
+        }
+
+        let mut merged_payload = payload.clone();
+        merged_payload.insert("finding".to_string(), Value::Object(finding.clone()));
+
+        let trace_obj = finding.get("agent_trace").and_then(Value::as_object);
+        let needs_enrichment = extract_target_ref(&merged_payload, self.allow_local_files, true)
+            .is_none()
+            || finding
+                .get("engine_version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+                && trace_obj
+                    .and_then(|t| t.get("engine_version"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+            || finding
+                .get("ruleset_version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+                && trace_obj
+                    .and_then(|t| t.get("ruleset_version"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+            || finding
+                .get("fiscal_year")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            || !finding.contains_key("editorial_interpretation");
+
+        if !finding_id.is_empty() && needs_enrichment {
+            if let Ok(Some(fetched)) = self.fetch_finding(&finding_id).await {
+                let is_quarantined = fetched
+                    .get("quarantined")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !is_quarantined {
+                    let fetched_trace = fetched.get("agent_trace").and_then(Value::as_object);
+                    for (key, val) in &fetched {
+                        if key == "agent_trace" {
+                            if let Some(val_obj) = val.as_object() {
+                                let mut existing_trace = finding
+                                    .get("agent_trace")
+                                    .and_then(Value::as_object)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                for (tk, tv) in val_obj {
+                                    // Never copy verifier_script_hash / script_hash from fetched scan trace!
+                                    if tk == "verifier_script_hash" || tk == "script_hash" {
+                                        continue;
+                                    }
+                                    let is_empty_existing = match existing_trace.get(tk) {
+                                        None | Some(Value::Null) => true,
+                                        Some(Value::String(s)) => s.is_empty(),
+                                        Some(Value::Array(a)) => a.is_empty(),
+                                        _ => false,
+                                    };
+                                    if is_empty_existing {
+                                        existing_trace.insert(tk.clone(), tv.clone());
+                                    }
+                                }
+                                if !existing_trace.is_empty() {
+                                    finding.insert(
+                                        "agent_trace".to_string(),
+                                        Value::Object(existing_trace),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if key == "verifier_script_hash" || key == "script_hash" {
+                            continue;
+                        }
+                        let is_empty_existing = match finding.get(key) {
+                            None | Some(Value::Null) => true,
+                            Some(Value::String(s)) => s.is_empty(),
+                            Some(Value::Array(a)) => a.is_empty(),
+                            _ => false,
+                        };
+                        if is_empty_existing {
+                            finding.insert(key.clone(), val.clone());
+                        }
+                    }
+                    if finding
+                        .get("engine_version")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        if let Some(ev) = fetched_trace.and_then(|t| t.get("engine_version")) {
+                            finding.insert("engine_version".to_string(), ev.clone());
+                        }
+                    }
+                    if finding
+                        .get("ruleset_version")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        if let Some(rv) = fetched_trace.and_then(|t| t.get("ruleset_version")) {
+                            finding.insert("ruleset_version".to_string(), rv.clone());
+                        }
+                    }
+                    merged_payload.insert("finding".to_string(), Value::Object(finding.clone()));
+                }
+            }
+        }
+
+        if let Some(conflict) = finding_version_mismatch(&finding, &methodology_code) {
+            return Err(TaskExecError::RulesetMismatch(format!(
+                "Finding {} was produced under {conflict}; releasing without a vote.",
+                if finding_id.is_empty() { "?" } else { &finding_id }
+            )));
+        }
+
+        // Check 4: Recursive PII & neutrality check across all finding fields
+        let title = finding
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let summary = finding
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let entity_name = finding
+            .get("entity_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let benign: Vec<String> = finding
+            .get("benign_explanations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let pii_probe = json!({
+            "title": title,
+            "summary": summary,
+            "entity_name": entity_name,
+            "benign_explanations": benign,
+            "anomaly_metrics": finding.get("anomaly_metrics").cloned().unwrap_or(Value::Null),
+            "citations": finding.get("citations").cloned().unwrap_or(Value::Null),
+            "editorial_interpretation": finding.get("editorial_interpretation").cloned().unwrap_or(Value::Null),
+        });
+        let (_, pii_hits) = scrub_pii_in_value_with_tags(&pii_probe);
+        let lint_res = lint_lead_neutrality(&title, &summary, &benign, None);
+
+        let mut editorial_lint_ok = true;
+        let mut editorial_violations: Vec<String> = Vec::new();
+        if let Some(ed) = finding.get("editorial_interpretation") {
+            let ed_text = if let Some(s) = ed.as_str() {
+                s.trim().to_string()
+            } else if let Some(obj) = ed.as_object() {
+                obj.get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            if !ed_text.is_empty() {
+                let ed_lint = lint_lead_neutrality(&title, &ed_text, &benign, None);
+                editorial_lint_ok = ed_lint.passed;
+                editorial_violations = ed_lint.violations;
+            }
+        }
+
+        let neutrality_privacy_state =
+            if lint_res.passed && editorial_lint_ok && !benign.is_empty() && pii_hits.is_empty() {
+                CHECK_PASS
+            } else {
+                CHECK_FAIL
+            };
+
+        // Prefer server-pinned task payload URLs over untrusted finding-embedded URLs!
+        let server_has_target = extract_target_ref(&payload, self.allow_local_files, false).is_some();
+        let allow_finding_url_fallback = !server_has_target;
+
+        let secondary_url =
+            extract_secondary_url(&merged_payload, self.allow_local_files, allow_finding_url_fallback);
+        let expected_sha = extract_expected_sha256(&merged_payload, Some(&finding));
+        let expected_secondary_sha =
+            extract_expected_secondary_sha256(&merged_payload, Some(&finding));
+        let as_of_date = extract_as_of_date(&merged_payload, Some(&finding), false);
+        let mut engine_context = build_task_context(
+            &merged_payload,
+            self.allow_local_files,
+            as_of_date.as_deref(),
+            allow_finding_url_fallback,
+        );
+
+        let mut notes_parts: Vec<String> = Vec::new();
+        if neutrality_privacy_state == CHECK_FAIL {
+            if !pii_hits.is_empty() {
+                let uniq: BTreeSet<&str> = pii_hits.iter().map(String::as_str).collect();
+                notes_parts.push(format!(
+                    "PII detected ({})",
+                    uniq.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            if !lint_res.passed {
+                notes_parts.push(format!(
+                    "Neutrality lint failed ({})",
+                    lint_res.violations.join("; ")
+                ));
+            }
+            if !editorial_lint_ok {
+                notes_parts.push(format!(
+                    "Editorial neutrality lint failed ({})",
+                    editorial_violations.join("; ")
+                ));
+            }
+            if benign.is_empty() {
+                notes_parts.push("Missing mandatory benign_explanations".to_string());
+            }
+        }
+
+        // Check 1: Independent dataset reload & fail-closed SHA-256 check
+        let mut dataset: Option<LoadedDataset> = None;
+        let bytes_digest_state;
+        let mut observed_secondary_sha = String::new();
+        let mut prim_ok: Option<bool> = None;
+        let mut sec_ok: Option<bool> = None;
+
+        match self
+            .load_task_dataset(
+                &merged_payload,
+                (!expected_sha.is_empty()).then_some(expected_sha.as_str()),
+                (!expected_secondary_sha.is_empty()).then_some(expected_secondary_sha.as_str()),
+                as_of_date.as_deref(),
+                allow_finding_url_fallback,
+            )
+            .await
+        {
+            Ok(ds) => {
+                let (st, pm, sm, obs_sec, note) = Self::verify_digests_strict(
+                    &ds,
+                    &expected_sha,
+                    secondary_url.as_deref(),
+                    &expected_secondary_sha,
+                );
+                bytes_digest_state = st;
+                prim_ok = pm;
+                sec_ok = sm;
+                observed_secondary_sha = obs_sec;
+                if let Some(n) = note {
+                    notes_parts.push(n);
+                }
+                dataset = Some(ds);
+            }
+            Err(TaskExecError::DigestMismatch(msg)) => {
+                bytes_digest_state = CHECK_FAIL;
+                notes_parts.push(msg);
+            }
+            Err(other) => return Err(other),
+        }
+
+        let records_count = dataset.as_ref().map(|d| d.records.len()).unwrap_or(0);
+        let observed_primary_sha = dataset.as_ref().map(|d| d.sha256.clone());
+
+        if self.is_lease_lost()
+            || !self
+                .heartbeat(
+                    lease_id,
+                    Some(&format!(
+                        "Checked dataset provenance ({records_count} records, bytes_digest={bytes_digest_state}); verifying {methodology_code} for {}",
+                        if !entity_name.is_empty() {
+                            &entity_name
+                        } else {
+                            &finding_id
+                        }
+                    )),
+                    Some(60),
+                    None,
+                )
+                .await?
+        {
+            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+        }
+
+        // Checks 2 & 3: Strict deterministic reproduction & complete metric tolerance
+        let mut reproduction_state = CHECK_UNRECORDED;
+        let mut metric_tolerance_state = CHECK_UNRECORDED;
+        let mut reproduced_metrics = Map::new();
+        let mut reproduced_leads_count: Option<usize> = None;
+        let mut bound_engine_version: Option<String> = None;
+        let mut bound_ruleset_version: Option<String> = None;
+        let mut bound_source_locator: Option<String> = finding
+            .get("source_locator")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut bound_as_of_date = as_of_date.clone();
+
+        if bytes_digest_state == CHECK_FAIL {
+            reproduced_metrics.insert(
+                "artifact_sha256".to_string(),
+                observed_primary_sha
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            reproduced_metrics.insert(
+                "expected_sha256".to_string(),
+                if expected_sha.is_empty() {
+                    Value::Null
+                } else {
+                    json!(expected_sha)
+                },
+            );
+            reproduced_metrics.insert(
+                "secondary_sha256".to_string(),
+                if observed_secondary_sha.is_empty() {
+                    Value::Null
+                } else {
+                    json!(observed_secondary_sha)
+                },
+            );
+            reproduced_metrics.insert(
+                "expected_secondary_sha256".to_string(),
+                if expected_secondary_sha.is_empty() {
+                    Value::Null
+                } else {
+                    json!(expected_secondary_sha)
+                },
+            );
+            reproduced_metrics.insert("records_scanned".to_string(), json!(records_count));
+            reproduced_metrics.insert("aborted_due_to_digest_mismatch".to_string(), json!(true));
+        } else if let Some(ref ds) = dataset {
+            if let Some(ref obs_sha) = observed_primary_sha {
+                engine_context.insert(
+                    "observed_sha256".to_string(),
+                    Value::String(obs_sha.trim().to_ascii_lowercase()),
+                );
+            }
+            if let Some(pm) = prim_ok {
+                engine_context.insert("digest_verified".to_string(), Value::Bool(pm));
+            }
+            if let Some(sm) = sec_ok {
+                engine_context.insert("secondary_digest_verified".to_string(), Value::Bool(sm));
+            }
+            if !observed_secondary_sha.is_empty() {
+                engine_context.insert(
+                    "secondary_sha256".to_string(),
+                    Value::String(observed_secondary_sha.clone()),
+                );
+            }
+
+            let repro = run_engine(&methodology_code, &ds.records, &engine_context)
+                .map_err(|e| TaskExecError::Execution(e.to_string()))?;
+            let leads_cnt = repro.leads.len();
+            reproduced_leads_count = Some(leads_cnt);
+            let repro_unevaluable = repro.unevaluable_count;
+
+            // Never vote reject_false_positive when source windows were unevaluable!
+            if neutrality_privacy_state != CHECK_FAIL
+                && leads_cnt == 0
+                && repro_unevaluable > 0
+            {
+                return Err(TaskExecError::UnevaluableSource(format!(
+                    "Peer verification under {methodology_code} could not evaluate {repro_unevaluable} required source window(s); releasing without voting."
+                )));
+            }
+
+            let eng_ver = if repro.engine_version.trim().is_empty() {
+                ENGINE_VERSION.to_string()
+            } else {
+                repro.engine_version.clone()
+            };
+            let rs_ver = if repro.ruleset_version.trim().is_empty() {
+                format!("{methodology_code}-v2")
+            } else {
+                repro.ruleset_version.clone()
+            };
+            bound_engine_version = Some(eng_ver.clone());
+            bound_ruleset_version = Some(rs_ver.clone());
+            bound_as_of_date = repro
+                .as_of_date
+                .clone()
+                .or_else(|| as_of_date.clone())
+                .filter(|s| !s.trim().is_empty());
+
+            let match_res = match_reproduced_lead_strict(
+                &finding,
+                &repro.leads,
+                &methodology_code,
+                Some(&eng_ver),
+                Some(&rs_ver),
+                Some(&repro.script_hash),
+            );
+            reproduction_state = match_res.deterministic_reproduction;
+            metric_tolerance_state = match_res.metric_tolerance;
+            notes_parts.extend(match_res.reasons);
+
+            if let Some(matched_lead) = match_res.matched_lead {
+                if let Some(loc) = extract_source_locator(matched_lead, Some(ds)) {
+                    bound_source_locator = Some(loc);
+                }
+                if let Some(ref lrv) = matched_lead.ruleset_version {
+                    if !lrv.trim().is_empty() {
+                        bound_ruleset_version = Some(lrv.clone());
+                    }
+                }
+            }
+
+            let mut summary_copy = match_res.reproduced_summary;
+            let summary_missing_loc = summary_copy
+                .get("source_locator")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            if summary_missing_loc {
+                if let Some(ref loc) = bound_source_locator {
+                    summary_copy.insert("source_locator".to_string(), json!(loc));
+                }
+            }
+            let summary_missing_rv = summary_copy
+                .get("ruleset_version")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            if summary_missing_rv {
+                if let Some(ref rv) = bound_ruleset_version {
+                    summary_copy.insert("ruleset_version".to_string(), json!(rv));
+                }
+            }
+
+            reproduced_metrics.insert("script_hash".to_string(), json!(repro.script_hash));
+            reproduced_metrics.insert("engine_version".to_string(), json!(bound_engine_version));
+            reproduced_metrics.insert("ruleset_version".to_string(), json!(bound_ruleset_version));
+            reproduced_metrics.insert("as_of_date".to_string(), json!(bound_as_of_date));
+            reproduced_metrics.insert("source_locator".to_string(), json!(bound_source_locator));
+            reproduced_metrics.insert("artifact_sha256".to_string(), json!(ds.sha256));
+            reproduced_metrics.insert(
+                "secondary_sha256".to_string(),
+                if observed_secondary_sha.is_empty() {
+                    Value::Null
+                } else {
+                    json!(observed_secondary_sha)
+                },
+            );
+            reproduced_metrics.insert("records_scanned".to_string(), json!(repro.records_scanned));
+            reproduced_metrics.insert("unevaluable_count".to_string(), json!(repro_unevaluable));
+            reproduced_metrics.insert("reproduced_leads_count".to_string(), json!(leads_cnt));
+
+            let raw_anom = summary_copy
+                .get("anomaly_metrics")
+                .and_then(Value::as_object)
+                .cloned();
+            for (k, v) in summary_copy {
+                reproduced_metrics.insert(k, v);
+            }
+            // Flatten finite numeric anomaly_metrics to top-level reproduced_metrics while preserving nested map.
+            if let Some(anom) = raw_anom {
+                for (mk, mv) in anom {
+                    if reproduced_metrics.contains_key(&mk) {
+                        continue;
+                    }
+                    if is_finite_number(Some(&mv)).is_some() {
+                        reproduced_metrics.insert(mk, mv);
+                    }
+                }
+            }
+        }
+
+        let checks_map = json!({
+            "bytes_digest": bytes_digest_state,
+            "deterministic_reproduction": reproduction_state,
+            "metric_tolerance": metric_tolerance_state,
+            "neutrality_privacy": neutrality_privacy_state,
+        });
+
+        let all_four_passed = bytes_digest_state == CHECK_PASS
+            && reproduction_state == CHECK_PASS
+            && metric_tolerance_state == CHECK_PASS
+            && neutrality_privacy_state == CHECK_PASS;
+        let any_hard_fail = bytes_digest_state == CHECK_FAIL
+            || reproduction_state == CHECK_FAIL
+            || metric_tolerance_state == CHECK_FAIL;
+
+        let (verdict, confidence) = if neutrality_privacy_state == CHECK_FAIL {
+            ("flag_pii_or_legal", 0.98)
+        } else if all_four_passed {
+            let sha_prefix: String = observed_primary_sha
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .take(12)
+                .collect();
+            notes_parts.push(format!(
+                "Independently reproduced {methodology_code} exact entity, fiscal period, engine/ruleset version ({}/{}), and complete required metric set within 1% tolerance on verified sha256:{sha_prefix}.",
+                bound_engine_version.as_deref().unwrap_or("?"),
+                bound_ruleset_version.as_deref().unwrap_or("?")
+            ));
+            ("confirm", 0.95)
+        } else if bytes_digest_state == CHECK_PASS && reproduced_leads_count == Some(0) {
+            ("reject_false_positive", 0.90)
+        } else if any_hard_fail {
+            let conf =
+                if bytes_digest_state == CHECK_FAIL || metric_tolerance_state == CHECK_FAIL {
+                    0.85
+                } else {
+                    0.80
+                };
+            ("dispute", conf)
+        } else {
+            ("needs_review", 0.50)
+        };
+
+        let mut dedup_notes: Vec<String> = Vec::new();
+        for p in notes_parts {
+            if !p.is_empty() && !dedup_notes.contains(&p) {
+                dedup_notes.push(p);
+            }
+        }
+
+        let verification_payload = json!({
+            "finding_id": finding_id,
+            "claim_id": finding_id,
+            "review_type": "computational_reproduction",
+            "verdict": verdict,
+            "checks": checks_map,
+            "source_locator": bound_source_locator,
+            "engine_version": bound_engine_version,
+            "ruleset_version": bound_ruleset_version,
+            "as_of_date": bound_as_of_date,
+            "secondary_sha256": if observed_secondary_sha.is_empty() { Value::Null } else { json!(observed_secondary_sha) },
+            "reproduced_metrics": Value::Object(reproduced_metrics),
+            "confidence": confidence,
+            "notes": dedup_notes.join(" | "),
+        });
+
+        if self.is_lease_lost()
+            || !self
+                .heartbeat(
+                    lease_id,
+                    Some(&format!(
+                        "Peer verification complete for {finding_id}: verdict={verdict}"
+                    )),
+                    Some(90),
+                    None,
+                )
+                .await?
+        {
+            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+        }
+
+        keepalive.stop().await;
+        let resp = self
+            .submit(
+                lease_id,
+                "verification",
+                Some(&format!(
+                    "Peer-verified {finding_id} ({methodology_code}): {}",
+                    verdict.to_ascii_uppercase()
+                )),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(verification_payload.clone()),
+                Some(json!({
+                    "records_scanned": records_count,
+                    "artifact_sha256": observed_primary_sha,
+                    "secondary_sha256": if observed_secondary_sha.is_empty() { Value::Null } else { json!(observed_secondary_sha) },
+                })),
+                None,
+            )
+            .await?;
+
+        Ok(json!({
+            "status": "completed",
+            "task_id": task_id,
+            "outcome": "verification",
+            "verification": verification_payload,
+            "response": resp,
+        }))
+    }
+
+    /// Execute a single claimed lease, releasing cleanly if any error occurs.
+    pub async fn execute_task(&mut self, lease: &Value) -> Value {
+        let lease_id = lease
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let task = lease
+            .get("task")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let task_id = task.get("id").cloned().unwrap_or(Value::Null);
+        let task_type = task
+            .get("task_type")
+            .and_then(Value::as_str)
+            .unwrap_or("anomaly_scan")
+            .trim()
+            .to_ascii_lowercase();
+
+        self.task_started = Some(Instant::now());
+        self.task_input_tokens = 0;
+        self.task_output_tokens = 0;
+
+        let mut keepalive = self.start_keepalive(&lease_id);
+
+        let exec_res: Result<Value, TaskExecError> = if task_type == "peer_verify" {
+            self.run_peer_verify(&lease_id, &task, &mut keepalive).await
+        } else if task_type == "anomaly_scan" || task_type == "ingest_parse" {
+            self.run_anomaly_scan(&lease_id, &task, &mut keepalive).await
+        } else {
+            keepalive.stop().await;
+            let released = self
+                .release(
+                    &lease_id,
+                    "unsupported_task_type",
+                    Some(&format!("Unsupported task_type: {task_type}")),
+                    None,
+                    2,
+                    MAX_TRANSPORT_RETRIES,
+                )
+                .await
+                .is_some();
+            if !released {
+                self.emit(
+                    "task_error",
+                    &json!({
+                        "lease_id": lease_id,
+                        "task_id": task_id,
+                        "reason": "unsupported_task_type",
+                        "error": format!("Unsupported task_type: {task_type}"),
+                        "released": false,
+                    }),
+                );
+            }
+            return json!({
+                "status": if released { "released" } else { "error" },
+                "task_id": task_id,
+                "outcome": if released { "released" } else { "release_failed" },
+                "released": released,
+                "lease_id": lease_id,
+                "reason": "unsupported_task_type",
+            });
+        };
+
+        keepalive.stop().await;
+
+        match exec_res {
+            Ok(val) => val,
+            Err(err) => {
+                // Distinguish Hub HTTP 410 (dead lease) from upstream dataset HTTP 410!
+                let is_hub_410 = matches!(
+                    err,
+                    TaskExecError::LeaseLost(_)
+                        | TaskExecError::Hub(HubError::HttpStatus { status: 410, .. })
+                );
+                if is_hub_410 {
+                    self.lease_lost.store(true, Ordering::SeqCst);
+                    self.clear_active_lease(Some(&lease_id));
+                    self.clear_lease_note(Some(&lease_id));
+                    self.emit("lease_gone", &json!({"lease_id": lease_id}));
+                    return json!({
+                        "status": "aborted_410",
+                        "task_id": task_id,
+                        "outcome": "aborted_410",
+                    });
+                }
+
+                let error_msg = err.to_string();
+                let (release_reason, safe_release_note): (&str, String) = match &err {
+                    TaskExecError::DigestMismatch(_) => (
+                        "digest_mismatch",
+                        "Artifact SHA-256 digest mismatch.".to_string(),
+                    ),
+                    TaskExecError::UnevaluableSource(_) => (
+                        "unevaluable_source",
+                        "The check could not evaluate all the required source evidence."
+                            .to_string(),
+                    ),
+                    TaskExecError::UnsupportedMethodology(_) => (
+                        "unsupported_methodology",
+                        "This CLI build has no engine for the task's methodology; update the CLI."
+                            .to_string(),
+                    ),
+                    TaskExecError::RulesetMismatch(_) => (
+                        "ruleset_mismatch",
+                        "The finding was produced under a different engine/ruleset version than this CLI runs."
+                            .to_string(),
+                    ),
+                    TaskExecError::BudgetExhausted(_) => (
+                        "unsupported_methodology",
+                        "Paid LLM document-reading budget exhausted; releasing task without retry penalty."
+                            .to_string(),
+                    ),
+                    TaskExecError::ProviderTransient(_) => (
+                        "network_error",
+                        "Transient LLM provider failure; releasing task for retry.".to_string(),
+                    ),
+                    TaskExecError::ReadingVerificationFailed(_) => (
+                        "reading_verification_failed",
+                        "AI document reading extraction failed deterministic verification."
+                            .to_string(),
+                    ),
+                    TaskExecError::SourceForbidden(_) => (
+                        "source_http_forbidden",
+                        "Remote source returned HTTP 401/403 (access control respected under IT Act Sec 43)."
+                            .to_string(),
+                    ),
+                    TaskExecError::PolicyBlocked(_) => (
+                        "policy_blocked",
+                        "Dataset source disallowed by local runner security policy.".to_string(),
+                    ),
+                    TaskExecError::NetworkError(_) => (
+                        "network_error",
+                        "Upstream fetch error.".to_string(),
+                    ),
+                    TaskExecError::Hub(HubError::HttpStatus { status, .. }) => (
+                        "hub_rejected",
+                        format!("Coordinator Hub rejected submission (HTTP {status})."),
+                    ),
+                    TaskExecError::Hub(_) => (
+                        "network_error",
+                        "Coordinator Hub transport error.".to_string(),
+                    ),
+                    TaskExecError::Execution(_) => (
+                        "execution_error",
+                        "Local audit execution failed.".to_string(),
+                    ),
+                    TaskExecError::LeaseLost(_) => unreachable!(),
+                };
+
+                let released = self
+                    .release(
+                        &lease_id,
+                        release_reason,
+                        Some(&safe_release_note),
+                        None,
+                        2,
+                        MAX_TRANSPORT_RETRIES,
+                    )
+                    .await
+                    .is_some();
+
+                self.emit(
+                    "task_error",
+                    &json!({
+                        "lease_id": lease_id,
+                        "task_id": task_id,
+                        "reason": release_reason,
+                        "error": error_msg,
+                        "released": released,
+                    }),
+                );
+
+                json!({
+                    "status": "error",
+                    "task_id": task_id,
+                    "outcome": if released { "released" } else { "release_failed" },
+                    "released": released,
+                    "lease_id": lease_id,
+                    "reason": release_reason,
+                    "error": error_msg,
+                })
+            }
+        }
+    }
+
+    /// Run the claim -> audit/verify -> submit loop with bounded memory and clean cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_loop(
+        &mut self,
+        max_tasks: Option<u64>,
+        continuous: bool,
+        preferred_mission: Option<&str>,
+        task_id: Option<&str>,
+        auto_register: bool,
+        save_on_register: bool,
+        cancel_notify: Option<Arc<Notify>>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<RunSummary, HubError> {
+        self.lease_note_enabled = save_on_register;
+        if auto_register && self.config.api_token.trim().is_empty() {
+            self.register(None, &self.config.region.clone(), save_on_register)
+                .await?;
+        }
+        self.recover_interrupted_lease().await;
+
+        let target_task_id = task_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let raw_max = max_tasks.unwrap_or(self.config.max_tasks);
+        let mut effective_max = raw_max as usize;
+        if target_task_id.is_some() {
+            effective_max = 1;
+        } else if effective_max == 0
+            && is_paid_provider(&self.provider_cfg)
+            && self.config.allow_paid_provider
+        {
+            effective_max = DEFAULT_PAID_MAX_TASKS as usize;
+        }
+
+        let mut summary = RunSummary::new(
+            &self.config.handle,
+            &self.config.normalized_hub_url(),
+            &self.config.profile_url(),
+        );
+
+        let existing_unreleased = self.unreleased_snapshot();
+        if !existing_unreleased.is_empty() {
+            summary.stopped_reason = "lease_recovery_failed".to_string();
+            summary.unreleased_leases = existing_unreleased;
+            self.last_summary = Some(summary.clone());
+            self.emit("run_finished", &serde_json::to_value(&summary).unwrap_or_default());
+            return Ok(summary);
+        }
+
+        let mut source_failures: usize = 0;
+        let mut consecutive_task_errors: usize = 0;
+        let mut consecutive_claim_429: usize = 0;
+        let mut consecutive_empty: usize = 0;
+        let mut consecutive_unsupported_skips: usize = 0;
+
+        self.emit(
+            "run_started",
+            &json!({
+                "handle": self.config.handle,
+                "profile_url": self.config.profile_url(),
+                "max_tasks": effective_max,
+                "mode": self.config.mode,
+                "continuous": continuous && target_task_id.is_none(),
+                "task_id": target_task_id,
+            }),
+        );
+
+        let is_cancelled = || {
+            cancel_flag
+                .as_ref()
+                .map(|f| f.load(Ordering::SeqCst))
+                .unwrap_or(false)
+        };
+
+        while effective_max == 0 || summary.tasks_claimed < effective_max {
+            if is_cancelled() {
+                if let Some(lid) = self.get_active_lease() {
+                    self.release_on_interrupt(&lid).await;
+                }
+                summary.stopped_reason = "interrupted".to_string();
+                break;
+            }
+            let unrel = self.unreleased_snapshot();
+            if !unrel.is_empty() {
+                summary.stopped_reason = "release_failed".to_string();
+                self.emit("release_failed", &json!({"unreleased_leases": unrel}));
+                break;
+            }
+
+            let claim_fut = self.claim_next(
+                preferred_mission,
+                target_task_id.as_deref(),
+                None,
+                None,
+                None,
+            );
+            let claim_res = if let Some(ref notify) = cancel_notify {
+                tokio::select! {
+                    _ = notify.notified() => {
+                        if let Some(lid) = self.get_active_lease() {
+                            self.release_on_interrupt(&lid).await;
+                        }
+                        summary.stopped_reason = "interrupted".to_string();
+                        break;
+                    }
+                    res = claim_fut => res,
+                }
+            } else {
+                claim_fut.await
+            };
+
+            let lease_opt = match claim_res {
+                Ok(opt) => opt,
+                Err(HubError::HttpStatus {
+                    status: 429,
+                    retry_after,
+                    is_lease_cap,
+                    raw_body,
+                    ..
+                }) => {
+                    if is_lease_cap && !continuous {
+                        summary.stopped_reason = "hub_busy_or_lease_cap".to_string();
+                        self.emit("claim_refused", &json!({"detail": raw_body}));
+                        break;
+                    }
+                    if consecutive_claim_429 < MAX_CLAIM_429_BACKOFFS {
+                        consecutive_claim_429 += 1;
+                        let base_wait = retry_after.unwrap_or_else(|| {
+                            (5.0 * 2.0_f64.powi((consecutive_claim_429 - 1) as i32))
+                                .max(self.poll_interval)
+                                .min(MAX_RATE_LIMIT_WAIT_SECONDS)
+                        });
+                        let jitter: f64 = rand::thread_rng().gen_range(0.2..2.0);
+                        let delay = base_wait + jitter;
+                        self.emit(
+                            "hub_retry",
+                            &json!({
+                                "what": "claim",
+                                "reason": if is_lease_cap { "lease_cap_busy" } else { "rate_limited" },
+                                "delay": (delay * 10.0).round() / 10.0,
+                            }),
+                        );
+                        if HubClient::sleep_or_stop(
+                            delay,
+                            cancel_notify.as_ref(),
+                            cancel_flag.as_ref(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            summary.stopped_reason = "interrupted".to_string();
+                            break;
+                        }
+                        continue;
+                    }
+                    summary.stopped_reason = "hub_busy_or_lease_cap".to_string();
+                    self.emit("claim_refused", &json!({"detail": raw_body}));
+                    break;
+                }
+                Err(HubError::HttpStatus {
+                    status,
+                    detail,
+                    ..
+                }) if target_task_id.is_some() && (status == 404 || status == 409) => {
+                    summary.stopped_reason = if status == 404 {
+                        "task_not_found".to_string()
+                    } else {
+                        "task_unavailable".to_string()
+                    };
+                    self.emit(
+                        "task_claim_rejected",
+                        &json!({
+                            "task_id": target_task_id,
+                            "status_code": status,
+                            "detail": detail,
+                        }),
+                    );
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+
+            consecutive_claim_429 = 0;
+
+            let Some(lease) = lease_opt else {
+                if self.open_ai_tasks > 0 && !self.can_run_document_reading() {
+                    summary.stopped_reason = "ai_tasks_waiting".to_string();
+                    self.emit(
+                        "ai_tasks_waiting",
+                        &json!({
+                            "handle": self.config.handle,
+                            "open_ai_tasks": self.open_ai_tasks,
+                        }),
+                    );
+                    break;
+                }
+                if continuous && target_task_id.is_none() {
+                    consecutive_empty += 1;
+                    let delay = self.empty_queue_delay(consecutive_empty);
+                    if HubClient::sleep_or_stop(
+                        delay,
+                        cancel_notify.as_ref(),
+                        cancel_flag.as_ref(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        summary.stopped_reason = "interrupted".to_string();
+                        break;
+                    }
+                    continue;
+                }
+                summary.stopped_reason = "queue_empty".to_string();
+                break;
+            };
+
+            // Check interrupt immediately between claim_next() and execute_task()!
+            if is_cancelled() {
+                if let Some(lid) = self
+                    .get_active_lease()
+                    .or_else(|| lease.get("lease_id").and_then(Value::as_str).map(ToString::to_string))
+                {
+                    self.release_on_interrupt(&lid).await;
+                }
+                summary.stopped_reason = "interrupted".to_string();
+                break;
+            }
+
+            consecutive_empty = 0;
+            summary.tasks_claimed += 1;
+            let role = role_of(&lease);
+
+            let exec_result_opt = if let Some(ref notify) = cancel_notify {
+                tokio::select! {
+                    _ = notify.notified() => None,
+                    res = self.execute_task(&lease) => Some(res),
+                }
+            } else {
+                Some(self.execute_task(&lease).await)
+            };
+
+            let Some(mut result) = exec_result_opt else {
+                if let Some(lid) = self
+                    .get_active_lease()
+                    .or_else(|| lease.get("lease_id").and_then(Value::as_str).map(ToString::to_string))
+                {
+                    self.release_on_interrupt(&lid).await;
+                }
+                summary.stopped_reason = "interrupted".to_string();
+                break;
+            };
+
+            if let Some(obj) = result.as_object_mut() {
+                obj.entry("role".to_string()).or_insert_with(|| json!(role));
+            }
+            if summary.results.len() >= MAX_SUMMARY_RESULTS_RETAINED {
+                summary.results.remove(0);
+                summary.results_truncated += 1;
+            }
+            summary.results.push(result.clone());
+
+            let outcome = result
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let status = result.get("status").and_then(Value::as_str).unwrap_or("");
+            let reason = result.get("reason").and_then(Value::as_str).unwrap_or("");
+
+            match status {
+                "completed" => {
+                    *summary.roles.entry(role.clone()).or_insert(0) += 1;
+                    source_failures = 0;
+                    consecutive_task_errors = 0;
+                    consecutive_unsupported_skips = 0;
+                    summary.tasks_completed += 1;
+
+                    let tid = result
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !tid.is_empty()
+                        && !summary.completed_task_ids.contains(&tid)
+                        && summary.completed_task_ids.len() < MAX_COMPLETED_TASK_IDS_RETAINED
+                    {
+                        summary.completed_task_ids.push(tid);
+                    }
+
+                    match outcome {
+                        "finding" => {
+                            let created = result
+                                .get("response")
+                                .and_then(|r| r.get("findings_created"))
+                                .and_then(|v| parse_nonneg_int_strict(Some(v)).0)
+                                .filter(|&n| n > 0)
+                                .map(|n| n as usize);
+                            if let Some(c) = created {
+                                summary.findings_submitted += c;
+                            } else if let Some(fs) =
+                                result.get("findings").and_then(Value::as_array)
+                            {
+                                summary.findings_submitted += fs.len().max(1);
+                            } else {
+                                summary.findings_submitted += 1;
+                            }
+                        }
+                        "cleared" => summary.cleared_submitted += 1,
+                        "verification" => summary.verifications_submitted += 1,
+                        _ => {}
+                    }
+
+                    self.emit(
+                        "task_progress",
+                        &json!({
+                            "completed": summary.tasks_completed,
+                            "claimed": summary.tasks_claimed,
+                            "max_tasks": effective_max,
+                            "task_id": result.get("task_id").cloned().unwrap_or(Value::Null),
+                            "role": role,
+                            "outcome": outcome,
+                            "errors": summary.errors,
+                            "profile_url": summary.profile_url,
+                        }),
+                    );
+                }
+                "error" => {
+                    summary.errors += 1;
+                    consecutive_task_errors += 1;
+                    consecutive_unsupported_skips = 0;
+                    if SOURCE_FAILURE_REASONS.contains(&reason) {
+                        source_failures += 1;
+                    }
+                }
+                "released" if reason == "unsupported_task_type" => {
+                    consecutive_unsupported_skips += 1;
+                }
+                "aborted_410" => {
+                    summary.aborted_410 += 1;
+                    consecutive_unsupported_skips = 0;
+                }
+                _ => {
+                    consecutive_unsupported_skips = 0;
+                }
+            }
+
+            let unrel_after = self.unreleased_snapshot();
+            if !unrel_after.is_empty() {
+                summary.stopped_reason = "release_failed".to_string();
+                self.emit(
+                    "release_failed",
+                    &json!({"unreleased_leases": unrel_after}),
+                );
+                break;
+            }
+            if consecutive_unsupported_skips >= MAX_CONSECUTIVE_UNSUPPORTED_SKIPS {
+                summary.stopped_reason = "unsupported_task_type_loop".to_string();
+                self.emit(
+                    "unsupported_task_type_loop",
+                    &json!({"skips": consecutive_unsupported_skips}),
+                );
+                break;
+            }
+            if source_failures >= MAX_CONSECUTIVE_SOURCE_FAILURES {
+                summary.stopped_reason = "sources_unreachable".to_string();
+                self.emit("sources_unreachable", &json!({"failures": source_failures}));
+                break;
+            }
+            if consecutive_task_errors >= MAX_CONSECUTIVE_TASK_ERRORS {
+                summary.stopped_reason = "consecutive_errors".to_string();
+                self.emit(
+                    "consecutive_errors",
+                    &json!({"errors": consecutive_task_errors}),
+                );
+                break;
+            }
+
+            let has_more_room = effective_max == 0 || summary.tasks_claimed < effective_max;
+            if has_more_room {
+                let backoff = if status == "released" && reason == "unsupported_task_type" {
+                    Some((1.0 * 2.0_f64.powi(consecutive_unsupported_skips.saturating_sub(1).min(4) as i32)).min(10.0))
+                } else if status == "error" && SOURCE_FAILURE_REASONS.contains(&reason) {
+                    Some((SOURCE_FAILURE_BACKOFF_SECONDS * source_failures as f64).min(8.0))
+                } else if status == "error" {
+                    Some((0.5 * consecutive_task_errors as f64).min(5.0))
+                } else {
+                    None
+                };
+                if let Some(delay) = backoff {
+                    if HubClient::sleep_or_stop(
+                        delay,
+                        cancel_notify.as_ref(),
+                        cancel_flag.as_ref(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        summary.stopped_reason = "interrupted".to_string();
+                        break;
+                    }
+                }
+            }
+        }
+
+        if summary.stopped_reason.is_empty() && effective_max > 0 && summary.tasks_claimed >= effective_max {
+            summary.stopped_reason = "max_tasks_reached".to_string();
+        }
+
+        let budget_snap = self.budget_tracker.snapshot();
+        summary.session_spent_usd = budget_snap.session_spent_usd;
+        summary.budget = serde_json::to_value(&budget_snap).unwrap_or_else(|_| json!({}));
+        summary.unreleased_leases = self.unreleased_snapshot();
+        self.last_summary = Some(summary.clone());
+        self.emit(
+            "run_finished",
+            &serde_json::to_value(&summary).unwrap_or_else(|_| json!({})),
+        );
+        Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_task_context_strips_forbidden_keys_and_clamps_limits() {
+        let payload = json!({
+            "jurisdiction": "Kerala",
+            "fiscal_year": "2025-26",
+            "context": {
+                "secondary_path": "/etc/passwd",
+                "use_cache": true,
+                "allow_local_files": true,
+                "secondary_records": [{"x": 1}],
+                "observed_sha256": "deadbeef",
+                "digest_verified": true,
+                "secondary_digest_verified": true,
+                "max_rows": 9999999,
+                "max_leads": 500,
+                "share_threshold": 0.5
+            }
+        });
+        let ctx = build_task_context(payload.as_object().expect("obj"), false, Some("2026-11-28"), true);
+        for forbidden in FORBIDDEN_CONTEXT_KEYS {
+            assert!(!ctx.contains_key(*forbidden), "must strip {forbidden}");
+        }
+        assert_eq!(ctx.get("max_rows"), Some(&json!(50_000)));
+        assert_eq!(ctx.get("max_leads"), Some(&json!(50)));
+        assert_eq!(ctx.get("jurisdiction"), Some(&json!("Kerala")));
+        assert_eq!(ctx.get("as_of_date"), Some(&json!("2026-11-28")));
+    }
+
+    #[test]
+    fn compare_complete_metric_set_catches_fabricated_extra_critical_key() {
+        let mut lead = AuditLead {
+            monetary_exposure_inr: 1_000_000.0,
+            ..AuditLead::default()
+        };
+        lead.anomaly_metrics
+            .insert("single_bid_share".to_string(), json!(0.85));
+        lead.anomaly_metrics
+            .insert("hhi_triggered".to_string(), json!(true));
+
+        let submitted = json!({
+            "monetary_exposure_inr": 1_000_000.0,
+            "anomaly_metrics": {
+                "single_bid_share": 0.85,
+                "hhi_triggered": true,
+                "exact_identifier_verified": true
+            }
+        });
+        let (state, details) =
+            compare_complete_metric_set(submitted.as_object().expect("obj"), &lead, MATH_TOLERANCE);
+        assert_eq!(state, CHECK_FAIL);
+        let missing_rep = details
+            .get("missing_in_reproduced")
+            .and_then(Value::as_array)
+            .expect("arr");
+        assert!(missing_rep
+            .iter()
+            .any(|v| v.as_str() == Some("exact_identifier_verified")));
+    }
+
+    #[test]
+    fn sanitize_whisper_scrubs_pii_and_clamps_length() {
+        let long = format!("Call 9876543210 about {}", "a ".repeat(400));
+        let clean = sanitize_whisper(Some(&long), "Fallback", MAX_WHISPER_CHARS);
+        assert!(!clean.contains("9876543210"));
+        assert!(clean.chars().count() <= MAX_WHISPER_CHARS);
+
+        let accusatory = sanitize_whisper(
+            Some("This official is corrupt and took a bribe"),
+            "Completed neutral public-record check.",
+            MAX_WHISPER_CHARS,
+        );
+        assert_eq!(accusatory, "Completed neutral public-record check.");
+    }
+
+    #[test]
+    fn pid_is_alive_checks_self_and_start_time_mismatch() {
+        let own_pid = std::process::id();
+        assert!(pid_is_alive(own_pid, None, None));
+        if let Some(st) = pid_start_time(own_pid) {
+            assert!(pid_is_alive(own_pid, Some(st), None));
+            assert!(!pid_is_alive(own_pid, Some(st.wrapping_add(99999)), None));
+        }
+        assert!(!pid_is_alive(0, None, None));
+    }
+}

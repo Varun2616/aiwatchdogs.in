@@ -35,6 +35,10 @@ export interface ProjectProgressResult {
   hasIncompleteWork: boolean;
 }
 
+function safeNonNegInt(value: number | undefined): number {
+  return value != null && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
+
 function roundTo(value: number, decimals: number): number {
   const factor = 10 ** decimals;
   return Math.round((value + Number.EPSILON) * factor) / factor;
@@ -88,23 +92,20 @@ export function computeProjectProgress(input: ProjectProgressInput): ProjectProg
   const taskRatio = safeCompleted / safeTotal;
   const rawTaskOnlyPct = taskRatio * 100;
 
-  const inReviewCnt = Math.max(0, Math.floor(input.peerReview ?? 0));
-  const verifiedCnt = Math.max(0, Math.floor(input.verified ?? 0));
-  const openPv = Math.max(0, Math.floor(input.peerChecksOpen ?? 0));
-  const totalPv = Math.max(0, Math.floor(input.peerChecksTotal ?? 0));
-  const donePv = Math.max(0, Math.floor(input.peerChecksDone ?? 0));
-  const explicitRemaining = Math.max(0, Math.floor(input.reviewsRemaining ?? 0));
+  const inReviewCnt = safeNonNegInt(input.peerReview);
+  const verifiedCnt = safeNonNegInt(input.verified);
+  const openPv = safeNonNegInt(input.peerChecksOpen);
+  const totalPv = safeNonNegInt(input.peerChecksTotal);
+  const donePv = safeNonNegInt(input.peerChecksDone);
+  const explicitRemaining = safeNonNegInt(input.reviewsRemaining);
 
-  let effSlotsRequired = Math.max(0, Math.floor(input.reviewsRequired ?? 0));
-  let effSlotsDone = Math.max(
-    0,
-    Math.floor(
-      input.reviewsDone != null
-        ? input.reviewsDone
-        : effSlotsRequired > 0 && input.reviewsRemaining != null
-          ? Math.max(0, effSlotsRequired - explicitRemaining)
-          : 0,
-    ),
+  let effSlotsRequired = safeNonNegInt(input.reviewsRequired);
+  let effSlotsDone = safeNonNegInt(
+    input.reviewsDone != null && Number.isFinite(input.reviewsDone)
+      ? input.reviewsDone
+      : effSlotsRequired > 0 && input.reviewsRemaining != null && Number.isFinite(input.reviewsRemaining)
+        ? Math.max(0, effSlotsRequired - explicitRemaining)
+        : 0,
   );
 
   if (effSlotsRequired === 0 && totalPv > 0) {
@@ -123,7 +124,13 @@ export function computeProjectProgress(input: ProjectProgressInput): ProjectProg
 
   const hasReviewsRemaining =
     effSlotsRemaining > 0 || inReviewCnt > 0 || openPv > 0 || explicitRemaining > 0;
-  if (hasReviewsRemaining && effSlotsRemaining === 0 && effSlotsRequired > 0) {
+  if (hasReviewsRemaining && effSlotsRequired === 0) {
+    // Guard against "0 / 0 independent reviews left" when open peer checks or explicitRemaining
+    // indicate unfinished review work without a populated total slot count.
+    effSlotsRemaining = Math.max(explicitRemaining, openPv, 1);
+    effSlotsRequired = effSlotsRemaining;
+    effSlotsDone = 0;
+  } else if (hasReviewsRemaining && effSlotsRemaining === 0 && effSlotsRequired > 0) {
     effSlotsDone = Math.max(0, effSlotsRequired - 1);
     effSlotsRemaining = 1;
   }

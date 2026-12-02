@@ -17,20 +17,27 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=64m
     pids_limit: 256
-    mem_limit: 1536m
+    mem_limit: 768m
     cpus: "1.0"
     environment:
       AIWATCHDOGS_ENV: ${AIWATCHDOGS_ENV:-production}
       AIWATCHDOGS_CACHE_DIR: ${AIWATCHDOGS_CACHE_DIR:-/tmp/aiwatchdogs-cache}
       AIWATCHDOGS_DB_PATH: /app/data/aiwatchdogs.db
+      AIWATCHDOGS_PROJECTS_DIR: /app/projects
       AIWATCHDOGS_WEB_DIST: /app/web/dist
       AIWATCHDOGS_HOST: 0.0.0.0
       AIWATCHDOGS_PORT: 8000
-      AIWATCHDOGS_PUBLIC_URL: ${AIWATCHDOGS_PUBLIC_URL:-http://localhost:8000}
-      DATABASE_URL: ${DATABASE_URL:-}
+      RUST_LOG: ${RUST_LOG:-info,aiwatchdogs_hub=info,sqlx=warn}
+      # Leave AIWATCHDOGS_PUBLIC_URL empty by default so Hub respects Caddy's Host header
+      # (e.g., https://aiwatchdogs.in) instead of hardcoding http://localhost:8000 in prod.
+      AIWATCHDOGS_PUBLIC_URL: ${AIWATCHDOGS_PUBLIC_URL:-}
+      DATABASE_URL: ${DATABASE_URL:-${POSTGRES_URL:-}}
+      POSTGRES_URL: ${POSTGRES_URL:-}
       AIWATCHDOGS_REQUIRE_POSTGRES: ${AIWATCHDOGS_REQUIRE_POSTGRES:-0}
       CRON_SECRET: ${CRON_SECRET:-}
       AIWATCHDOGS_RELEASES_SECRET: ${AIWATCHDOGS_RELEASES_SECRET:-}
+      # REQUIRED when AIWATCHDOGS_ENV=production (>= 16 chars each, e.g. `openssl rand -hex 32`):
+      # Hub refuses to start in production without strong distinct values for these three secrets.
       AIWATCHDOGS_TOKEN_PEPPER: ${AIWATCHDOGS_TOKEN_PEPPER:-}
       AIWATCHDOGS_IP_HASH_SECRET: ${AIWATCHDOGS_IP_HASH_SECRET:-}
       AIWATCHDOGS_VOTE_SALT: ${AIWATCHDOGS_VOTE_SALT:-}
@@ -45,7 +52,7 @@ services:
     volumes:
       - aiwatchdogs_data:/app/data
     healthcheck:
-      test: ["CMD", "python3", "-c", "import json, sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); d = json.loads(r.read().decode()); sys.exit(0 if r.status == 200 and d.get('db_ok') is True and d.get('status') == 'ok' else 1)"]
+      test: ["CMD-SHELL", "curl -fsS --max-time 3 http://127.0.0.1:8000/health | grep -Eq '\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true'"]
       interval: 30s
       timeout: 5s
       start_period: 60s
@@ -82,6 +89,52 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    depends_on:
+      hub:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 80 && nc -z 127.0.0.1 443"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  # Optional release-watch scheduler for self-hosted deployments (mirrors 15-min release scan cadence).
+  # Start with: docker compose --profile tls up -d   OR   docker compose --profile scheduler up -d
+  release-scheduler:
+    image: curlimages/curl:8.11.1
+    container_name: aiwatchdogs-release-scheduler
+    profiles: ["tls", "prod", "scheduler"]
+    restart: unless-stopped
+    networks:
+      - backend
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    pids_limit: 32
+    mem_limit: 64m
+    cpus: "0.25"
+    environment:
+      CRON_SECRET: ${CRON_SECRET:-}
+      AIWATCHDOGS_RELEASES_SECRET: ${AIWATCHDOGS_RELEASES_SECRET:-}
+      RELEASE_SCAN_INTERVAL_SECONDS: ${RELEASE_SCAN_INTERVAL_SECONDS:-900}
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          TOKEN="$${CRON_SECRET:-$${AIWATCHDOGS_RELEASES_SECRET:-}}"
+          if [ -n "$$TOKEN" ]; then
+            curl -fsS -m 55 -X POST \
+              -H "Authorization: Bearer $$TOKEN" \
+              http://hub:8000/api/releases/scan >/dev/null || echo "release-scheduler: scan request failed" >&2
+          else
+            echo "release-scheduler: CRON_SECRET and AIWATCHDOGS_RELEASES_SECRET are unset; skipping scan" >&2
+          fi
+          sleep "$${RELEASE_SCAN_INTERVAL_SECONDS:-900}"
+        done
     depends_on:
       hub:
         condition: service_healthy

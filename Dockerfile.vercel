@@ -1,0 +1,82 @@
+# Vercel Container Runtime image for AI Watchdogs India (100% Native Rust Hub + React/Vite SPA)
+# Stage 1: Build the React + TypeScript + Vite dashboard
+FROM node:22-bookworm-slim AS web-builder
+
+WORKDIR /app/web
+
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+
+COPY web/index.html web/vite.config.ts web/tsconfig.json web/tsconfig.app.json web/tsconfig.node.json ./
+COPY web/src/ ./src/
+COPY web/public/ ./public/
+RUN npm run build
+
+# Stage 2: Build native Rust release binary (aiwatchdogs-hub) with cached dependencies
+FROM rust:1.100-bookworm AS rust-builder
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates/aiwatchdogs-core/Cargo.toml crates/aiwatchdogs-core/Cargo.toml
+COPY crates/aiwatchdogs-connectors/Cargo.toml crates/aiwatchdogs-connectors/Cargo.toml
+COPY crates/aiwatchdogs-projects/Cargo.toml crates/aiwatchdogs-projects/Cargo.toml
+COPY crates/aiwatchdogs-engines/Cargo.toml crates/aiwatchdogs-engines/Cargo.toml
+COPY crates/aiwatchdogs-hub/Cargo.toml crates/aiwatchdogs-hub/Cargo.toml
+COPY crates/aiwatchdogs-cli/Cargo.toml crates/aiwatchdogs-cli/Cargo.toml
+
+RUN mkdir -p \
+        crates/aiwatchdogs-core/src \
+        crates/aiwatchdogs-connectors/src \
+        crates/aiwatchdogs-projects/src \
+        crates/aiwatchdogs-engines/src \
+        crates/aiwatchdogs-hub/src \
+        crates/aiwatchdogs-cli/src \
+    && : > crates/aiwatchdogs-core/src/lib.rs \
+    && : > crates/aiwatchdogs-connectors/src/lib.rs \
+    && : > crates/aiwatchdogs-projects/src/lib.rs \
+    && : > crates/aiwatchdogs-engines/src/lib.rs \
+    && : > crates/aiwatchdogs-hub/src/lib.rs \
+    && : > crates/aiwatchdogs-cli/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/aiwatchdogs-hub/src/main.rs \
+    && printf 'fn main() {}\n' > crates/aiwatchdogs-cli/src/main.rs \
+    && cargo build --release --locked --bin aiwatchdogs-hub \
+    && cargo clean --release \
+        -p aiwatchdogs-core \
+        -p aiwatchdogs-connectors \
+        -p aiwatchdogs-projects \
+        -p aiwatchdogs-engines \
+        -p aiwatchdogs-hub \
+        -p aiwatchdogs-cli \
+    && rm -rf crates/*/src
+
+COPY web/src/lib/changelog.json ./web/src/lib/changelog.json
+COPY crates/ ./crates/
+RUN find crates -name '*.rs' -exec touch {} + \
+    && cargo build --release --locked --bin aiwatchdogs-hub \
+    && /app/target/release/aiwatchdogs-hub --version | grep -q "aiwatchdogs-hub"
+
+# Stage 3: Minimal zero-Python runtime listening on 0.0.0.0:$PORT (default 80 for Vercel Container Runtime)
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+ENV AIWATCHDOGS_ENV=production \
+    AIWATCHDOGS_CACHE_DIR=/tmp/aiwatchdogs-cache \
+    AIWATCHDOGS_PROJECTS_DIR=/app/projects \
+    AIWATCHDOGS_WEB_DIST=/app/web/dist \
+    AIWATCHDOGS_HOST=0.0.0.0 \
+    PORT=80 \
+    RUST_LOG=info,aiwatchdogs_hub=info,sqlx=warn
+
+COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs-hub /usr/local/bin/aiwatchdogs-hub
+COPY --chown=root:root projects/ /app/projects/
+COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
+
+EXPOSE 80
+
+CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]

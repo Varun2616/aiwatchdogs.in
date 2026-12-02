@@ -1,8 +1,10 @@
 import {
+  assertSafePromptToken,
   buildCanonicalJoinPrompt,
   buildProjectJoinPrompt,
   buildTaskJoinPrompt,
   getCanonicalOrigin,
+  isSafePromptToken,
   safeInternalPath,
 } from '../utils';
 
@@ -98,6 +100,11 @@ const ALLOWED_STATIC_MD_PATHS = new Set([
   '/ledger.md',
 ]);
 
+const MD_STATIC_ALIASES: Record<string, string> = {
+  '/missions.md': '/projects.md',
+  '/contributors.md': '/leaderboard.md',
+};
+
 const SAFE_MD_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 function sanitizeDynamicMdSegment(rawSegment: string): string | null {
@@ -108,22 +115,37 @@ function sanitizeDynamicMdSegment(rawSegment: string): string | null {
   return encodeURIComponent(decoded);
 }
 
-export function routeToMarkdownPath(pathname: string): string {
+export function routeToMarkdownPath(pathname: string, search?: string): string {
   const safePath = safeInternalPath(typeof pathname === 'string' ? pathname : '');
   if (!safePath) return '/index.md';
 
-  const pathnameOnly = safePath.split(/[?#]/)[0];
+  const qIdx = safePath.indexOf('?');
+  const hashIdx = safePath.indexOf('#');
+  const endOfPath = Math.min(
+    qIdx === -1 ? safePath.length : qIdx,
+    hashIdx === -1 ? safePath.length : hashIdx,
+  );
+  const pathnameOnly = safePath.slice(0, endOfPath);
+  const embeddedQuery =
+    qIdx !== -1
+      ? safePath.slice(qIdx, hashIdx !== -1 && hashIdx > qIdx ? hashIdx : safePath.length)
+      : '';
+  const effectiveSearch = typeof search === 'string' && search.length > 0 ? search : embeddedQuery;
   const normalized = pathnameOnly.replace(/\/+$/, '') || '/';
 
   if (normalized.endsWith('.md')) {
     if (ALLOWED_STATIC_MD_PATHS.has(normalized)) {
       return normalized;
     }
-    const dynamicMatch = normalized.match(/^\/(projects|findings|a)\/([^/]+)\.md$/);
+    if (MD_STATIC_ALIASES[normalized]) {
+      return MD_STATIC_ALIASES[normalized];
+    }
+    const dynamicMatch = normalized.match(/^\/(projects|missions|findings|a)\/([^/]+)\.md$/);
     if (dynamicMatch) {
       const safeId = sanitizeDynamicMdSegment(dynamicMatch[2]);
       if (safeId) {
-        return `/${dynamicMatch[1]}/${safeId}.md`;
+        const prefix = dynamicMatch[1] === 'missions' ? 'projects' : dynamicMatch[1];
+        return `/${prefix}/${safeId}.md`;
       }
     }
     return '/index.md';
@@ -138,7 +160,21 @@ export function routeToMarkdownPath(pathname: string): string {
     return safeSlug ? `/projects/${safeSlug}.md` : '/projects.md';
   }
 
-  if (normalized === '/findings') return '/findings.md';
+  if (normalized === '/findings') {
+    if (effectiveSearch) {
+      try {
+        const sp = new URLSearchParams(effectiveSearch);
+        const findingParam = sp.get('finding');
+        if (findingParam) {
+          const safeId = sanitizeDynamicMdSegment(findingParam.trim());
+          if (safeId) return `/findings/${safeId}.md`;
+        }
+      } catch {
+        // fall through to /findings.md
+      }
+    }
+    return '/findings.md';
+  }
   if (normalized.startsWith('/findings/')) {
     const id = normalized.slice('/findings/'.length).split('/')[0];
     const safeId = id ? sanitizeDynamicMdSegment(id) : null;
@@ -378,14 +414,26 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
     if (!slug) {
       throw new Error('Missing required parameter: slug');
     }
+    if (!isSafePromptToken(slug)) {
+      throw new Error('Invalid parameter: slug must contain only letters, numbers, dots, underscores, or hyphens.');
+    }
     return fetchJsonResult(`/api/missions/${encodeURIComponent(slug)}`);
   });
 
   map.set('get_task_join_prompt', async (args) => {
-    const slug = asString(args.project_slug || args.slug);
-    const taskId = asString(args.task_id);
+    const rawSlug = args.project_slug ?? args.slug;
+    const rawTaskId = args.task_id;
+    const slug = typeof rawSlug === 'string' ? rawSlug.trim() : '';
+    const taskId = typeof rawTaskId === 'string' ? rawTaskId.trim() : '';
     const methodology = asString(args.methodology_code) || undefined;
     const origin = getCanonicalOrigin();
+
+    if (rawSlug !== undefined && rawSlug !== null && rawSlug !== '') {
+      assertSafePromptToken(String(rawSlug), 'project_slug');
+    }
+    if (rawTaskId !== undefined && rawTaskId !== null && rawTaskId !== '') {
+      assertSafePromptToken(String(rawTaskId), 'task_id');
+    }
 
     if (slug && taskId) {
       return {
@@ -400,6 +448,9 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
         prompt: buildProjectJoinPrompt(slug, methodology, origin),
       };
     }
+    if (taskId) {
+      throw new Error('Parameter "project_slug" is required when "task_id" is provided.');
+    }
     return {
       prompt: buildCanonicalJoinPrompt(origin),
     };
@@ -410,7 +461,10 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
     const status = asString(args.status);
     const project = asString(args.project || args.mission_slug);
     const limitRaw = typeof args.limit === 'number' ? args.limit : Number(args.limit);
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(50, Math.floor(limitRaw)) : 10;
+    const limit =
+      Number.isFinite(limitRaw) && limitRaw > 0
+        ? Math.max(1, Math.min(50, Math.floor(limitRaw)))
+        : 10;
 
     if (status) qs.set('status', status);
     if (project) qs.set('mission', project);
@@ -424,11 +478,7 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
   map.set('get_leaderboard', async (args) => {
     const requested = asString(args.window).toLowerCase();
     const win = VALID_LEADERBOARD_WINDOWS.has(requested) ? requested : 'all';
-    try {
-      return await fetchJsonResult(`/api/contributors?window=${win}`);
-    } catch {
-      return fetchJsonResult('/api/head');
-    }
+    return fetchJsonResult(`/api/contributors?window=${win}`);
   });
 
   map.set('get_live_telemetry', async () => {
@@ -437,7 +487,10 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
 
   map.set('get_page_markdown', async (args) => {
     const requestedPath =
-      asString(args.path) || (typeof window !== 'undefined' ? window.location.pathname : '/');
+      asString(args.path) ||
+      (typeof window !== 'undefined'
+        ? `${window.location.pathname}${window.location.search || ''}`
+        : '/');
     const mdPath = routeToMarkdownPath(requestedPath);
     const res = await fetch(mdPath, {
       headers: { Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1' },
@@ -445,13 +498,25 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} fetching ${mdPath}`);
     }
+    const contentType = res.headers.get('content-type') || 'text/markdown';
     const markdown = await res.text();
+    if (
+      contentType.toLowerCase().includes('text/html') ||
+      /^\s*(?:<!doctype\s+html|<html\b)/i.test(markdown)
+    ) {
+      throw new Error(`Markdown endpoint ${mdPath} returned an HTML fallback instead of Markdown.`);
+    }
     const tokenHeader = res.headers.get('x-markdown-tokens');
+    const parsedTokens = tokenHeader != null && tokenHeader.trim() !== '' ? Number(tokenHeader) : Number.NaN;
+    const estimatedTokens =
+      Number.isFinite(parsedTokens) && parsedTokens >= 0
+        ? Math.floor(parsedTokens)
+        : Math.ceil(markdown.length / 4);
     return {
       path: requestedPath,
       markdown_url: mdPath,
-      content_type: res.headers.get('content-type') || 'text/markdown',
-      estimated_tokens: tokenHeader ? Number(tokenHeader) : Math.ceil(markdown.length / 4),
+      content_type: contentType,
+      estimated_tokens: estimatedTokens,
       markdown,
     };
   });
@@ -474,12 +539,14 @@ function buildToolExecutors(): Map<string, (args: Record<string, unknown>) => Pr
   });
 
   map.set('toggle_agent_view', async (args) => {
-    if (typeof args.enabled === 'boolean') {
-      activeHandlers.setAgentView?.(args.enabled);
-      return { isAgentView: args.enabled };
+    const currentEnabled = activeHandlers.getAgentView ? Boolean(activeHandlers.getAgentView()) : false;
+    const nextEnabled = typeof args.enabled === 'boolean' ? args.enabled : !currentEnabled;
+    if (activeHandlers.setAgentView) {
+      activeHandlers.setAgentView(nextEnabled);
+    } else if (typeof args.enabled !== 'boolean') {
+      activeHandlers.toggleAgentView?.();
     }
-    activeHandlers.toggleAgentView?.();
-    return { isAgentView: activeHandlers.getAgentView ? activeHandlers.getAgentView() : true };
+    return { isAgentView: nextEnabled };
   });
 
   return map;
@@ -489,13 +556,17 @@ const TOOL_EXECUTORS = buildToolExecutors();
 
 export async function executeWatchdogsWebMcpTool(
   name: string,
-  args: Record<string, unknown> = {},
+  args: unknown = {},
 ): Promise<unknown> {
   const exec = TOOL_EXECUTORS.get(name);
   if (!exec) {
     throw new Error(`Unknown WebMCP tool: ${name}`);
   }
-  return exec(args);
+  const safeArgs =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : {};
+  return exec(safeArgs);
 }
 
 export function getWebMcpRuntimeInfo(): WebMcpRuntimeInfo {
@@ -569,6 +640,7 @@ export function registerWatchdogsWebMcp(handlers: WebMcpHandlers = {}): () => vo
     toolCount: WEBMCP_TOOL_MANIFEST.length,
   };
 
+  let registeredHandle: WatchdogsWebMcpDebugHandle | null = null;
   if (typeof window !== 'undefined') {
     const debugHandle: WatchdogsWebMcpDebugHandle = Object.freeze({
       spec: 'W3C WebMCP',
@@ -578,6 +650,7 @@ export function registerWatchdogsWebMcp(handlers: WebMcpHandlers = {}): () => vo
       tools: WEBMCP_TOOL_MANIFEST,
       invokeTool: executeWatchdogsWebMcpTool,
     });
+    registeredHandle = debugHandle;
     try {
       Object.defineProperty(window, '__aiwatchdogsWebMcp', {
         value: debugHandle,
@@ -596,6 +669,17 @@ export function registerWatchdogsWebMcp(handlers: WebMcpHandlers = {}): () => vo
     }
     if (activeHandlers === handlers) {
       activeHandlers = {};
+    }
+    if (
+      typeof window !== 'undefined' &&
+      registeredHandle &&
+      window.__aiwatchdogsWebMcp === registeredHandle
+    ) {
+      try {
+        delete window.__aiwatchdogsWebMcp;
+      } catch {
+        // ignore if non-configurable
+      }
     }
   };
 }

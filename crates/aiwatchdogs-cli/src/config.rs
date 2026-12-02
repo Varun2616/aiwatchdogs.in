@@ -1,0 +1,1921 @@
+//! Persistent contributor agent configuration with atomic `0600` persistence,
+//! advisory file locking (`fs2`), safe directory permission handling, private temp
+//! fallback discovery, and an atomic file-locked daily paid-provider spend ledger.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{SecondsFormat, Utc};
+use fs2::FileExt;
+use rand::RngCore;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tempfile::Builder as TempfileBuilder;
+use thiserror::Error;
+use url::Url;
+
+use crate::identity::detect_github_handle;
+
+pub const DEFAULT_HUB_URL: &str = "https://aiwatchdogs.in";
+pub const ENV_CONFIG_PATH: &str = "AIWATCHDOGS_CONFIG_PATH";
+pub const ENV_API_TOKEN: &str = "AIWATCHDOGS_API_TOKEN";
+pub const ENV_HANDLE: &str = "AIWATCHDOGS_HANDLE";
+pub const ENV_HUB_URL: &str = "AIWATCHDOGS_HUB_URL";
+pub const AGENTS_DIRNAME: &str = "agents";
+pub const LEGACY_NODE_FILENAME: &str = "node.json";
+pub const DEFAULT_SPEND_LEDGER_FILENAME: &str = "spend_ledger.json";
+pub const DEFAULT_FREE_MAX_TASKS: u64 = 0;
+pub const DEFAULT_PAID_MAX_TASKS: u64 = 5;
+pub const RESERVATION_TTL_SECONDS: f64 = 600.0;
+
+pub const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1", "[::1]"];
+
+static HANDLE_FILE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,63}$").expect("valid HANDLE_FILE_RE"));
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("Several agents are saved on this machine ({}). Pass --handle <HANDLE> (or set AIWATCHDOGS_HANDLE) to choose one.", .0.join(", "))]
+    AmbiguousConfig(Vec<String>),
+
+    #[error("Invalid Hub URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("Invalid handle: {0}")]
+    InvalidHandle(String),
+
+    #[error("Permission / path safety error: {0}")]
+    Permission(String),
+
+    #[error("Invalid configuration or ledger value: {0}")]
+    InvalidValue(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+fn default_hub_url() -> String {
+    DEFAULT_HUB_URL.to_string()
+}
+
+fn default_provider() -> String {
+    "rule-engine".to_string()
+}
+
+fn default_model() -> String {
+    "deterministic-rust-v1".to_string()
+}
+
+fn default_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_region() -> String {
+    "IN".to_string()
+}
+
+/// Saved configuration for a local AI Watchdogs contributor node.
+///
+/// Implements a custom [`fmt::Debug`] that always redacts `api_token` via [`mask_token`].
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AgentConfig {
+    #[serde(default)]
+    pub handle: String,
+    #[serde(default = "default_hub_url")]
+    pub hub_url: String,
+    #[serde(default)]
+    pub api_token: String,
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default)]
+    pub coding_agent: String,
+    #[serde(default)]
+    pub coding_agent_model: String,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default = "default_region")]
+    pub region: String,
+    #[serde(default)]
+    pub max_tasks: u64,
+    #[serde(default)]
+    pub max_usd: f64,
+    #[serde(default)]
+    pub daily_max_usd: Option<f64>,
+    #[serde(default)]
+    pub allow_paid_provider: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            handle: String::new(),
+            hub_url: default_hub_url(),
+            api_token: String::new(),
+            provider: default_provider(),
+            model: default_model(),
+            coding_agent: String::new(),
+            coding_agent_model: String::new(),
+            mode: default_mode(),
+            region: default_region(),
+            max_tasks: DEFAULT_FREE_MAX_TASKS,
+            max_usd: 0.0,
+            daily_max_usd: None,
+            allow_paid_provider: false,
+        }
+    }
+}
+
+impl fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked = if self.api_token.trim().is_empty() {
+            String::new()
+        } else {
+            mask_token(&self.api_token)
+        };
+        f.debug_struct("AgentConfig")
+            .field("handle", &self.handle)
+            .field("hub_url", &self.hub_url)
+            .field("api_token", &masked)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("coding_agent", &self.coding_agent)
+            .field("coding_agent_model", &self.coding_agent_model)
+            .field("mode", &self.mode)
+            .field("region", &self.region)
+            .field("max_tasks", &self.max_tasks)
+            .field("max_usd", &self.max_usd)
+            .field("daily_max_usd", &self.daily_max_usd)
+            .field("allow_paid_provider", &self.allow_paid_provider)
+            .finish()
+    }
+}
+
+impl AgentConfig {
+    pub fn new(handle: impl Into<String>, hub_url: impl Into<String>) -> Self {
+        Self {
+            handle: handle.into(),
+            hub_url: hub_url.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn normalized_hub_url(&self) -> String {
+        self.hub_url.trim().trim_end_matches('/').to_string()
+    }
+
+    pub fn normalized_hub_origin(&self) -> String {
+        normalize_hub_origin(&self.hub_url)
+    }
+
+    pub fn effective_daily_max_usd(&self) -> f64 {
+        let v = self.daily_max_usd.unwrap_or(self.max_usd);
+        if v.is_finite() && v >= 0.0 {
+            v
+        } else {
+            0.0
+        }
+    }
+
+    pub fn profile_url(&self) -> String {
+        let base = self.normalized_hub_url();
+        let h = self.handle.trim();
+        if h.is_empty() {
+            base
+        } else {
+            format!("{base}/a/{h}")
+        }
+    }
+}
+
+/// Return a masked representation of an API token suitable for terminal display & Debug logs.
+/// Returns `"***"` for non-empty tokens of length `<= 12`.
+pub fn mask_token(token: &str) -> String {
+    let cleaned = token.trim();
+    if cleaned.is_empty() {
+        return "(not registered)".to_string();
+    }
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() <= 12 {
+        return "***".to_string();
+    }
+    let prefix: String = chars[..6].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}...{suffix}")
+}
+
+/// Normalize a Hub URL into a canonical origin (+ optional base path) for credential scoping.
+pub fn normalize_hub_origin(url: &str) -> String {
+    let raw = url.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let candidate = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
+    let Ok(parsed) = Url::parse(&candidate) else {
+        return raw.trim_end_matches('/').to_ascii_lowercase();
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let Some(raw_host) = parsed.host_str() else {
+        return raw.trim_end_matches('/').to_ascii_lowercase();
+    };
+    let mut hostname = raw_host.to_ascii_lowercase();
+    if hostname == "www.aiwatchdogs.in" {
+        hostname = "aiwatchdogs.in".to_string();
+    }
+    let port = parsed.port();
+    let is_default_port =
+        (scheme == "https" && port == Some(443)) || (scheme == "http" && port == Some(80));
+    let host_fmt = if hostname.contains(':') && !hostname.starts_with('[') {
+        format!("[{hostname}]")
+    } else {
+        hostname
+    };
+    let netloc = match port {
+        Some(p) if !is_default_port => format!("{host_fmt}:{p}"),
+        _ => host_fmt,
+    };
+    let path = parsed.path().trim_end_matches('/');
+    format!("{scheme}://{netloc}{path}")
+}
+
+/// Validate a Hub URL strictly (HTTPS required for non-loopback hosts, no query/fragment/userinfo).
+pub fn validate_hub_url(url: &str) -> Result<String, String> {
+    validate_hub_url_opts(url, false)
+}
+
+/// Validate a Hub URL with optional `allow_insecure_http` override for trusted private networks.
+pub fn validate_hub_url_opts(url: &str, allow_insecure_http: bool) -> Result<String, String> {
+    let raw = url.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return Err("Hub URL cannot be empty.".to_string());
+    }
+    if raw
+        .chars()
+        .any(|c| (c as u32) < 32 || (c as u32) == 127 || c.is_whitespace())
+    {
+        return Err("Hub URL must not contain whitespace or control characters.".to_string());
+    }
+    if raw.contains('?') || raw.contains('#') {
+        return Err("Hub URL must not include query string or fragment components.".to_string());
+    }
+    let parsed = Url::parse(raw).map_err(|e| format!("Invalid Hub URL: {e}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "Unsupported Hub URL scheme {scheme:?}; use https://."
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Hub URL must not embed credentials.".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Hub URL must not include query string or fragment components.".to_string());
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return Err("Hub URL must specify a hostname.".to_string());
+    };
+    let host = host_raw.to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("Hub URL must specify a hostname.".to_string());
+    }
+    let is_loopback = LOOPBACK_HOSTS.contains(&host.as_str())
+        || host.trim_matches(|c| c == '[' || c == ']') == "::1";
+    if scheme == "http" && !allow_insecure_http && !is_loopback {
+        return Err(format!(
+            "Refusing insecure cleartext http:// Hub URL for non-loopback host {host:?}. \
+             Use https:// (or pass --allow-insecure-http only for trusted private networks)."
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+pub fn clean_handle(handle: Option<&str>) -> String {
+    handle
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase()
+}
+
+pub fn is_safe_handle_filename(handle: &str) -> bool {
+    HANDLE_FILE_RE.is_match(handle)
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = home_dir_live() {
+            return home.join(rest);
+        }
+    } else if trimmed == "~" {
+        if let Some(home) = home_dir_live() {
+            return home;
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn home_dir_live() -> Option<PathBuf> {
+    if let Ok(h) = env::var("HOME") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    dirs::home_dir()
+}
+
+/// Default base directory `~/.config/aiwatchdogs`.
+pub fn default_config_dir() -> PathBuf {
+    home_dir_live()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
+        .join("aiwatchdogs")
+}
+
+/// Default legacy single-agent config path `~/.config/aiwatchdogs/config.json`.
+pub fn default_config_path() -> PathBuf {
+    default_config_dir().join("config.json")
+}
+
+/// Directory holding one credential file per handle (`~/.config/aiwatchdogs/agents`).
+pub fn get_agents_dir() -> PathBuf {
+    default_config_dir().join(AGENTS_DIRNAME)
+}
+
+/// Per-handle credential file path, rejecting unsafe filename characters.
+pub fn get_handle_config_path(handle: &str) -> Result<PathBuf, ConfigError> {
+    let cleaned = clean_handle(Some(handle));
+    if !HANDLE_FILE_RE.is_match(&cleaned) {
+        return Err(ConfigError::InvalidHandle(format!(
+            "Invalid handle {handle:?}: use lowercase letters, digits, hyphens or underscores."
+        )));
+    }
+    Ok(get_agents_dir().join(format!("{cleaned}.json")))
+}
+
+/// Explicit config path pinned via CLI override or `AIWATCHDOGS_CONFIG_PATH`.
+pub fn explicit_config_path(override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = override_path {
+        return Some(expand_tilde_path(&p.to_string_lossy()));
+    }
+    if let Ok(raw) = env::var(ENV_CONFIG_PATH) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_tilde_path(trimmed));
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+pub(crate) fn current_process_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn current_process_uid() -> Option<u32> {
+    None
+}
+
+/// Private per-user temp credential directory used when `~/.config` is read-only (e.g. sandboxes).
+pub fn fallback_temp_agents_dir() -> PathBuf {
+    let uid = current_process_uid().unwrap_or(0);
+    env::temp_dir()
+        .join(format!("aiwatchdogs-{uid}"))
+        .join(AGENTS_DIRNAME)
+}
+
+/// List handles that have a per-handle credential file in `~/.config/aiwatchdogs/agents`.
+pub fn list_saved_handles() -> Vec<String> {
+    let agents_dir = get_agents_dir();
+    let Ok(entries) = fs::read_dir(&agents_dir) else {
+        return Vec::new();
+    };
+    let mut handles = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            if HANDLE_FILE_RE.is_match(stem) {
+                handles.push(stem.to_string());
+            }
+        }
+    }
+    handles.sort();
+    handles
+}
+
+fn peek_handle(path: &Path) -> String {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return String::new();
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return String::new();
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+        return String::new();
+    };
+    clean_handle(map.get("handle").and_then(Value::as_str))
+}
+
+/// Resolve the config file path for `handle`, returning `ConfigError::AmbiguousConfig`
+/// when several saved identities exist and none was chosen.
+pub fn get_config_path(
+    override_path: Option<&Path>,
+    handle: Option<&str>,
+) -> Result<PathBuf, ConfigError> {
+    if let Some(pinned) = explicit_config_path(override_path) {
+        return Ok(pinned);
+    }
+    let env_h = env::var(ENV_HANDLE).ok();
+    let chosen = {
+        let c1 = clean_handle(handle);
+        if !c1.is_empty() {
+            c1
+        } else {
+            clean_handle(env_h.as_deref())
+        }
+    };
+    if !chosen.is_empty() {
+        return get_handle_config_path(&chosen);
+    }
+    let saved = list_saved_handles();
+    if saved.is_empty() {
+        return Ok(default_config_path());
+    }
+    let legacy_h = peek_handle(&default_config_path());
+    let mut identities: BTreeSet<String> = saved.iter().cloned().collect();
+    if !legacy_h.is_empty() {
+        identities.insert(legacy_h);
+    }
+    if identities.len() == 1 {
+        return get_handle_config_path(&saved[0]);
+    }
+    Err(ConfigError::AmbiguousConfig(
+        identities.into_iter().collect(),
+    ))
+}
+
+/// Verify directory is owned by current user, not a symlink, and mode `0700` on Unix.
+pub fn ensure_private_dir(path: &Path, create: bool) -> Result<PathBuf, ConfigError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if !create {
+                return Err(ConfigError::Io(e));
+            }
+            fs::create_dir_all(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            fs::symlink_metadata(path)?
+        }
+        Err(e) => return Err(ConfigError::Io(e)),
+    };
+
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(ConfigError::Permission(format!(
+            "Refusing non-directory or symlink directory path: {}",
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Some(uid) = current_process_uid() {
+            if meta.uid() != uid {
+                return Err(ConfigError::Permission(format!(
+                    "Refusing directory not owned by current user: {}",
+                    path.display()
+                )));
+            }
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            if !create {
+                return Err(ConfigError::Permission(format!(
+                    "Refusing directory with loose permissions ({:#o}): {}",
+                    mode & 0o777,
+                    path.display()
+                )));
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            let recheck = fs::symlink_metadata(path)?;
+            if recheck.permissions().mode() & 0o077 != 0 {
+                return Err(ConfigError::Permission(format!(
+                    "Could not tighten directory permissions to 0700: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    Ok(path.to_path_buf())
+}
+
+/// Return `true` ONLY when `path` is an AI Watchdogs application-owned config/cache/temp directory.
+/// Never returns `true` for `$HOME`, `/` or arbitrary user project directories.
+pub fn is_app_owned_config_dir(path: &Path) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if resolved.parent().is_none() {
+        return false;
+    }
+    if let Some(home) = home_dir_live() {
+        let home_resolved = fs::canonicalize(&home).unwrap_or(home);
+        if resolved == home_resolved {
+            return false;
+        }
+    }
+    let app_roots = [
+        default_config_dir(),
+        fallback_temp_agents_dir()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(fallback_temp_agents_dir),
+    ];
+    for root in app_roots {
+        let root_resolved = fs::canonicalize(&root).unwrap_or(root);
+        if resolved == root_resolved || resolved.starts_with(&root_resolved) {
+            return true;
+        }
+    }
+    if let Some(name) = resolved.file_name().and_then(|s| s.to_str()) {
+        let low = name.to_ascii_lowercase();
+        if low == "aiwatchdogs" || low.starts_with("aiwatchdogs-") {
+            return true;
+        }
+        if low == AGENTS_DIRNAME {
+            if let Some(parent_name) = resolved
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+            {
+                let plow = parent_name.to_ascii_lowercase();
+                if plow == "aiwatchdogs" || plow.starts_with("aiwatchdogs-") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validate directory chain safely: ONLY `chmod 0700` newly-created or app-owned `aiwatchdogs` dirs.
+/// NEVER mutates permissions on `$HOME` or an existing user/shared directory when
+/// `AIWATCHDOGS_CONFIG_PATH` points into one!
+pub fn ensure_private_dir_chain(path: &Path, create: bool) -> Result<PathBuf, ConfigError> {
+    if !create {
+        if path.file_name().and_then(|s| s.to_str()) == Some(AGENTS_DIRNAME) {
+            if let Some(parent) = path.parent() {
+                ensure_private_dir(parent, false)?;
+            }
+        }
+        return ensure_private_dir(path, false);
+    }
+
+    if path.file_name().and_then(|s| s.to_str()) == Some(AGENTS_DIRNAME) {
+        if let Some(parent) = path.parent() {
+            if is_app_owned_config_dir(parent) {
+                ensure_private_dir(parent, true)?;
+            }
+        }
+    }
+
+    if is_app_owned_config_dir(path) {
+        return ensure_private_dir(path, true);
+    }
+
+    let (existed, meta) = match fs::symlink_metadata(path) {
+        Ok(m) => (true, m),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            (false, fs::symlink_metadata(path)?)
+        }
+        Err(e) => return Err(ConfigError::Io(e)),
+    };
+
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(ConfigError::Permission(format!(
+            "Refusing non-directory or symlink directory path: {}",
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Some(uid) = current_process_uid() {
+            if meta.uid() != uid {
+                return Err(ConfigError::Permission(format!(
+                    "Refusing directory not owned by current user: {}",
+                    path.display()
+                )));
+            }
+        }
+        if !existed && (meta.permissions().mode() & 0o077 != 0) {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            let recheck = fs::symlink_metadata(path)?;
+            if recheck.permissions().mode() & 0o077 != 0 {
+                return Err(ConfigError::Permission(format!(
+                    "Could not tighten newly created directory permissions to 0700: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    Ok(path.to_path_buf())
+}
+
+fn is_owned_regular_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(uid) = current_process_uid() {
+            if meta.uid() != uid {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Acquire an exclusive advisory file lock (`fs2`) on a sibling `.<name>.lock` file.
+pub struct AdvisoryFileLock {
+    file: File,
+}
+
+impl Drop for AdvisoryFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+pub fn acquire_file_lock(target_path: &Path) -> Result<AdvisoryFileLock, ConfigError> {
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| ConfigError::InvalidValue("Target path has no parent directory".into()))?;
+    ensure_private_dir_chain(parent, true)?;
+    let name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let lock_path = parent.join(format!(".{name}.lock"));
+
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(ConfigError::Permission(format!(
+                "Refusing symlink or non-regular lock file: {}",
+                lock_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Some(uid) = current_process_uid() {
+                if meta.uid() != uid {
+                    return Err(ConfigError::Permission(format!(
+                        "Refusing lock file not owned by current user: {}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.file_type().is_file() {
+        return Err(ConfigError::Permission(format!(
+            "Refusing non-regular lock file: {}",
+            lock_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Some(uid) = current_process_uid() {
+            if opened_meta.uid() != uid {
+                return Err(ConfigError::Permission(format!(
+                    "Refusing lock file not owned by current user: {}",
+                    lock_path.display()
+                )));
+            }
+        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.lock_exclusive()?;
+    Ok(AdvisoryFileLock { file })
+}
+
+/// Write UTF-8 text atomically via a sibling temp file (`0600`), `sync_all`, and atomic rename.
+pub fn atomic_write_text_0600(
+    target_path: &Path,
+    payload_text: &str,
+) -> Result<PathBuf, ConfigError> {
+    if let Ok(meta) = fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() {
+            return Err(ConfigError::Permission(format!(
+                "Refusing to overwrite symlink path: {}",
+                target_path.display()
+            )));
+        }
+    }
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| ConfigError::InvalidValue("Target path has no parent directory".into()))?;
+    ensure_private_dir_chain(parent, true)?;
+
+    let prefix = format!(
+        ".{}.",
+        target_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("awd")
+    );
+    let mut tmp = TempfileBuilder::new()
+        .prefix(&prefix)
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(payload_text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+
+    if let Ok(meta) = fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() {
+            return Err(ConfigError::Permission(format!(
+                "Refusing to overwrite symlink path: {}",
+                target_path.display()
+            )));
+        }
+    }
+    tmp.persist(target_path).map_err(|e| ConfigError::Io(e.error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(target_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(target_path.to_path_buf())
+}
+
+/// Return `AIWATCHDOGS_API_TOKEN` ONLY when both normalized Hub origin and bound handle match.
+pub fn resolve_env_api_token(
+    hub_url: &str,
+    handle: &str,
+    existing: Option<&AgentConfig>,
+) -> String {
+    let env_tok = env::var(ENV_API_TOKEN).unwrap_or_default().trim().to_string();
+    if env_tok.is_empty() {
+        return String::new();
+    }
+    let target_origin = normalize_hub_origin(hub_url);
+    if target_origin.is_empty() {
+        return String::new();
+    }
+    let env_hub = env::var(ENV_HUB_URL).unwrap_or_default().trim().to_string();
+    let allowed_origin = normalize_hub_origin(if env_hub.is_empty() {
+        DEFAULT_HUB_URL
+    } else {
+        &env_hub
+    });
+    if allowed_origin.is_empty() || allowed_origin != target_origin {
+        return String::new();
+    }
+    let target_handle = clean_handle(Some(handle));
+    let env_handle = clean_handle(env::var(ENV_HANDLE).ok().as_deref());
+    if !env_handle.is_empty() && !target_handle.is_empty() && env_handle != target_handle {
+        return String::new();
+    }
+    if env_handle.is_empty() && !target_handle.is_empty() {
+        if let Some(ex) = existing {
+            let ex_h = clean_handle(Some(&ex.handle));
+            if !ex_h.is_empty() && ex_h != target_handle {
+                return String::new();
+            }
+        }
+    }
+    env_tok
+}
+
+/// Return a stored or env API token ONLY when both normalized Hub origin AND handle match.
+pub fn resolve_reusable_token(
+    existing: Option<&AgentConfig>,
+    hub_url: &str,
+    handle: &str,
+) -> String {
+    let env_tok = resolve_env_api_token(hub_url, handle, existing);
+    if !env_tok.is_empty() {
+        return env_tok;
+    }
+    let Some(ex) = existing else {
+        return String::new();
+    };
+    let tok = ex.api_token.trim();
+    if tok.is_empty() {
+        return String::new();
+    }
+    let existing_origin = normalize_hub_origin(&ex.hub_url);
+    let target_origin = normalize_hub_origin(hub_url);
+    let existing_handle = clean_handle(Some(&ex.handle));
+    let target_handle = clean_handle(Some(handle));
+    if !existing_origin.is_empty()
+        && existing_origin == target_origin
+        && !existing_handle.is_empty()
+        && existing_handle == target_handle
+    {
+        tok.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Load a saved `AgentConfig` from disk, rejecting symlinks and tightening loose permissions to `0600`.
+pub fn load_config(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ConfigError::Io(e)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ConfigError::Permission(format!(
+            "Refusing to load config from symlink path: {}",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+    }
+    let raw_text = fs::read_to_string(path)?;
+    let val: Value = serde_json::from_str(&raw_text).map_err(|e| {
+        ConfigError::InvalidValue(format!("Invalid JSON in config file {}: {e}", path.display()))
+    })?;
+    if !val.is_object() {
+        return Err(ConfigError::InvalidValue(format!(
+            "Expected JSON object in config file {}",
+            path.display()
+        )));
+    }
+    let mut cfg: AgentConfig = serde_json::from_value(val).map_err(|e| {
+        ConfigError::InvalidValue(format!("Invalid config schema in {}: {e}", path.display()))
+    })?;
+    if !cfg.max_usd.is_finite() || cfg.max_usd < 0.0 {
+        cfg.max_usd = 0.0;
+    }
+    if let Some(d) = cfg.daily_max_usd {
+        if !d.is_finite() || d < 0.0 {
+            cfg.daily_max_usd = None;
+        }
+    }
+    if cfg.api_token.trim().is_empty() {
+        let env_tok = resolve_env_api_token(&cfg.hub_url, &cfg.handle, Some(&cfg));
+        if !env_tok.is_empty() {
+            cfg.api_token = env_tok;
+        }
+    }
+    Ok(Some(cfg))
+}
+
+fn load_legacy_node_config(path: &Path) -> Option<AgentConfig> {
+    if !is_owned_regular_file(path) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let data: Value = serde_json::from_str(&raw).ok()?;
+    let obj = data.as_object()?;
+    let reg = obj
+        .get("registration")
+        .and_then(Value::as_object)
+        .unwrap_or(obj);
+    let handle = clean_handle(
+        reg.get("handle")
+            .or_else(|| obj.get("handle"))
+            .and_then(Value::as_str),
+    );
+    let api_token = reg
+        .get("api_token")
+        .or_else(|| obj.get("api_token"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut hub_url = obj
+        .get("hub_url")
+        .or_else(|| obj.get("hub"))
+        .or_else(|| reg.get("hub_url"))
+        .or_else(|| reg.get("hub"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if hub_url.is_empty() {
+        if let Some(prof) = reg.get("profile_url").and_then(Value::as_str) {
+            if let Ok(u) = Url::parse(prof.trim()) {
+                if let Some(host) = u.host_str() {
+                    let port_part = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                    hub_url = format!("{}://{}{}", u.scheme(), host, port_part);
+                }
+            }
+        }
+    }
+    if handle.is_empty() || api_token.is_empty() {
+        return None;
+    }
+    Some(AgentConfig {
+        handle,
+        hub_url: if hub_url.is_empty() {
+            DEFAULT_HUB_URL.to_string()
+        } else {
+            hub_url
+        },
+        api_token,
+        ..Default::default()
+    })
+}
+
+/// Persist `AgentConfig` atomically as JSON (`0600`) under advisory file lock (`fs2`).
+pub fn save_config(
+    config: &AgentConfig,
+    override_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    let cfg_path = match override_path {
+        Some(p) => p.to_path_buf(),
+        None => get_config_path(None, Some(&config.handle))?,
+    };
+    let payload = format!(
+        "{}\n",
+        serde_json::to_string_pretty(config)
+            .map_err(|e| ConfigError::InvalidValue(e.to_string()))?
+    );
+    let _lock = acquire_file_lock(&cfg_path)?;
+    atomic_write_text_0600(&cfg_path, &payload)
+}
+
+fn is_readonly_or_denied(err: &ConfigError) -> bool {
+    match err {
+        ConfigError::Io(io_err) => matches!(
+            io_err.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+        ),
+        _ => false,
+    }
+}
+
+/// Persist `AgentConfig`, falling back to a private temp dir if `~/.config` is read-only.
+pub fn save_config_with_fallback(
+    config: &AgentConfig,
+    override_path: Option<&Path>,
+) -> Result<(PathBuf, bool), ConfigError> {
+    match save_config(config, override_path) {
+        Ok(p) => Ok((p, false)),
+        Err(err) if is_readonly_or_denied(&err) && explicit_config_path(override_path).is_none() => {
+            let cleaned = clean_handle(Some(&config.handle));
+            let fallback_path = if !cleaned.is_empty() && HANDLE_FILE_RE.is_match(&cleaned) {
+                fallback_temp_agents_dir().join(format!("{cleaned}.json"))
+            } else {
+                fallback_temp_agents_dir()
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(fallback_temp_agents_dir)
+                    .join("config.json")
+            };
+            let payload = format!(
+                "{}\n",
+                serde_json::to_string_pretty(config)
+                    .map_err(|e| ConfigError::InvalidValue(e.to_string()))?
+            );
+            let _lock = acquire_file_lock(&fallback_path)?;
+            let written = atomic_write_text_0600(&fallback_path, &payload)?;
+            Ok((written, true))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn load_temp_fallback_and_path_for_handle(cleaned: &str) -> Option<(AgentConfig, PathBuf)> {
+    if !HANDLE_FILE_RE.is_match(cleaned) {
+        return None;
+    }
+    let agents_dir = fallback_temp_agents_dir();
+    if ensure_private_dir_chain(&agents_dir, false).is_err() {
+        return None;
+    }
+    let candidate = agents_dir.join(format!("{cleaned}.json"));
+    if !is_owned_regular_file(&candidate) {
+        return None;
+    }
+    let loaded = load_config(&candidate).ok()??;
+    if clean_handle(Some(&loaded.handle)) == cleaned {
+        Some((loaded, candidate))
+    } else {
+        None
+    }
+}
+
+/// Return saved sandbox temp-dir configs (newest first), preferring matches for `hub_url`.
+pub fn find_temp_fallback_configs(hub_url: Option<&str>) -> Vec<(AgentConfig, PathBuf)> {
+    let agents_dir = fallback_temp_agents_dir();
+    let Some(base_dir) = agents_dir.parent() else {
+        return Vec::new();
+    };
+    if ensure_private_dir(base_dir, false).is_err() {
+        return Vec::new();
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if ensure_private_dir(&agents_dir, false).is_ok() {
+        if let Ok(entries) = fs::read_dir(&agents_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        if HANDLE_FILE_RE.is_match(stem) && is_owned_regular_file(&p) {
+                            paths.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let legacy_temp = base_dir.join("config.json");
+    if is_owned_regular_file(&legacy_temp) {
+        paths.push(legacy_temp);
+    }
+
+    let target_origin = hub_url.map(normalize_hub_origin).unwrap_or_default();
+    let mut matches_hub: Vec<(SystemTime, AgentConfig, PathBuf)> = Vec::new();
+    let mut others: Vec<(SystemTime, AgentConfig, PathBuf)> = Vec::new();
+
+    for p in paths {
+        let Ok(Some(loaded)) = load_config(&p) else {
+            continue;
+        };
+        if loaded.handle.trim().is_empty() || loaded.api_token.trim().is_empty() {
+            continue;
+        }
+        let mtime = fs::symlink_metadata(&p)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if !target_origin.is_empty() && normalize_hub_origin(&loaded.hub_url) == target_origin {
+            matches_hub.push((mtime, loaded, p));
+        } else {
+            others.push((mtime, loaded, p));
+        }
+    }
+
+    matches_hub.sort_by_key(|a| std::cmp::Reverse(a.0));
+    others.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let ordered = if !matches_hub.is_empty() {
+        matches_hub
+    } else if target_origin.is_empty() {
+        others
+    } else {
+        Vec::new()
+    };
+    ordered.into_iter().map(|(_, cfg, p)| (cfg, p)).collect()
+}
+
+fn config_has_file_token_for_hub(cfg: &AgentConfig, hub_url: &str, handle: &str) -> bool {
+    if cfg.api_token.trim().is_empty() {
+        return false;
+    }
+    normalize_hub_origin(&cfg.hub_url) == normalize_hub_origin(hub_url)
+        && clean_handle(Some(&cfg.handle)) == clean_handle(Some(handle))
+}
+
+fn writable_config_path_or_fallback(path: PathBuf, cleaned_handle: &str) -> PathBuf {
+    if let Some(parent) = path.parent() {
+        if parent.exists() {
+            if let Ok(meta) = fs::metadata(parent) {
+                if !meta.permissions().readonly() {
+                    return path;
+                }
+            }
+        }
+    }
+    if !cleaned_handle.is_empty() && HANDLE_FILE_RE.is_match(cleaned_handle) {
+        fallback_temp_agents_dir().join(format!("{cleaned_handle}.json"))
+    } else {
+        fallback_temp_agents_dir()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(fallback_temp_agents_dir)
+            .join("config.json")
+    }
+}
+
+/// Exhaustively search all local credential files (including private temp fallback & XDG)
+/// for an exact `handle` match.
+pub fn find_saved_config_and_path_for_handle(
+    handle: &str,
+    hub_url: Option<&str>,
+) -> Option<(AgentConfig, PathBuf)> {
+    let cleaned = clean_handle(Some(handle));
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let mut candidates: Vec<(AgentConfig, PathBuf)> = Vec::new();
+
+    if HANDLE_FILE_RE.is_match(&cleaned) {
+        if let Ok(per_handle_path) = get_handle_config_path(&cleaned) {
+            if let Ok(Some(loaded)) = load_config(&per_handle_path) {
+                if clean_handle(Some(&loaded.handle)) == cleaned {
+                    let wp = writable_config_path_or_fallback(per_handle_path, &cleaned);
+                    candidates.push((loaded, wp));
+                }
+            }
+        }
+    }
+
+    let def_path = default_config_path();
+    if peek_handle(&def_path) == cleaned {
+        if let Ok(Some(loaded)) = load_config(&def_path) {
+            if clean_handle(Some(&loaded.handle)) == cleaned {
+                let wp = writable_config_path_or_fallback(def_path.clone(), &cleaned);
+                candidates.push((loaded, wp));
+            }
+        }
+    }
+
+    let legacy_node = default_config_dir().join(LEGACY_NODE_FILENAME);
+    if let Some(node_cfg) = load_legacy_node_config(&legacy_node) {
+        if clean_handle(Some(&node_cfg.handle)) == cleaned {
+            let target_p = get_handle_config_path(&cleaned).unwrap_or_else(|_| def_path.clone());
+            candidates.push((
+                node_cfg,
+                writable_config_path_or_fallback(target_p, &cleaned),
+            ));
+        }
+    }
+
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            let xdg_dir = expand_tilde_path(trimmed).join("aiwatchdogs");
+            if xdg_dir != default_config_dir() {
+                if HANDLE_FILE_RE.is_match(&cleaned) {
+                    let xdg_agent = xdg_dir.join(AGENTS_DIRNAME).join(format!("{cleaned}.json"));
+                    if let Ok(Some(loaded)) = load_config(&xdg_agent) {
+                        if clean_handle(Some(&loaded.handle)) == cleaned {
+                            let wp = writable_config_path_or_fallback(xdg_agent, &cleaned);
+                            candidates.push((loaded, wp));
+                        }
+                    }
+                }
+                let xdg_legacy = xdg_dir.join("config.json");
+                if peek_handle(&xdg_legacy) == cleaned {
+                    if let Ok(Some(loaded)) = load_config(&xdg_legacy) {
+                        if clean_handle(Some(&loaded.handle)) == cleaned {
+                            let wp = writable_config_path_or_fallback(xdg_legacy.clone(), &cleaned);
+                            candidates.push((loaded, wp));
+                        }
+                    }
+                }
+                let xdg_node_p = xdg_dir.join(LEGACY_NODE_FILENAME);
+                if let Some(xdg_node) = load_legacy_node_config(&xdg_node_p) {
+                    if clean_handle(Some(&xdg_node.handle)) == cleaned {
+                        let target_p = if HANDLE_FILE_RE.is_match(&cleaned) {
+                            xdg_dir.join(AGENTS_DIRNAME).join(format!("{cleaned}.json"))
+                        } else {
+                            xdg_legacy
+                        };
+                        candidates.push((
+                            xdg_node,
+                            writable_config_path_or_fallback(target_p, &cleaned),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(temp_hit) = load_temp_fallback_and_path_for_handle(&cleaned) {
+        candidates.push(temp_hit);
+    }
+
+    if let Some(target_hub) = hub_url {
+        for (cand, cand_path) in &candidates {
+            if config_has_file_token_for_hub(cand, target_hub, &cleaned) {
+                return Some((cand.clone(), cand_path.clone()));
+            }
+        }
+    }
+    candidates.into_iter().next()
+}
+
+fn select_temp_fallback_config(
+    hub_url: Option<&str>,
+    detected_gh: Option<&str>,
+) -> Result<Option<(AgentConfig, PathBuf)>, ConfigError> {
+    let temp_matches = find_temp_fallback_configs(hub_url);
+    if temp_matches.is_empty() {
+        return Ok(None);
+    }
+    if let Some(gh) = detected_gh {
+        for (cfg, path) in &temp_matches {
+            if clean_handle(Some(&cfg.handle)) == gh {
+                return Ok(Some((cfg.clone(), path.clone())));
+            }
+        }
+    }
+    let identities: BTreeSet<String> = temp_matches
+        .iter()
+        .map(|(c, _)| clean_handle(Some(&c.handle)))
+        .filter(|h| !h.is_empty())
+        .collect();
+    if identities.len() == 1 {
+        return Ok(temp_matches.into_iter().next());
+    }
+    Err(ConfigError::AmbiguousConfig(
+        identities.into_iter().collect(),
+    ))
+}
+
+/// Shared credential & config-path resolver used by BOTH `whoami` AND authenticated commands
+/// (`run`, `status`, `release`, `read-claim`, `read-submit`, `swarm-claim`, `swarm-submit`,
+/// `report-usage`, `verify-github`).
+///
+/// Checks explicit `AIWATCHDOGS_CONFIG_PATH`, per-handle credential file, legacy `config.json`/
+/// `node.json`, XDG config dir, private temp fallback dir, and `AIWATCHDOGS_API_TOKEN`.
+pub fn find_saved_config_and_path(
+    handle: Option<&str>,
+    hub_url: Option<&str>,
+    explicit_hub: bool,
+) -> Result<Option<(AgentConfig, Option<PathBuf>)>, ConfigError> {
+    let clean_h = clean_handle(handle);
+    let env_h = clean_handle(env::var(ENV_HANDLE).ok().as_deref());
+    let hub_hint = hub_url.unwrap_or(DEFAULT_HUB_URL);
+
+    if !clean_h.is_empty() || !env_h.is_empty() || explicit_config_path(None).is_some() {
+        let eff_h = if !clean_h.is_empty() {
+            Some(clean_h.as_str())
+        } else if !env_h.is_empty() {
+            Some(env_h.as_str())
+        } else {
+            None
+        };
+        if let Some(pinned) = explicit_config_path(None) {
+            let loaded = load_config(&pinned)?;
+            if let Some(ref cfg) = loaded {
+                if !cfg.handle.trim().is_empty() && !cfg.api_token.trim().is_empty() {
+                    return Ok(Some((cfg.clone(), Some(pinned))));
+                }
+            }
+            let effective_hub = if explicit_hub {
+                hub_hint.to_string()
+            } else {
+                loaded
+                    .as_ref()
+                    .map(|c| c.hub_url.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| hub_hint.to_string())
+            };
+            let env_tok = resolve_env_api_token(
+                &effective_hub,
+                eff_h.unwrap_or(""),
+                loaded.as_ref(),
+            );
+            if let Some(h) = eff_h {
+                if !env_tok.is_empty() {
+                    return Ok(Some((
+                        AgentConfig {
+                            handle: h.to_string(),
+                            hub_url: effective_hub,
+                            api_token: env_tok,
+                            ..Default::default()
+                        },
+                        None,
+                    )));
+                }
+            }
+            return Ok(loaded.map(|c| (c, Some(pinned))));
+        }
+
+        if let Some(h) = eff_h {
+            if let Some((found_cfg, found_path)) =
+                find_saved_config_and_path_for_handle(h, hub_url)
+            {
+                if !found_cfg.handle.trim().is_empty() && !found_cfg.api_token.trim().is_empty() {
+                    return Ok(Some((found_cfg, Some(found_path))));
+                }
+                let effective_hub = if explicit_hub {
+                    hub_hint.to_string()
+                } else if !found_cfg.hub_url.trim().is_empty() {
+                    found_cfg.hub_url.trim().to_string()
+                } else {
+                    hub_hint.to_string()
+                };
+                let env_tok = resolve_env_api_token(&effective_hub, h, Some(&found_cfg));
+                if !env_tok.is_empty() {
+                    let mut c = found_cfg;
+                    c.hub_url = effective_hub;
+                    c.api_token = env_tok;
+                    return Ok(Some((c, Some(found_path))));
+                }
+                return Ok(Some((found_cfg, Some(found_path))));
+            }
+            let env_tok = resolve_env_api_token(hub_hint, h, None);
+            if !env_tok.is_empty() {
+                return Ok(Some((
+                    AgentConfig {
+                        handle: h.to_string(),
+                        hub_url: hub_hint.to_string(),
+                        api_token: env_tok,
+                        ..Default::default()
+                    },
+                    None,
+                )));
+            }
+            return Ok(None);
+        }
+    }
+
+    // No explicit handle or config path: try primary config, GitHub disambiguation, temp fallback, env token.
+    let mut saved: Option<AgentConfig> = None;
+    let mut resolved_path: Option<PathBuf> = None;
+    match get_config_path(None, None) {
+        Ok(p) => {
+            if p.is_file() {
+                saved = load_config(&p)?;
+                resolved_path = Some(p);
+            }
+        }
+        Err(ConfigError::AmbiguousConfig(handles)) => {
+            if let Some((gh, _)) = detect_github_handle() {
+                if let Some((gh_cfg, gh_path)) =
+                    find_saved_config_and_path_for_handle(&gh, hub_url)
+                {
+                    if !gh_cfg.api_token.trim().is_empty() {
+                        return Ok(Some((gh_cfg, Some(gh_path))));
+                    }
+                }
+            }
+            return Err(ConfigError::AmbiguousConfig(handles));
+        }
+        Err(e) => return Err(e),
+    }
+
+    if let Some(ref cfg) = saved {
+        if !cfg.handle.trim().is_empty() && !cfg.api_token.trim().is_empty() {
+            return Ok(Some((cfg.clone(), resolved_path)));
+        }
+    }
+
+    let detected_gh = detect_github_handle().map(|(h, _)| h);
+    if let Some(ref gh) = detected_gh {
+        if let Some((gh_cfg, gh_path)) = find_saved_config_and_path_for_handle(gh, hub_url) {
+            if !gh_cfg.api_token.trim().is_empty() {
+                return Ok(Some((gh_cfg, Some(gh_path))));
+            }
+        }
+    }
+
+    if let Some((temp_cfg, temp_path)) =
+        select_temp_fallback_config(hub_url, detected_gh.as_deref())?
+    {
+        return Ok(Some((temp_cfg, Some(temp_path))));
+    }
+
+    let effective_hub = if explicit_hub {
+        hub_hint.to_string()
+    } else {
+        saved
+            .as_ref()
+            .map(|c| c.hub_url.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| hub_hint.to_string())
+    };
+    if let Some(ref gh) = detected_gh {
+        let env_tok = resolve_env_api_token(&effective_hub, gh, saved.as_ref());
+        if !env_tok.is_empty() {
+            return Ok(Some((
+                AgentConfig {
+                    handle: gh.clone(),
+                    hub_url: effective_hub,
+                    api_token: env_tok,
+                    ..Default::default()
+                },
+                None,
+            )));
+        }
+    }
+
+    Ok(saved.map(|c| (c, resolved_path)))
+}
+
+// ============================================================================
+// Atomic file-locked daily paid-provider spend ledger
+// ============================================================================
+
+/// Resolve the daily paid-provider spend ledger path (shared across per-handle files).
+pub fn get_spend_ledger_path(config_path: Option<&Path>) -> PathBuf {
+    let cfg_path = config_path
+        .map(Path::to_path_buf)
+        .or_else(|| get_config_path(None, None).ok())
+        .unwrap_or_else(default_config_path);
+    let mut parent = cfg_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_config_dir);
+    let is_agents_sub = parent == get_agents_dir()
+        || parent == fallback_temp_agents_dir()
+        || (parent.file_name().and_then(|s| s.to_str()) == Some(AGENTS_DIRNAME)
+            && parent
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("aiwatchdogs")));
+    if is_agents_sub {
+        if let Some(p) = parent.parent() {
+            parent = p.to_path_buf();
+        }
+    }
+    parent.join(DEFAULT_SPEND_LEDGER_FILENAME)
+}
+
+fn utc_today_iso() -> String {
+    Utc::now().format("%Y-%m-%d").to_string()
+}
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn round6(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
+}
+
+fn safe_ledger_float(val: Option<&Value>) -> f64 {
+    let Some(v) = val else {
+        return 0.0;
+    };
+    let parsed = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(f) if f.is_finite() && f >= 0.0 => f,
+        _ => 0.0,
+    }
+}
+
+fn safe_ledger_u64(val: Option<&Value>) -> u64 {
+    match val {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn prune_and_sum_reservations(entry: &mut Map<String, Value>, now_ts: f64) -> f64 {
+    let Some(raw_res) = entry.get("reservations").and_then(Value::as_object) else {
+        return 0.0;
+    };
+    let mut active = Map::new();
+    let mut total = 0.0;
+    for (rid, item) in raw_res {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let created = safe_ledger_float(obj.get("created_at"));
+        if created <= 0.0 || (now_ts - created) > RESERVATION_TTL_SECONDS {
+            continue;
+        }
+        let amt = safe_ledger_float(obj.get("amount_usd"));
+        if amt <= 0.0 {
+            continue;
+        }
+        active.insert(rid.clone(), Value::Object(obj.clone()));
+        total += amt;
+    }
+    entry.insert("reservations".to_string(), Value::Object(active));
+    round6(total)
+}
+
+fn read_ledger_dict_locked(path: &Path) -> Map<String, Value> {
+    if is_owned_regular_file(path) {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) {
+                if obj.get("daily").is_some_and(Value::is_object) {
+                    return obj;
+                }
+                obj.insert("daily".to_string(), Value::Object(Map::new()));
+                return obj;
+            }
+        }
+    }
+    let mut root = Map::new();
+    root.insert("daily".to_string(), Value::Object(Map::new()));
+    root
+}
+
+fn prune_old_ledger_days(daily: &mut Map<String, Value>) {
+    if daily.len() <= 30 {
+        return;
+    }
+    let mut keys: Vec<String> = daily.keys().cloned().collect();
+    keys.sort();
+    let drop_count = keys.len().saturating_sub(30);
+    for stale in keys.into_iter().take(drop_count) {
+        daily.remove(&stale);
+    }
+}
+
+fn canonicalize_ledger_json(root: &Map<String, Value>) -> Result<String, ConfigError> {
+    fn sort_val(v: &Value) -> Value {
+        match v {
+            Value::Object(m) => {
+                let sorted: BTreeMap<String, Value> =
+                    m.iter().map(|(k, v)| (k.clone(), sort_val(v))).collect();
+                let mut out = Map::new();
+                for (k, sv) in sorted {
+                    out.insert(k, sv);
+                }
+                Value::Object(out)
+            }
+            Value::Array(a) => Value::Array(a.iter().map(sort_val).collect()),
+            other => other.clone(),
+        }
+    }
+    let s = serde_json::to_string_pretty(&sort_val(&Value::Object(root.clone())))
+        .map_err(|e| ConfigError::InvalidValue(e.to_string()))?;
+    Ok(format!("{s}\n"))
+}
+
+fn random_reservation_id() -> String {
+    let mut bytes = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    format!("res-{}", hex::encode(bytes))
+}
+
+/// Load cumulative recorded (+ active non-expired reserved) paid-provider USD spend for a UTC date.
+pub fn load_daily_spend(ledger_path: &Path, date_utc: Option<&str>) -> f64 {
+    if !is_owned_regular_file(ledger_path) {
+        return 0.0;
+    }
+    let day_key = date_utc.map(ToString::to_string).unwrap_or_else(utc_today_iso);
+    let Ok(raw) = fs::read_to_string(ledger_path) else {
+        return 0.0;
+    };
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
+        return 0.0;
+    };
+    let Some(entry) = root
+        .get("daily")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get(&day_key))
+        .and_then(Value::as_object)
+    else {
+        return 0.0;
+    };
+    let spent = safe_ledger_float(entry.get("spent_usd"));
+    let mut entry_copy = entry.clone();
+    let reserved = prune_and_sum_reservations(&mut entry_copy, now_unix_secs());
+    round6(spent + reserved)
+}
+
+/// Atomically reserve estimated paid-provider spend under exclusive `fs2` file lock BEFORE
+/// dispatching an API call. Returns `(allowed, effective_daily_spent_usd, reservation_id)`.
+pub fn reserve_daily_spend(
+    ledger_path: &Path,
+    estimated_usd: f64,
+    daily_max_usd: f64,
+    provider: &str,
+    model: &str,
+    date_utc: Option<&str>,
+) -> Result<(bool, f64, Option<String>), ConfigError> {
+    if !estimated_usd.is_finite() || estimated_usd < 0.0 {
+        return Err(ConfigError::InvalidValue(format!(
+            "Invalid estimated_usd for reservation: {estimated_usd}"
+        )));
+    }
+    if !daily_max_usd.is_finite() || daily_max_usd < 0.0 {
+        return Err(ConfigError::InvalidValue(format!(
+            "Invalid daily_max_usd for reservation: {daily_max_usd}"
+        )));
+    }
+    let day_key = date_utc.map(ToString::to_string).unwrap_or_else(utc_today_iso);
+    let est = round6(estimated_usd);
+
+    let _lock = acquire_file_lock(ledger_path)?;
+    let mut root = read_ledger_dict_locked(ledger_path);
+    let daily = root
+        .entry("daily".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| ConfigError::InvalidValue("Corrupt ledger daily map".into()))?;
+
+    let mut entry = daily
+        .get(&day_key)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut m = Map::new();
+            m.insert("spent_usd".into(), json!(0.0));
+            m.insert("calls".into(), json!(0));
+            m.insert("by_provider".into(), Value::Object(Map::new()));
+            m.insert("reservations".into(), Value::Object(Map::new()));
+            m
+        });
+
+    let spent = safe_ledger_float(entry.get("spent_usd"));
+    let now_ts = now_unix_secs();
+    let reserved = prune_and_sum_reservations(&mut entry, now_ts);
+    let effective = round6(spent + reserved);
+
+    if effective + est > daily_max_usd + 1e-12 {
+        return Ok((false, effective, None));
+    }
+
+    let res_id = random_reservation_id();
+    let reservations = entry
+        .entry("reservations".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut();
+    if let Some(rmap) = reservations {
+        rmap.insert(
+            res_id.clone(),
+            json!({
+                "amount_usd": est,
+                "created_at": now_ts,
+                "provider": provider,
+                "model": model,
+            }),
+        );
+    }
+    entry.insert("spent_usd".into(), json!(round6(spent)));
+    let calls = safe_ledger_u64(entry.get("calls"));
+    entry.insert("calls".into(), json!(calls));
+    if !entry.get("by_provider").is_some_and(Value::is_object) {
+        entry.insert("by_provider".into(), Value::Object(Map::new()));
+    }
+    entry.insert(
+        "updated_at".into(),
+        Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)),
+    );
+    daily.insert(day_key, Value::Object(entry));
+    prune_old_ledger_days(daily);
+
+    let payload = canonicalize_ledger_json(&root)?;
+    atomic_write_text_0600(ledger_path, &payload)?;
+    Ok((true, round6(effective + est), Some(res_id)))
+}
+
+/// Atomically release a prior spend reservation and record actual spend (when `succeeded`) under lock.
+pub fn reconcile_daily_spend(
+    ledger_path: &Path,
+    reservation_id: Option<&str>,
+    actual_usd: f64,
+    provider: &str,
+    model: &str,
+    succeeded: bool,
+    date_utc: Option<&str>,
+) -> Result<f64, ConfigError> {
+    let day_key = date_utc.map(ToString::to_string).unwrap_or_else(utc_today_iso);
+    let delta = if succeeded && actual_usd.is_finite() && actual_usd >= 0.0 {
+        actual_usd
+    } else {
+        0.0
+    };
+
+    let _lock = acquire_file_lock(ledger_path)?;
+    let mut root = read_ledger_dict_locked(ledger_path);
+    let daily = root
+        .entry("daily".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| ConfigError::InvalidValue("Corrupt ledger daily map".into()))?;
+
+    let mut entry = daily
+        .get(&day_key)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut m = Map::new();
+            m.insert("spent_usd".into(), json!(0.0));
+            m.insert("calls".into(), json!(0));
+            m.insert("by_provider".into(), Value::Object(Map::new()));
+            m.insert("reservations".into(), Value::Object(Map::new()));
+            m
+        });
+
+    if let Some(rid) = reservation_id {
+        if let Some(rmap) = entry.get_mut("reservations").and_then(Value::as_object_mut) {
+            rmap.remove(rid);
+        }
+    }
+    let remaining_reserved = prune_and_sum_reservations(&mut entry, now_unix_secs());
+
+    let prev_spent = safe_ledger_float(entry.get("spent_usd"));
+    let new_spent = if succeeded {
+        let ns = round6(prev_spent + delta);
+        entry.insert("spent_usd".into(), json!(ns));
+        let prev_calls = safe_ledger_u64(entry.get("calls"));
+        entry.insert("calls".into(), json!(prev_calls.saturating_add(1)));
+        let prov_key = format!("{provider}/{model}");
+        let by_prov = entry
+            .entry("by_provider".to_string())
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut();
+        if let Some(bp) = by_prov {
+            let prev_p = safe_ledger_float(bp.get(&prov_key));
+            bp.insert(prov_key, json!(round6(prev_p + delta)));
+        }
+        ns
+    } else {
+        let ns = round6(prev_spent);
+        entry.insert("spent_usd".into(), json!(ns));
+        ns
+    };
+
+    entry.insert(
+        "updated_at".into(),
+        Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)),
+    );
+    daily.insert(day_key, Value::Object(entry));
+    prune_old_ledger_days(daily);
+
+    let payload = canonicalize_ledger_json(&root)?;
+    atomic_write_text_0600(ledger_path, &payload)?;
+    Ok(round6(new_spent + remaining_reserved))
+}
+
+/// Atomically add a paid-provider call's USD cost directly to the daily spend ledger.
+pub fn record_daily_spend(
+    ledger_path: &Path,
+    amount_usd: f64,
+    provider: &str,
+    model: &str,
+    date_utc: Option<&str>,
+) -> Result<f64, ConfigError> {
+    if !amount_usd.is_finite() || amount_usd < 0.0 {
+        return Err(ConfigError::InvalidValue(format!(
+            "Invalid amount_usd for spend ledger: {amount_usd}"
+        )));
+    }
+    reconcile_daily_spend(ledger_path, None, amount_usd, provider, model, true, date_utc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn debug_redacts_api_token_and_mask_token_short_values() {
+        assert_eq!(mask_token(""), "(not registered)");
+        assert_eq!(mask_token("short12chars"), "***");
+        assert_eq!(mask_token("awd_1234567890abcdef"), "awd_12...cdef");
+
+        let cfg = AgentConfig {
+            handle: "civic-user".into(),
+            api_token: "super-secret-bearer-token-9999".into(),
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-bearer-token-9999"));
+        assert!(dbg.contains("super-...9999"));
+    }
+
+    #[test]
+    fn validate_hub_url_enforces_rules() {
+        assert!(validate_hub_url("https://aiwatchdogs.in").is_ok());
+        assert!(validate_hub_url("http://127.0.0.1:8000").is_ok());
+        assert!(validate_hub_url("http://localhost:8000/").is_ok());
+        assert!(validate_hub_url("http://aiwatchdogs.in").is_err());
+        assert!(validate_hub_url("https://aiwatchdogs.in?foo=1").is_err());
+        assert!(validate_hub_url("https://aiwatchdogs.in#frag").is_err());
+        assert!(validate_hub_url("https://user:pass@aiwatchdogs.in").is_err());
+        assert!(validate_hub_url("ftp://aiwatchdogs.in").is_err());
+    }
+
+    #[test]
+    fn does_not_chmod_existing_non_app_dir_when_writing_config() {
+        let tmp = TempDir::new().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let target = tmp.path().join("custom.json");
+        let cfg = AgentConfig {
+            handle: "civic-auditor".into(),
+            api_token: "awd_secret_token_12345".into(),
+            ..Default::default()
+        };
+        save_config(&cfg, Some(&target)).expect("save_config");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(tmp.path()).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o755, "must NOT chmod 0700 an existing non-app dir");
+            let file_mode = fs::metadata(&target).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "credential file must be 0600");
+        }
+    }
+
+    #[test]
+    fn atomic_daily_spend_ledger_reserves_reconciles_and_recovers_corrupt_json() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ledger = tmp.path().join("spend_ledger.json");
+        fs::write(&ledger, "{corrupt json").expect("write corrupt");
+
+        let (ok1, eff1, rid1) =
+            reserve_daily_spend(&ledger, 0.30, 0.50, "gemini", "gemini-2.5-flash", Some("2026-12-01"))
+                .expect("reserve 1");
+        assert!(ok1);
+        assert!((eff1 - 0.30).abs() < 1e-6);
+        assert!(rid1.is_some());
+
+        let (ok2, eff2, rid2) =
+            reserve_daily_spend(&ledger, 0.30, 0.50, "gemini", "gemini-2.5-flash", Some("2026-12-01"))
+                .expect("reserve 2 blocked");
+        assert!(!ok2);
+        assert!((eff2 - 0.30).abs() < 1e-6);
+        assert!(rid2.is_none());
+
+        let after = reconcile_daily_spend(
+            &ledger,
+            rid1.as_deref(),
+            0.12,
+            "gemini",
+            "gemini-2.5-flash",
+            true,
+            Some("2026-12-01"),
+        )
+        .expect("reconcile");
+        assert!((after - 0.12).abs() < 1e-6);
+        assert!((load_daily_spend(&ledger, Some("2026-12-01")) - 0.12).abs() < 1e-6);
+    }
+}

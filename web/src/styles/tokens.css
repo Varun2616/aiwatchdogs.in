@@ -293,7 +293,7 @@
   --x-7a3a00: #7A3A00;
   --x-7d2618: #7D2618;
   --x-7d776d: #7D776D;
-  --x-7ee081: #1B7A1F;
+  --x-7ee081: #7EE081;   /* light-mode live count on #181715 swarm hub disc (>= 11:1 contrast) */
   --x-8a1c0c: #8A1C0C;
   --x-8a2c17: #8A2C17;
   --x-8a5a00: #8A5A00;
@@ -610,7 +610,7 @@
   --x-7a3a00: #DC9364;
   --x-7d2618: #F28F7D;
   --x-7d776d: #7F7F7F;
-  --x-7ee081: #1B7A1F;   /* count on the ivory swarm hub disc */
+  --x-7ee081: #146618;   /* count on the ivory swarm hub disc (>= 6:1 contrast) */
   --x-8a1c0c: #F9836E;
   --x-8a2c17: #EA836B;
   --x-8a5a00: #B7843C;

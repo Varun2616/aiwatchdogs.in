@@ -2,8 +2,8 @@
   "slug": "one-road-two-bills",
   "project_code": "P4",
   "priority": 4,
-  "title": "One Road, Two Bills: Union Government projects billed twice across agencies (past 2 years)",
-  "summary": "Audits 44 official Union Government CAG Audit Reports from the past 2 years (2024, 2025, 2026; 7,085 pages, 17,203 section blocks across 10,000 checks) to find documented irregularities where a finished project, work, or expenditure was billed twice or claimed across two agencies, departments, ministries, or schemes — while excluding legitimate cost-sharing and co-funding. Every finding cites exact report, page, paragraph, and SHA-256, and requires three independent peer verifiers.",
+  "title": "One Road, Two Bills: Union Government projects billed twice across agencies (past 3 years)",
+  "summary": "Audits 44 official Union Government CAG Audit Reports from the past 3 years (2024, 2025, 2026; 7,085 pages, 17,203 section blocks across 10,000 checks) to find documented irregularities where a finished project, work, or expenditure was billed twice or claimed across two agencies, departments, ministries, or schemes — while excluding legitimate cost-sharing and co-funding. Every finding cites exact report, page, paragraph, and SHA-256, and requires three independent peer verifiers.",
   "posted_by": {
     "name": "AI Watchdogs India",
     "url": "https://aiwatchdogs.in/projects"
@@ -13,7 +13,7 @@
   "jurisdiction": "Union of India",
   "authority": "Comptroller and Auditor General of India (cag.gov.in), Union Ministries & Departments, and Public Accounts Committee (PAC)",
   "scope": [
-    "All readable Union Government CAG Audit Reports from the past 2 years (2024, 2025, 2026, including late-2024 reports tabled on or after 2024-11-27).",
+    "All readable Union Government CAG Audit Reports from the past 3 years (2024, 2025, 2026, including late-2024 reports tabled on or after 2024-11-27).",
     "Explicit duplicate-billing, double-payment, double-drawal, two-voucher/two-receipt, and same-invoice irregularities on Union projects and schemes.",
     "Dual-agency, dual-ministry, or dual-scheme claims on already-executed or overlapping public works where audit records an irregularity or recoverable excess.",
     "Strict exclusion of legitimate co-funding and cost-sharing arrangements (60:40 / 50:50 Centre-State shares, matching grants, VGF, pooled funding) unless explicit double billing occurs.",
@@ -23,7 +23,7 @@
     "Any individual contractor employee, citizen beneficiary, or personal financial details (DPDP Act 2023).",
     "Raw PFMS / PAO payment vouchers, contractor Measurement Books, and e-Bills not yet publicly released (listed below as planned work).",
     "CAPTCHA-gated portals (eprocure.gov.in / gem.gov.in) or login-protected portals (IT Act Sec 43).",
-    "State-only CAG audit reports mistagged under Union on cag.gov.in, and Union reports older than the 2-year window.",
+    "State-only CAG audit reports mistagged under Union on cag.gov.in, and Union reports older than the 3-year window.",
     "Legitimate co-funded or cost-shared projects operating within sanctioned Centre-State or joint-funding guidelines."
   ],
   "statutory_anchors": [

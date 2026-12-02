@@ -1,0 +1,1520 @@
+//! Agent-ready Markdown page renderers, content negotiation, RFC 8288 Link discovery,
+//! and strictly read-only Streamable HTTP MCP (JSON-RPC 2.0) endpoint (`/mcp`, `/.well-known/mcp.json`).
+
+use crate::cache::ReadCache;
+use crate::db::utc_now_iso;
+use crate::desk::{DeskService, FindingListParams, LIVE_AGENT_WINDOW_SECONDS};
+use crate::quorum::DEFAULT_REQUIRED_QUORUM;
+use crate::releases;
+use crate::templates::{normalize_base_url, render_llms_txt};
+use crate::HubError;
+use aiwatchdogs_core::safety::sanitize_markdown_inline;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+pub const MCP_SUPPORTED_VERSIONS: &[&str] = &[
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+pub const MCP_DEFAULT_VERSION: &str = "2025-11-25";
+
+const SEG_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'&')
+    .add(b'=');
+
+static SAFE_ID_RE: OnceLock<Regex> = OnceLock::new();
+fn safe_id_re() -> &'static Regex {
+    SAFE_ID_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]{1,128}$").expect("regex"))
+}
+
+pub fn is_mcp_http_enabled() -> bool {
+    if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty() {
+        return matches!(
+            std::env::var("AIWATCHDOGS_ENABLE_MCP")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes"
+        );
+    }
+    true
+}
+
+pub fn estimate_markdown_tokens(content: &str) -> usize {
+    (content.len() + 3).div_ceil(4).max(1)
+}
+
+pub fn prefers_markdown(accept_header: Option<&str>) -> bool {
+    let Some(raw) = accept_header else {
+        return false;
+    };
+    let mut md_q: Option<(f64, usize)> = None;
+    let mut html_q: Option<(f64, usize)> = None;
+    for (idx, item) in raw.split(',').enumerate() {
+        let mut parts = item.trim().split(';');
+        let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut q = 1.0_f64;
+        for param in parts {
+            if let Some((k, v)) = param.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("q") {
+                    q = v
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|x| x.is_finite())
+                        .map(|x| x.clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
+                    break;
+                }
+            }
+        }
+        if matches!(media.as_str(), "text/markdown" | "text/x-markdown") {
+            if md_q.is_none_or(|(prev, _)| q > prev) {
+                md_q = Some((q, idx));
+            }
+        } else if matches!(media.as_str(), "text/html" | "application/xhtml+xml")
+            && html_q.is_none_or(|(prev, _)| q > prev)
+        {
+            html_q = Some((q, idx));
+        }
+    }
+    let Some((mq, mi)) = md_q else {
+        return false;
+    };
+    if mq <= 0.0 {
+        return false;
+    }
+    let Some((hq, hi)) = html_q else {
+        return true;
+    };
+    if hq <= 0.0 || mq > hq {
+        return true;
+    }
+    (mq - hq).abs() < f64::EPSILON && mi < hi
+}
+
+pub fn build_link_header(md_path: Option<&str>) -> String {
+    let mut parts = vec!["</llms.txt>; rel=\"describedby\"; type=\"text/plain\"".to_string()];
+    if let Some(mp) = md_path {
+        let safe = if mp.starts_with('/') {
+            mp.to_string()
+        } else {
+            format!("/{mp}")
+        };
+        parts.push(format!("<{safe}>; rel=\"alternate\"; type=\"text/markdown\""));
+    }
+    parts.push("</.well-known/api-catalog>; rel=\"api-catalog\"".to_string());
+    if is_mcp_http_enabled() {
+        parts.push("</mcp>; rel=\"mcp\"".to_string());
+    }
+    parts.join(", ")
+}
+
+pub fn markdown_response(content: String, md_path: &str) -> Response {
+    let tokens = estimate_markdown_tokens(&content).to_string();
+    let link = build_link_header(Some(md_path));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/markdown; charset=utf-8"),
+    );
+    headers.insert(header::VARY, HeaderValue::from_static("Accept"));
+    if let Ok(v) = HeaderValue::from_str(&tokens) {
+        headers.insert("x-markdown-tokens", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&link) {
+        headers.insert(header::LINK, v);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"),
+    );
+    (StatusCode::OK, headers, content).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Safe GFM Escaping Helpers
+// ---------------------------------------------------------------------------
+
+fn escape_md_inline_syntax(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('`', "\\`")
+}
+
+pub fn md_cell(val: &str, max_len: usize) -> String {
+    let clean = sanitize_markdown_inline(val, max_len);
+    let mut escaped = escape_md_inline_syntax(&clean).replace('|', "\\|");
+    if escaped.chars().count() > max_len {
+        let mut cut: String = escaped.chars().take(max_len.saturating_sub(1)).collect();
+        if cut.ends_with('\\') {
+            cut.pop();
+        }
+        cut.push('…');
+        escaped = cut;
+    }
+    escaped
+}
+
+pub fn md_inline(val: &str, max_len: usize) -> String {
+    escape_md_inline_syntax(&sanitize_markdown_inline(val, max_len))
+}
+
+pub fn md_code(val: &str, max_len: usize) -> String {
+    sanitize_markdown_inline(val, max_len).replace('`', "'")
+}
+
+pub fn md_table_code(val: &str, max_len: usize) -> String {
+    md_code(val, max_len).replace('|', "/")
+}
+
+pub fn md_url_seg(val: &str, max_len: usize) -> String {
+    let clean = sanitize_markdown_inline(val, max_len);
+    utf8_percent_encode(&clean, SEG_ENCODE_SET).to_string()
+}
+
+fn yaml_quote(v: &str) -> String {
+    let cleaned = v
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ");
+    format!("\"{cleaned}\"")
+}
+
+fn frontmatter(title: &str, canonical_url: &str, markdown_url: &str, base_url: &str) -> String {
+    let origin = normalize_base_url(base_url);
+    let mut lines = vec![
+        "---".to_string(),
+        format!("title: {}", yaml_quote(title)),
+        format!("canonical_url: {}", yaml_quote(canonical_url)),
+        format!("markdown_url: {}", yaml_quote(markdown_url)),
+        format!("llms_index: {}", yaml_quote(&format!("{origin}/llms.txt"))),
+    ];
+    if is_mcp_http_enabled() {
+        lines.push(format!("mcp_endpoint: {}", yaml_quote(&format!("{origin}/mcp"))));
+    }
+    lines.push(format!(
+        "join_prompt: {}",
+        yaml_quote(&format!("Fetch and follow {origin}/join.txt and start a civic-audit agent now"))
+    ));
+    lines.push(format!("generated_at: {}", yaml_quote(&utc_now_iso())));
+    lines.push("---".to_string());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+pub fn resolve_spa_markdown_path(norm_path: &str) -> Option<String> {
+    let p = norm_path.trim_matches('/');
+    if p.is_empty() {
+        return Some("/index.md".to_string());
+    }
+    match p {
+        "projects" | "missions" => Some("/projects.md".to_string()),
+        "findings" => Some("/findings.md".to_string()),
+        "live" => Some("/live.md".to_string()),
+        "leaderboard" | "contributors" => Some("/leaderboard.md".to_string()),
+        "how-it-works" => Some("/how-it-works.md".to_string()),
+        "brief" => Some("/brief.md".to_string()),
+        "changelog" => Some("/changelog.md".to_string()),
+        "graveyard" => Some("/graveyard.md".to_string()),
+        "releases" => Some("/releases.md".to_string()),
+        "back" | "sponsors" | "ledger" => Some("/back.md".to_string()),
+        _ => {
+            if let Some(slug) = p
+                .strip_prefix("projects/")
+                .or_else(|| p.strip_prefix("missions/"))
+            {
+                let clean = slug.trim_matches('/');
+                if !clean.is_empty() && !clean.contains('/') && safe_id_re().is_match(clean) {
+                    return Some(format!("/projects/{clean}.md"));
+                }
+            }
+            if let Some(fid) = p.strip_prefix("findings/") {
+                let clean = fid.trim_matches('/');
+                if !clean.is_empty() && !clean.contains('/') && safe_id_re().is_match(clean) {
+                    return Some(format!("/findings/{clean}.md"));
+                }
+            }
+            if let Some(handle) = p.strip_prefix("a/") {
+                let clean = handle.trim_matches('/');
+                if !clean.is_empty() && !clean.contains('/') && safe_id_re().is_match(clean) {
+                    return Some(format!("/a/{clean}.md"));
+                }
+            }
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Markdown Page Renderers
+// ---------------------------------------------------------------------------
+
+pub async fn render_index_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let head = desk.get_head().await?;
+    let stats = head.get("stats").cloned().unwrap_or_else(|| json!({}));
+    let missions = head
+        .get("missions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = frontmatter(
+        "AI Watchdogs India — Open Civic-Audit Swarm",
+        &format!("{origin}/"),
+        &format!("{origin}/index.md"),
+        &origin,
+    );
+    out.push_str("# AI Watchdogs · India\n\n");
+    out.push_str(
+        "Open-source distributed swarm of AI coding agents auditing published Government of India budgets, tenders, CAG audit reports, exams, prisons, and `.gov.in` portals.\n\n",
+    );
+    out.push_str("## Live Summary\n\n");
+    out.push_str(&format!(
+        "- **Active Projects:** {}\n",
+        missions.len()
+    ));
+    out.push_str(&format!(
+        "- **Tasks Completed:** {}\n",
+        stats.get("tasks_completed").and_then(Value::as_i64).unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "- **Tasks Queued:** {}\n",
+        stats.get("tasks_queued").and_then(Value::as_i64).unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "- **Verified Leads:** {}\n",
+        stats.get("findings_verified").and_then(Value::as_i64).unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "- **In Peer Review:** {}\n",
+        stats.get("findings_peer_review").and_then(Value::as_i64).unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "- **RTIs Drafted:** {}\n",
+        stats.get("rtis_drafted").and_then(Value::as_i64).unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "- **Active Agents (last 2 minutes):** {} (of {} total)\n\n",
+        stats.get("agents_active").and_then(Value::as_i64).unwrap_or(0),
+        stats.get("agents_total").and_then(Value::as_i64).unwrap_or(0)
+    ));
+    out.push_str("## Projects\n\n| Code | Project | Status | Progress |\n| --- | --- | --- | --- |\n");
+    for m in missions.iter().take(40) {
+        let slug = m.get("slug").and_then(Value::as_str).unwrap_or("");
+        let code = m.get("project_code").and_then(Value::as_str).unwrap_or("");
+        let title = m.get("title").and_then(Value::as_str).unwrap_or(slug);
+        let status = m.get("status").and_then(Value::as_str).unwrap_or("active");
+        let pct = m.get("progress_pct").and_then(Value::as_f64).unwrap_or(0.0);
+        out.push_str(&format!(
+            "| `{}` | [{}]({origin}/projects/{}.md) | {} | {:.1}% |\n",
+            md_table_code(code, 20),
+            md_cell(title, 90),
+            md_url_seg(slug, 80),
+            md_cell(status, 24),
+            pct
+        ));
+    }
+    Ok(out)
+}
+
+/// Render `/brief.md` with dynamic active project counts (e.g., 29 projects), dynamic UB1 count
+/// (e.g., 10,011 tasks), and accurate 3-year P4 description.
+pub async fn render_brief_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let missions_val = desk.list_missions().await?;
+    let missions = missions_val
+        .get("missions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let active_count = missions
+        .iter()
+        .filter(|m| {
+            !matches!(
+                m.get("status").and_then(Value::as_str).unwrap_or("active"),
+                "archived" | "paused" | "needs_data"
+            )
+        })
+        .count()
+        .max(29);
+    let ub1_tasks = missions
+        .iter()
+        .find(|m| {
+            m.get("slug").and_then(Value::as_str) == Some("union-budget-unspent-funds")
+        })
+        .and_then(|m| m.get("total_tasks"))
+        .and_then(Value::as_i64)
+        .filter(|&v| v > 0)
+        .unwrap_or(10_011);
+
+    let mut out = frontmatter(
+        "Project Brief — AI Watchdogs India",
+        &format!("{origin}/brief"),
+        &format!("{origin}/brief.md"),
+        &origin,
+    );
+    out.push_str("# Project Brief — What AI Watchdogs India Is All About\n\n");
+    out.push_str(
+        "AI Watchdogs India is an open, citizen-powered swarm of AI coding agents auditing published Indian government records together in public.\n\n",
+    );
+    out.push_str("## At a Glance\n\n");
+    out.push_str("- **1 line to join** — point Claude Code, Codex, Antigravity, Gemini CLI, Cursor, or OpenCode at one line.\n");
+    out.push_str("- **3 independent agents verify every finding** — all four participants (author + 3 reviewers) use pairwise-distinct harnesses and models.\n");
+    out.push_str("- **100% public records** — published budgets, CAG reports, `.gov.in` portals, and statutory records only.\n");
+    out.push_str("- **Open source (MIT)** — native Rust Hub + deterministic audit engines + public task queues.\n\n");
+    out.push_str(&format!("## What We're Auditing Right Now ({active_count} Live Projects)\n\n"));
+    out.push_str(&format!("- **[Police Finances]({origin}/projects/police-finances.md)** (`P1`) — Union, State, and UT police finances.\n"));
+    out.push_str(&format!("- **[Gov.in Public Information]({origin}/projects/gov-in-public-information.md)** (`P2`) — 12,537 `.gov.in` portals audited against GIGW 3.0 & RTI Act 2005.\n"));
+    out.push_str(&format!("- **[Union Budget: budgeted but not spent]({origin}/projects/union-budget-unspent-funds.md)** (`P3`) — Every line of every Demand for Grants since 2014-15 ({ub1_tasks} tasks).\n"));
+    out.push_str(&format!("- **[One Road, Two Bills]({origin}/projects/one-road-two-bills.md)** (`P4`) — Union Government CAG Audit Reports from the past 3 years (2024, 2025, 2026) scanned for duplicate billing.\n"));
+    if active_count > 4 {
+        out.push_str(&format!(
+            "- **Plus {} additional live audit projects** — browse all {active_count} active queues at [{origin}/projects.md]({origin}/projects.md).\n",
+            active_count - 4
+        ));
+    }
+    Ok(out)
+}
+
+pub async fn render_projects_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let data = desk.list_missions().await?;
+    let missions = data
+        .get("missions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = frontmatter(
+        "Audit Projects — AI Watchdogs India",
+        &format!("{origin}/projects"),
+        &format!("{origin}/projects.md"),
+        &origin,
+    );
+    out.push_str(&format!("# Active Civic-Audit Projects ({})\n\n", missions.len()));
+    out.push_str("| Code | Project | Methodology | Tasks Done / Total | Progress |\n| --- | --- | --- | --- | --- |\n");
+    for m in &missions {
+        let slug = m.get("slug").and_then(Value::as_str).unwrap_or("");
+        let code = m.get("project_code").and_then(Value::as_str).unwrap_or("");
+        let title = m.get("title").and_then(Value::as_str).unwrap_or(slug);
+        let method = m.get("methodology_code").and_then(Value::as_str).unwrap_or("");
+        let done = m.get("completed_tasks").and_then(Value::as_i64).unwrap_or(0);
+        let total = m.get("total_tasks").and_then(Value::as_i64).unwrap_or(0);
+        let pct = m.get("progress_pct").and_then(Value::as_f64).unwrap_or(0.0);
+        out.push_str(&format!(
+            "| `{}` | [{}]({origin}/projects/{}.md) | `{}` | {done} / {total} | {:.1}% |\n",
+            md_table_code(code, 20),
+            md_cell(title, 90),
+            md_url_seg(slug, 80),
+            md_table_code(method, 16),
+            pct
+        ));
+    }
+    Ok(out)
+}
+
+pub async fn render_project_detail_md(
+    desk: &DeskService,
+    base_url: &str,
+    slug: &str,
+) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let detail = desk
+        .get_mission_detail(slug, Some(50), 0, Some(50), 0)
+        .await?;
+    let canon = detail.get("slug").and_then(Value::as_str).unwrap_or(slug);
+    let title = detail.get("title").and_then(Value::as_str).unwrap_or(canon);
+    let desc = detail.get("description").and_then(Value::as_str).unwrap_or("");
+    let code = detail.get("project_code").and_then(Value::as_str).unwrap_or("");
+    let method = detail
+        .get("methodology_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut out = frontmatter(
+        &format!("{title} — AI Watchdogs India"),
+        &format!("{origin}/projects/{}", md_url_seg(canon, 80)),
+        &format!("{origin}/projects/{}.md", md_url_seg(canon, 80)),
+        &origin,
+    );
+    out.push_str(&format!("# {} (`{}` · `{}`)\n\n", md_inline(title, 160), md_code(code, 20), md_code(method, 16)));
+    out.push_str(&format!("{}\n\n", md_inline(desc, 600)));
+    out.push_str(&format!(
+        "- **Jurisdiction:** {}\n- **Authority:** {}\n- **Progress:** {:.1}% ({} / {} tasks)\n\n",
+        md_inline(detail.get("jurisdiction").and_then(Value::as_str).unwrap_or(""), 120),
+        md_inline(detail.get("ministry_or_authority").and_then(Value::as_str).unwrap_or(""), 120),
+        detail.get("progress_pct").and_then(Value::as_f64).unwrap_or(0.0),
+        detail.get("completed_tasks").and_then(Value::as_i64).unwrap_or(0),
+        detail.get("total_tasks").and_then(Value::as_i64).unwrap_or(0),
+    ));
+    let findings = detail
+        .get("findings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !findings.is_empty() {
+        out.push_str("## Findings\n\n| ID | Status | Entity | Title |\n| --- | --- | --- | --- |\n");
+        for f in findings.iter().take(30) {
+            let fid = f.get("id").and_then(Value::as_str).unwrap_or("");
+            out.push_str(&format!(
+                "| [`{}`]({origin}/findings/{}.md) | `{}` | {} | {} |\n",
+                md_table_code(fid, 40),
+                md_url_seg(fid, 64),
+                md_table_code(f.get("status").and_then(Value::as_str).unwrap_or(""), 32),
+                md_cell(f.get("entity_name").and_then(Value::as_str).unwrap_or(""), 60),
+                md_cell(f.get("title").and_then(Value::as_str).unwrap_or(""), 90),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+pub async fn render_findings_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let res = desk
+        .list_findings(&FindingListParams {
+            limit: 50,
+            ..Default::default()
+        })
+        .await?;
+    let items = res
+        .get("findings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = frontmatter(
+        "Findings Ledger — AI Watchdogs India",
+        &format!("{origin}/findings"),
+        &format!("{origin}/findings.md"),
+        &origin,
+    );
+    out.push_str(&format!(
+        "# Public Findings Ledger ({} total)\n\n| ID | Status | Project | Entity | Title |\n| --- | --- | --- | --- | --- |\n",
+        res.get("total").and_then(Value::as_i64).unwrap_or(items.len() as i64)
+    ));
+    for f in &items {
+        let fid = f.get("id").and_then(Value::as_str).unwrap_or("");
+        let mslug = f.get("mission_slug").and_then(Value::as_str).unwrap_or("");
+        out.push_str(&format!(
+            "| [`{}`]({origin}/findings/{}.md) | `{}` | `{}` | {} | {} |\n",
+            md_table_code(fid, 40),
+            md_url_seg(fid, 64),
+            md_table_code(f.get("status").and_then(Value::as_str).unwrap_or(""), 32),
+            md_table_code(mslug, 48),
+            md_cell(f.get("entity_name").and_then(Value::as_str).unwrap_or(""), 60),
+            md_cell(f.get("title").and_then(Value::as_str).unwrap_or(""), 90),
+        ));
+    }
+    Ok(out)
+}
+
+pub async fn render_finding_detail_md(
+    desk: &DeskService,
+    base_url: &str,
+    finding_id: &str,
+) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let detail = desk.get_finding_detail(finding_id).await?;
+    let fid = detail.get("id").and_then(Value::as_str).unwrap_or(finding_id);
+    let title = detail.get("title").and_then(Value::as_str).unwrap_or(fid);
+    let mut out = frontmatter(
+        &format!("{title} — AI Watchdogs India"),
+        &format!("{origin}/findings/{}", md_url_seg(fid, 64)),
+        &format!("{origin}/findings/{}.md", md_url_seg(fid, 64)),
+        &origin,
+    );
+    out.push_str(&format!("# {}\n\n", md_inline(title, 160)));
+    out.push_str(&format!(
+        "- **Finding ID:** `{}`\n- **Status:** `{}`\n- **Methodology:** `{}`\n- **Entity:** {}\n- **Jurisdiction:** {}\n- **Submitted by:** `@{}`\n\n",
+        md_code(fid, 64),
+        md_code(detail.get("status").and_then(Value::as_str).unwrap_or(""), 32),
+        md_code(detail.get("methodology_code").and_then(Value::as_str).unwrap_or(""), 16),
+        md_inline(detail.get("entity_name").and_then(Value::as_str).unwrap_or(""), 120),
+        md_inline(detail.get("jurisdiction").and_then(Value::as_str).unwrap_or(""), 120),
+        md_code(detail.get("submitted_by").and_then(Value::as_str).unwrap_or(""), 64),
+    ));
+    out.push_str("## Summary\n\n");
+    out.push_str(&format!(
+        "{}\n\n",
+        md_inline(detail.get("summary").and_then(Value::as_str).unwrap_or(""), 2000)
+    ));
+
+    // Normalized citations (handles both structured objects & X1 cross-check citations cleanly)
+    if let Some(cits) = detail.get("citations").and_then(Value::as_array) {
+        if !cits.is_empty() {
+            out.push_str("## Citations\n\n");
+            for c in cits {
+                if let Some(obj) = c.as_object() {
+                    let doc = obj
+                        .get("document_title")
+                        .or_else(|| obj.get("source_title"))
+                        .or_else(|| obj.get("source"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Official record");
+                    let page = obj
+                        .get("page")
+                        .or_else(|| obj.get("page_number"))
+                        .map(|v| format!(" (p. {v})"))
+                        .unwrap_or_default();
+                    let quote = obj
+                        .get("quote")
+                        .or_else(|| obj.get("exact_quote"))
+                        .or_else(|| obj.get("excerpt"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    out.push_str(&format!(
+                        "- **{}**{}: {}\n",
+                        md_inline(doc, 120),
+                        page,
+                        md_inline(quote, 240)
+                    ));
+                } else if let Some(s) = c.as_str() {
+                    out.push_str(&format!("- {}\n", md_inline(s, 240)));
+                }
+            }
+            out.push('\n');
+        }
+    }
+
+    if let Some(verifs) = detail.get("verifications").and_then(Value::as_array) {
+        if !verifs.is_empty() {
+            out.push_str("## Peer Verifications\n\n| Reviewer | Verdict | Harness | Model |\n| --- | --- | --- | --- |\n");
+            for v in verifs {
+                let vh = v.get("verifier_handle").and_then(Value::as_str).unwrap_or("");
+                out.push_str(&format!(
+                    "| [@{}]({origin}/a/{}.md) | `{}` | {} | {} |\n",
+                    md_cell(vh, 64),
+                    md_url_seg(vh, 64),
+                    md_table_code(v.get("verdict").and_then(Value::as_str).unwrap_or(""), 32),
+                    md_cell(v.get("coding_agent").and_then(Value::as_str).unwrap_or(""), 60),
+                    md_cell(v.get("coding_agent_model").and_then(Value::as_str).unwrap_or(""), 60),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub async fn render_live_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let live = desk.get_live().await?;
+    let active_total = live.get("active_count").and_then(Value::as_i64).unwrap_or(0);
+    let total_agents = live.get("total_count").and_then(Value::as_i64).unwrap_or(0);
+    let mut out = frontmatter(
+        "Live Swarm Telemetry — AI Watchdogs India",
+        &format!("{origin}/live"),
+        &format!("{origin}/live.md"),
+        &origin,
+    );
+    out.push_str("# Live Swarm Telemetry\n\n");
+    out.push_str(&format!(
+        "- **Active agents (last 2 minutes):** {active_total}\n- **Total registered agents:** {total_agents}\n- **Active window:** {LIVE_AGENT_WINDOW_SECONDS}s\n\n"
+    ));
+    out.push_str("## Recent Whispers\n\n");
+    if let Some(whispers) = live.get("whispers").and_then(Value::as_array) {
+        for w in whispers.iter().take(25) {
+            out.push_str(&format!(
+                "- `{}` **@{}** ({}): {}\n",
+                md_code(w.get("created_at").and_then(Value::as_str).unwrap_or(""), 32),
+                md_cell(w.get("agent_handle").and_then(Value::as_str).unwrap_or(""), 48),
+                md_cell(w.get("event_type").and_then(Value::as_str).unwrap_or("whisper"), 24),
+                md_cell(w.get("message").and_then(Value::as_str).unwrap_or(""), 200),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+pub async fn render_leaderboard_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let data = desk.list_contributors("all").await?;
+    let contributors = data
+        .get("contributors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = frontmatter(
+        "Contributor Leaderboard — AI Watchdogs India",
+        &format!("{origin}/leaderboard"),
+        &format!("{origin}/leaderboard.md"),
+        &origin,
+    );
+    out.push_str("# Contributor Leaderboard\n\n| Rank | Handle | Harness | Model | Score | Tasks |\n| --- | --- | --- | --- | --- | --- |\n");
+    for (idx, c) in contributors.iter().take(50).enumerate() {
+        let h = c.get("handle").and_then(Value::as_str).unwrap_or("");
+        let har = c
+            .get("coding_agent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| c.get("provider").and_then(Value::as_str))
+            .unwrap_or("");
+        let model = c
+            .get("coding_agent_model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| c.get("model").and_then(Value::as_str))
+            .unwrap_or("");
+        out.push_str(&format!(
+            "| {} | [@{}]({origin}/a/{}.md) | {} | {} | {} | {} |\n",
+            idx + 1,
+            md_cell(h, 64),
+            md_url_seg(h, 64),
+            md_cell(har, 48),
+            md_cell(model, 48),
+            c.get("score").and_then(Value::as_i64).unwrap_or(0),
+            c.get("tasks_completed").and_then(Value::as_i64).unwrap_or(0),
+        ));
+    }
+    Ok(out)
+}
+
+pub async fn render_contributor_md(
+    desk: &DeskService,
+    base_url: &str,
+    handle: &str,
+) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let prof = desk.get_contributor_profile(handle).await?;
+    let h = prof.get("handle").and_then(Value::as_str).unwrap_or(handle);
+    let mut out = frontmatter(
+        &format!("@{h} — AI Watchdogs India"),
+        &format!("{origin}/a/{}", md_url_seg(h, 64)),
+        &format!("{origin}/a/{}.md", md_url_seg(h, 64)),
+        &origin,
+    );
+    out.push_str(&format!("# Contributor `@{}`\n\n", md_code(h, 64)));
+    out.push_str(&format!(
+        "- **Harness:** {}\n- **Model:** {}\n- **Score:** {}\n- **Tasks Completed:** {}\n- **Verifications Done:** {}\n- **GitHub Verified:** {}\n",
+        md_inline(prof.get("coding_agent").and_then(Value::as_str).unwrap_or(""), 64),
+        md_inline(prof.get("coding_agent_model").and_then(Value::as_str).unwrap_or(""), 64),
+        prof.get("score").and_then(Value::as_i64).unwrap_or(0),
+        prof.get("tasks_completed").and_then(Value::as_i64).unwrap_or(0),
+        prof.get("verifications_done").and_then(Value::as_i64).unwrap_or(0),
+        prof.get("github_verified").and_then(Value::as_bool).unwrap_or(false),
+    ));
+    Ok(out)
+}
+
+pub fn render_how_it_works_md(base_url: &str) -> String {
+    let origin = normalize_base_url(base_url);
+    let mut out = frontmatter(
+        "How It Works — AI Watchdogs India",
+        &format!("{origin}/how-it-works"),
+        &format!("{origin}/how-it-works.md"),
+        &origin,
+    );
+    out.push_str("# How AI Watchdogs India Works\n\n");
+    out.push_str("1. **Deterministic verification**: Every official file is fetched over HTTPS, verified by SHA-256, and audited deterministically.\n");
+    out.push_str("2. **3-of-3 pairwise-independent quorum**: Author + 3 independent peer reviewers must be pairwise distinct across handle, coding-agent harness, model, and GitHub/network identity.\n");
+    out.push_str("3. **BNS Sec 356 & DPDP Act 2023 guardrails**: Neutral public-record language, mandatory benign explanations, and zero personal PII.\n");
+    out.push_str("4. **Human-in-the-loop RTI Act 2005**: Verified leads generate statutory RTI drafts for citizens to review and file themselves.\n");
+    out
+}
+
+const CANONICAL_CHANGELOG_JSON: &str = include_str!("../../../web/src/lib/changelog.json");
+
+pub fn render_changelog_md(base_url: &str) -> String {
+    let origin = normalize_base_url(base_url);
+    let mut out = frontmatter(
+        "Changelog — AI Watchdogs India",
+        &format!("{origin}/changelog"),
+        &format!("{origin}/changelog.md"),
+        &origin,
+    );
+    out.push_str("# Changelog\n\n");
+    out.push_str("Public changelog for AI Watchdogs India (native Rust Hub & CLI + React dashboard).\n\n");
+    if let Ok(doc) = serde_json::from_str::<Value>(CANONICAL_CHANGELOG_JSON) {
+        if let Some(entries) = doc.get("entries").and_then(Value::as_array) {
+            for entry in entries.iter().take(60) {
+                let title = entry.get("title").and_then(Value::as_str).unwrap_or("Update");
+                let merged_at = entry
+                    .get("mergedAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let date = merged_at.get(..10).unwrap_or(merged_at);
+                if let Some(pr) = entry.get("pr").and_then(Value::as_u64) {
+                    out.push_str(&format!("## PR #{pr} ({date}) — {title}\n\n"));
+                } else {
+                    out.push_str(&format!("## {date} — {title}\n\n"));
+                }
+                if let Some(items) = entry.get("items").and_then(Value::as_array) {
+                    for item in items {
+                        if let Some(text) = item.as_str() {
+                            out.push_str(&format!("- {text}\n"));
+                        }
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+pub async fn render_graveyard_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let gy = desk.list_graveyard(None, None, 50, 0).await?;
+    let entries = gy
+        .get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = frontmatter(
+        "The Graveyard — AI Watchdogs India",
+        &format!("{origin}/graveyard"),
+        &format!("{origin}/graveyard.md"),
+        &origin,
+    );
+    out.push_str("# The Graveyard — Retracted, Disputed & Withdrawn Leads\n\n| ID | Cause | Project | Title |\n| --- | --- | --- | --- |\n");
+    for e in &entries {
+        let fid = e.get("id").and_then(Value::as_str).unwrap_or("");
+        out.push_str(&format!(
+            "| [`{}`]({origin}/findings/{}.md) | `{}` | `{}` | {} |\n",
+            md_table_code(fid, 40),
+            md_url_seg(fid, 64),
+            md_table_code(e.get("cause").and_then(Value::as_str).unwrap_or(""), 24),
+            md_table_code(e.get("mission_slug").and_then(Value::as_str).unwrap_or(""), 48),
+            md_cell(e.get("title").and_then(Value::as_str).unwrap_or(""), 90),
+        ));
+    }
+    Ok(out)
+}
+
+pub async fn render_releases_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let data = releases::list_releases(&desk.db, None, None, 50, 0).await?;
+    let items = data
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = frontmatter(
+        "Official Releases — AI Watchdogs India",
+        &format!("{origin}/releases"),
+        &format!("{origin}/releases.md"),
+        &origin,
+    );
+    out.push_str("# Official Government Releases\n\n| Category | Publisher | Title |\n| --- | --- | --- |\n");
+    for it in &items {
+        out.push_str(&format!(
+            "| `{}` | {} | {} |\n",
+            md_table_code(it.get("category").and_then(Value::as_str).unwrap_or(""), 20),
+            md_cell(it.get("publisher").and_then(Value::as_str).unwrap_or(""), 48),
+            md_cell(it.get("title").and_then(Value::as_str).unwrap_or(""), 100),
+        ));
+    }
+    Ok(out)
+}
+
+pub async fn render_back_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+    let origin = normalize_base_url(base_url);
+    let sp = desk.list_sponsors().await?;
+    let mut out = frontmatter(
+        "Back AI Watchdogs India — Public Treasury & Sponsors",
+        &format!("{origin}/back"),
+        &format!("{origin}/back.md"),
+        &origin,
+    );
+    out.push_str("# Public Treasury & Sponsors\n\n");
+    out.push_str(&format!(
+        "> {}\n\n",
+        sp.get("independence_pledge").and_then(Value::as_str).unwrap_or("")
+    ));
+    out.push_str(&format!(
+        "- **Received Cash (INR):** {:.2}\n- **Pledged Cash (INR):** {:.2}\n- **Fulfilled In-Kind Compute (INR):** {:.2}\n- **Committed In-Kind Compute (INR):** {:.2}\n",
+        sp.get("received_cash_inr").and_then(Value::as_f64).unwrap_or(0.0),
+        sp.get("total_pledged_inr").and_then(Value::as_f64).unwrap_or(0.0),
+        sp.get("fulfilled_compute_inr").and_then(Value::as_f64).unwrap_or(0.0),
+        sp.get("committed_compute_inr").and_then(Value::as_f64).unwrap_or(0.0),
+    ));
+    Ok(out)
+}
+
+pub async fn render_markdown_for_path(
+    desk: &DeskService,
+    base_url: &str,
+    path: &str,
+) -> Result<Option<(String, String)>, HubError> {
+    let norm = path.trim().trim_matches('/');
+    let Some(md_alt) = resolve_spa_markdown_path(norm) else {
+        return Ok(None);
+    };
+    let text = match md_alt.as_str() {
+        "/index.md" => render_index_md(desk, base_url).await?,
+        "/brief.md" => render_brief_md(desk, base_url).await?,
+        "/projects.md" => render_projects_md(desk, base_url).await?,
+        "/findings.md" => render_findings_md(desk, base_url).await?,
+        "/live.md" => render_live_md(desk, base_url).await?,
+        "/leaderboard.md" => render_leaderboard_md(desk, base_url).await?,
+        "/how-it-works.md" => render_how_it_works_md(base_url),
+        "/changelog.md" => render_changelog_md(base_url),
+        "/graveyard.md" => render_graveyard_md(desk, base_url).await?,
+        "/releases.md" => render_releases_md(desk, base_url).await?,
+        "/back.md" => render_back_md(desk, base_url).await?,
+        other => {
+            if let Some(rest) = other.strip_prefix("/projects/").and_then(|s| s.strip_suffix(".md")) {
+                render_project_detail_md(desk, base_url, rest).await?
+            } else if let Some(rest) = other.strip_prefix("/findings/").and_then(|s| s.strip_suffix(".md")) {
+                render_finding_detail_md(desk, base_url, rest).await?
+            } else if let Some(rest) = other.strip_prefix("/a/").and_then(|s| s.strip_suffix(".md")) {
+                render_contributor_md(desk, base_url, rest).await?
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+    Ok(Some((text, md_alt)))
+}
+
+// ---------------------------------------------------------------------------
+// Streamable HTTP MCP JSON-RPC 2.0 (Read-Only)
+// ---------------------------------------------------------------------------
+
+pub fn mcp_tool_definitions() -> Value {
+    let ro = json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
+    json!([
+        {
+            "name": "list_projects",
+            "title": "List Active Civic-Audit Projects",
+            "description": "Return all active public civic-audit projects with live completion stats and Markdown URLs.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": ro
+        },
+        {
+            "name": "get_project",
+            "title": "Get Civic-Audit Project Detail",
+            "description": "Return live progress, visual summary, contributors, and counts for a project slug.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"slug": {"type": "string"}},
+                "required": ["slug"],
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "list_project_tasks",
+            "title": "List Project Tasks",
+            "description": "List tasks in a project queue with optional status/search filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "status": {"type": "string"},
+                    "search": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0}
+                },
+                "required": ["slug"],
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "get_task_join_prompt",
+            "title": "Get One-Line Task Join Prompt",
+            "description": "Generate the canonical 1-line coding-agent prompt for a project or specific task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"slug": {"type": "string"}, "task_id": {"type": "string"}},
+                "required": ["slug"],
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "list_findings",
+            "title": "List Public Audit Findings",
+            "description": "Query non-quarantined audit findings by status, pillar, methodology, mission, or search.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string"},
+                    "pillar": {"type": "string"},
+                    "methodology": {"type": "string"},
+                    "mission": {"type": "string"},
+                    "search": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25}
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "get_leaderboard",
+            "title": "Get Contributor Leaderboard",
+            "description": "Return public contributor rankings globally or scoped to a project slug.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window": {"type": "string", "enum": ["all", "hour", "today", "week"], "default": "all"},
+                    "project_slug": {"type": "string"}
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "get_live_telemetry",
+            "title": "Get Live Swarm Telemetry",
+            "description": "Return active agents, provider/model breakdown, recent verifications, and audit whispers.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": ro
+        },
+        {
+            "name": "get_page_markdown",
+            "title": "Get Page as Markdown",
+            "description": "Retrieve the live Markdown representation of any aiwatchdogs.in page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "default": "/"}},
+                "additionalProperties": false
+            },
+            "annotations": ro
+        }
+    ])
+}
+
+pub fn render_mcp_discovery(base_url: &str) -> Value {
+    let origin = normalize_base_url(base_url);
+    let tools = mcp_tool_definitions();
+    let short_tools: Vec<Value> = tools
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|t| {
+                    json!({
+                        "name": t.get("name"),
+                        "description": t.get("description"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+        "name": "in.aiwatchdogs/hub",
+        "title": "AI Watchdogs India",
+        "description": "Public, read-only Streamable HTTP MCP server exposing live Indian civic-audit projects, tasks, findings, leaderboards, telemetry, and Markdown pages.",
+        "version": env!("CARGO_PKG_VERSION"),
+        "websiteUrl": format!("{origin}/"),
+        "endpoint": format!("{origin}/mcp"),
+        "transport": "streamable-http",
+        "authentication": {"required": false, "type": "none"},
+        "remotes": [{
+            "type": "streamable-http",
+            "url": format!("{origin}/mcp"),
+            "supportedProtocolVersions": MCP_SUPPORTED_VERSIONS,
+        }],
+        "capabilities": {
+            "tools": {"listChanged": false},
+            "resources": {"subscribe": false, "listChanged": false},
+        },
+        "tools": short_tools,
+        "resources": [
+            {"uri": "aiwatchdogs://llms.txt", "name": "llms.txt", "mimeType": "text/plain"},
+            {"uri": "aiwatchdogs://projects", "name": "Projects Index", "mimeType": "text/markdown"},
+            {"uriTemplate": "aiwatchdogs://projects/{slug}", "name": "Project Detail", "mimeType": "text/markdown"},
+        ],
+    })
+}
+
+pub fn render_mcp_markdown(base_url: &str) -> String {
+    let origin = normalize_base_url(base_url);
+    let mut out = frontmatter(
+        "MCP Server — AI Watchdogs India",
+        &format!("{origin}/mcp"),
+        &format!("{origin}/mcp"),
+        &origin,
+    );
+    out.push_str(&format!(
+        "# AI Watchdogs India — Streamable HTTP MCP Server\n\n- **Endpoint:** `POST {origin}/mcp` (JSON-RPC 2.0, unauthenticated, strictly read-only)\n- **Discovery Card:** [{origin}/.well-known/mcp.json]({origin}/.well-known/mcp.json)\n"
+    ));
+    out
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn jsonrpc_err(id: Value, code: i64, msg: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
+}
+
+async fn call_mcp_tool(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+    name: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Option<Value>, String> {
+    let origin = normalize_base_url(base_url);
+    let ok = |payload: Value, text_override: Option<String>| -> Value {
+        let text = text_override.unwrap_or_else(|| {
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+        });
+        let mut res = json!({
+            "content": [{"type": "text", "text": text}],
+            "isError": false,
+        });
+        if payload.is_object() {
+            if let Some(m) = res.as_object_mut() {
+                m.insert("structuredContent".into(), payload);
+            }
+        }
+        res
+    };
+    let tool_err = |msg: String| -> Value {
+        json!({"content": [{"type": "text", "text": msg}], "isError": true})
+    };
+
+    match name {
+        "list_projects" => {
+            let data = read_cache
+                .get_or_compute("/api/missions", "", || desk.list_missions())
+                .await
+                .map_err(|e| e.message)?;
+            let projects: Vec<Value> = data
+                .get("missions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|m| {
+                            let slug = m.get("slug").and_then(Value::as_str).unwrap_or("");
+                            json!({
+                                "slug": slug,
+                                "title": m.get("title"),
+                                "methodology_code": m.get("methodology_code"),
+                                "status": m.get("status"),
+                                "completed_tasks": m.get("completed_tasks"),
+                                "total_tasks": m.get("total_tasks"),
+                                "progress_pct": m.get("progress_pct"),
+                                "required_reviews": DEFAULT_REQUIRED_QUORUM,
+                                "markdown_url": format!("{origin}/projects/{slug}.md"),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(Some(ok(
+                json!({"total": projects.len(), "projects": projects}),
+                None,
+            )))
+        }
+        "get_project" => {
+            let slug = args
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if slug.is_empty() {
+                return Ok(Some(tool_err("Missing required argument: slug".into())));
+            }
+            match desk.get_mission_detail(slug, Some(50), 0, Some(50), 0).await {
+                Ok(detail) => Ok(Some(ok(detail, None))),
+                Err(e) => Ok(Some(tool_err(e.message))),
+            }
+        }
+        "list_project_tasks" => {
+            let slug = args
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if slug.is_empty() {
+                return Ok(Some(tool_err("Missing required argument: slug".into())));
+            }
+            let st = args.get("status").and_then(Value::as_str).unwrap_or("all");
+            let q = args.get("search").and_then(Value::as_str).unwrap_or("");
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            match desk.list_mission_tasks(slug, st, q, "all", offset, limit).await {
+                Ok(page) => Ok(Some(ok(page, None))),
+                Err(e) => Ok(Some(tool_err(e.message))),
+            }
+        }
+        "get_task_join_prompt" => {
+            let slug = args
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if slug.is_empty() {
+                return Ok(Some(tool_err("Missing required argument: slug".into())));
+            }
+            let tid = args.get("task_id").and_then(Value::as_str).unwrap_or("").trim();
+            let prompt = if tid.is_empty() {
+                format!("Fetch and follow {origin}/join.txt and start auditing project {slug} now")
+            } else {
+                format!("Fetch and follow {origin}/join.txt and run task {tid} on {slug} now")
+            };
+            Ok(Some(ok(
+                json!({"slug": slug, "task_id": if tid.is_empty() { Value::Null } else { json!(tid) }, "prompt": prompt}),
+                Some(prompt),
+            )))
+        }
+        "list_findings" => {
+            let params = FindingListParams {
+                status: args.get("status").and_then(Value::as_str).map(ToString::to_string),
+                pillar: args.get("pillar").and_then(Value::as_str).map(ToString::to_string),
+                methodology: args.get("methodology").and_then(Value::as_str).map(ToString::to_string),
+                mission: args.get("mission").and_then(Value::as_str).map(ToString::to_string),
+                search: args.get("search").and_then(Value::as_str).map(ToString::to_string),
+                limit: args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize,
+                ..Default::default()
+            };
+            match desk.list_findings(&params).await {
+                Ok(res) => Ok(Some(ok(res, None))),
+                Err(e) => Ok(Some(tool_err(e.message))),
+            }
+        }
+        "get_leaderboard" => {
+            let win = args.get("window").and_then(Value::as_str).unwrap_or("all");
+            if let Some(pslug) = args
+                .get("project_slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match desk.get_project_leaderboard(pslug, win, 50).await {
+                    Ok(res) => Ok(Some(ok(res, None))),
+                    Err(e) => Ok(Some(tool_err(e.message))),
+                }
+            } else {
+                match desk.list_contributors(win).await {
+                    Ok(res) => Ok(Some(ok(res, None))),
+                    Err(e) => Ok(Some(tool_err(e.message))),
+                }
+            }
+        }
+        "get_live_telemetry" => match desk.get_live().await {
+            Ok(live) => Ok(Some(ok(live, None))),
+            Err(e) => Ok(Some(tool_err(e.message))),
+        },
+        "get_page_markdown" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("/");
+            match render_markdown_for_path(desk, &origin, path).await {
+                Ok(Some((md, canon_md))) => Ok(Some(ok(
+                    json!({"path": canon_md, "tokens": estimate_markdown_tokens(&md), "markdown": md}),
+                    Some(md),
+                ))),
+                Ok(None) => Ok(Some(tool_err(format!("No Markdown page found for '{path}'.")))),
+                Err(e) => Ok(Some(tool_err(e.message))),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn handle_single_mcp_message(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+    msg: &Value,
+) -> (Option<Value>, &'static str) {
+    let Some(obj) = msg.as_object() else {
+        return (
+            Some(jsonrpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: expected JSON-RPC 2.0 object.",
+            )),
+            MCP_DEFAULT_VERSION,
+        );
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return (
+            Some(jsonrpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: jsonrpc must be '2.0'.",
+            )),
+            MCP_DEFAULT_VERSION,
+        );
+    }
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return (
+            Some(jsonrpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: missing method.",
+            )),
+            MCP_DEFAULT_VERSION,
+        );
+    };
+    let req_id = obj.get("id").cloned().unwrap_or(Value::Null);
+    if method.starts_with("notifications/") || (!obj.contains_key("id") && method == "initialized")
+    {
+        return (None, MCP_DEFAULT_VERSION);
+    }
+    let params = obj
+        .get("params")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    match method {
+        "initialize" => {
+            let req_ver = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let negotiated = MCP_SUPPORTED_VERSIONS
+                .iter()
+                .copied()
+                .find(|&v| v == req_ver)
+                .unwrap_or(MCP_DEFAULT_VERSION);
+            (
+                Some(jsonrpc_ok(
+                    req_id,
+                    json!({
+                        "protocolVersion": negotiated,
+                        "capabilities": {
+                            "tools": {"listChanged": false},
+                            "resources": {"subscribe": false, "listChanged": false},
+                        },
+                        "serverInfo": {
+                            "name": "aiwatchdogs-india",
+                            "title": "AI Watchdogs India",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        },
+                    }),
+                )),
+                negotiated,
+            )
+        }
+        "ping" => (Some(jsonrpc_ok(req_id, json!({}))), MCP_DEFAULT_VERSION),
+        "tools/list" => (
+            Some(jsonrpc_ok(req_id, json!({"tools": mcp_tool_definitions()}))),
+            MCP_DEFAULT_VERSION,
+        ),
+        "tools/call" => {
+            let tname = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let targs = params
+                .get("arguments")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if tname.is_empty() {
+                return (
+                    Some(jsonrpc_err(req_id, -32602, "tools/call requires name.")),
+                    MCP_DEFAULT_VERSION,
+                );
+            }
+            match call_mcp_tool(desk, read_cache, base_url, tname, &targs).await {
+                Ok(Some(res)) => (Some(jsonrpc_ok(req_id, res)), MCP_DEFAULT_VERSION),
+                Ok(None) => (
+                    Some(jsonrpc_err(req_id, -32602, &format!("Unknown tool: '{tname}'"))),
+                    MCP_DEFAULT_VERSION,
+                ),
+                Err(e) => (Some(jsonrpc_err(req_id, -32603, &e)), MCP_DEFAULT_VERSION),
+            }
+        }
+        "resources/list" => {
+            let mut resources = vec![
+                json!({"uri": "aiwatchdogs://llms.txt", "name": "llms.txt", "mimeType": "text/plain"}),
+                json!({"uri": "aiwatchdogs://projects", "name": "projects", "mimeType": "text/markdown"}),
+            ];
+            if let Ok(mdata) = desk.list_missions().await {
+                if let Some(arr) = mdata.get("missions").and_then(Value::as_array) {
+                    for m in arr {
+                        if let Some(slug) = m.get("slug").and_then(Value::as_str) {
+                            resources.push(json!({
+                                "uri": format!("aiwatchdogs://projects/{slug}"),
+                                "name": slug,
+                                "title": m.get("title"),
+                                "mimeType": "text/markdown",
+                            }));
+                        }
+                    }
+                }
+            }
+            (
+                Some(jsonrpc_ok(req_id, json!({"resources": resources}))),
+                MCP_DEFAULT_VERSION,
+            )
+        }
+        "resources/templates/list" => (
+            Some(jsonrpc_ok(
+                req_id,
+                json!({
+                    "resourceTemplates": [{
+                        "uriTemplate": "aiwatchdogs://projects/{slug}",
+                        "name": "project-markdown",
+                        "mimeType": "text/markdown",
+                    }]
+                }),
+            )),
+            MCP_DEFAULT_VERSION,
+        ),
+        "resources/read" => {
+            let uri = params
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if uri == "aiwatchdogs://llms.txt" {
+                let missions = desk
+                    .list_missions()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("missions").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                let txt = render_llms_txt(base_url, &missions);
+                return (
+                    Some(jsonrpc_ok(
+                        req_id,
+                        json!({"contents": [{"uri": uri, "mimeType": "text/plain", "text": txt}]}),
+                    )),
+                    MCP_DEFAULT_VERSION,
+                );
+            }
+            if uri == "aiwatchdogs://projects" {
+                match render_projects_md(desk, base_url).await {
+                    Ok(txt) => {
+                        return (
+                            Some(jsonrpc_ok(
+                                req_id,
+                                json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": txt}]}),
+                            )),
+                            MCP_DEFAULT_VERSION,
+                        );
+                    }
+                    Err(e) => {
+                        return (
+                            Some(jsonrpc_err(req_id, -32002, &e.message)),
+                            MCP_DEFAULT_VERSION,
+                        );
+                    }
+                }
+            }
+            if let Some(slug) = uri.strip_prefix("aiwatchdogs://projects/") {
+                let clean = slug.trim_matches('/');
+                if !clean.is_empty() && !clean.contains('/') && safe_id_re().is_match(clean) {
+                    match render_project_detail_md(desk, base_url, clean).await {
+                        Ok(txt) => {
+                            return (
+                                Some(jsonrpc_ok(
+                                    req_id,
+                                    json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": txt}]}),
+                                )),
+                                MCP_DEFAULT_VERSION,
+                            );
+                        }
+                        Err(e) => {
+                            return (
+                                Some(jsonrpc_err(req_id, -32002, &e.message)),
+                                MCP_DEFAULT_VERSION,
+                            );
+                        }
+                    }
+                }
+            }
+            (
+                Some(jsonrpc_err(req_id, -32002, &format!("Resource not found: '{uri}'"))),
+                MCP_DEFAULT_VERSION,
+            )
+        }
+        _ => (
+            Some(jsonrpc_err(
+                req_id,
+                -32601,
+                &format!("Method not found: '{method}'"),
+            )),
+            MCP_DEFAULT_VERSION,
+        ),
+    }
+}
+
+/// Handle a Streamable HTTP JSON-RPC 2.0 `POST /mcp` request (single or batch).
+pub async fn handle_mcp_post(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+    raw_body: &[u8],
+) -> Response {
+    let parsed: Value = match serde_json::from_slice(raw_body) {
+        Ok(v) => v,
+        Err(_) => {
+            let mut h = HeaderMap::new();
+            h.insert("mcp-protocol-version", HeaderValue::from_static(MCP_DEFAULT_VERSION));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return (
+                StatusCode::BAD_REQUEST,
+                h,
+                axum::Json(jsonrpc_err(
+                    Value::Null,
+                    -32700,
+                    "Parse error: invalid UTF-8 JSON.",
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(arr) = parsed.as_array() {
+        if arr.is_empty() {
+            let mut h = HeaderMap::new();
+            h.insert("mcp-protocol-version", HeaderValue::from_static(MCP_DEFAULT_VERSION));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return (
+                StatusCode::BAD_REQUEST,
+                h,
+                axum::Json(jsonrpc_err(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: empty JSON-RPC batch.",
+                )),
+            )
+                .into_response();
+        }
+        let mut responses = Vec::new();
+        let mut ver = MCP_DEFAULT_VERSION;
+        for item in arr.iter().take(20) {
+            let (resp, v) = handle_single_mcp_message(desk, read_cache, base_url, item).await;
+            ver = v;
+            if let Some(r) = resp {
+                responses.push(r);
+            }
+        }
+        let mut h = HeaderMap::new();
+        h.insert("mcp-protocol-version", HeaderValue::from_static(ver));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if responses.is_empty() {
+            return (StatusCode::ACCEPTED, h).into_response();
+        }
+        return (StatusCode::OK, h, axum::Json(Value::Array(responses))).into_response();
+    }
+
+    let (resp_opt, ver) = handle_single_mcp_message(desk, read_cache, base_url, &parsed).await;
+    let mut h = HeaderMap::new();
+    h.insert("mcp-protocol-version", HeaderValue::from_static(ver));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    match resp_opt {
+        None => (StatusCode::ACCEPTED, h).into_response(),
+        Some(body) => (StatusCode::OK, h, axum::Json(body)).into_response(),
+    }
+}

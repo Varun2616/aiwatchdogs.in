@@ -1,0 +1,1531 @@
+//! Deterministic Corporate-Electoral-Procurement Proximity Disclosure Engine (M8).
+//!
+//! Strictly neutral public-disclosure engine covering:
+//! 1. SC-ordered SBI/ECI Electoral Bonds x MCA Top-100 CSR normalized-name / exact-CIN cross-check
+//!    with explicit `join_basis`, ambiguity preservation, no row-0 metadata bias, and `disclosed_bond_value` framing.
+//! 2. Corporate-procurement proximity disclosure signals:
+//!    - Newly incorporated major winners (`0 <= company_age_days < 180`), with negative ages (`incorporation_date > award_date`)
+//!      marked `unevaluable` + `date_chronology_incompatible = true` (never clamped to 0), `"NA"` age -> `None` (never 0).
+//!    - Competing-bidder shared DIN / shared registered-address overlaps with case-insensitive vendor identity
+//!      (no self-overlap on `"ABC Ltd"` vs `"abc ltd"`) and deterministic order-independent tender deduplication.
+//!    - Electoral disclosure proximity strictly requiring a valid measured `days_gap <= 180` (never emitting `within_N/Ad_of_award`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use aiwatchdogs_connectors::normalize_company_name;
+use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use chrono::{Datelike, NaiveDate};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use crate::{Context, EngineError, EngineOutput, Record};
+
+const INR_CRORE: f64 = 10_000_000.0;
+
+static NEUTRAL_REPLACE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))\b",
+    )
+    .expect("valid static regex")
+});
+
+fn neutralize_text(text: &str) -> String {
+    NEUTRAL_REPLACE_RE
+        .replace_all(text, "governance-review")
+        .into_owned()
+}
+
+fn round_dp(val: f64, dp: i32) -> f64 {
+    if !val.is_finite() {
+        return 0.0;
+    }
+    let factor = 10_f64.powi(dp);
+    let r = (val * factor).round() / factor;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+fn format_commas_0(val: f64) -> String {
+    let v = if val.is_finite() { val.round() } else { 0.0 };
+    let neg = v < 0.0;
+    let abs_int = v.abs() as u128;
+    let s = abs_int.to_string();
+    let grouped = insert_thousands_commas(&s);
+    if neg && abs_int > 0 {
+        format!("-{grouped}")
+    } else {
+        grouped
+    }
+}
+
+fn format_commas_2(val: f64) -> String {
+    let v = if val.is_finite() { val } else { 0.0 };
+    let neg = v < 0.0;
+    let formatted = format!("{:.2}", v.abs());
+    let (int_part, frac_part) = formatted.split_once('.').unwrap_or((&formatted, "00"));
+    let grouped = insert_thousands_commas(int_part);
+    if neg && v.abs() >= 0.005 {
+        format!("-{grouped}.{frac_part}")
+    } else {
+        format!("{grouped}.{frac_part}")
+    }
+}
+
+fn insert_thousands_commas(digits: &str) -> String {
+    let len = digits.len();
+    if len <= 3 {
+        return digits.to_string();
+    }
+    let mut out = String::with_capacity(len + len / 3);
+    let rem = len % 3;
+    if rem > 0 {
+        out.push_str(&digits[..rem]);
+    }
+    let mut i = rem;
+    while i < len {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(&digits[i..i + 3]);
+        i += 3;
+    }
+    out
+}
+
+fn to_float_opt(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    match v {
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => {
+            let cleaned = s
+                .trim()
+                .replace([',', '₹'], "")
+                .replace("INR", "");
+            let cleaned = cleaned.trim();
+            let low = cleaned.to_lowercase();
+            if cleaned.is_empty()
+                || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none")
+            {
+                return None;
+            }
+            cleaned.parse::<f64>().ok().filter(|x| x.is_finite())
+        }
+    }
+}
+
+fn to_float(val: Option<&Value>, default: f64) -> f64 {
+    to_float_opt(val).unwrap_or(default)
+}
+
+fn first_num(rec: &Record, keys: &[&str], default: f64) -> f64 {
+    for key in keys {
+        if let Some(v) = to_float_opt(rec.get(*key)) {
+            return v;
+        }
+    }
+    default
+}
+
+fn safe_int(val: Option<&Value>, default: i64) -> i64 {
+    let f = to_float(val, default as f64);
+    if !f.is_finite() || f < (i64::MIN as f64) || f > (i64::MAX as f64) {
+        return default;
+    }
+    f.round() as i64
+}
+
+fn to_int_opt(val: Option<&Value>) -> Option<i64> {
+    to_float_opt(val).and_then(|f| {
+        if f.is_finite() && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
+            Some(f.round() as i64)
+        } else {
+            None
+        }
+    })
+}
+
+fn val_to_clean_str(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Bool(b)) => {
+            if *b {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        }
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string().trim().to_string(),
+    }
+}
+
+fn norm_str(val: Option<&Value>, fallback: &str) -> String {
+    let s = val_to_clean_str(val);
+    if s.is_empty() {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
+
+fn first_nonempty_str(rec: &Record, keys: &[&str], fallback: &str) -> String {
+    for key in keys {
+        let s = val_to_clean_str(rec.get(*key));
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    fallback.to_string()
+}
+
+fn norm_ws_lower(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
+    let raw = val_to_clean_str(val);
+    if raw.is_empty() {
+        return None;
+    }
+    let head = raw.split('T').next().unwrap_or(&raw).trim();
+    for fmt in ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d/%b/%Y", "%d-%b-%Y"] {
+        if let Ok(dt) = NaiveDate::parse_from_str(head, fmt) {
+            return Some(dt);
+        }
+    }
+    None
+}
+
+fn indian_fy_label(dt: NaiveDate) -> String {
+    let start_year = if dt.month() >= 4 {
+        dt.year()
+    } else {
+        dt.year() - 1
+    };
+    format!("FY {start_year}-{:02}", (start_year + 1).rem_euclid(100))
+}
+
+fn as_str_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| val_to_clean_str(Some(v)))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(other) => val_to_clean_str(Some(other))
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+    }
+}
+
+struct BidderRef {
+    vendor_name: String,
+    dins: Vec<String>,
+    registered_address: String,
+}
+
+fn find_bidder_overlaps(competing_bidders: &[BidderRef]) -> (Vec<String>, Vec<String>) {
+    let mut din_to_vendors: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut addr_to_vendors: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for bidder in competing_bidders {
+        let raw_vname = if bidder.vendor_name.trim().is_empty() {
+            "Bidder"
+        } else {
+            bidder.vendor_name.trim()
+        };
+        let vkey = norm_ws_lower(raw_vname);
+        for din in &bidder.dins {
+            let din_norm = din.trim().to_uppercase();
+            if !din_norm.is_empty() {
+                din_to_vendors
+                    .entry(din_norm)
+                    .or_default()
+                    .insert(vkey.clone());
+            }
+        }
+        let addr = norm_ws_lower(&bidder.registered_address);
+        if !addr.is_empty() {
+            addr_to_vendors.entry(addr).or_default().insert(vkey);
+        }
+    }
+
+    let mut shared_dins: Vec<String> = din_to_vendors
+        .into_iter()
+        .filter(|(_, vs)| vs.len() >= 2)
+        .map(|(d, _)| d)
+        .collect();
+    shared_dins.sort();
+
+    let mut shared_addrs: Vec<String> = addr_to_vendors
+        .into_iter()
+        .filter(|(_, vs)| vs.len() >= 2)
+        .map(|(a, _)| a)
+        .collect();
+    shared_addrs.sort();
+
+    (shared_dins, shared_addrs)
+}
+
+#[derive(Clone)]
+struct CsrRecord {
+    cin: String,
+    company_name: String,
+    csr_total_inr: f64,
+    csr_rank: Option<i64>,
+}
+
+type CsrLookup = (
+    HashMap<String, Vec<CsrRecord>>,
+    HashMap<String, Vec<CsrRecord>>,
+    HashMap<String, CsrRecord>,
+);
+
+type SampleBondTuple = (i64, String, f64, String, Option<NaiveDate>, String, String);
+
+fn build_csr_lookup(secondary_records: &[Record]) -> CsrLookup {
+    let mut by_cin: BTreeMap<String, CsrRecord> = BTreeMap::new();
+    for row in secondary_records {
+        let cname = first_nonempty_str(row, &["company_name", "Company Name"], "");
+        let cin = first_nonempty_str(row, &["cin", "CIN"], "").to_uppercase();
+        if cname.is_empty() && cin.is_empty() {
+            continue;
+        }
+        let key = if !cin.is_empty() {
+            cin.clone()
+        } else {
+            cname.to_uppercase()
+        };
+        let entry = by_cin.entry(key).or_insert_with(|| CsrRecord {
+            cin: cin.clone(),
+            company_name: cname.clone(),
+            csr_total_inr: 0.0,
+            csr_rank: to_int_opt(row.get("csr_total_rank")),
+        });
+        if !val_to_clean_str(row.get("csr_total")).is_empty() {
+            let v = to_float(row.get("csr_total"), 0.0) * INR_CRORE;
+            if v > entry.csr_total_inr {
+                entry.csr_total_inr = v;
+            }
+        } else if !val_to_clean_str(row.get("spent")).is_empty()
+            || !val_to_clean_str(row.get("outlay")).is_empty()
+        {
+            let mut amt = to_float(row.get("spent"), 0.0);
+            if amt <= 0.0 {
+                amt = to_float(row.get("outlay"), 0.0);
+            }
+            entry.csr_total_inr += amt.max(0.0);
+        }
+    }
+
+    let mut strict_map: HashMap<String, Vec<CsrRecord>> = HashMap::new();
+    let mut core_map: HashMap<String, Vec<CsrRecord>> = HashMap::new();
+    let mut cin_map: HashMap<String, CsrRecord> = HashMap::new();
+
+    for entry in by_cin.into_values() {
+        if !entry.cin.is_empty() {
+            cin_map.insert(entry.cin.clone(), entry.clone());
+        }
+        let (strict, core) = normalize_company_name(&entry.company_name);
+        if !strict.is_empty() {
+            strict_map.entry(strict).or_default().push(entry.clone());
+        }
+        if !core.is_empty() {
+            core_map.entry(core).or_default().push(entry);
+        }
+    }
+
+    (strict_map, core_map, cin_map)
+}
+
+fn is_electoral_bond_ledger(records: &[Record]) -> bool {
+    const EB_KEYS: &[&str] = &[
+        "purchaser_name",
+        "Name of the Purchaser",
+        "political_party_name",
+        "Name of the Political Party",
+        "bond_number",
+        "Bond Number",
+        "date_of_purchase",
+        "Date of Purchase",
+        "date_of_encashment",
+        "Date of Encashment",
+    ];
+    records
+        .iter()
+        .any(|rec| EB_KEYS.iter().any(|k| rec.contains_key(*k)))
+}
+
+fn run_electoral_bond_csr_disclosure(
+    records: &[Record],
+    ctx: &Context,
+) -> Result<EngineOutput, EngineError> {
+    let mut eb_rows: Vec<&Record> = Vec::new();
+    let mut inline_csr_rows: Vec<Record> = Vec::new();
+    let mut already_joined = false;
+
+    for rec in records {
+        if [
+            "purchaser_name",
+            "Name of the Purchaser",
+            "political_party_name",
+            "Name of the Political Party",
+            "bond_number",
+            "Bond Number",
+        ]
+        .iter()
+        .any(|k| rec.contains_key(*k))
+        {
+            eb_rows.push(rec);
+            if !val_to_clean_str(rec.get("join_basis")).is_empty()
+                || !val_to_clean_str(rec.get("matched_csr_cin")).is_empty()
+                || !val_to_clean_str(rec.get("csr_company_name")).is_empty()
+            {
+                already_joined = true;
+            }
+        } else if ["cin", "CIN", "csr_total", "company_name"]
+            .iter()
+            .any(|k| rec.contains_key(*k))
+        {
+            inline_csr_rows.push(rec.clone());
+        }
+    }
+
+    let (strict_csr, core_csr, cin_csr) = if !inline_csr_rows.is_empty() {
+        build_csr_lookup(&inline_csr_rows)
+    } else if let Some(Value::Array(arr)) = ctx.get("secondary_records") {
+        let sec_recs: Vec<Record> = arr.iter().filter_map(|v| v.as_object().cloned()).collect();
+        build_csr_lookup(&sec_recs)
+    } else {
+        (HashMap::new(), HashMap::new(), HashMap::new())
+    };
+
+    let has_csr_mode = already_joined || !strict_csr.is_empty() || !cin_csr.is_empty();
+    let min_standalone_inr = to_float(ctx.get("min_disclosure_inr"), 50.0 * INR_CRORE);
+
+    struct EbEntity {
+        display_name: String,
+        bond_source_purchaser_names: BTreeSet<String>,
+        bond_source_cin: Option<String>,
+        matched_csr_cin: Option<String>,
+        matched_csr_company_name: Option<String>,
+        csr_total_inr: f64,
+        csr_rank: Option<i64>,
+        join_basis: String,
+        join_match_tier: String,
+        exact_identifier_verified: bool,
+        join_ambiguous: bool,
+        join_candidate_cins: BTreeSet<String>,
+        join_candidate_names: BTreeSet<String>,
+        is_csr_linked: bool,
+        eb_total_inr: f64,
+        bond_count: usize,
+        row_indices: Vec<i64>,
+        party_totals: BTreeMap<String, f64>,
+        dates: Vec<NaiveDate>,
+        sample_bonds: Vec<SampleBondTuple>,
+        source_url: String,
+        has_explicit_source_url: bool,
+        secondary_source_url: String,
+        has_explicit_secondary_url: bool,
+    }
+
+    let mut entities: BTreeMap<String, EbEntity> = BTreeMap::new();
+    let mut total_audited = 0.0_f64;
+
+    for (idx, rec) in eb_rows.iter().enumerate() {
+        let amt = first_num(rec, &["amount", "Denominations"], 0.0);
+        total_audited += amt.max(0.0);
+        let mut purchaser =
+            first_nonempty_str(rec, &["purchaser_name", "Name of the Purchaser"], "");
+        let party = first_nonempty_str(
+            rec,
+            &["political_party_name", "Name of the Political Party"],
+            "Undisclosed / Unmatched Party",
+        );
+        if purchaser.is_empty() {
+            purchaser = party.clone();
+        }
+        let (strict_k, core_k) = normalize_company_name(&purchaser);
+        if strict_k.is_empty() {
+            continue;
+        }
+
+        let bond_source_cin = {
+            let s = first_nonempty_str(rec, &["bond_source_cin", "cin"], "");
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+        let mut matched_csr_cin = {
+            let s = norm_str(rec.get("matched_csr_cin"), "");
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+        let mut csr_name = {
+            let s = norm_str(rec.get("csr_company_name"), "");
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+        let mut csr_total_inr = to_float(rec.get("csr_total_inr"), 0.0);
+        let mut csr_rank = to_int_opt(rec.get("csr_rank"));
+        let mut join_basis = {
+            let s = norm_str(rec.get("join_basis"), "");
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+        let mut join_match_tier = {
+            let s = norm_str(rec.get("join_match_tier"), "");
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+        let mut exact_verified = rec
+            .get("exact_identifier_verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut join_ambiguous = rec
+            .get("join_ambiguous")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut candidate_cins = as_str_list(rec.get("join_candidate_cins"));
+        let mut candidate_names = as_str_list(rec.get("join_candidate_names"));
+
+        if join_basis.is_none() && (!strict_csr.is_empty() || !cin_csr.is_empty()) {
+            if let Some(m) = bond_source_cin
+                .as_deref()
+                .and_then(|c| cin_csr.get(&c.to_uppercase()))
+            {
+                matched_csr_cin = Some(m.cin.clone());
+                csr_name = Some(m.company_name.clone());
+                csr_total_inr = m.csr_total_inr;
+                csr_rank = m.csr_rank;
+                join_basis = Some("exact_cin".to_string());
+                join_match_tier = Some("exact_cin".to_string());
+                exact_verified = true;
+                join_ambiguous = false;
+                candidate_cins = vec![m.cin.clone()];
+                candidate_names = vec![m.company_name.clone()];
+            } else {
+                let cands_opt = strict_csr.get(&strict_k).or_else(|| {
+                    if core_k.len() >= 6 {
+                        core_csr.get(&core_k)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cands) = cands_opt {
+                    if !cands.is_empty() {
+                        join_basis = Some("normalized_name".to_string());
+                        join_match_tier = Some(if strict_csr.contains_key(&strict_k) {
+                            "strict_normalized_name".to_string()
+                        } else {
+                            "core_normalized_name".to_string()
+                        });
+                        exact_verified = false;
+                        join_ambiguous = cands.len() > 1;
+                        candidate_cins = cands
+                            .iter()
+                            .filter(|c| !c.cin.is_empty())
+                            .map(|c| c.cin.clone())
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        candidate_names = cands
+                            .iter()
+                            .filter(|c| !c.company_name.is_empty())
+                            .map(|c| c.company_name.clone())
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        if !join_ambiguous {
+                            let m = &cands[0];
+                            matched_csr_cin = Some(m.cin.clone());
+                            csr_name = Some(m.company_name.clone());
+                            csr_total_inr = m.csr_total_inr;
+                            csr_rank = m.csr_rank;
+                        }
+                    }
+                }
+            }
+        }
+
+        let is_csr_linked = matches!(
+            join_basis.as_deref(),
+            Some("exact_cin") | Some("normalized_name")
+        ) && (matched_csr_cin.is_some() || !candidate_cins.is_empty());
+
+        let group_key = if let Some(ref cin) = matched_csr_cin {
+            format!("csr:{cin}")
+        } else if !candidate_cins.is_empty() {
+            let mut sorted_c = candidate_cins.clone();
+            sorted_c.sort();
+            format!("ambig:{}:{strict_k}", sorted_c.join(","))
+        } else {
+            format!("name:{strict_k}")
+        };
+
+        let row_source_url = norm_str(rec.get("source_url"), "");
+        let row_secondary_url = norm_str(rec.get("secondary_source_url"), "");
+
+        let entry = entities.entry(group_key).or_insert_with(|| EbEntity {
+            display_name: csr_name.clone().unwrap_or_else(|| purchaser.clone()),
+            bond_source_purchaser_names: BTreeSet::new(),
+            bond_source_cin: bond_source_cin.clone(),
+            matched_csr_cin: matched_csr_cin.clone(),
+            matched_csr_company_name: csr_name.clone(),
+            csr_total_inr,
+            csr_rank,
+            join_basis: join_basis.clone().unwrap_or_else(|| "unmatched".to_string()),
+            join_match_tier: join_match_tier.clone().unwrap_or_else(|| "none".to_string()),
+            exact_identifier_verified: exact_verified,
+            join_ambiguous,
+            join_candidate_cins: BTreeSet::new(),
+            join_candidate_names: BTreeSet::new(),
+            is_csr_linked,
+            eb_total_inr: 0.0,
+            bond_count: 0,
+            row_indices: Vec::new(),
+            party_totals: BTreeMap::new(),
+            dates: Vec::new(),
+            sample_bonds: Vec::new(),
+            source_url: if row_source_url.is_empty() {
+                "https://www.eci.gov.in".to_string()
+            } else {
+                row_source_url.clone()
+            },
+            has_explicit_source_url: !row_source_url.is_empty(),
+            secondary_source_url: if row_secondary_url.is_empty() {
+                "https://www.csr.gov.in".to_string()
+            } else {
+                row_secondary_url.clone()
+            },
+            has_explicit_secondary_url: !row_secondary_url.is_empty(),
+        });
+
+        // Merge metadata deterministically without row-0 bias
+        if entry.bond_source_cin.is_none() && bond_source_cin.is_some() {
+            entry.bond_source_cin = bond_source_cin;
+        }
+        if entry.matched_csr_company_name.is_none() {
+            if let Some(ref cn) = csr_name {
+                entry.matched_csr_company_name = Some(cn.clone());
+                entry.display_name = cn.clone();
+            }
+        }
+        if csr_total_inr > 0.0 && entry.csr_total_inr <= 0.0 {
+            entry.csr_total_inr = csr_total_inr;
+        }
+        if csr_rank.is_some() && entry.csr_rank.is_none() {
+            entry.csr_rank = csr_rank;
+        }
+        if exact_verified && !entry.exact_identifier_verified {
+            entry.exact_identifier_verified = true;
+            entry.join_basis = "exact_cin".to_string();
+            entry.join_match_tier = "exact_cin".to_string();
+            entry.join_ambiguous = false;
+        } else if join_ambiguous && !entry.exact_identifier_verified {
+            entry.join_ambiguous = true;
+        }
+        if is_csr_linked {
+            entry.is_csr_linked = true;
+        }
+        if !row_source_url.is_empty() && !entry.has_explicit_source_url {
+            entry.source_url = row_source_url.clone();
+            entry.has_explicit_source_url = true;
+        }
+        if !row_secondary_url.is_empty() && !entry.has_explicit_secondary_url {
+            entry.secondary_source_url = row_secondary_url;
+            entry.has_explicit_secondary_url = true;
+        }
+
+        let r_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
+        let row_idx = if r_i > 0 { r_i } else { (idx + 1) as i64 };
+        entry.bond_source_purchaser_names.insert(purchaser.clone());
+        entry.join_candidate_cins.extend(candidate_cins);
+        entry.join_candidate_names.extend(candidate_names);
+        entry.eb_total_inr += amt.max(0.0);
+        entry.bond_count += 1;
+        entry.row_indices.push(row_idx);
+        *entry.party_totals.entry(party.clone()).or_insert(0.0) += amt.max(0.0);
+
+        let dt = parse_date(
+            rec.get("date_of_purchase")
+                .or_else(|| rec.get("Date of Purchase"))
+                .or_else(|| rec.get("date_of_encashment"))
+                .or_else(|| rec.get("Date of Encashment")),
+        );
+        if let Some(d) = dt {
+            entry.dates.push(d);
+        }
+        let default_bno = format!("row-{row_idx}");
+        let bond_no = first_nonempty_str(rec, &["bond_number", "Bond Number"], &default_bno);
+        let prefix = first_nonempty_str(rec, &["prefix", "Prefix"], "");
+        let cite_url = if row_source_url.is_empty() {
+            entry.source_url.clone()
+        } else {
+            row_source_url
+        };
+        entry.sample_bonds.push((
+            row_idx,
+            format!("{prefix}{bond_no}"),
+            amt.max(0.0),
+            party,
+            dt,
+            purchaser,
+            cite_url,
+        ));
+    }
+
+    let mut leads: Vec<AuditLead> = Vec::new();
+    let mut cleared_records: usize = 0;
+
+    for entry in entities.into_values() {
+        let eb_inr = entry.eb_total_inr;
+        if has_csr_mode {
+            if !entry.is_csr_linked || eb_inr <= 0.0 {
+                cleared_records += entry.bond_count;
+                continue;
+            }
+        } else if eb_inr < min_standalone_inr {
+            cleared_records += entry.bond_count;
+            continue;
+        }
+
+        let cand_cins: Vec<String> = entry.join_candidate_cins.into_iter().collect();
+        let cand_names: Vec<String> = entry.join_candidate_names.into_iter().collect();
+        let raw_purchasers: Vec<String> = entry.bond_source_purchaser_names.into_iter().collect();
+
+        let (top_party, top_party_inr) = entry
+            .party_totals
+            .iter()
+            .max_by(|(ka, va), (kb, vb)| va.total_cmp(vb).then_with(|| ka.cmp(kb)))
+            .map(|(k, v)| (k.clone(), *v))
+            .unwrap_or_else(|| ("Undisclosed / Unmatched Party".to_string(), 0.0));
+        let top_party_share_pct = if eb_inr > 0.0 {
+            (top_party_inr / eb_inr) * 100.0
+        } else {
+            0.0
+        };
+
+        let (date_span, fy_start, fy_end) =
+            match (entry.dates.iter().min().copied(), entry.dates.iter().max().copied()) {
+                (Some(mn), Some(mx)) => (
+                    format!("{} to {}", mn.format("%Y-%m-%d"), mx.format("%Y-%m-%d")),
+                    indian_fy_label(mn),
+                    indian_fy_label(mx),
+                ),
+                _ => (
+                    "2019-2024".to_string(),
+                    "FY 2019-20".to_string(),
+                    "FY 2023-24".to_string(),
+                ),
+            };
+        let fy_span = if fy_start != fy_end {
+            format!("{fy_start} to {fy_end}")
+        } else {
+            fy_start.clone()
+        };
+
+        let display_name = entry
+            .matched_csr_company_name
+            .clone()
+            .or_else(|| raw_purchasers.first().cloned())
+            .unwrap_or_else(|| entry.display_name.clone());
+        let safe_company = neutralize_text(&display_name);
+        let safe_party = neutralize_text(&top_party);
+        let eb_to_csr_ratio = if entry.csr_total_inr > 0.0 && !entry.join_ambiguous {
+            Some(eb_inr / entry.csr_total_inr)
+        } else {
+            None
+        };
+
+        let (title, csr_clause, rule_triggered) = if has_csr_mode {
+            let match_label = if entry.exact_identifier_verified {
+                format!(
+                    "Exact Corroborated CIN Match (CIN={})",
+                    entry.matched_csr_cin.as_deref().unwrap_or("None")
+                )
+            } else if entry.join_ambiguous {
+                format!(
+                    "Ambiguous Normalized-Name Match ({} candidate CSR CINs: {}; no CIN in electoral bond source)",
+                    cand_cins.len(),
+                    cand_cins.join(", ")
+                )
+            } else {
+                format!(
+                    "Normalized-Name Linkage to MCA CSR CIN {} (bond file contains purchaser names only, no CIN; corroborating identifier required for exact match)",
+                    entry.matched_csr_cin.as_deref().unwrap_or("None")
+                )
+            };
+            let title = if !entry.exact_identifier_verified {
+                format!("Disclosure / Proximity Lead: Electoral Bond & MCA CSR Normalized-Name Overlap — {safe_company}")
+            } else {
+                format!("Disclosure / Proximity Lead: SC Electoral Bond & MCA CSR Registry Overlap — {safe_company}")
+            };
+            let csr_clause = if entry.join_ambiguous {
+                format!(
+                    "Normalized purchaser name matches {} distinct MCA CSR records ({}); entity identity is ambiguous without a corroborating identifier. ",
+                    cand_cins.len(),
+                    cand_cins.join(", ")
+                )
+            } else {
+                let rank_str = entry
+                    .csr_rank
+                    .map(|r| format!(" (Top-100 Rank #{r})"))
+                    .unwrap_or_default();
+                let ratio_str = eb_to_csr_ratio
+                    .map(|r| format!(", with disclosed bond value at {r:.2}x annual CSR outlay. "))
+                    .unwrap_or_else(|| ". ".to_string());
+                format!(
+                    "Separate MCA National CSR Registry record ({}, CSR CIN {}) lists published CSR outlay of INR {:.2} Cr{rank_str}{ratio_str}",
+                    entry.matched_csr_company_name.as_deref().unwrap_or("None"),
+                    entry.matched_csr_cin.as_deref().unwrap_or("None"),
+                    entry.csr_total_inr / INR_CRORE
+                )
+            };
+            let rt = format!(
+                "SC SBI/ECI Electoral Bond Disclosure x MCA CSR Registry Cross-Match (join_basis={}; {match_label}; disclosed_bond_value=INR {:.2} Cr)",
+                entry.join_basis,
+                eb_inr / INR_CRORE
+            );
+            (title, csr_clause, rt)
+        } else {
+            (
+                format!("Disclosure / Proximity Lead: High-Value Statutory Electoral Bond Disclosure — {safe_company}"),
+                String::new(),
+                format!(
+                    "Supreme Court SBI/ECI Public Electoral Bond Disclosure Summary (disclosed_bond_value=INR {:.2} Cr across {} bonds)",
+                    eb_inr / INR_CRORE,
+                    entry.bond_count
+                ),
+            )
+        };
+
+        let safe_purchasers: Vec<String> = raw_purchasers
+            .iter()
+            .take(3)
+            .map(|p| neutralize_text(p))
+            .collect();
+        let exact_py = if entry.exact_identifier_verified {
+            "True"
+        } else {
+            "False"
+        };
+        let ambig_py = if entry.join_ambiguous {
+            "True"
+        } else {
+            "False"
+        };
+        let summary = format!(
+            "Corporate-Electoral Public Disclosure summary for {safe_company}: SBI/ECI statutory disclosures ({date_span}; bond purchaser name(s): {}; bond source CIN: {}) record {} electoral bond(s) with disclosed bond value INR {:.2} Cr across {} political recipient(s), with largest recipient {safe_party} receiving {top_party_share_pct:.1}% (INR {:.2} Cr). Join basis: {} (exact_identifier_verified={exact_py}; ambiguous={ambig_py}). {csr_clause}These inputs describe statutory disclosures only — no tender award establishes a procurement relationship, and this summary makes no allegation of improper conduct, regulatory breach, or quid pro quo.",
+            safe_purchasers.join(", "),
+            entry.bond_source_cin.as_deref().unwrap_or("absent in bond file"),
+            entry.bond_count,
+            eb_inr / INR_CRORE,
+            entry.party_totals.len(),
+            top_party_inr / INR_CRORE,
+            entry.join_basis
+        );
+
+        let severity = if eb_inr >= 100.0 * INR_CRORE {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+
+        let mut sample_bonds = entry.sample_bonds;
+        sample_bonds.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.4.cmp(&b.4))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let citations: Vec<Citation> = sample_bonds
+            .into_iter()
+            .take(5)
+            .map(|(r_idx, bno, b_amt, b_party, b_dt, b_purchaser, b_url)| {
+                let mut extra = Map::new();
+                extra.insert(
+                    "record_id".into(),
+                    json!(format!(
+                        "{}:{bno}",
+                        entry.matched_csr_cin.as_deref().unwrap_or(&safe_company)
+                    )),
+                );
+                extra.insert("row_id".into(), json!(r_idx));
+                Citation {
+                    source_url: Some(b_url),
+                    excerpt: Some(format!(
+                        "Bond {bno} ({}): disclosed_bond_value=INR {} -> {} ({})",
+                        neutralize_text(&b_purchaser),
+                        format_commas_0(b_amt),
+                        neutralize_text(&b_party),
+                        b_dt.map(|d| d.format("%Y-%m-%d").to_string())
+                            .unwrap_or_else(|| "date N/A".to_string())
+                    )),
+                    extra,
+                    ..Default::default()
+                }
+            })
+            .collect();
+
+        let locator = format!(
+            "rows={}",
+            entry
+                .row_indices
+                .iter()
+                .take(10)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+
+        let mut metrics = Map::new();
+        metrics.insert(
+            "cin".into(),
+            if entry.exact_identifier_verified {
+                json!(entry.matched_csr_cin)
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert("bond_source_cin".into(), json!(entry.bond_source_cin));
+        metrics.insert("matched_csr_cin".into(), json!(entry.matched_csr_cin));
+        metrics.insert(
+            "matched_csr_company_name".into(),
+            json!(entry.matched_csr_company_name),
+        );
+        metrics.insert("bond_source_purchaser_names".into(), json!(raw_purchasers));
+        metrics.insert("join_basis".into(), json!(entry.join_basis));
+        metrics.insert("join_match_tier".into(), json!(entry.join_match_tier));
+        metrics.insert(
+            "exact_identifier_verified".into(),
+            json!(entry.exact_identifier_verified),
+        );
+        metrics.insert("join_ambiguous".into(), json!(entry.join_ambiguous));
+        metrics.insert("join_candidate_count".into(), json!(cand_cins.len()));
+        metrics.insert("join_candidate_cins".into(), json!(cand_cins));
+        metrics.insert("join_candidate_names".into(), json!(cand_names));
+        metrics.insert("company_name".into(), json!(safe_company));
+        metrics.insert(
+            "disclosed_bond_value_inr".into(),
+            json!(round_dp(eb_inr, 2)),
+        );
+        metrics.insert(
+            "disclosed_bond_value_crore".into(),
+            json!(round_dp(eb_inr / INR_CRORE, 2)),
+        );
+        metrics.insert(
+            "electoral_disclosure_inr".into(),
+            json!(round_dp(eb_inr, 2)),
+        );
+        metrics.insert(
+            "electoral_disclosure_crore".into(),
+            json!(round_dp(eb_inr / INR_CRORE, 2)),
+        );
+        metrics.insert(
+            "csr_total_inr".into(),
+            if !entry.join_ambiguous {
+                json!(round_dp(entry.csr_total_inr, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "csr_total_crore".into(),
+            if !entry.join_ambiguous {
+                json!(round_dp(entry.csr_total_inr / INR_CRORE, 2))
+            } else {
+                Value::Null
+            },
+        );
+        metrics.insert(
+            "eb_to_csr_ratio".into(),
+            eb_to_csr_ratio
+                .map(|r| json!(round_dp(r, 2)))
+                .unwrap_or(Value::Null),
+        );
+        metrics.insert("bond_count".into(), json!(entry.bond_count));
+        metrics.insert("distinct_parties".into(), json!(entry.party_totals.len()));
+        metrics.insert("top_party_name".into(), json!(safe_party));
+        metrics.insert(
+            "top_party_share_pct".into(),
+            json!(round_dp(top_party_share_pct, 2)),
+        );
+        metrics.insert("amount_type".into(), json!("disclosed_bond_value"));
+        metrics.insert("procurement_relationship_established".into(), json!(false));
+        metrics.insert("disclosure_only".into(), json!(true));
+
+        leads.push(AuditLead {
+            title,
+            summary,
+            methodology_code: "M8".to_string(),
+            entity_name: safe_company,
+            jurisdiction: "Union of India".to_string(),
+            fiscal_year: fy_span,
+            fiscal_year_start: Some(fy_start),
+            fiscal_year_end: Some(fy_end),
+            source_locator: Some(locator),
+            amount_type: Some("disclosed_bond_value".to_string()),
+            monetary_exposure_inr: clamp_nonneg_finite(round_dp(eb_inr, 2)),
+            severity,
+            anomaly_metrics: metrics,
+            rule_triggered,
+            citations,
+            benign_explanations: vec![
+                "Electoral bond purchases disclosed under Supreme Court orders were lawful corporate political contributions made under the then-prevailing Electoral Bond Scheme notified by the Government of India.".to_string(),
+                "Linking bond purchaser names to MCA CSR records relies on normalized company names because the bond file lacks CINs; a corroborating corporate identifier is required to confirm legal entity identity.".to_string(),
+                "These public disclosures contain no tender awards and establish no procurement relationship, favor, or quid pro quo.".to_string(),
+            ],
+            suggested_authority: "Election Commission of India / Ministry of Corporate Affairs".to_string(),
+            ..Default::default()
+        });
+    }
+
+    leads.sort_by(|a, b| {
+        b.monetary_exposure_inr
+            .total_cmp(&a.monetary_exposure_inr)
+            .then_with(|| a.entity_name.cmp(&b.entity_name))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    let total_detected = leads.len();
+    let max_leads = safe_int(ctx.get("max_leads"), 5);
+    if max_leads > 0 && total_detected > (max_leads as usize) {
+        leads.truncate(max_leads as usize);
+    }
+    let omitted_leads = total_detected.saturating_sub(leads.len());
+
+    let lead_note = if total_detected > leads.len() {
+        format!(
+            "top {} of {} neutral disclosure lead(s)",
+            leads.len(),
+            total_detected
+        )
+    } else {
+        format!("{} neutral disclosure lead(s)", leads.len())
+    };
+    let summary_text = format!(
+        "M8 scanned {} electoral bond records across {} entities (INR {} Cr in disclosed_bond_value): {lead_note}, {cleared_records} cleared record(s).",
+        eb_rows.len(),
+        leads.len() + cleared_records,
+        format_commas_2(total_audited / INR_CRORE)
+    );
+
+    let mut engine_meta = Map::new();
+    engine_meta.insert("summary".into(), json!(summary_text));
+    engine_meta.insert("unevaluable_count".into(), json!(0));
+    engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert("amount_type".into(), json!("disclosed_bond_value"));
+
+    Ok(EngineOutput {
+        leads,
+        cleared_count: cleared_records,
+        unevaluable_count: 0,
+        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        omitted_leads,
+        amount_type: "disclosed_bond_value".to_string(),
+        engine_meta,
+    })
+}
+
+/// M8: Corporate-Electoral-Procurement Proximity Disclosure Lead (strictly neutral framing).
+pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    if is_electoral_bond_ledger(records) {
+        return run_electoral_bond_csr_disclosure(records, ctx);
+    }
+
+    let new_entity_days_cutoff = safe_int(ctx.get("new_entity_days"), 180);
+    let major_contract_inr = to_float(ctx.get("major_contract_inr"), 5_000_000.0);
+    let electoral_award_cutoff = to_float(ctx.get("electoral_award_cutoff_inr"), 50_000_000.0);
+
+    let mut leads: Vec<AuditLead> = Vec::new();
+    let mut cleared_count: usize = 0;
+    let mut unevaluable_count: usize = 0;
+    let mut incompatible_date_count: usize = 0;
+    let mut total_audited = 0.0_f64;
+
+    let mut tender_bidders: HashMap<String, Vec<BidderRef>> = HashMap::new();
+    for rec in records {
+        let tid = norm_str(rec.get("tender_id"), "");
+        if !tid.is_empty()
+            && (rec.contains_key("director_dins")
+                || rec.contains_key("dins")
+                || rec.contains_key("registered_address"))
+        {
+            let dins = as_str_list(rec.get("director_dins").or_else(|| rec.get("dins")));
+            let addr = norm_str(rec.get("registered_address"), "");
+            if !dins.is_empty() || !addr.is_empty() {
+                tender_bidders.entry(tid).or_default().push(BidderRef {
+                    vendor_name: first_nonempty_str(rec, &["vendor_name", "cin"], "Bidder"),
+                    dins,
+                    registered_address: addr,
+                });
+            }
+        }
+    }
+
+    // Pre-compute overlaps & deterministic order-independent canonical winner per tender_id
+    let mut row_overlaps: Vec<(Vec<String>, Vec<String>)> = Vec::with_capacity(records.len());
+    type RankKey = (f64, String, String, String);
+    let mut canonical_overlap_winner: HashMap<String, (RankKey, usize)> = HashMap::new();
+
+    for (idx, rec) in records.iter().enumerate() {
+        let fallback_tid = format!("PROX-{}", idx + 1);
+        let tid = norm_str(rec.get("tender_id"), &fallback_tid);
+        let mut bidders_list: Vec<BidderRef> = Vec::new();
+        if let Some(Value::Array(arr)) = rec.get("competing_bidders") {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    bidders_list.push(BidderRef {
+                        vendor_name: first_nonempty_str(
+                            obj,
+                            &["vendor_name", "name", "cin"],
+                            "Bidder",
+                        ),
+                        dins: as_str_list(obj.get("dins").or_else(|| obj.get("director_dins"))),
+                        registered_address: norm_str(obj.get("registered_address"), ""),
+                    });
+                }
+            }
+        } else if let Some(tb) = tender_bidders.get(&tid) {
+            if tb.len() >= 2 {
+                for b in tb {
+                    bidders_list.push(BidderRef {
+                        vendor_name: b.vendor_name.clone(),
+                        dins: b.dins.clone(),
+                        registered_address: b.registered_address.clone(),
+                    });
+                }
+            }
+        }
+
+        let (s_dins, s_addrs) = find_bidder_overlaps(&bidders_list);
+        let has_overlap = !s_dins.is_empty() || !s_addrs.is_empty();
+        row_overlaps.push((s_dins, s_addrs));
+
+        if has_overlap {
+            let raw_aw = first_num(rec, &["award_value_inr", "value_inr"], 0.0).max(0.0);
+            let v_key = first_nonempty_str(rec, &["vendor_name", "supplier_name"], "").to_lowercase();
+            let c_key = norm_str(rec.get("cin"), "").to_uppercase();
+            let b_key =
+                first_nonempty_str(rec, &["buyer_name", "entity_name", "department"], "")
+                    .to_lowercase();
+            let rank_key: RankKey = (-raw_aw, v_key, c_key, b_key);
+            let replace = match canonical_overlap_winner.get(&tid) {
+                None => true,
+                Some((prev, _)) => {
+                    rank_key
+                        .0
+                        .total_cmp(&prev.0)
+                        .then_with(|| rank_key.1.cmp(&prev.1))
+                        .then_with(|| rank_key.2.cmp(&prev.2))
+                        .then_with(|| rank_key.3.cmp(&prev.3))
+                        .is_lt()
+                }
+            };
+            if replace {
+                canonical_overlap_winner.insert(tid, (rank_key, idx));
+            }
+        }
+    }
+
+    for (idx, rec) in records.iter().enumerate() {
+        let award_val_raw = first_num(rec, &["award_value_inr", "value_inr"], 0.0);
+        let award_val = award_val_raw.max(0.0);
+        total_audited += award_val;
+
+        let fallback_tid = format!("PROX-{}", idx + 1);
+        let tender_id = norm_str(rec.get("tender_id"), &fallback_tid);
+        let buyer = neutralize_text(&first_nonempty_str(
+            rec,
+            &["buyer_name", "entity_name", "department"],
+            "Public Procuring Authority",
+        ));
+        let vendor = neutralize_text(&first_nonempty_str(
+            rec,
+            &["vendor_name", "supplier_name"],
+            "Awarded Corporate Entity",
+        ));
+        let cin = norm_str(rec.get("cin"), "CIN-UNSPECIFIED");
+        let jurisdiction = norm_str(rec.get("jurisdiction"), "Union of India");
+        let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
+
+        let inc_dt = parse_date(rec.get("incorporation_date"));
+        let award_dt = parse_date(rec.get("award_date"));
+        let explicit_age_flt = to_float_opt(rec.get("company_age_days"));
+        let mut date_chronology_incompatible = false;
+        let company_age_days: Option<i64> = if let Some(age_f) = explicit_age_flt {
+            let age_i = age_f.round() as i64;
+            if age_i < 0 {
+                date_chronology_incompatible = true;
+            }
+            Some(age_i)
+        } else if let (Some(id), Some(ad)) = (inc_dt, award_dt) {
+            let diff = (ad - id).num_days();
+            if diff < 0 {
+                date_chronology_incompatible = true;
+            }
+            Some(diff)
+        } else {
+            None
+        };
+
+        if date_chronology_incompatible {
+            incompatible_date_count += 1;
+        }
+
+        let new_entity_flag = company_age_days
+            .is_some_and(|age| age >= 0 && age < new_entity_days_cutoff)
+            && award_val >= major_contract_inr;
+
+        let (ref shared_dins, ref shared_addrs) = row_overlaps[idx];
+        let overlap_flag = (!shared_dins.is_empty() || !shared_addrs.is_empty())
+            && canonical_overlap_winner
+                .get(&tender_id)
+                .is_some_and(|&(_, winner_idx)| winner_idx == idx);
+
+        let electoral_inr =
+            first_num(rec, &["electoral_bond_inr", "political_disclosure_inr"], 0.0).max(0.0);
+        let disc_dt = parse_date(
+            rec.get("disclosure_date")
+                .or_else(|| rec.get("bond_purchase_date")),
+        );
+        let explicit_gap_flt = to_float_opt(rec.get("days_between_disclosure_and_award"));
+        let days_gap: Option<i64> = if let Some(g) = explicit_gap_flt {
+            Some((g.round() as i64).abs())
+        } else if let (Some(dd), Some(ad)) = (disc_dt, award_dt) {
+            Some((ad - dd).num_days().abs())
+        } else {
+            None
+        };
+
+        let disclosure_proximity_flag = electoral_inr > 0.0
+            && award_val >= electoral_award_cutoff
+            && days_gap.is_some_and(|d| d <= 180);
+        let disclosure_unmeasured =
+            electoral_inr > 0.0 && award_val >= electoral_award_cutoff && days_gap.is_none();
+
+        if !(new_entity_flag || overlap_flag || disclosure_proximity_flag) {
+            if date_chronology_incompatible || disclosure_unmeasured || award_val_raw < 0.0 {
+                unevaluable_count += 1;
+            } else {
+                cleared_count += 1;
+            }
+            continue;
+        }
+
+        let mut signals: Vec<String> = Vec::new();
+        if new_entity_flag {
+            if let Some(age) = company_age_days {
+                signals.push(format!(
+                    "vendor_incorporated_{age}d_before_award (<{new_entity_days_cutoff}d) for INR {}",
+                    format_commas_0(award_val)
+                ));
+            }
+        }
+        if overlap_flag {
+            let mut overlap_parts: Vec<String> = Vec::new();
+            if !shared_dins.is_empty() {
+                overlap_parts.push(format!("shared_DINs={}", shared_dins.join(",")));
+            }
+            if !shared_addrs.is_empty() {
+                overlap_parts.push(format!(
+                    "shared_registered_address_count={}",
+                    shared_addrs.len()
+                ));
+            }
+            signals.push(format!(
+                "competing_bidder_overlap({})",
+                overlap_parts.join("; ")
+            ));
+        }
+        if disclosure_proximity_flag {
+            if let Some(dg) = days_gap {
+                signals.push(format!(
+                    "disclosed_bond_value=INR {}_within_{dg}d_of_award",
+                    format_commas_0(electoral_inr)
+                ));
+            }
+        }
+
+        let severity = if signals.len() >= 2 || overlap_flag || award_val >= 100_000_000.0 {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        let summary = format!(
+            "Corporate-Procurement Disclosure / Proximity Lead on tender {tender_id} ({buyer}, {jurisdiction}, {fiscal_year}) involving {vendor} ({cin}, award INR {}). Public registry cross-check notes structural disclosure signal(s): {}. This entry records factual public registry overlap for transparent eligibility verification and makes no allegation of improper conduct or quid pro quo.",
+            format_commas_0(award_val),
+            signals.join("; ")
+        );
+        let r_i = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
+        let row_num = if r_i > 0 { r_i } else { (idx + 1) as i64 };
+        let fy_opt = if fiscal_year != "Unspecified" {
+            Some(fiscal_year.clone())
+        } else {
+            None
+        };
+
+        let mut metrics = Map::new();
+        metrics.insert("tender_id".into(), json!(tender_id));
+        metrics.insert("vendor_name".into(), json!(vendor));
+        metrics.insert("cin".into(), json!(cin));
+        metrics.insert("award_value_inr".into(), json!(round_dp(award_val, 2)));
+        metrics.insert("company_age_days".into(), json!(company_age_days));
+        metrics.insert(
+            "date_chronology_incompatible".into(),
+            json!(date_chronology_incompatible),
+        );
+        metrics.insert(
+            "shared_dins".into(),
+            json!(if overlap_flag {
+                shared_dins.clone()
+            } else {
+                Vec::new()
+            }),
+        );
+        metrics.insert(
+            "shared_address_count".into(),
+            json!(if overlap_flag { shared_addrs.len() } else { 0 }),
+        );
+        metrics.insert(
+            "disclosed_bond_value_inr".into(),
+            json!(round_dp(electoral_inr, 2)),
+        );
+        metrics.insert(
+            "electoral_disclosure_inr".into(),
+            json!(round_dp(electoral_inr, 2)),
+        );
+        metrics.insert(
+            "days_between_disclosure_and_award".into(),
+            json!(days_gap),
+        );
+        metrics.insert("disclosure_only".into(), json!(true));
+
+        let mut cit_extra = Map::new();
+        cit_extra.insert("record_id".into(), json!(tender_id));
+        cit_extra.insert("tender_id".into(), json!(tender_id));
+        cit_extra.insert("row_id".into(), json!(row_num));
+
+        leads.push(AuditLead {
+            title: format!(
+                "Disclosure / Proximity Lead: Corporate Registry Signal on {tender_id} — {buyer}"
+            ),
+            summary,
+            methodology_code: "M8".to_string(),
+            entity_name: buyer.clone(),
+            jurisdiction,
+            fiscal_year,
+            fiscal_year_start: fy_opt.clone(),
+            fiscal_year_end: fy_opt,
+            source_locator: Some(format!("row={row_num}")),
+            amount_type: Some("award_value".to_string()),
+            monetary_exposure_inr: clamp_nonneg_finite(round_dp(award_val, 2)),
+            severity,
+            anomaly_metrics: metrics,
+            rule_triggered: format!(
+                "MCA21 / ECI / Procurement Governance Disclosure Check ({})",
+                signals.join("; ")
+            ),
+            citations: vec![Citation {
+                source_url: Some(norm_str(rec.get("source_url"), "https://mca.gov.in")),
+                excerpt: Some(format!(
+                    "Tender {tender_id} ({vendor}, {cin}): award=INR {}; signals={}",
+                    format_commas_0(award_val),
+                    signals.join("; ")
+                )),
+                extra: cit_extra,
+                ..Default::default()
+            }],
+            benign_explanations: vec![
+                "A newly incorporated company may be a lawful Special Purpose Vehicle (SPV) or joint-venture subsidiary formed by established infrastructure parents meeting bid eligibility norms.".to_string(),
+                "Corporate political donations disclosed through statutory electoral mechanisms are independent public acts and do not by themselves imply any link to procurement evaluation.".to_string(),
+                "Shared directors across group entities or co-located corporate service offices may reflect routine corporate structures previously disclosed in conflict-of-interest filings.".to_string(),
+            ],
+            suggested_authority: buyer,
+            ..Default::default()
+        });
+    }
+
+    leads.sort_by(|a, b| {
+        b.monetary_exposure_inr
+            .total_cmp(&a.monetary_exposure_inr)
+            .then_with(|| a.entity_name.cmp(&b.entity_name))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    let total_detected = leads.len();
+    let max_leads = safe_int(ctx.get("max_leads"), 5);
+    if max_leads > 0 && total_detected > (max_leads as usize) {
+        leads.truncate(max_leads as usize);
+    }
+    let omitted_leads = total_detected.saturating_sub(leads.len());
+
+    let lead_note = if total_detected > leads.len() {
+        format!(
+            "top {} of {} neutral disclosure/proximity lead(s)",
+            leads.len(),
+            total_detected
+        )
+    } else {
+        format!("{} neutral disclosure/proximity lead(s)", leads.len())
+    };
+    let summary_text = format!(
+        "M8 scanned {} corporate-procurement records (INR {} audited): {lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s).",
+        records.len(),
+        format_commas_0(total_audited)
+    );
+
+    let mut engine_meta = Map::new();
+    engine_meta.insert("summary".into(), json!(summary_text));
+    engine_meta.insert("unevaluable_count".into(), json!(unevaluable_count));
+    engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert(
+        "incompatible_date_count".into(),
+        json!(incompatible_date_count),
+    );
+    engine_meta.insert("amount_type".into(), json!("award_value"));
+
+    Ok(EngineOutput {
+        leads,
+        cleared_count,
+        unevaluable_count,
+        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        omitted_leads,
+        amount_type: "award_value".to_string(),
+        engine_meta,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(val: Value) -> Record {
+        val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn negative_company_age_and_na_age_and_unmeasured_electoral_gap_are_handled_safely() {
+        let records = vec![
+            // Negative company age (incorporated after award) -> unevaluable, NEVER clamped to 0!
+            rec(json!({
+                "tender_id": "T-NEG",
+                "buyer_name": "NHAI",
+                "vendor_name": "Future Corp",
+                "incorporation_date": "2024-06-01",
+                "award_date": "2024-01-01",
+                "award_value_inr": 20_000_000.0
+            })),
+            // "NA" company_age_days -> None, NOT 0!
+            rec(json!({
+                "tender_id": "T-NA",
+                "buyer_name": "NHAI",
+                "vendor_name": "Unknown Age Corp",
+                "company_age_days": "NA",
+                "award_value_inr": 20_000_000.0
+            })),
+            // Electoral disclosure with missing date interval -> unevaluable, NEVER emit within_N/Ad_of_award!
+            rec(json!({
+                "tender_id": "T-EB-NODATE",
+                "buyer_name": "NHAI",
+                "vendor_name": "Donor Corp",
+                "award_value_inr": 80_000_000.0,
+                "electoral_bond_inr": 10_000_000.0
+            })),
+        ];
+        let out = run_m8(&records, &Context::new()).expect("m8");
+        assert!(out.leads.is_empty(), "none of these 3 rows should emit a lead");
+        assert_eq!(out.unevaluable_count, 2, "negative age + unmeasured electoral gap");
+        assert_eq!(out.cleared_count, 1, "NA age without other triggers cleared");
+        assert_eq!(out.engine_meta.get("incompatible_date_count"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn case_insensitive_vendor_no_self_overlap_and_order_independent_dedup() {
+        // Same vendor with different casing must NOT self-overlap
+        let self_recs = vec![
+            rec(json!({"tender_id": "T-SELF", "vendor_name": "ABC Ltd", "director_dins": "00112233", "award_value_inr": 10_000_000.0})),
+            rec(json!({"tender_id": "T-SELF", "vendor_name": "abc  ltd", "director_dins": "00112233", "award_value_inr": 10_000_000.0})),
+        ];
+        let self_out = run_m8(&self_recs, &Context::new()).expect("m8 self");
+        assert!(self_out.leads.is_empty(), "same vendor in different casing must not self-overlap");
+
+        // Distinct vendors sharing DIN -> single canonical lead independent of row order
+        let row_small = rec(json!({"tender_id": "T-OVL", "buyer_name": "PWD", "vendor_name": "Bidder Small", "director_dins": "00998877", "award_value_inr": 5_000_000.0}));
+        let row_big = rec(json!({"tender_id": "T-OVL", "buyer_name": "PWD", "vendor_name": "Bidder Big", "director_dins": "00998877", "award_value_inr": 25_000_000.0}));
+
+        let out_ab = run_m8(&[row_small.clone(), row_big.clone()], &Context::new()).expect("ab");
+        let out_ba = run_m8(&[row_big, row_small], &Context::new()).expect("ba");
+        assert_eq!(out_ab.leads.len(), 1);
+        assert_eq!(out_ba.leads.len(), 1);
+        assert_eq!(
+            out_ab.leads[0].anomaly_metrics.get("vendor_name"),
+            Some(&json!("Bidder Big"))
+        );
+        assert_eq!(
+            out_ba.leads[0].anomaly_metrics.get("vendor_name"),
+            Some(&json!("Bidder Big"))
+        );
+    }
+
+    #[test]
+    fn electoral_bond_csr_merges_metadata_without_row0_bias_and_emits_omitted_leads() {
+        let records = vec![
+            // Row 0 lacks bond_source_cin / explicit source_url, row 1 has them
+            rec(json!({
+                "purchaser_name": "ACME INFRASTRUCTURE LIMITED",
+                "political_party_name": "Party X",
+                "amount": 60_000_000.0,
+                "date_of_purchase": "2023-04-10"
+            })),
+            rec(json!({
+                "purchaser_name": "ACME INFRASTRUCTURE LTD",
+                "political_party_name": "Party X",
+                "amount": 50_000_000.0,
+                "date_of_purchase": "2023-05-10",
+                "bond_source_cin": "L12345MH2000PLC000001",
+                "source_url": "https://eci.gov.in/eb-real"
+            })),
+            // Inline CSR record
+            rec(json!({
+                "cin": "L12345MH2000PLC000001",
+                "company_name": "ACME INFRASTRUCTURE LIMITED",
+                "csr_total": 10.0,
+                "csr_total_rank": 42
+            })),
+        ];
+        let out = run_m8(&records, &Context::new()).expect("m8 eb csr");
+        assert_eq!(out.leads.len(), 1);
+        let m = &out.leads[0].anomaly_metrics;
+        assert_eq!(m.get("exact_identifier_verified"), Some(&json!(true)));
+        assert_eq!(m.get("join_basis"), Some(&json!("exact_cin")));
+        assert_eq!(m.get("cin"), Some(&json!("L12345MH2000PLC000001")));
+    }
+}

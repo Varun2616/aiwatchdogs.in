@@ -5,6 +5,7 @@
   "hook": "Did India's government exams happen on time and flawlessly — or get delayed, postponed, rescheduled, or cancelled after students sat them?",
   "generated_on": "2026-11-28",
   "as_of_date": "2026-11-28",
+  "scorecard_scope": "Counts and percentages summarize the 1,000 curated SHA-256-pinned examination conduct checks (disrupted notices plus flawless-conduct benchmarks), not an exhaustive or random sample rate across all Indian government examinations.",
   "audit_window": {
     "start_date": "2023-11-28",
     "end_date": "2026-11-28",
@@ -14,7 +15,7 @@
       2025,
       2026
     ],
-    "label": "Nov 2023 – Nov 2026 (3 years)"
+    "label": "Nov 2023 – Nov 2026 (3 years; 1,000 selected checks)"
   },
   "total_tasks": 1000,
   "unique_exams_covered": 716,
@@ -32,8 +33,8 @@
     "cancelled_after_conduct": 10,
     "postponed": 32,
     "rescheduled": 120,
-    "delayed": 478,
-    "cancelled_before_conduct": 35,
+    "delayed": 477,
+    "cancelled_before_conduct": 36,
     "partial_reexam_or_glitch": 63,
     "documented_affected_candidates_total": 15960703
   },
@@ -66,16 +67,16 @@
       "disruption_type": "delayed",
       "label": "Delayed",
       "rule": "P9-DELAYED",
-      "tasks": 478,
-      "pct": 47.8,
+      "tasks": 477,
+      "pct": 47.7,
       "documented_affected_candidates": 13400456
     },
     "cancelled_before_conduct": {
       "disruption_type": "cancelled_before_conduct",
       "label": "Cancelled Before Conduct",
       "rule": "P9-CANCELLED-BEFORE-CONDUCT",
-      "tasks": 35,
-      "pct": 3.5,
+      "tasks": 36,
+      "pct": 3.6,
       "documented_affected_candidates": 0
     },
     "partial_reexam_or_glitch": {
@@ -280,8 +281,8 @@
       "cancelled_after_conduct": 5,
       "postponed": 13,
       "rescheduled": 24,
-      "delayed": 178,
-      "cancelled_before_conduct": 19,
+      "delayed": 177,
+      "cancelled_before_conduct": 20,
       "partial_reexam_or_glitch": 12
     },
     {
@@ -361,8 +362,8 @@
       "cancelled_after_conduct": 0,
       "postponed": 3,
       "rescheduled": 2,
-      "delayed": 72,
-      "cancelled_before_conduct": 2,
+      "delayed": 71,
+      "cancelled_before_conduct": 3,
       "partial_reexam_or_glitch": 26,
       "not_flawless_rate_pct": 87.5,
       "documented_affected_candidates": 125801
@@ -959,8 +960,8 @@
       "cancelled_after_conduct": 0,
       "postponed": 0,
       "rescheduled": 0,
-      "delayed": 54,
-      "cancelled_before_conduct": 2,
+      "delayed": 53,
+      "cancelled_before_conduct": 3,
       "partial_reexam_or_glitch": 0,
       "not_flawless_rate_pct": 80.0,
       "documented_affected_candidates": 0

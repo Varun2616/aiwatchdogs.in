@@ -1,5 +1,5 @@
-# Stage 1: Build the React + TypeScript + Vite dashboard (pinned Node version)
-FROM node:26.13.1-slim AS web-builder
+# Stage 1: Build the React + TypeScript + Vite dashboard
+FROM node:22-bookworm-slim AS web-builder
 
 WORKDIR /app/web
 
@@ -11,42 +11,75 @@ COPY web/src/ ./src/
 COPY web/public/ ./public/
 RUN npm run build
 
-# Stage 2: Build the Python virtual environment with pinned uv (not shipped to runtime)
-FROM python:3.14.7-slim AS python-builder
-
-COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /usr/local/bin/uv
+# Stage 2: Build native Rust release binaries (aiwatchdogs-hub & aiwatchdogs) with cached dependencies
+FROM rust:1.100-bookworm AS rust-builder
 
 WORKDIR /app
 
-ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
-    UV_PYTHON_DOWNLOADS=never
+COPY Cargo.toml Cargo.lock ./
+COPY crates/aiwatchdogs-core/Cargo.toml crates/aiwatchdogs-core/Cargo.toml
+COPY crates/aiwatchdogs-connectors/Cargo.toml crates/aiwatchdogs-connectors/Cargo.toml
+COPY crates/aiwatchdogs-projects/Cargo.toml crates/aiwatchdogs-projects/Cargo.toml
+COPY crates/aiwatchdogs-engines/Cargo.toml crates/aiwatchdogs-engines/Cargo.toml
+COPY crates/aiwatchdogs-hub/Cargo.toml crates/aiwatchdogs-hub/Cargo.toml
+COPY crates/aiwatchdogs-cli/Cargo.toml crates/aiwatchdogs-cli/Cargo.toml
 
-COPY pyproject.toml uv.lock .python-version README.md LICENSE ./
-COPY src/ ./src/
+RUN mkdir -p \
+        crates/aiwatchdogs-core/src \
+        crates/aiwatchdogs-connectors/src \
+        crates/aiwatchdogs-projects/src \
+        crates/aiwatchdogs-engines/src \
+        crates/aiwatchdogs-hub/src \
+        crates/aiwatchdogs-cli/src \
+    && : > crates/aiwatchdogs-core/src/lib.rs \
+    && : > crates/aiwatchdogs-connectors/src/lib.rs \
+    && : > crates/aiwatchdogs-projects/src/lib.rs \
+    && : > crates/aiwatchdogs-engines/src/lib.rs \
+    && : > crates/aiwatchdogs-hub/src/lib.rs \
+    && : > crates/aiwatchdogs-cli/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/aiwatchdogs-hub/src/main.rs \
+    && printf 'fn main() {}\n' > crates/aiwatchdogs-cli/src/main.rs \
+    && cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs \
+    && cargo clean --release \
+        -p aiwatchdogs-core \
+        -p aiwatchdogs-connectors \
+        -p aiwatchdogs-projects \
+        -p aiwatchdogs-engines \
+        -p aiwatchdogs-hub \
+        -p aiwatchdogs-cli \
+    && rm -rf crates/*/src
 
-RUN uv sync --no-dev --frozen \
-    && python3 -m compileall -q /app/src
+COPY web/src/lib/changelog.json ./web/src/lib/changelog.json
+COPY crates/ ./crates/
+RUN find crates -name '*.rs' -exec touch {} + \
+    && cargo build --release --locked --bin aiwatchdogs-hub --bin aiwatchdogs \
+    && /app/target/release/aiwatchdogs-hub --version | grep -q "aiwatchdogs-hub" \
+    && /app/target/release/aiwatchdogs --version | grep -q "aiwatchdogs"
 
-# Stage 3: Minimal non-root runtime serving API + built web/dist on port 8000 (no uv/uvx)
-FROM python:3.14.7-slim AS runtime
+# Stage 3: Minimal non-root, zero-Python runtime serving native Hub + built web/dist on port 8000
+FROM debian:bookworm-slim AS runtime
+
+ARG INSTALL_POPPLER=1
+
+RUN apt-get update \
+    && PACKAGES="ca-certificates curl" \
+    && if [ "${INSTALL_POPPLER}" = "1" ]; then PACKAGES="${PACKAGES} poppler-utils"; fi \
+    && apt-get install -y --no-install-recommends ${PACKAGES} \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-ENV PATH="/app/.venv/bin:${PATH}" \
-    PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    AIWATCHDOGS_ENV=production \
+ENV AIWATCHDOGS_ENV=production \
     AIWATCHDOGS_CACHE_DIR=/tmp/aiwatchdogs-cache \
     AIWATCHDOGS_DB_PATH=/app/data/aiwatchdogs.db \
+    AIWATCHDOGS_PROJECTS_DIR=/app/projects \
     AIWATCHDOGS_WEB_DIST=/app/web/dist \
     AIWATCHDOGS_HOST=0.0.0.0 \
     AIWATCHDOGS_PORT=8000 \
-    HOST=0.0.0.0 \
-    PORT=8000
+    RUST_LOG=info,aiwatchdogs_hub=info,sqlx=warn
 
-COPY --from=python-builder --chown=root:root /app/.venv /app/.venv
-COPY --from=python-builder --chown=root:root /app/src /app/src
+COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs-hub /usr/local/bin/aiwatchdogs-hub
+COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs /usr/local/bin/aiwatchdogs
 COPY --chown=root:root projects/ /app/projects/
 COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
 
@@ -60,6 +93,6 @@ USER aiwatchdogs
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD python3 -c "import json, sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); d = json.loads(r.read().decode()); sys.exit(0 if r.status == 200 and d.get('db_ok') is True and d.get('status') == 'ok' else 1)"
+    CMD sh -c 'curl -fsS --max-time 3 http://127.0.0.1:8000/health | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
 
-CMD ["/app/.venv/bin/aiwatchdogs-hub"]
+CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--port", "8000", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]

@@ -220,19 +220,36 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
         </div>
 
         <div className="segmented" role="tablist" aria-label="Leaderboard timeframe">
-          {WINDOW_OPTIONS.map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              role="tab"
-              aria-selected={windowMode === opt.id}
-              title={opt.title}
-              className={`segmented-btn ${windowMode === opt.id ? 'active' : ''}`}
-              onClick={() => setWindowMode(opt.id)}
-            >
-              {opt.label}
-            </button>
-          ))}
+          {WINDOW_OPTIONS.map((opt, tabIdx) => {
+            const isSelected = windowMode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                tabIndex={isSelected ? 0 : -1}
+                title={opt.title}
+                className={`segmented-btn ${isSelected ? 'active' : ''}`}
+                onClick={() => setWindowMode(opt.id)}
+                onKeyDown={(e) => {
+                  let nextIdx: number | null = null;
+                  if (e.key === 'ArrowRight') nextIdx = (tabIdx + 1) % WINDOW_OPTIONS.length;
+                  else if (e.key === 'ArrowLeft')
+                    nextIdx = (tabIdx - 1 + WINDOW_OPTIONS.length) % WINDOW_OPTIONS.length;
+                  else if (e.key === 'Home') nextIdx = 0;
+                  else if (e.key === 'End') nextIdx = WINDOW_OPTIONS.length - 1;
+                  if (nextIdx === null) return;
+                  e.preventDefault();
+                  setWindowMode(WINDOW_OPTIONS[nextIdx].id);
+                  const siblings = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+                  siblings?.[nextIdx]?.focus();
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -394,16 +411,13 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                 return (
                 <div
                   key={`mob-${agent.handle}`}
-                  role="link"
-                  tabIndex={0}
                   className="contrib-mobile-card contrib-mobile-card--link"
                   style={{ cursor: 'pointer' }}
-                  onClick={() => navigate(profilePath)}
-                  onKeyDown={(e) => {
-                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                      e.preventDefault();
-                      navigate(profilePath);
-                    }
+                  onClick={(e) => {
+                    const target = e.target as HTMLElement | null;
+                    if (target?.closest('a, button')) return;
+                    if (window.getSelection?.()?.toString()) return;
+                    navigate(profilePath);
                   }}
                 >
                   <div className="contrib-mobile-top">
@@ -415,7 +429,13 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                         verified={Boolean(agent.github_verified)}
                         activeRing={agentLive}
                       />
-                      <span className="contrib-mobile-handle">@{cleanHandle}</span>
+                      <Link
+                        to={profilePath}
+                        className="contrib-mobile-handle inline-link"
+                        style={{ color: 'inherit' }}
+                      >
+                        @{cleanHandle}
+                      </Link>
                       {ghUrl && (
                         <a
                           href={ghUrl}
@@ -423,7 +443,6 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                           rel="noopener noreferrer"
                           title={`Open @${cleanHandle} on GitHub`}
                           aria-label={`Open @${cleanHandle} on GitHub`}
-                          onClick={(e) => e.stopPropagation()}
                           style={{ display: 'inline-flex', alignItems: 'center', minHeight: 44, color: 'var(--ink-muted)' }}
                         >
                           <ExternalLink size={12} aria-hidden="true" />

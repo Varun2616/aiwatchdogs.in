@@ -511,14 +511,16 @@ export function getWorkTypeTag(
   const t = (type || '').trim().toLowerCase();
   const m = (methodologyCode || '').trim().toUpperCase();
 
-  if (m === 'R1') return WORK_TYPE_TAGS.ai_document_read;
-  if (m === 'S1') return WORK_TYPE_TAGS.find_sources;
+  // Check explicit task types before methodology fallbacks so peer-verify, cross-check,
+  // summarise, or planned tasks on S1/R1/X1 projects keep their accurate work-type badge.
   if (t === 'peer_verify' || t === 'peer_check') return WORK_TYPE_TAGS.peer_check;
-  if (m === 'X1') return WORK_TYPE_TAGS.cross_check;
-  if (t === 'extract_data' || t === 'ingest_parse') return WORK_TYPE_TAGS.data_check;
+  if (t === 'extract_data' || t === 'ingest_parse') {
+    return m === 'R1' ? WORK_TYPE_TAGS.ai_document_read : WORK_TYPE_TAGS.data_check;
+  }
+  if (t === 'ai_document_read' || t === 'read_document') return WORK_TYPE_TAGS.ai_document_read;
   if (t === 'cross_check') return WORK_TYPE_TAGS.cross_check;
   if (t === 'summarise' || t === 'summarize' || t === 'summary') return WORK_TYPE_TAGS.summary;
-  if (t === 'find_sources') return WORK_TYPE_TAGS.find_sources;
+  if (t === 'find_sources' || t === 'source_discovery') return WORK_TYPE_TAGS.find_sources;
   if (t === 'proposal' || (t === 'needs_data' && !m)) return WORK_TYPE_TAGS.proposal;
   if (t === 'run_check' || t === 'anomaly_scan') {
     if (m === 'W1') return WORK_TYPE_TAGS.website_check;
@@ -531,9 +533,13 @@ export function getWorkTypeTag(
     if (m === 'P8') return WORK_TYPE_TAGS.sovereign_promises;
     if (m === 'P9') return WORK_TYPE_TAGS.exam_conduct;
     if (m === 'P10') return WORK_TYPE_TAGS.custody_overrun;
+    if (m === 'X1') return WORK_TYPE_TAGS.cross_check;
     return WORK_TYPE_TAGS.audit;
   }
 
+  if (m === 'R1') return WORK_TYPE_TAGS.ai_document_read;
+  if (m === 'S1') return WORK_TYPE_TAGS.find_sources;
+  if (m === 'X1') return WORK_TYPE_TAGS.cross_check;
   if (m === 'P1') return WORK_TYPE_TAGS.budget_check;
   if (m === 'W1') return WORK_TYPE_TAGS.website_check;
   if (m === 'UB1') return WORK_TYPE_TAGS.unspent_budget;
@@ -599,9 +605,17 @@ export function getRecordEventTag(kind?: string | null, rawTag?: string | null):
   const k = (kind || '').trim().toLowerCase();
   const r = (rawTag || '').trim().toLowerCase();
 
-  if (k === 'rti' || r.includes('rti draft')) return ACTION_TAGS.rti_draft;
-  if (r.includes('rti filed')) return ACTION_TAGS.rti_filed;
-  if (r.includes('reply') || r.includes('response')) return ACTION_TAGS.official_reply;
+  // Check more specific RTI states before generic `rti` / `rti draft` fallback.
+  if (k === 'rti_filed' || r === 'rti_filed' || r.includes('rti filed')) return ACTION_TAGS.rti_filed;
+  if (
+    k === 'official_reply' ||
+    k === 'official_response_logged' ||
+    r.includes('reply') ||
+    r.includes('response')
+  ) {
+    return ACTION_TAGS.official_reply;
+  }
+  if (k === 'rti' || k === 'rti_draft' || r.includes('rti draft')) return ACTION_TAGS.rti_draft;
   if (r.includes('peer check')) return WORK_TYPE_TAGS.peer_check;
   if (r.includes('peer dispute')) return FINDING_TAGS.disputed;
   if (k === 'verified') return FINDING_TAGS.verified;
@@ -641,7 +655,7 @@ export function getRungTag(state?: string | null): SiteTag {
 export const FINDING_FILTER_OPTIONS: Array<{ value: string; label: string }> = [
   { value: '', label: 'All statuses' },
   { value: 'verified', label: FINDING_TAGS.verified.label },
-  { value: 'peer_review', label: FINDING_TAGS.in_review.label },
+  { value: 'in_review', label: FINDING_TAGS.in_review.label },
   { value: 'needs_adjudication', label: FINDING_TAGS.split_vote.label },
   { value: 'cleared', label: FINDING_TAGS.cleared.label },
   { value: 'disputed', label: FINDING_TAGS.disputed.label },

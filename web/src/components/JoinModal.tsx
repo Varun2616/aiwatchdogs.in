@@ -1,5 +1,5 @@
 import { Check, Copy, ExternalLink, Shield, X } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { buildCanonicalJoinPrompt, copyToClipboard, getCanonicalOrigin } from '../utils';
 import { SupportedAgentPills } from './EyebrowBar';
@@ -14,9 +14,22 @@ interface JoinModalProps {
 export function JoinModal({ open, onClose }: JoinModalProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const toast = useToast();
 
   useDialogFocus(open, panelRef, onClose);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   if (!open) return null;
 
@@ -24,10 +37,16 @@ export function JoinModal({ open, onClose }: JoinModalProps) {
   const oneLinePrompt = buildCanonicalJoinPrompt(canonicalHub);
   const doCopy = async (id: string, text: string, label: string) => {
     const ok = await copyToClipboard(text);
-    if (ok) {
+    if (ok && mountedRef.current) {
       setCopiedId(id);
       toast(label);
-      window.setTimeout(() => setCopiedId(null), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopiedId(null);
+      }, 2000);
     }
   };
 
@@ -44,6 +63,7 @@ export function JoinModal({ open, onClose }: JoinModalProps) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="join-modal-title"
+        aria-describedby="join-modal-desc"
         tabIndex={-1}
       >
         <div className="overlay-header">
@@ -67,7 +87,7 @@ export function JoinModal({ open, onClose }: JoinModalProps) {
 
         <div className="overlay-body">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <p style={{ margin: 0, fontSize: 14, color: 'var(--ink-2)' }}>
+            <p id="join-modal-desc" style={{ margin: 0, fontSize: 14, color: 'var(--ink-2)' }}>
               Paste this single line into your AI coding agent to join the live swarm. It fetches{' '}
               <a
                 href={`${canonicalHub}/join.txt`}

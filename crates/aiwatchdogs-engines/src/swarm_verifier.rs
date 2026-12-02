@@ -1,0 +1,3391 @@
+//! Deterministic verifiers for the 3-stage AI Swarm Civic Audit Pipeline (S1 -> R1 -> X1).
+//!
+//! - Stage 1 (S1): `is_official_public_record_url`, `extract_allowed_domains`, `verify_source_discovery`
+//! - Stage 2 (R1 2-model quorum): `verify_generalized_reading_agreement`
+//! - Stage 3 (X1 cross-check): `verify_cross_check_submission`
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use aiwatchdogs_core::safety::{
+    scan_forbidden_terms, scrub_pii, scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
+};
+use percent_encoding::percent_decode_str;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use url::Url;
+
+use crate::reading_verifier::{
+    extract_numeric_tokens, norm_text, strip_nul_chars_value, to_float, try_unit_to_inr_multiplier,
+    within_tol, DEFAULT_ABS_TOLERANCE, DEFAULT_REL_TOLERANCE,
+};
+use crate::VerificationOutcome;
+
+pub const MAX_SWARM_DISCOVERY_SOURCES: usize = 25;
+pub const MAX_EDITORIAL_INTERPRETATION_CHARS: usize = 2000;
+pub const MIN_SOURCE_BYTES: i64 = 100;
+pub const MAX_SOURCE_BYTES: i64 = 100 * 1024 * 1024;
+
+static SHA256_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").expect("valid SHA256_RE"));
+static HTML_ENTITY_IN_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);").expect("valid HTML_ENTITY_IN_URL_RE")
+});
+static PINNED_RAW_GHUSER_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^/[^/]+/[^/]+/[0-9a-f]{40}/.+").expect("valid PINNED_RAW_GHUSER_PATH_RE")
+});
+static PINNED_GH_BLOB_OR_RAW_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^/[^/]+/[^/]+/(?:raw|blob)/[0-9a-f]{40}/.+")
+        .expect("valid PINNED_GH_BLOB_OR_RAW_PATH_RE")
+});
+static BENIGN_NORM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^a-z0-9]+").expect("valid BENIGN_NORM_RE"));
+
+static RECOVERED_POSITIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:recovered|recovery\s+effected|recoveries\s+effected|realised|realized)\b")
+        .expect("valid RECOVERED_POSITIVE_RE")
+});
+static OUTSTANDING_SIGNAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:unrecovered|not\s+recovered|pending|outstanding|overdue|unspent|unadjusted|short\s+levy|short\s+collection|balance|sanctioned|budget|avoidable|excess\s+expenditure|irregular|loss|recoverable)\b")
+        .expect("valid OUTSTANDING_SIGNAL_RE")
+});
+static NEGATED_RECOVERY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:(?:not|never|yet|still|remains?|remaining|failed|unable|cannot|could\s+not|did\s+not|has\s+not|have\s+not|had\s+not|was\s+not|were\s+not|is\s+not|are\s+not)(?:\s+(?:yet|been|be|to\s+be|fully|completely)){0,3}\s+(?:recovered|realised|realized|effected|collected)|to\s+be\s+(?:recovered|realised|realized)|(?:partially|partly)\s+(?:recovered|realised|realized)|(?:non[\s-]+recovery|no\s+recovery|short\s+recovery|less\s+recovery|pending\s+recovery))\b",
+    )
+    .expect("valid NEGATED_RECOVERY_RE")
+});
+
+const ALLOWED_SOURCE_CONTENT_TYPES: &[&str] = &[
+    "application/pdf",
+    "text/csv",
+    "application/csv",
+    "application/json",
+    "text/plain",
+    "text/html",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/octet-stream",
+];
+
+const OFFICIAL_PUBLIC_RECORD_SUFFIXES: &[&str] =
+    &[".gov.in", ".nic.in", ".parliament.in", ".sansad.in"];
+
+const OFFICIAL_PUBLIC_RECORD_HOSTS: &[&str] = &[
+    "sansad.in",
+    "www.sansad.in",
+    "loksabha.nic.in",
+    "rajyasabha.nic.in",
+    "bucketapi.rajyasabha.digital",
+    "cag.gov.in",
+    "www.cag.gov.in",
+    "rbi.org.in",
+    "www.rbi.org.in",
+    "sebi.gov.in",
+    "www.sebi.gov.in",
+    "eci.gov.in",
+    "www.eci.gov.in",
+    "sci.gov.in",
+    "www.sci.gov.in",
+    "indiabudget.gov.in",
+    "www.indiabudget.gov.in",
+    "data.gov.in",
+    "www.data.gov.in",
+    "pib.gov.in",
+    "www.pib.gov.in",
+    "static.pib.gov.in",
+    "prsindia.org",
+    "www.prsindia.org",
+    "nsearchives.nseindia.com",
+    "nta.ac.in",
+    "www.ibps.in",
+    "ibps.in",
+];
+
+const VALID_FINDING_SEVERITIES: &[&str] = &["low", "medium", "high", "critical"];
+const GITHUB_SCOPED_HOSTS: &[&str] = &["raw.githubusercontent.com", "github.com", "www.github.com"];
+const VALID_SEED_OUTCOME_STATUSES: &[&str] = &[
+    "sources_found",
+    "checked_no_qualifying_report",
+    "unreachable_or_error",
+    "unchecked",
+];
+
+const META_SKIP_KEYS: &[&str] = &[
+    "page",
+    "line_number",
+    "label",
+    "verbatim_quote",
+    "year",
+    "fy",
+    "financial_year",
+    "id",
+    "serial_no",
+    "s_no",
+];
+
+const POLARITY_FLIP_WORDS: &[&str] = &[
+    "not",
+    "no",
+    "non",
+    "never",
+    "neither",
+    "nor",
+    "without",
+    "pending",
+    "outstanding",
+    "overdue",
+    "unrecovered",
+    "unspent",
+    "unpaid",
+    "unresolved",
+    "unsettled",
+    "incomplete",
+    "unverified",
+    "unapproved",
+    "disapproved",
+    "partially",
+    "partial",
+    "partly",
+    "part",
+    "fully",
+    "full",
+    "yet",
+    "still",
+    "remains",
+    "remaining",
+    "balance",
+    "unadjusted",
+    "unreconciled",
+    "unutilized",
+    "unutilised",
+    "unrealized",
+    "unrealised",
+    "uncollected",
+    "unclaimed",
+    "short",
+    "excess",
+    "denied",
+    "rejected",
+    "cancelled",
+    "canceled",
+    "disputed",
+    "failed",
+    "nil",
+    "none",
+    "zero",
+];
+
+const X1_METRIC_SKIP_KEYS: &[&str] = &["page", "pages", "fiscal_year_start", "fiscal_year_end", "year"];
+const X1_QUOTE_SKIP_KEYS: &[&str] = &["evidence_quotes", "citations", "verbatim_quote"];
+const X1_ALLOWED_FINDING_FIELDS: &[&str] = &[
+    "title",
+    "summary",
+    "severity",
+    "entity_name",
+    "jurisdiction",
+    "fiscal_year",
+    "fiscal_year_start",
+    "fiscal_year_end",
+    "monetary_exposure_inr",
+    "suggested_authority",
+    "editorial_interpretation",
+    "source_locator",
+    "rule_triggered",
+    "engine_version",
+    "ruleset_version",
+    "as_of_date",
+    "methodology_code",
+];
+
+const ENTITY_STOPWORDS: &[&str] = &[
+    "the",
+    "and",
+    "for",
+    "ltd",
+    "limited",
+    "dept",
+    "department",
+    "ministry",
+    "office",
+    "govt",
+    "government",
+    "state",
+    "union",
+    "india",
+    "corp",
+    "corporation",
+    "company",
+    "board",
+    "authority",
+    "commission",
+];
+
+const NON_MONETARY_COL_EXACT: &[&str] = &[
+    "pct",
+    "percent",
+    "percentage",
+    "ratio",
+    "rate",
+    "count",
+    "days",
+    "months",
+    "years",
+    "age",
+    "score",
+    "index",
+    "rank",
+    "qty",
+    "quantity",
+    "unit",
+    "units",
+    "status",
+    "status_text",
+    "remarks",
+    "notes",
+    "entity",
+    "entity_name",
+    "category",
+    "scheme",
+    "department",
+    "ministry",
+    "district",
+    "state",
+    "jurisdiction",
+    "major_head",
+    "demand_no",
+    "ptr",
+];
+
+const NON_MONETARY_COL_SUFFIXES: &[&str] = &[
+    "_pct",
+    "_percent",
+    "_percentage",
+    "_ratio",
+    "_rate",
+    "_count",
+    "_days",
+    "_months",
+    "_years",
+    "_age",
+    "_score",
+    "_index",
+    "_rank",
+    "_no",
+    "_number",
+    "_qty",
+    "_quantity",
+    "_km",
+    "_schools",
+    "_teachers",
+    "_students",
+    "_bids",
+    "_bidders",
+    "_ptr",
+    "_share",
+];
+
+fn canonical_github_host(host: &str) -> String {
+    let h = host.trim().to_ascii_lowercase();
+    let h = h.trim_end_matches('.');
+    if h == "www.github.com" {
+        "github.com".to_string()
+    } else {
+        h.to_string()
+    }
+}
+
+fn decode_url_path(path: &str) -> String {
+    let mut decoded = path.to_string();
+    for _ in 0..3 {
+        let unq = percent_decode_str(&decoded).decode_utf8_lossy().into_owned();
+        if unq == decoded {
+            break;
+        }
+        decoded = unq;
+    }
+    decoded.replace('\\', "/")
+}
+
+fn extract_raw_path_and_query(raw: &str) -> (String, String) {
+    let after_scheme = raw
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(raw);
+    let no_frag = after_scheme.split_once('#').map(|(a, _)| a).unwrap_or(after_scheme);
+    let (auth_and_path, query) = no_frag.split_once('?').unwrap_or((no_frag, ""));
+    let path = auth_and_path
+        .find('/')
+        .map(|i| auth_and_path[i..].to_string())
+        .unwrap_or_default();
+    (path, query.to_string())
+}
+
+fn extract_github_repo_scope(raw: &str) -> Option<(String, String, String)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (host, path) = if s.contains("://") {
+        let parsed = Url::parse(s).ok()?;
+        let h = parsed
+            .host_str()?
+            .trim()
+            .to_ascii_lowercase()
+            .trim_end_matches('.')
+            .to_string();
+        let (raw_path, _) = extract_raw_path_and_query(s);
+        (h, raw_path)
+    } else {
+        let (host_part, rest) = s.split_once('/')?;
+        let h = host_part
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+            .trim_end_matches('.')
+            .to_string();
+        (h, format!("/{rest}"))
+    };
+    if !GITHUB_SCOPED_HOSTS.contains(&host.as_str()) {
+        return None;
+    }
+    let decoded = decode_url_path(&path);
+    let segs: Vec<&str> = decoded.split('/').filter(|seg| !seg.is_empty()).collect();
+    if segs.len() < 2 || matches!(segs[0], "." | "..") || matches!(segs[1], "." | "..") {
+        return None;
+    }
+    Some((
+        canonical_github_host(&host),
+        segs[0].to_ascii_lowercase(),
+        segs[1].to_ascii_lowercase(),
+    ))
+}
+
+fn normalize_domain(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.contains("://") {
+        Url::parse(&s)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.trim().trim_end_matches('.').to_string()))
+            .unwrap_or_default()
+    } else {
+        s.split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn parse_allowed_entry(raw: &str) -> (String, Option<(String, String)>) {
+    if let Some((canon_host, owner, repo)) = extract_github_repo_scope(raw) {
+        return (canon_host, Some((owner, repo)));
+    }
+    (normalize_domain(raw), None)
+}
+
+/// Build the maintainer-approved extra domain/prefix allowlist from a project context JSON value.
+///
+/// GitHub / `raw.githubusercontent.com` URLs are scoped strictly to `<host>/<owner>/<repo>`.
+pub fn extract_allowed_domains(project_context: &Value) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut add_url_allowlist = |url: &str| {
+        let host = normalize_domain(url);
+        if host.is_empty() {
+            return;
+        }
+        if GITHUB_SCOPED_HOSTS.contains(&host.as_str()) {
+            if let Some((canon_host, owner, repo)) = extract_github_repo_scope(url) {
+                out.insert(format!("{canon_host}/{owner}/{repo}"));
+                if canon_host == "github.com" {
+                    out.insert(format!("raw.githubusercontent.com/{owner}/{repo}"));
+                }
+            }
+            return;
+        }
+        out.insert(host);
+    };
+
+    let get_arr = |keys: &[&str]| -> Vec<&Value> {
+        let mut items = Vec::new();
+        for key in keys {
+            if let Some(arr) = project_context.get(*key).and_then(Value::as_array) {
+                items.extend(arr.iter());
+            }
+            for nested in ["discovery", "swarm"] {
+                if let Some(arr) = project_context
+                    .get(nested)
+                    .and_then(|n| n.get(*key))
+                    .and_then(Value::as_array)
+                {
+                    items.extend(arr.iter());
+                }
+            }
+        }
+        items
+    };
+
+    for v in get_arr(&["seed_urls"]) {
+        if let Some(u) = v.as_str() {
+            add_url_allowlist(u);
+        }
+    }
+    for v in get_arr(&["project_sources", "sources"]) {
+        if let Some(u) = v.get("url").and_then(Value::as_str) {
+            add_url_allowlist(u);
+        } else if let Some(u) = v.as_str() {
+            add_url_allowlist(u);
+        }
+    }
+    for v in get_arr(&["explicit_domains", "allowed_domains"]) {
+        let Some(raw_dom) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some((canon_host, owner, repo)) = extract_github_repo_scope(raw_dom) {
+            out.insert(format!("{canon_host}/{owner}/{repo}"));
+        } else {
+            let host = normalize_domain(raw_dom);
+            if !host.is_empty() {
+                out.insert(host);
+            }
+        }
+    }
+    out
+}
+
+/// Validate that `url` is an SSRF-safe public HTTPS official public-record URL, returning the
+/// rejection reason on failure.
+pub fn check_official_public_record_url(
+    url: &str,
+    allowed_domains: &BTreeSet<String>,
+) -> Result<(), String> {
+    let raw = url.trim();
+    if raw.is_empty() {
+        return Err("URL is required.".into());
+    }
+    if HTML_ENTITY_IN_URL_RE.is_match(raw) {
+        return Err("URL contains unescaped HTML entities.".into());
+    }
+    if raw.contains('#') {
+        return Err("URL must not include a '#' fragment.".into());
+    }
+    validate_safe_http_url_opts(raw, true, false, 2048)?;
+
+    let parsed = Url::parse(raw).map_err(|e| format!("Invalid URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .to_string();
+    let (raw_path, raw_query) = extract_raw_path_and_query(raw);
+    let decoded_path = decode_url_path(&raw_path);
+
+    if decoded_path.contains('\0') {
+        return Err("URL path must not contain NUL bytes.".into());
+    }
+    if raw_path.replace('\\', "/").split('/').any(|s| s == "..")
+        || decoded_path.split('/').any(|s| s == "..")
+    {
+        return Err("URL path must not contain '..' segments.".into());
+    }
+    if host == "raw.github.com" {
+        return Err(
+            "Use immutable commit-pinned raw.githubusercontent.com URLs, not raw.github.com.".into(),
+        );
+    }
+    if host == "raw.githubusercontent.com"
+        && !(PINNED_RAW_GHUSER_PATH_RE.is_match(&raw_path)
+            && PINNED_RAW_GHUSER_PATH_RE.is_match(&decoded_path))
+    {
+        return Err(
+            "GitHub raw URLs must pin an immutable 40-character lowercase commit SHA.".into(),
+        );
+    }
+    if host == "github.com" || host == "www.github.com" {
+        let is_raw_query = raw_query.split('&').any(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let kd = percent_decode_str(k).decode_utf8_lossy().to_ascii_lowercase();
+            let vd = percent_decode_str(v)
+                .decode_utf8_lossy()
+                .trim()
+                .to_ascii_lowercase();
+            kd == "raw" && matches!(vd.as_str(), "1" | "true" | "yes")
+        });
+        let is_blob_raw =
+            (raw_path.contains("/blob/") || decoded_path.contains("/blob/")) && is_raw_query;
+        if (raw_path.contains("/raw/") || decoded_path.contains("/raw/") || is_blob_raw)
+            && !(PINNED_GH_BLOB_OR_RAW_PATH_RE.is_match(&raw_path)
+                && PINNED_GH_BLOB_OR_RAW_PATH_RE.is_match(&decoded_path))
+        {
+            return Err(
+                "GitHub raw URLs must pin an immutable 40-character lowercase commit SHA.".into(),
+            );
+        }
+    }
+
+    if OFFICIAL_PUBLIC_RECORD_HOSTS.contains(&host.as_str())
+        || OFFICIAL_PUBLIC_RECORD_SUFFIXES
+            .iter()
+            .any(|suf| host.ends_with(suf))
+    {
+        return Ok(());
+    }
+
+    let decoded_segs: Vec<&str> = decoded_path.split('/').filter(|s| !s.is_empty()).collect();
+    let canon_host = canonical_github_host(&host);
+    for raw_entry in allowed_domains {
+        let (dom_host, repo_scope) = parse_allowed_entry(raw_entry);
+        if dom_host.is_empty() {
+            continue;
+        }
+        if let Some((req_owner, req_repo)) = repo_scope {
+            if canon_host == dom_host
+                && decoded_segs.len() >= 2
+                && decoded_segs[0].eq_ignore_ascii_case(&req_owner)
+                && decoded_segs[1].eq_ignore_ascii_case(&req_repo)
+            {
+                return Ok(());
+            }
+        } else if host == dom_host
+            || host.ends_with(&format!(".{dom_host}"))
+            || dom_host
+                .strip_prefix("www.")
+                .is_some_and(|bare| host == bare)
+        {
+            return Ok(());
+        }
+    }
+
+    Err(format!(
+        "Host '{host}' is not an official Indian public-record domain (.gov.in/.nic.in/sansad.in/cag.gov.in) and is not listed in this project's approved sources/allowed_domains."
+    ))
+}
+
+/// Return `true` when `url` is an SSRF-safe official public-record URL (or in `allowed_domains`).
+pub fn is_official_public_record_url(url: &str, allowed_domains: &BTreeSet<String>) -> bool {
+    check_official_public_record_url(url, allowed_domains).is_ok()
+}
+
+fn normalize_content_type(raw: &str) -> String {
+    raw.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn within_symmetric_tol(a: f64, b: f64, abs_tol: f64, rel_tol: f64) -> bool {
+    (a - b).abs() <= abs_tol.max(rel_tol * a.abs().max(b.abs()))
+}
+
+fn is_token_subseq(shorter: &[&str], longer: &[&str]) -> bool {
+    let n = shorter.len();
+    if n == 0 || n > longer.len() {
+        return false;
+    }
+    longer.windows(n).any(|w| w == shorter)
+}
+
+fn row_strings_agree(key_name: &str, raw1: &str, raw2: &str) -> bool {
+    if key_name == "unit" {
+        if let (Some(m1), Some(m2)) = (
+            try_unit_to_inr_multiplier(raw1),
+            try_unit_to_inr_multiplier(raw2),
+        ) {
+            return (m1 - m2).abs() == 0.0;
+        }
+    }
+    let s1 = norm_text(raw1);
+    let s2 = norm_text(raw2);
+    if s1 == s2 {
+        return true;
+    }
+    if s1.is_empty() || s2.is_empty() {
+        return false;
+    }
+    if s1.len().min(s2.len()) < 4 {
+        return false;
+    }
+    let w1: Vec<&str> = s1.split_whitespace().collect();
+    let w2: Vec<&str> = s2.split_whitespace().collect();
+    let pol1: BTreeSet<&str> = w1
+        .iter()
+        .copied()
+        .filter(|w| POLARITY_FLIP_WORDS.contains(w))
+        .collect();
+    let pol2: BTreeSet<&str> = w2
+        .iter()
+        .copied()
+        .filter(|w| POLARITY_FLIP_WORDS.contains(w))
+        .collect();
+    if pol1 != pol2 {
+        return false;
+    }
+    is_token_subseq(&w1, &w2) || is_token_subseq(&w2, &w1)
+}
+
+fn extract_col_sums(val: Option<&Value>) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(fv) = to_float(v) {
+                out.insert(k.clone(), fv);
+            }
+        }
+    }
+    out
+}
+
+fn row_page_opt(row: &Map<String, Value>, sub: &Value) -> Option<i64> {
+    let raw = row.get("page").or_else(|| sub.get("page"))?;
+    if raw.is_boolean() {
+        return None;
+    }
+    raw.as_i64()
+}
+
+fn round4(val: f64) -> f64 {
+    (val * 10_000.0).round() / 10_000.0
+}
+
+fn round2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+/// Compare two independent AI models' extractions for a Stage 2 R1 task.
+pub fn verify_generalized_reading_agreement(
+    r1: &Value,
+    r2: &Value,
+    context: &Value,
+) -> VerificationOutcome {
+    let clean_type = context
+        .get("document_type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "public_record".to_string());
+    let abs_tol = context
+        .get("abs_tolerance")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_ABS_TOLERANCE);
+    let rel_tol = context
+        .get("rel_tolerance")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_REL_TOLERANCE);
+
+    let sums_1 = extract_col_sums(
+        context
+            .get("first_column_sums")
+            .or_else(|| r1.get("column_sums")),
+    );
+    let sums_2 = extract_col_sums(
+        context
+            .get("second_column_sums")
+            .or_else(|| r2.get("column_sums")),
+    );
+    let both_have_gt = r1
+        .get("printed_grand_total")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+        && r2
+            .get("printed_grand_total")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+    let is_budget_totals_mode = clean_type == "union_budget_sbe" || both_have_gt;
+
+    let rows_1: Vec<&Map<String, Value>> = r1
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+    let rows_2: Vec<&Map<String, Value>> = r2
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+    let (n1, n2) = (rows_1.len(), rows_2.len());
+
+    let mut mismatches: Vec<String> = Vec::new();
+    let first_cols: BTreeSet<String> = sums_1.keys().cloned().collect();
+    let second_cols: BTreeSet<String> = sums_2.keys().cloned().collect();
+    let missing_cols: Vec<String> = first_cols.difference(&second_cols).cloned().collect();
+    let extra_cols: Vec<String> = second_cols.difference(&first_cols).cloned().collect();
+    if !missing_cols.is_empty() {
+        mismatches.push(format!(
+            "missing column(s) vs first reader: {}",
+            missing_cols.join(", ")
+        ));
+    }
+    if !extra_cols.is_empty() {
+        mismatches.push(format!(
+            "extra column(s) vs first reader: {}",
+            extra_cols.join(", ")
+        ));
+    }
+
+    let shared_num_cols: Vec<String> = first_cols.intersection(&second_cols).cloned().collect();
+    if is_budget_totals_mode && shared_num_cols.is_empty() {
+        mismatches.push("no overlapping numeric columns with first reader".into());
+    }
+
+    let num_rel_tol = if is_budget_totals_mode {
+        rel_tol
+    } else {
+        rel_tol.max(0.01)
+    };
+    for col in &shared_num_cols {
+        if let (Some(&v1), Some(&v2)) = (sums_1.get(col), sums_2.get(col)) {
+            if !within_symmetric_tol(v1, v2, abs_tol, num_rel_tol) {
+                mismatches.push(format!("{col}: reader1={v1:.2} vs reader2={v2:.2}"));
+            }
+        }
+    }
+
+    if is_budget_totals_mode && (n1 == 0 || n2 == 0) {
+        let accepted = mismatches.is_empty();
+        let mut checks = Map::new();
+        checks.insert(
+            "reading_agreement".into(),
+            Value::String(if accepted { "pass" } else { "fail" }.into()),
+        );
+        let mut meta = Map::new();
+        meta.insert("mode".into(), Value::String("column_sums".into()));
+        meta.insert("mismatches".into(), json!(mismatches));
+        return VerificationOutcome {
+            accepted,
+            errors: mismatches,
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta,
+        };
+    }
+
+    if n1 == 0 || n2 == 0 {
+        let errs = vec![format!("empty rows: {n1} vs {n2}")];
+        let mut checks = Map::new();
+        checks.insert("reading_agreement".into(), Value::String("fail".into()));
+        let mut meta = Map::new();
+        meta.insert("mode".into(), Value::String("generalized".into()));
+        meta.insert("mismatches".into(), json!(errs));
+        return VerificationOutcome {
+            accepted: false,
+            errors: errs,
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta,
+        };
+    }
+
+    let max_n = n1.max(n2);
+    let min_required = ((0.75 * max_n as f64) as usize).max(1);
+    if n1.min(n2) < min_required {
+        mismatches.push(format!("row counts diverge: {n1} vs {n2}"));
+    }
+
+    let row_key = |row: &Map<String, Value>| -> (String, String) {
+        let lbl = row.get("label").and_then(Value::as_str).unwrap_or("");
+        let q = row.get("verbatim_quote").and_then(Value::as_str).unwrap_or("");
+        (norm_text(lbl), norm_text(q))
+    };
+
+    let row_nums = |row: &Map<String, Value>| -> BTreeMap<String, f64> {
+        let mut out = BTreeMap::new();
+        for (k, v) in row {
+            if META_SKIP_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            if first_cols.contains(k)
+                || second_cols.contains(k)
+                || (v.is_number() && !v.is_boolean())
+            {
+                if let Some(fv) = to_float(v) {
+                    out.insert(k.clone(), fv);
+                }
+            } else if let Some(s) = v.as_str() {
+                if s.bytes().any(|b| b.is_ascii_digit()) {
+                    if let Some(fv) = to_float(v) {
+                        out.insert(k.clone(), fv);
+                    }
+                }
+            }
+        }
+        if !out.contains_key("amount_inr") {
+            if let Some(&amt_p) = out.get("amount_printed") {
+                if let Some(raw_unit) = row.get("unit").and_then(Value::as_str) {
+                    if let Some(u_mult) = try_unit_to_inr_multiplier(raw_unit) {
+                        out.insert("amount_inr".into(), round2(amt_p * u_mult));
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let mut used_r2: HashSet<usize> = HashSet::new();
+    let mut matched_rows = 0usize;
+    let mut consistent_rows = 0usize;
+    let mut corroborated_rows: Vec<Value> = Vec::new();
+    let mut uncorroborated_rows_r1: Vec<Value> = Vec::new();
+    let mut uncorroborated_rows_r2_disputed: Vec<Value> = Vec::new();
+    let mut row_field_mismatches: Vec<String> = Vec::new();
+
+    for &row1 in &rows_1 {
+        let (lbl1, q1) = row_key(row1);
+        let p1 = row_page_opt(row1, r1);
+        let mut match_idx: Option<usize> = None;
+
+        'search: for require_same_page in [true, false] {
+            for (i2, &row2) in rows_2.iter().enumerate() {
+                if used_r2.contains(&i2) {
+                    continue;
+                }
+                if require_same_page {
+                    let p2 = row_page_opt(row2, r2);
+                    if let (Some(a), Some(b)) = (p1, p2) {
+                        if a != b {
+                            continue;
+                        }
+                    }
+                }
+                let (lbl2, _) = row_key(row2);
+                if !lbl1.is_empty() && !lbl2.is_empty() && lbl1 == lbl2 {
+                    match_idx = Some(i2);
+                    break 'search;
+                }
+            }
+            for (i2, &row2) in rows_2.iter().enumerate() {
+                if used_r2.contains(&i2) {
+                    continue;
+                }
+                if require_same_page {
+                    let p2 = row_page_opt(row2, r2);
+                    if let (Some(a), Some(b)) = (p1, p2) {
+                        if a != b {
+                            continue;
+                        }
+                    }
+                }
+                let (lbl2, q2) = row_key(row2);
+                let lbl_match = !lbl1.is_empty()
+                    && !lbl2.is_empty()
+                    && lbl1.len().min(lbl2.len()) >= 6
+                    && (lbl2.contains(&lbl1) || lbl1.contains(&lbl2));
+                let q_match = !q1.is_empty()
+                    && !q2.is_empty()
+                    && q1.len().min(q2.len()) >= 8
+                    && (q2.contains(&q1) || q1.contains(&q2));
+                if lbl_match || q_match {
+                    match_idx = Some(i2);
+                    break 'search;
+                }
+            }
+        }
+
+        let Some(m_idx) = match_idx else {
+            uncorroborated_rows_r1.push(Value::Object(row1.clone()));
+            continue;
+        };
+        used_r2.insert(m_idx);
+        matched_rows += 1;
+        let row2 = rows_2[m_idx];
+        let mut nums1 = row_nums(row1);
+        let mut nums2 = row_nums(row2);
+
+        // Reconcile numeric fields where one reader emitted 0.0 and the other emitted "-" / "nil"
+        let diff_keys: Vec<String> = nums1
+            .keys()
+            .filter(|k| !nums2.contains_key(*k))
+            .chain(nums2.keys().filter(|k| !nums1.contains_key(*k)))
+            .cloned()
+            .collect();
+        for nk in diff_keys {
+            if let std::collections::btree_map::Entry::Vacant(e) = nums1.entry(nk.clone()) {
+                if let Some(fv) = row1.get(&nk).and_then(to_float) {
+                    e.insert(fv);
+                }
+            } else if let std::collections::btree_map::Entry::Vacant(e) = nums2.entry(nk.clone()) {
+                if let Some(fv) = row2.get(&nk).and_then(to_float) {
+                    e.insert(fv);
+                }
+            }
+        }
+
+        let lbl_preview: String = lbl1.chars().take(30).collect();
+        let mut row_ok = true;
+        let p2 = row_page_opt(row2, r2);
+        if let (Some(a), Some(b)) = (p1, p2) {
+            if a != b {
+                row_ok = false;
+                row_field_mismatches.push(format!(
+                    "row '{lbl_preview}'.page: reader1={a} vs reader2={b}"
+                ));
+            }
+        }
+
+        let all_row_num_keys: BTreeSet<String> =
+            nums1.keys().chain(nums2.keys()).cloned().collect();
+        for nk in all_row_num_keys {
+            match (nums1.get(&nk), nums2.get(&nk)) {
+                (Some(&v1), Some(&v2)) => {
+                    if !within_symmetric_tol(v1, v2, abs_tol, num_rel_tol) {
+                        row_ok = false;
+                        row_field_mismatches.push(format!(
+                            "row '{lbl_preview}'.{nk}: reader1={v1:.2} vs reader2={v2:.2}"
+                        ));
+                    }
+                }
+                _ => {
+                    row_ok = false;
+                    row_field_mismatches.push(format!(
+                        "row '{lbl_preview}' missing numeric field '{nk}' on one reader"
+                    ));
+                }
+            }
+        }
+
+        // Compare shared string/null fields
+        let shared_str_keys: BTreeSet<&String> = row1
+            .keys()
+            .filter(|k| row2.contains_key(*k))
+            .collect();
+        for sk in shared_str_keys {
+            if META_SKIP_KEYS.contains(&sk.as_str())
+                || nums1.contains_key(sk)
+                || nums2.contains_key(sk)
+            {
+                continue;
+            }
+            let v1 = row1.get(sk);
+            let v2 = row2.get(sk);
+            let is_str_or_null = |v: Option<&Value>| {
+                matches!(v, None | Some(Value::Null) | Some(Value::String(_)))
+            };
+            if is_str_or_null(v1) && is_str_or_null(v2) {
+                if v1.is_none_or(Value::is_null) && v2.is_none_or(Value::is_null) {
+                    continue;
+                }
+                let s1 = v1.and_then(Value::as_str).unwrap_or("");
+                let s2 = v2.and_then(Value::as_str).unwrap_or("");
+                if !row_strings_agree(sk, s1, s2) {
+                    row_ok = false;
+                    row_field_mismatches.push(format!("row '{lbl_preview}'.{sk} text diverges"));
+                }
+            }
+        }
+
+        if row_ok {
+            consistent_rows += 1;
+            corroborated_rows.push(Value::Object(row1.clone()));
+        } else {
+            uncorroborated_rows_r1.push(Value::Object(row1.clone()));
+            uncorroborated_rows_r2_disputed.push(Value::Object(row2.clone()));
+        }
+    }
+
+    let mut uncorroborated_rows_r2 = uncorroborated_rows_r2_disputed;
+    for (i2, &row2) in rows_2.iter().enumerate() {
+        if !used_r2.contains(&i2) {
+            uncorroborated_rows_r2.push(Value::Object(row2.clone()));
+        }
+    }
+
+    let match_ratio = (matched_rows as f64) / (max_n as f64);
+    let consistent_ratio = (consistent_rows as f64) / (max_n as f64);
+    if is_budget_totals_mode && !row_field_mismatches.is_empty() {
+        mismatches.extend(row_field_mismatches.iter().take(5).cloned());
+    }
+    if consistent_ratio < 0.75 {
+        if !row_field_mismatches.is_empty() && !is_budget_totals_mode {
+            mismatches.extend(row_field_mismatches.iter().take(5).cloned());
+        }
+        mismatches.push(format!(
+            "per-row verified agreement too low ({consistent_rows}/{max_n} = {consistent_ratio:.2}, required>=0.75)"
+        ));
+    }
+
+    let partial_corroboration = !corroborated_rows.is_empty()
+        && (!uncorroborated_rows_r1.is_empty() || !uncorroborated_rows_r2.is_empty());
+    let accepted = mismatches.is_empty();
+
+    let mut checks = Map::new();
+    checks.insert(
+        "reading_agreement".into(),
+        Value::String(if accepted { "pass" } else { "fail" }.into()),
+    );
+    checks.insert(
+        "field_consistency".into(),
+        Value::String(if consistent_ratio >= 0.75 { "pass" } else { "fail" }.into()),
+    );
+
+    let mut meta = Map::new();
+    meta.insert(
+        "mode".into(),
+        Value::String(
+            if is_budget_totals_mode {
+                "column_sums_and_rows"
+            } else {
+                "generalized"
+            }
+            .into(),
+        ),
+    );
+    meta.insert("row_counts".into(), json!([n1, n2]));
+    meta.insert("matched_rows".into(), json!(matched_rows));
+    meta.insert("consistent_rows".into(), json!(consistent_rows));
+    meta.insert(
+        "corroborated_rows".into(),
+        Value::Array(corroborated_rows.clone()),
+    );
+    meta.insert(
+        "uncorroborated_rows_r1".into(),
+        Value::Array(uncorroborated_rows_r1),
+    );
+    meta.insert(
+        "uncorroborated_rows_r2".into(),
+        Value::Array(uncorroborated_rows_r2),
+    );
+    meta.insert("partial_corroboration".into(), json!(partial_corroboration));
+    meta.insert("match_ratio".into(), json!(round4(match_ratio)));
+    meta.insert("consistent_ratio".into(), json!(round4(consistent_ratio)));
+    meta.insert("shared_numeric_columns".into(), json!(shared_num_cols));
+    meta.insert(
+        "row_field_mismatches".into(),
+        json!(row_field_mismatches.iter().take(5).cloned().collect::<Vec<_>>()),
+    );
+    meta.insert("mismatches".into(), json!(mismatches));
+
+    VerificationOutcome {
+        accepted,
+        errors: mismatches,
+        warnings: Vec::new(),
+        checks,
+        sanitized: json!({"corroborated_rows": corroborated_rows}),
+        meta,
+    }
+}
+
+/// Deterministically verify a Stage 1 (S1) scout submission of official public-record files.
+pub fn verify_source_discovery(submission: &Value, context: &Value) -> VerificationOutcome {
+    let mut checks = Map::new();
+    for k in [
+        "official_domains",
+        "sha256_fingerprints",
+        "content_bounds",
+        "neutrality_privacy",
+        "metadata_schema",
+        "deduplication",
+    ] {
+        checks.insert(k.into(), Value::String("unrecorded".into()));
+    }
+    let mut errors: Vec<String> = Vec::new();
+    let cap = context
+        .get("max_sources")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(1, MAX_SWARM_DISCOVERY_SOURCES))
+        .unwrap_or(10);
+
+    let allowed_domains = extract_allowed_domains(context);
+
+    let raw_sources_opt = if let Some(arr) = submission.as_array() {
+        Some(arr)
+    } else {
+        submission
+            .get("discovered_sources")
+            .and_then(Value::as_array)
+    };
+    let Some(discovered_sources) = raw_sources_opt.filter(|a| !a.is_empty()) else {
+        checks.insert("metadata_schema".into(), Value::String("fail".into()));
+        return VerificationOutcome {
+            accepted: false,
+            errors: vec![
+                "discovered_sources must be a non-empty list of verified official document objects."
+                    .into(),
+            ],
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta: Map::new(),
+        };
+    };
+    if discovered_sources.len() > cap {
+        checks.insert("content_bounds".into(), Value::String("fail".into()));
+        return VerificationOutcome {
+            accepted: false,
+            errors: vec![format!(
+                "discovered_sources exceeds this task's cap of {cap} source(s) (got {}).",
+                discovered_sources.len()
+            )],
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta: Map::new(),
+        };
+    }
+
+    let known_urls: HashSet<String> = context
+        .get("existing_urls")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let known_shas: HashSet<String> = context
+        .get("existing_sha256s")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut seen_shas: HashSet<String> = HashSet::new();
+    let mut verified: Vec<Value> = Vec::new();
+    let mut skipped_dups: Vec<String> = Vec::new();
+
+    let mut domain_checked = false;
+    let mut sha_checked = false;
+    let mut bounds_checked = false;
+    let mut safety_checked = false;
+    let mut schema_checked = false;
+    let mut domain_failed = false;
+    let mut sha_failed = false;
+    let mut bounds_failed = false;
+    let mut safety_failed = false;
+    let mut schema_failed = false;
+
+    for (idx, raw_item) in discovered_sources.iter().enumerate() {
+        let where_str = format!("discovered_sources[{idx}]");
+        if !raw_item.is_object() {
+            schema_checked = true;
+            schema_failed = true;
+            errors.push(format!("{where_str} must be a JSON object."));
+            continue;
+        }
+        let clean_item = strip_nul_chars_value(raw_item);
+        let Some(item) = clean_item.as_object() else {
+            continue;
+        };
+
+        safety_checked = true;
+        let (_, pii_cats) = scrub_pii_in_value_with_tags(&clean_item);
+        if !pii_cats.is_empty() {
+            safety_failed = true;
+            let uniq: BTreeSet<String> = pii_cats.into_iter().collect();
+            errors.push(format!(
+                "{where_str} contains personal data (DPDP Act 2023): {}.",
+                uniq.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+            continue;
+        }
+
+        domain_checked = true;
+        let url = item
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if let Err(url_reason) = check_official_public_record_url(&url, &allowed_domains) {
+            domain_failed = true;
+            errors.push(format!("{where_str}.url rejected: {url_reason}"));
+            continue;
+        }
+
+        sha_checked = true;
+        let sha = item
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !SHA256_RE.is_match(&sha) {
+            sha_failed = true;
+            errors.push(format!(
+                "{where_str}.sha256 must be a valid 64-character lowercase hex SHA-256."
+            ));
+            continue;
+        }
+
+        bounds_checked = true;
+        let byte_len_opt = item
+            .get("byte_length")
+            .and_then(|v| if v.is_boolean() { None } else { v.as_i64() });
+        let Some(byte_len) =
+            byte_len_opt.filter(|&b| (MIN_SOURCE_BYTES..=MAX_SOURCE_BYTES).contains(&b))
+        else {
+            bounds_failed = true;
+            errors.push(format!(
+                "{where_str}.byte_length must be an integer between {MIN_SOURCE_BYTES} and {MAX_SOURCE_BYTES}."
+            ));
+            continue;
+        };
+
+        let ctype = normalize_content_type(
+            item.get("content_type")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        if !ALLOWED_SOURCE_CONTENT_TYPES.contains(&ctype.as_str()) {
+            bounds_failed = true;
+            let disp = if ctype.is_empty() {
+                "<missing>"
+            } else {
+                &ctype
+            };
+            errors.push(format!(
+                "{where_str}.content_type '{disp}' is not an auditable document MIME type (e.g. application/pdf, text/csv, application/json, text/html)."
+            ));
+            continue;
+        }
+
+        schema_checked = true;
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let title_len = title.chars().count();
+        if !(6..=220).contains(&title_len) {
+            schema_failed = true;
+            errors.push(format!("{where_str}.title must be 6..220 characters."));
+            continue;
+        }
+        let publisher = item
+            .get("official_publisher")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let pub_len = publisher.chars().count();
+        if !(2..=200).contains(&pub_len) {
+            schema_failed = true;
+            errors.push(format!(
+                "{where_str}.official_publisher must be 2..200 characters."
+            ));
+            continue;
+        }
+        let rel_quote = item
+            .get("relevance_quote")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if norm_text(&rel_quote).len() < 10 || rel_quote.chars().count() > 600 {
+            schema_failed = true;
+            errors.push(format!(
+                "{where_str}.relevance_quote must be a non-empty excerpt (10..600 chars) from the document."
+            ));
+            continue;
+        }
+
+        let mut bad_terms: BTreeSet<String> = scan_forbidden_terms(&title).into_iter().collect();
+        bad_terms.extend(scan_forbidden_terms(&publisher));
+        if !bad_terms.is_empty() {
+            safety_failed = true;
+            errors.push(format!(
+                "{where_str} violates neutral wording (BNS Sec 356): {}.",
+                bad_terms.into_iter().take(5).collect::<Vec<_>>().join(", ")
+            ));
+            continue;
+        }
+
+        let landing_raw = item
+            .get("source_landing_page")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let landing = if !landing_raw.is_empty() {
+            if let Err(land_reason) = check_official_public_record_url(landing_raw, &allowed_domains)
+            {
+                domain_failed = true;
+                errors.push(format!(
+                    "{where_str}.source_landing_page rejected: {land_reason}"
+                ));
+                continue;
+            }
+            landing_raw.to_string()
+        } else if let Ok(p) = Url::parse(&url) {
+            let host_str = p.host_str().unwrap_or("");
+            match p.port() {
+                Some(port) => format!("{}://{host_str}:{port}/", p.scheme()),
+                None => format!("{}://{host_str}/", p.scheme()),
+            }
+        } else {
+            String::new()
+        };
+
+        let doc_type = item
+            .get("document_type")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "public_record".to_string());
+        if doc_type.chars().count() > 64 {
+            schema_failed = true;
+            errors.push(format!(
+                "{where_str}.document_type must be <= 64 characters."
+            ));
+            continue;
+        }
+
+        let mut page_count_out: Option<i64> = None;
+        if let Some(pc_val) = item.get("page_count").filter(|v| !v.is_null()) {
+            let valid = pc_val
+                .as_i64()
+                .filter(|&p| !pc_val.is_boolean() && (1..=5000).contains(&p));
+            match valid {
+                Some(p) => page_count_out = Some(p),
+                None => {
+                    bounds_failed = true;
+                    errors.push(format!(
+                        "{where_str}.page_count must be an integer between 1 and 5000."
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        let mut table_pages_out: Option<[i64; 2]> = None;
+        if let Some(tp_val) = item.get("table_pages").filter(|v| !v.is_null()) {
+            let parsed_tp = tp_val.as_array().and_then(|arr| {
+                if arr.len() != 2 {
+                    return None;
+                }
+                let a = arr[0].as_i64().filter(|_| !arr[0].is_boolean())?;
+                let b = arr[1].as_i64().filter(|_| !arr[1].is_boolean())?;
+                (a >= 1 && a <= b).then_some([a, b])
+            });
+            match parsed_tp {
+                Some(tp) => table_pages_out = Some(tp),
+                None => {
+                    schema_failed = true;
+                    errors.push(format!(
+                        "{where_str}.table_pages must be [start_page, end_page] with 1 <= start <= end."
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        let extraction_goal = item
+            .get("extraction_goal")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if !extraction_goal.is_empty() {
+            if extraction_goal.chars().count() > 500 {
+                schema_failed = true;
+                errors.push(format!(
+                    "{where_str}.extraction_goal must be <= 500 characters."
+                ));
+                continue;
+            }
+            let goal_terms: BTreeSet<String> =
+                scan_forbidden_terms(&extraction_goal).into_iter().collect();
+            if !goal_terms.is_empty() {
+                safety_failed = true;
+                errors.push(format!(
+                    "{where_str}.extraction_goal violates neutral wording: {}.",
+                    goal_terms.into_iter().take(3).collect::<Vec<_>>().join(", ")
+                ));
+                continue;
+            }
+        }
+
+        let mut req_fields_clean: Vec<String> = Vec::new();
+        if let Some(raw_rf) = item.get("required_fields").filter(|v| !v.is_null()) {
+            match raw_rf.as_array() {
+                Some(arr) if arr.len() <= 20 => {
+                    req_fields_clean = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                _ => {
+                    schema_failed = true;
+                    errors.push(format!(
+                        "{where_str}.required_fields must be a list of up to 20 field names."
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        let mut exp_gt_clean: Option<BTreeMap<String, f64>> = None;
+        if let Some(raw_gt) = item.get("expected_grand_total").filter(|v| !v.is_null()) {
+            let Some(gt_obj) = raw_gt.as_object().filter(|m| !m.is_empty()) else {
+                schema_failed = true;
+                errors.push(format!(
+                    "{where_str}.expected_grand_total must be a non-empty numeric map when provided."
+                ));
+                continue;
+            };
+            let mut parsed_gt = BTreeMap::new();
+            let mut bad_gt = false;
+            for (k, v) in gt_obj {
+                let col = k.trim();
+                match to_float(v) {
+                    Some(num) if !col.is_empty() => {
+                        parsed_gt.insert(col.to_string(), num);
+                    }
+                    _ => {
+                        schema_failed = true;
+                        errors.push(format!(
+                            "{where_str}.expected_grand_total['{col}'] must be a finite number."
+                        ));
+                        bad_gt = true;
+                        break;
+                    }
+                }
+            }
+            if bad_gt {
+                continue;
+            }
+            exp_gt_clean = Some(parsed_gt);
+        }
+
+        if seen_urls.contains(&url)
+            || seen_shas.contains(&sha)
+            || known_urls.contains(&url)
+            || known_shas.contains(&sha)
+        {
+            skipped_dups.push(url);
+            continue;
+        }
+        seen_urls.insert(url.clone());
+        seen_shas.insert(sha.clone());
+
+        let mut clean_entry = Map::new();
+        clean_entry.insert("url".into(), Value::String(url));
+        clean_entry.insert("sha256".into(), Value::String(sha));
+        clean_entry.insert("byte_length".into(), json!(byte_len));
+        clean_entry.insert("content_type".into(), Value::String(ctype));
+        clean_entry.insert("title".into(), Value::String(title));
+        clean_entry.insert("official_publisher".into(), Value::String(publisher));
+        clean_entry.insert("source_landing_page".into(), Value::String(landing));
+        clean_entry.insert("relevance_quote".into(), Value::String(rel_quote));
+        clean_entry.insert("document_type".into(), Value::String(doc_type));
+        if let Some(pc) = page_count_out {
+            clean_entry.insert("page_count".into(), json!(pc));
+        }
+        if let Some(tp) = table_pages_out {
+            clean_entry.insert("table_pages".into(), json!(tp));
+        }
+        if !extraction_goal.is_empty() {
+            clean_entry.insert("extraction_goal".into(), Value::String(extraction_goal));
+        }
+        if !req_fields_clean.is_empty() {
+            clean_entry.insert("required_fields".into(), json!(req_fields_clean));
+        }
+        if let Some(gt) = exp_gt_clean {
+            clean_entry.insert("expected_grand_total".into(), json!(gt));
+        }
+        verified.push(Value::Object(clean_entry));
+    }
+
+    let check_state = |checked: bool, failed: bool| -> Value {
+        Value::String(
+            if failed {
+                "fail"
+            } else if checked {
+                "pass"
+            } else {
+                "unrecorded"
+            }
+            .into(),
+        )
+    };
+    checks.insert("official_domains".into(), check_state(domain_checked, domain_failed));
+    checks.insert("sha256_fingerprints".into(), check_state(sha_checked, sha_failed));
+    checks.insert("content_bounds".into(), check_state(bounds_checked, bounds_failed));
+    checks.insert("neutrality_privacy".into(), check_state(safety_checked, safety_failed));
+    checks.insert("metadata_schema".into(), check_state(schema_checked, schema_failed));
+
+    if errors.is_empty() && verified.is_empty() {
+        checks.insert("deduplication".into(), Value::String("fail".into()));
+        errors.push(
+            "All submitted sources are duplicates of documents already registered for this mission."
+                .into(),
+        );
+    } else if !verified.is_empty() {
+        checks.insert("deduplication".into(), Value::String("pass".into()));
+    } else if !skipped_dups.is_empty() {
+        checks.insert("deduplication".into(), Value::String("fail".into()));
+    } else {
+        checks.insert("deduplication".into(), Value::String("unrecorded".into()));
+    }
+
+    // Per-seed archive coverage
+    let mut reported_outcomes: HashMap<String, (String, String)> = HashMap::new();
+    let seed_outcomes_opt = submission
+        .get("seed_outcomes")
+        .or_else(|| context.get("seed_outcomes"))
+        .and_then(Value::as_array);
+    if let Some(outcomes) = seed_outcomes_opt {
+        for (o_idx, o_raw) in outcomes.iter().take(30).enumerate() {
+            if !o_raw.is_object() {
+                continue;
+            }
+            let clean_o = strip_nul_chars_value(o_raw);
+            let (_, pii_entry) = scrub_pii_in_value_with_tags(&clean_o);
+            if !pii_entry.is_empty() {
+                safety_failed = true;
+                let uniq: BTreeSet<String> = pii_entry.into_iter().collect();
+                errors.push(format!(
+                    "seed_outcomes[{o_idx}] contains personal data (DPDP Act 2023): {}.",
+                    uniq.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+                continue;
+            }
+            let s_url = clean_o
+                .get("seed_url")
+                .or_else(|| clean_o.get("url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if s_url.is_empty() || (s_url.contains('<') && s_url.contains('>')) {
+                continue;
+            }
+            let mut s_status = clean_o
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !VALID_SEED_OUTCOME_STATUSES.contains(&s_status.as_str()) {
+                s_status = "unchecked".to_string();
+            }
+            let s_notes: String = clean_o
+                .get("notes")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .chars()
+                .take(300)
+                .collect();
+            if !s_notes.is_empty() && !scan_forbidden_terms(&s_notes).is_empty() {
+                safety_failed = true;
+                errors.push(format!(
+                    "seed_outcomes[{o_idx}] violates neutral wording (BNS Sec 356)."
+                ));
+                continue;
+            }
+            reported_outcomes.insert(s_url.to_string(), (s_status, s_notes));
+        }
+    }
+
+    let mut seed_coverage: Vec<Value> = Vec::new();
+    if let Some(seeds) = context.get("seed_urls").and_then(Value::as_array) {
+        for raw_seed in seeds {
+            let Some(s_url) = raw_seed.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let matched_cnt = verified
+                .iter()
+                .filter(|src| {
+                    src.get("source_landing_page")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        == Some(s_url)
+                        || src.get("url").and_then(Value::as_str).map(str::trim) == Some(s_url)
+                })
+                .count();
+            if matched_cnt > 0 {
+                let notes = reported_outcomes
+                    .get(s_url)
+                    .map(|(_, n)| n.clone())
+                    .unwrap_or_default();
+                seed_coverage.push(json!({
+                    "seed_url": s_url,
+                    "status": "sources_found",
+                    "sources_count": matched_cnt,
+                    "notes": notes,
+                }));
+            } else if let Some((st, notes)) = reported_outcomes.get(s_url) {
+                seed_coverage.push(json!({
+                    "seed_url": s_url,
+                    "status": st,
+                    "sources_count": 0,
+                    "notes": notes,
+                }));
+            } else {
+                seed_coverage.push(json!({
+                    "seed_url": s_url,
+                    "status": "unchecked",
+                    "sources_count": 0,
+                    "notes": "",
+                }));
+            }
+        }
+    }
+
+    if safety_failed {
+        checks.insert("neutrality_privacy".into(), Value::String("fail".into()));
+    }
+    let accepted = errors.is_empty() && !verified.is_empty();
+    ensure_not_all_pass_when_rejected(accepted, &mut checks);
+
+    let mut meta = Map::new();
+    meta.insert("verified_count".into(), json!(verified.len()));
+    meta.insert("skipped_duplicates".into(), json!(skipped_dups));
+    meta.insert("seed_coverage".into(), Value::Array(seed_coverage));
+
+    VerificationOutcome {
+        accepted,
+        errors,
+        warnings: Vec::new(),
+        checks,
+        sanitized: Value::Array(verified),
+        meta,
+    }
+}
+
+fn ensure_not_all_pass_when_rejected(accepted: bool, checks: &mut Map<String, Value>) {
+    if !accepted {
+        let all_pass = !checks.is_empty()
+            && checks
+                .values()
+                .all(|v| v.as_str() == Some("pass"));
+        if all_pass {
+            checks.insert("schema_fields".into(), Value::String("fail".into()));
+        }
+    }
+}
+
+fn strip_digit_commas(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == ','
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn norm_text_for_quote(text: &str) -> String {
+    norm_text(&strip_digit_commas(text))
+}
+
+fn norm_quote_matches_row(norm_quote: &str, norm_row: &str) -> bool {
+    if norm_quote.is_empty() || norm_row.is_empty() || !norm_row.contains(norm_quote) {
+        return false;
+    }
+    let Some(first) = norm_quote.chars().next() else {
+        return false;
+    };
+    let Some(last) = norm_quote.chars().next_back() else {
+        return false;
+    };
+
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = norm_row[search_from..].find(norm_quote) {
+        let start = search_from + rel_idx;
+        let end = start + norm_quote.len();
+        let before = &norm_row[..start];
+        let after = &norm_row[end..];
+        let prev_ch = before.chars().next_back();
+        let next_ch = after.chars().next();
+
+        let left_ok = if first.is_ascii_digit() {
+            let prev_word = prev_ch.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let prev_minus = prev_ch == Some('-');
+            let prev_digit_dot = before.ends_with('.')
+                && before[..before.len() - 1]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_digit());
+            !prev_word && !prev_minus && !prev_digit_dot
+        } else if first.is_alphanumeric() || first == '_' {
+            let prev_word = prev_ch.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let prev_digit_dot = before.ends_with('.')
+                && before[..before.len() - 1]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_digit());
+            !prev_word && !prev_digit_dot
+        } else if first == '.' {
+            !prev_ch.is_some_and(|c| c.is_ascii_digit())
+        } else {
+            true
+        };
+
+        let right_ok = if last.is_alphanumeric() || last == '_' {
+            let next_word = next_ch.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let next_dot_digit = after.starts_with('.')
+                && after[1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit());
+            !next_word && !next_dot_digit
+        } else if last == '.' {
+            !next_ch.is_some_and(|c| c.is_ascii_digit())
+        } else {
+            true
+        };
+
+        if left_ok && right_ok {
+            return true;
+        }
+        // Advance by one char past `start`
+        let step = norm_row[start..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        search_from = start + step;
+    }
+    false
+}
+
+fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
+    let ck = col_key.trim().to_ascii_lowercase();
+    if ck.ends_with("_bn") || ck.ends_with("_billion") || ck.ends_with("_billions") {
+        Some(1_000_000_000.0)
+    } else if ck.ends_with("_cr") || ck.ends_with("_crore") || ck.ends_with("_crores") {
+        Some(10_000_000.0)
+    } else if ck.ends_with("_mn") || ck.ends_with("_million") || ck.ends_with("_millions") {
+        Some(1_000_000.0)
+    } else if ck.ends_with("_lakh")
+        || ck.ends_with("_lakhs")
+        || ck.ends_with("_lac")
+        || ck.ends_with("_lacs")
+    {
+        Some(100_000.0)
+    } else if ck.ends_with("_thousand") || ck.ends_with("_thousands") {
+        Some(1_000.0)
+    } else if ck.ends_with("_inr") || ck.ends_with("_rs") || ck.ends_with("_rupees") {
+        Some(1.0)
+    } else {
+        None
+    }
+}
+
+fn row_is_purely_recovered(row: &Map<String, Value>) -> bool {
+    let parts: Vec<&str> = ["status_text", "status", "label", "verbatim_quote"]
+        .iter()
+        .filter_map(|k| row.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let joined = parts.join(" ");
+    RECOVERED_POSITIVE_RE.is_match(&joined)
+        && !OUTSTANDING_SIGNAL_RE.is_match(&joined)
+        && !NEGATED_RECOVERY_RE.is_match(&joined)
+}
+
+fn entity_distinctive_tokens(name: &str) -> Vec<String> {
+    let norm = norm_text(name);
+    let toks: Vec<String> = norm
+        .split_whitespace()
+        .filter(|w| w.len() >= 3 && !ENTITY_STOPWORDS.contains(w))
+        .map(ToString::to_string)
+        .collect();
+    if !toks.is_empty() {
+        toks
+    } else {
+        norm.split_whitespace()
+            .filter(|w| w.len() >= 2)
+            .map(ToString::to_string)
+            .collect()
+    }
+}
+
+fn entity_initialisms(name: &str) -> HashSet<String> {
+    let norm = norm_text(name);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.len() < 2 {
+        return HashSet::new();
+    }
+    let mut out = HashSet::new();
+    let all: String = words.iter().filter_map(|w| w.chars().next()).collect();
+    if all.len() >= 2 {
+        out.insert(all);
+    }
+    let content: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|w| !matches!(*w, "of" | "the" | "and" | "for" | "in" | "on" | "to"))
+        .collect();
+    if content.len() >= 2 {
+        let c_init: String = content.iter().filter_map(|w| w.chars().next()).collect();
+        if c_init.len() >= 2 {
+            out.insert(c_init);
+        }
+    }
+    let no_suffix: Vec<&str> = content
+        .iter()
+        .copied()
+        .filter(|w| !matches!(*w, "ltd" | "limited" | "corp" | "corporation" | "company"))
+        .collect();
+    if no_suffix.len() >= 2 {
+        let ns_init: String = no_suffix.iter().filter_map(|w| w.chars().next()).collect();
+        if ns_init.len() >= 2 {
+            out.insert(ns_init);
+        }
+    }
+    out
+}
+
+fn single_entity_name_matches(submitted: &str, row_entity: &str) -> bool {
+    let norm_sub = norm_text(submitted);
+    let norm_row = norm_text(row_entity);
+    if norm_sub.is_empty() || norm_row.is_empty() {
+        return false;
+    }
+    if norm_sub == norm_row {
+        return true;
+    }
+    let sub_compact = norm_sub.replace(' ', "");
+    let row_compact = norm_row.replace(' ', "");
+    if entity_initialisms(row_entity).contains(&sub_compact)
+        || entity_initialisms(submitted).contains(&row_compact)
+    {
+        return true;
+    }
+    if norm_sub.len().min(norm_row.len()) >= 8
+        && (norm_row.contains(&norm_sub) || norm_sub.contains(&norm_row))
+    {
+        let shorter = if norm_sub.len() <= norm_row.len() {
+            &norm_sub
+        } else {
+            &norm_row
+        };
+        if shorter.split_whitespace().count() >= 2 {
+            return true;
+        }
+    }
+    let sub_toks: HashSet<String> = entity_distinctive_tokens(submitted).into_iter().collect();
+    let row_toks: HashSet<String> = entity_distinctive_tokens(row_entity).into_iter().collect();
+    if sub_toks.is_empty() || row_toks.is_empty() {
+        return false;
+    }
+    let overlap_cnt = sub_toks.intersection(&row_toks).count();
+    if sub_toks.is_subset(&row_toks) || row_toks.is_subset(&sub_toks) {
+        return overlap_cnt >= 2 || (sub_toks.len() == 1 && row_toks.len() == 1);
+    }
+    let r1 = (overlap_cnt as f64) / (sub_toks.len() as f64);
+    let r2 = (overlap_cnt as f64) / (row_toks.len() as f64);
+    r1 >= 0.8 && r2 >= 0.8
+}
+
+fn row_matches_entity(entity_name: &str, row: &Map<String, Value>) -> bool {
+    let norm_ent = norm_text(entity_name);
+    if norm_ent.len() < 2 {
+        return false;
+    }
+    let row_ent = row
+        .get("entity_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !row_ent.is_empty() {
+        return single_entity_name_matches(entity_name, row_ent);
+    }
+    let combined = norm_text(&format!(
+        "{} {}",
+        row.get("label").and_then(Value::as_str).unwrap_or(""),
+        row.get("verbatim_quote").and_then(Value::as_str).unwrap_or("")
+    ));
+    if combined.is_empty() {
+        return false;
+    }
+    if combined.contains(&norm_ent) {
+        return true;
+    }
+    let ent_toks = entity_distinctive_tokens(entity_name);
+    !ent_toks.is_empty() && ent_toks.iter().all(|tok| combined.contains(tok))
+}
+
+fn scan_forbidden_terms_in_val(val: &Value, skip_keys: &[&str], depth: usize, hits: &mut Vec<String>) {
+    if depth > 16 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                hits.extend(scan_forbidden_terms(s));
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if skip_keys.contains(&k.as_str()) {
+                    continue;
+                }
+                if !k.trim().is_empty() {
+                    hits.extend(scan_forbidden_terms(k));
+                }
+                scan_forbidden_terms_in_val(v, skip_keys, depth + 1, hits);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scan_forbidden_terms_in_val(item, skip_keys, depth + 1, hits);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_non_monetary_col(col_key: &str) -> bool {
+    let ck = col_key.trim().to_ascii_lowercase();
+    ck.is_empty()
+        || NON_MONETARY_COL_EXACT.contains(&ck.as_str())
+        || NON_MONETARY_COL_SUFFIXES.iter().any(|s| ck.ends_with(s))
+}
+
+fn strict_numeric_value(val: &Value) -> Option<f64> {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            to_float(val)
+        }
+    }
+}
+
+fn strict_exposure_value(val: &Value) -> Option<f64> {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite() && *f >= 0.0),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let cleaned = trimmed.replace(',', "");
+            let f: f64 = cleaned.trim().parse().ok()?;
+            (f.is_finite() && f >= 0.0).then_some(f)
+        }
+    }
+}
+
+fn pick_primary_row_inr(row_inr_by_key: &BTreeMap<String, f64>) -> Option<f64> {
+    if row_inr_by_key.is_empty() {
+        return None;
+    }
+    if let Some(&v) = row_inr_by_key.get("amount_inr") {
+        return Some(v);
+    }
+    if let Some(&v) = row_inr_by_key.get("amount_printed") {
+        return Some(v);
+    }
+    const PRIORITY_GROUPS: &[&[&str]] = &[
+        &[
+            "exposure",
+            "unspent",
+            "shortfall",
+            "outstanding",
+            "unrecovered",
+            "pending",
+            "loss",
+            "excess",
+            "variance",
+            "gap",
+            "balance",
+            "cut",
+        ],
+        &[
+            "actual",
+            "expenditure",
+            "spent",
+            "disbursed",
+            "recovered",
+            "recovery",
+            "amount",
+        ],
+        &[
+            "sanctioned",
+            "budget",
+            "be",
+            "allocation",
+            "re",
+            "revised",
+            "total",
+        ],
+    ];
+    for group in PRIORITY_GROUPS {
+        for (k, &v) in row_inr_by_key {
+            let kl = k.to_ascii_lowercase();
+            if group.iter().any(|tok| kl.contains(tok)) {
+                return Some(v);
+            }
+        }
+    }
+    row_inr_by_key.values().next().copied()
+}
+
+fn derive_grounded_metric_pools(matched_rows: &[&Map<String, Value>]) -> (Vec<f64>, Vec<f64>) {
+    let mut general_pool: Vec<f64> = vec![matched_rows.len() as f64];
+    let mut inr_pool: Vec<f64> = Vec::new();
+    let mut col_sums: BTreeMap<String, f64> = BTreeMap::new();
+    let mut col_units: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut col_inr_sums: BTreeMap<String, f64> = BTreeMap::new();
+    let mut row_num_lists: Vec<Vec<f64>> = Vec::new();
+    let mut row_inr_lists: Vec<Vec<f64>> = Vec::new();
+    let mut row_inr_totals: Vec<f64> = Vec::new();
+    let mut any_unitless_row = false;
+
+    for &row in matched_rows {
+        let mut r_vals: Vec<f64> = Vec::new();
+        let mut r_inr_vals: Vec<f64> = Vec::new();
+        let mut row_inr_by_key: BTreeMap<String, f64> = BTreeMap::new();
+        let row_unit_mult = row
+            .get("unit")
+            .and_then(Value::as_str)
+            .and_then(try_unit_to_inr_multiplier);
+        let mut row_has_unit_info = row_unit_mult.is_some();
+        let row_has_printed_with_unit = row_unit_mult.is_some()
+            && row
+                .get("amount_printed")
+                .and_then(strict_numeric_value)
+                .is_some();
+
+        // Deterministic sorted key traversal
+        let mut sorted_keys: Vec<&String> = row.keys().collect();
+        sorted_keys.sort();
+
+        for k in sorted_keys {
+            if META_SKIP_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            let Some(fv) = row.get(k).and_then(strict_numeric_value) else {
+                continue;
+            };
+            if k == "amount_inr" && row_has_printed_with_unit {
+                general_pool.push(fv);
+                inr_pool.push(fv);
+                continue;
+            }
+            general_pool.push(fv);
+            r_vals.push(fv);
+
+            if k == "amount_printed" {
+                if let Some(um) = row_unit_mult {
+                    col_units.entry(k.clone()).or_default().insert(um.to_bits());
+                    let exact_inr = fv * um;
+                    inr_pool.push(exact_inr);
+                    r_inr_vals.push(exact_inr);
+                    row_inr_by_key.insert(k.clone(), exact_inr);
+                    general_pool.push(exact_inr);
+                    general_pool.push(exact_inr / 10_000_000.0);
+                    general_pool.push(exact_inr / 100_000.0);
+                    *col_inr_sums.entry("amount_inr".into()).or_insert(0.0) += exact_inr;
+                    *col_sums.entry(k.clone()).or_insert(0.0) += fv;
+                    continue;
+                }
+            }
+
+            if let Some(col_mult) = col_name_inr_multiplier(k) {
+                row_has_unit_info = true;
+                col_units
+                    .entry(k.clone())
+                    .or_default()
+                    .insert(col_mult.to_bits());
+                let exact_inr = fv * col_mult;
+                inr_pool.push(exact_inr);
+                r_inr_vals.push(exact_inr);
+                row_inr_by_key.insert(k.clone(), exact_inr);
+                general_pool.push(exact_inr);
+                general_pool.push(exact_inr / 10_000_000.0);
+                general_pool.push(exact_inr / 100_000.0);
+                *col_inr_sums.entry(k.clone()).or_insert(0.0) += exact_inr;
+            } else if let Some(um) = row_unit_mult {
+                // CRIT-05: Scale standard budget columns (be, re, actual, sanctioned, released, spent, etc.) by row unit!
+                if !is_non_monetary_col(k) {
+                    col_units.entry(k.clone()).or_default().insert(um.to_bits());
+                    let exact_inr = fv * um;
+                    inr_pool.push(exact_inr);
+                    r_inr_vals.push(exact_inr);
+                    row_inr_by_key.insert(k.clone(), exact_inr);
+                    general_pool.push(exact_inr);
+                    general_pool.push(exact_inr / 10_000_000.0);
+                    general_pool.push(exact_inr / 100_000.0);
+                    *col_inr_sums.entry(k.clone()).or_insert(0.0) += exact_inr;
+                }
+            }
+            *col_sums.entry(k.clone()).or_insert(0.0) += fv;
+        }
+
+        if !row_has_unit_info && !r_vals.is_empty() {
+            any_unitless_row = true;
+        }
+        if let Some(primary_inr) = pick_primary_row_inr(&row_inr_by_key) {
+            row_inr_totals.push(primary_inr);
+        }
+        let mut q_toks = extract_numeric_tokens(
+            row.get("verbatim_quote").and_then(Value::as_str).unwrap_or(""),
+        );
+        q_toks.sort_by(f64::total_cmp);
+        general_pool.extend(q_toks);
+
+        if !r_vals.is_empty() {
+            row_num_lists.push(r_vals);
+        }
+        if !r_inr_vals.is_empty() {
+            row_inr_lists.push(r_inr_vals);
+        }
+    }
+
+    for (col_k, unit_set) in &col_units {
+        if unit_set.len() > 1 {
+            col_sums.remove(col_k);
+        }
+    }
+
+    let sum_vals: Vec<f64> = col_sums.values().copied().collect();
+    general_pool.extend(&sum_vals);
+    let inr_sum_vals: Vec<f64> = col_inr_sums.values().copied().collect();
+    inr_pool.extend(&inr_sum_vals);
+    general_pool.extend(&inr_sum_vals);
+    for &sv in &inr_sum_vals {
+        general_pool.push(sv / 10_000_000.0);
+        general_pool.push(sv / 100_000.0);
+    }
+    if row_inr_totals.len() > 1 {
+        let tot_r_inr: f64 = row_inr_totals.iter().sum();
+        inr_pool.push(tot_r_inr);
+        general_pool.push(tot_r_inr);
+        general_pool.push(tot_r_inr / 10_000_000.0);
+        general_pool.push(tot_r_inr / 100_000.0);
+    }
+
+    let add_pair_derivations = |vals: &[f64], target_pool: &mut Vec<f64>, include_ratios: bool| {
+        let capped = &vals[..vals.len().min(16)];
+        for (i, &a) in capped.iter().enumerate() {
+            for (j, &b) in capped.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                target_pool.push(a + b);
+                target_pool.push(a - b);
+                target_pool.push((a - b).abs());
+                if include_ratios && a.abs() > 1e-6 {
+                    target_pool.push(b / a);
+                    target_pool.push(100.0 * b / a);
+                    target_pool.push(100.0 * (a - b) / a);
+                    target_pool.push(100.0 * (a - b).abs() / a.abs());
+                }
+            }
+        }
+    };
+
+    add_pair_derivations(&sum_vals, &mut general_pool, true);
+    add_pair_derivations(&inr_sum_vals, &mut inr_pool, false);
+    for r_inr in &row_inr_lists {
+        add_pair_derivations(r_inr, &mut inr_pool, false);
+    }
+    let inr_snapshot: Vec<f64> = inr_pool.iter().take(160).copied().collect();
+    for iv in inr_snapshot {
+        general_pool.push(iv);
+        general_pool.push(iv / 10_000_000.0);
+        general_pool.push(iv / 100_000.0);
+    }
+    for r_vals in &row_num_lists {
+        add_pair_derivations(r_vals, &mut general_pool, true);
+    }
+
+    if any_unitless_row && inr_pool.is_empty() {
+        let scalable: Vec<f64> = general_pool.iter().take(120).copied().collect();
+        for v in scalable {
+            if v.abs() > 0.0 && v.abs() < 1e9 {
+                general_pool.push(v * 1e7);
+                general_pool.push(v * 1e5);
+            }
+            if v.abs() >= 1e5 {
+                general_pool.push(v / 1e7);
+                general_pool.push(v / 1e5);
+            }
+        }
+    }
+
+    (general_pool, inr_pool)
+}
+
+fn metric_grounded_in_pool(val: f64, pool: &[f64]) -> bool {
+    pool.iter().any(|&gv| within_tol(val, gv, 0.05, 0.01))
+}
+
+type PageIndexedRows = BTreeMap<i64, Vec<(usize, Map<String, Value>, String)>>;
+
+struct IndexedReading {
+    document_sha256: String,
+    source_url: String,
+    rows_by_page: PageIndexedRows,
+}
+
+fn index_verified_readings(verified_readings: &[Value]) -> BTreeMap<String, IndexedReading> {
+    let mut map = BTreeMap::new();
+    for entry in verified_readings {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let tid = obj
+            .get("reading_task_id")
+            .or_else(|| obj.get("task_id"))
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if tid.is_empty() {
+            continue;
+        }
+        let sha = obj
+            .get("document_sha256")
+            .or_else(|| obj.get("extraction").and_then(|e| e.get("document_sha256")))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let url = obj
+            .get("source_url")
+            .or_else(|| obj.get("retrieval_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let extraction = obj
+            .get("extraction")
+            .and_then(Value::as_object)
+            .unwrap_or(obj);
+        let default_page = extraction
+            .get("page")
+            .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
+            .filter(|&p| p >= 1)
+            .unwrap_or(1);
+
+        let mut rows_by_page: PageIndexedRows = BTreeMap::new();
+        if let Some(rows) = extraction.get("rows").and_then(Value::as_array) {
+            for (idx, rval) in rows.iter().enumerate() {
+                let Some(row) = rval.as_object() else {
+                    continue;
+                };
+                let rp = row
+                    .get("page")
+                    .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
+                    .filter(|&p| p >= 1)
+                    .unwrap_or(default_page);
+                let mut parts: Vec<String> = Vec::new();
+                for v in row.values() {
+                    if v.is_null() {
+                        continue;
+                    }
+                    let s = match v {
+                        Value::String(st) => st.clone(),
+                        other => other.to_string(),
+                    };
+                    if !s.trim().is_empty() {
+                        parts.push(s);
+                    }
+                }
+                let norm = norm_text_for_quote(&parts.join(" "));
+                rows_by_page
+                    .entry(rp)
+                    .or_default()
+                    .push((idx, row.clone(), norm));
+            }
+        }
+        map.insert(
+            tid,
+            IndexedReading {
+                document_sha256: sha,
+                source_url: url,
+                rows_by_page,
+            },
+        );
+    }
+    map
+}
+
+/// Deterministically verify a Stage 3 (X1) cross-check submission against verified Stage 2 readings.
+pub fn verify_cross_check_submission(
+    submission: &Value,
+    verified_readings: &[Value],
+    context: &Value,
+) -> VerificationOutcome {
+    let mut checks = Map::new();
+    for k in [
+        "evidence_grounding",
+        "neutrality_privacy",
+        "benign_explanations",
+        "metrics_present",
+    ] {
+        checks.insert(k.into(), Value::String("unrecorded".into()));
+    }
+
+    let clean_outcome = submission
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let required_reading_id = context
+        .get("required_reading_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+
+    let indexed = index_verified_readings(verified_readings);
+    if indexed.is_empty() {
+        checks.insert("evidence_grounding".into(), Value::String("fail".into()));
+        return VerificationOutcome {
+            accepted: false,
+            errors: vec![
+                "No verified Stage 2 reading extractions exist in this mission to cross-check."
+                    .into(),
+            ],
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta: json!({"outcome": clean_outcome}).as_object().cloned().unwrap_or_default(),
+        };
+    }
+
+    let raw_metrics = submission.get("metrics");
+
+    if clean_outcome == "cleared" {
+        let clean_metrics = raw_metrics
+            .filter(|v| v.is_object())
+            .map(strip_nul_chars_value)
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        let (_, pii_cats) = scrub_pii_in_value_with_tags(&clean_metrics);
+        if !pii_cats.is_empty() {
+            checks.insert("neutrality_privacy".into(), Value::String("fail".into()));
+            let uniq: BTreeSet<String> = pii_cats.into_iter().collect();
+            return VerificationOutcome {
+                accepted: false,
+                errors: vec![format!(
+                    "Cleared report contains personal data (DPDP Act 2023): {}.",
+                    uniq.into_iter().collect::<Vec<_>>().join(", ")
+                )],
+                warnings: Vec::new(),
+                checks,
+                sanitized: Value::Null,
+                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+            };
+        }
+        let summary_str = clean_metrics
+            .get("summary")
+            .or_else(|| clean_metrics.get("notes"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if summary_str.chars().count() < 20
+            || (summary_str.contains('<') && summary_str.contains('>'))
+        {
+            checks.insert("metrics_present".into(), Value::String("fail".into()));
+            return VerificationOutcome {
+                accepted: false,
+                errors: vec![
+                    "X1 cleared report must include a concrete metrics.summary (>= 20 chars) describing what was checked."
+                        .into(),
+                ],
+                warnings: Vec::new(),
+                checks,
+                sanitized: Value::Null,
+                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+            };
+        }
+        let mut bad_terms = Vec::new();
+        scan_forbidden_terms_in_val(&clean_metrics, X1_QUOTE_SKIP_KEYS, 0, &mut bad_terms);
+        if !bad_terms.is_empty() {
+            checks.insert("neutrality_privacy".into(), Value::String("fail".into()));
+            let uniq: BTreeSet<String> = bad_terms.into_iter().collect();
+            return VerificationOutcome {
+                accepted: false,
+                errors: vec![format!(
+                    "Cleared report violates neutral wording (BNS Sec 356): {}.",
+                    uniq.into_iter().take(5).collect::<Vec<_>>().join(", ")
+                )],
+                warnings: Vec::new(),
+                checks,
+                sanitized: Value::Null,
+                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+            };
+        }
+        let cited_raw = clean_metrics
+            .get("verified_reading_ids")
+            .and_then(Value::as_array);
+        let Some(cited_arr) = cited_raw.filter(|a| !a.is_empty()) else {
+            checks.insert("evidence_grounding".into(), Value::String("fail".into()));
+            return VerificationOutcome {
+                accepted: false,
+                errors: vec![
+                    "X1 cleared report must explicitly list the non-empty metrics.verified_reading_ids examined."
+                        .into(),
+                ],
+                warnings: Vec::new(),
+                checks,
+                sanitized: Value::Null,
+                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+            };
+        };
+        let cited: Vec<String> = cited_arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cited.is_empty() {
+            checks.insert("evidence_grounding".into(), Value::String("fail".into()));
+            return VerificationOutcome {
+                accepted: false,
+                errors: vec![
+                    "metrics.verified_reading_ids must contain at least one valid reading_task_id."
+                        .into(),
+                ],
+                warnings: Vec::new(),
+                checks,
+                sanitized: Value::Null,
+                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+            };
+        }
+        let unknown: Vec<&str> = cited
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !indexed.contains_key(*id))
+            .collect();
+        if !unknown.is_empty() {
+            checks.insert("evidence_grounding".into(), Value::String("fail".into()));
+            return VerificationOutcome {
+                accepted: false,
+                errors: vec![format!(
+                    "Unknown or unverified reading_task_id(s): {}.",
+                    unknown.iter().take(5).copied().collect::<Vec<_>>().join(", ")
+                )],
+                warnings: Vec::new(),
+                checks,
+                sanitized: Value::Null,
+                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+            };
+        }
+        if !required_reading_id.is_empty() && !cited.iter().any(|x| x == required_reading_id) {
+            checks.insert("evidence_grounding".into(), Value::String("fail".into()));
+            return VerificationOutcome {
+                accepted: false,
+                errors: vec![format!(
+                    "X1 cleared report must explicitly examine and list its assigned trigger reading '{required_reading_id}' in metrics.verified_reading_ids."
+                )],
+                warnings: Vec::new(),
+                checks,
+                sanitized: Value::Null,
+                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+            };
+        }
+
+        let first_r = &indexed[&cited[0]];
+        checks.insert("evidence_grounding".into(), Value::String("pass".into()));
+        checks.insert("neutrality_privacy".into(), Value::String("pass".into()));
+        checks.insert("benign_explanations".into(), Value::String("pass".into()));
+        checks.insert("metrics_present".into(), Value::String("pass".into()));
+
+        let mut meta = Map::new();
+        meta.insert("outcome".into(), Value::String("cleared".into()));
+        meta.insert("cited_reading_ids".into(), json!(cited));
+        meta.insert(
+            "primary_sha256".into(),
+            Value::String(first_r.document_sha256.clone()),
+        );
+        meta.insert(
+            "primary_url".into(),
+            Value::String(first_r.source_url.clone()),
+        );
+        return VerificationOutcome {
+            accepted: true,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Array(Vec::new()),
+            meta,
+        };
+    }
+
+    if clean_outcome != "finding" {
+        checks.insert("schema_fields".into(), Value::String("fail".into()));
+        return VerificationOutcome {
+            accepted: false,
+            errors: vec![format!(
+                "X1 cross-check outcome must be 'finding' or 'cleared', got {clean_outcome:?}."
+            )],
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta: json!({"outcome": clean_outcome}).as_object().cloned().unwrap_or_default(),
+        };
+    }
+
+    let Some(findings_list) = submission
+        .get("findings")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        checks.insert("schema_fields".into(), Value::String("fail".into()));
+        return VerificationOutcome {
+            accepted: false,
+            errors: vec!["X1 finding submission must include at least one finding object.".into()],
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta: json!({"outcome": "finding"}).as_object().cloned().unwrap_or_default(),
+        };
+    };
+    if findings_list.len() > 10 {
+        checks.insert("schema_fields".into(), Value::String("fail".into()));
+        return VerificationOutcome {
+            accepted: false,
+            errors: vec!["X1 submission supports at most 10 findings per cross-check task.".into()],
+            warnings: Vec::new(),
+            checks,
+            sanitized: Value::Null,
+            meta: json!({"outcome": "finding"}).as_object().cloned().unwrap_or_default(),
+        };
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut sanitized_findings: Vec<Value> = Vec::new();
+    let mut all_cited_ids: Vec<String> = Vec::new();
+    let mut cited_docs: Vec<(String, String)> = Vec::new();
+    let mut grounding_failed = false;
+    let mut safety_failed = false;
+    let mut benign_failed = false;
+    let mut metrics_failed = false;
+    let mut schema_failed = false;
+
+    let clean_outer_metrics_opt = raw_metrics
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        .map(strip_nul_chars_value);
+    if let Some(outer_m) = &clean_outer_metrics_opt {
+        let (_, outer_pii) = scrub_pii_in_value_with_tags(outer_m);
+        if !outer_pii.is_empty() {
+            safety_failed = true;
+            let uniq: BTreeSet<String> = outer_pii.into_iter().collect();
+            errors.push(format!(
+                "metrics contains personal data (DPDP Act 2023): {}.",
+                uniq.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let mut outer_bad = Vec::new();
+        scan_forbidden_terms_in_val(outer_m, X1_QUOTE_SKIP_KEYS, 0, &mut outer_bad);
+        if !outer_bad.is_empty() {
+            safety_failed = true;
+            let uniq: BTreeSet<String> = outer_bad.into_iter().collect();
+            errors.push(format!(
+                "metrics violates neutral wording (BNS Sec 356): {}.",
+                uniq.into_iter().take(5).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+
+    for (idx, raw_fobj) in findings_list.iter().enumerate() {
+        let where_str = format!("findings[{idx}]");
+        if !raw_fobj.is_object() {
+            schema_failed = true;
+            errors.push(format!("{where_str} must be a JSON object."));
+            continue;
+        }
+        let clean_fval = strip_nul_chars_value(raw_fobj);
+        let Some(fobj) = clean_fval.as_object() else {
+            continue;
+        };
+
+        let (_, pii_cats) = scrub_pii_in_value_with_tags(&clean_fval);
+        if !pii_cats.is_empty() {
+            safety_failed = true;
+            let uniq: BTreeSet<String> = pii_cats.into_iter().collect();
+            errors.push(format!(
+                "{where_str} contains personal data (DPDP Act 2023): {}.",
+                uniq.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+            continue;
+        }
+
+        let title = fobj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let summary = fobj
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let severity = fobj
+            .get("severity")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "medium".to_string());
+
+        let tlen = title.chars().count();
+        let slen = summary.chars().count();
+        if !(10..=220).contains(&tlen) {
+            schema_failed = true;
+            errors.push(format!("{where_str}.title must be 10..220 characters."));
+        }
+        if !(20..=3000).contains(&slen) {
+            schema_failed = true;
+            errors.push(format!("{where_str}.summary must be 20..3000 characters."));
+        }
+        if !VALID_FINDING_SEVERITIES.contains(&severity.as_str()) {
+            schema_failed = true;
+            errors.push(format!(
+                "{where_str}.severity must be one of [critical, high, low, medium]."
+            ));
+        }
+
+        if let Some(raw_ed) = fobj.get("editorial_interpretation").filter(|v| !v.is_null()) {
+            match raw_ed.as_str() {
+                None => {
+                    schema_failed = true;
+                    errors.push(format!(
+                        "{where_str}.editorial_interpretation must be a string."
+                    ));
+                }
+                Some(s) if s.trim().chars().count() > MAX_EDITORIAL_INTERPRETATION_CHARS => {
+                    schema_failed = true;
+                    errors.push(format!(
+                        "{where_str}.editorial_interpretation must be <= {MAX_EDITORIAL_INTERPRETATION_CHARS} characters."
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let mut bad_terms = Vec::new();
+        scan_forbidden_terms_in_val(&clean_fval, X1_QUOTE_SKIP_KEYS, 0, &mut bad_terms);
+
+        let mut benign_clean: Vec<String> = Vec::new();
+        let mut seen_benign_norm: HashSet<String> = HashSet::new();
+        if let Some(benign_arr) = fobj.get("benign_explanations").and_then(Value::as_array) {
+            for b in benign_arr {
+                let bs = b.as_str().map(str::trim).unwrap_or("");
+                if bs.chars().count() >= 10 {
+                    bad_terms.extend(scan_forbidden_terms(bs));
+                    let bnorm = BENIGN_NORM_RE
+                        .replace_all(&bs.to_lowercase(), " ")
+                        .trim()
+                        .to_string();
+                    if !bnorm.is_empty() && seen_benign_norm.insert(bnorm) {
+                        benign_clean.push(bs.to_string());
+                    }
+                }
+            }
+        }
+        if benign_clean.len() < 2 {
+            benign_failed = true;
+            errors.push(format!(
+                "{where_str}.benign_explanations must include at least 2 distinct concrete non-malicious explanations (>= 10 chars each)."
+            ));
+        }
+        if !bad_terms.is_empty() {
+            safety_failed = true;
+            let uniq: BTreeSet<String> = bad_terms.into_iter().collect();
+            errors.push(format!(
+                "{where_str} violates neutral wording (BNS Sec 356): {}.",
+                uniq.into_iter().take(5).collect::<Vec<_>>().join(", ")
+            ));
+        }
+
+        let mut clean_metrics: Map<String, Value> = Map::new();
+        let mut has_finite_num = false;
+        if let Some(raw_m) = fobj.get("anomaly_metrics").and_then(Value::as_object) {
+            for (k, v) in raw_m {
+                let key = k.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(fv) = v.as_f64().filter(|f| !v.is_boolean() && f.is_finite()) {
+                    clean_metrics.insert(key.to_string(), json!(fv));
+                    has_finite_num = true;
+                } else if v.is_string() || v.is_boolean() || v.is_null() {
+                    clean_metrics.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        if clean_metrics.is_empty() || !has_finite_num {
+            metrics_failed = true;
+            errors.push(format!(
+                "{where_str}.anomaly_metrics must be a non-empty object containing at least one finite number."
+            ));
+        }
+
+        let raw_quotes = fobj.get("evidence_quotes").and_then(Value::as_array);
+        let Some(quotes_arr) = raw_quotes.filter(|a| !a.is_empty() && a.len() <= 12) else {
+            grounding_failed = true;
+            errors.push(format!(
+                "{where_str}.evidence_quotes must be a list of 1..12 quotes grounded in verified Stage 2 readings."
+            ));
+            continue;
+        };
+
+        let mut clean_quotes: Vec<Map<String, Value>> = Vec::new();
+        let mut f_doc_pairs: Vec<(String, String)> = Vec::new();
+        let mut matched_rows_by_key: BTreeMap<(String, usize), &Map<String, Value>> =
+            BTreeMap::new();
+
+        for (q_idx, qval) in quotes_arr.iter().enumerate() {
+            let q_where = format!("{where_str}.evidence_quotes[{q_idx}]");
+            let Some(qobj) = qval.as_object() else {
+                grounding_failed = true;
+                errors.push(format!("{q_where} must be a JSON object."));
+                continue;
+            };
+            let rtid = qobj
+                .get("reading_task_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let Some(r_entry) = indexed.get(rtid) else {
+                grounding_failed = true;
+                let disp = if rtid.is_empty() { "<missing>" } else { rtid };
+                errors.push(format!(
+                    "{q_where}.reading_task_id '{disp}' is not a verified Stage 2 reading in this mission."
+                ));
+                continue;
+            };
+            let sub_sha = qobj
+                .get("document_sha256")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if sub_sha.is_empty() || sub_sha != r_entry.document_sha256 {
+                grounding_failed = true;
+                let got = if sub_sha.is_empty() {
+                    "<missing>"
+                } else {
+                    &sub_sha
+                };
+                errors.push(format!(
+                    "{q_where}.document_sha256 mismatch for '{rtid}': expected {}, got {got}.",
+                    r_entry.document_sha256
+                ));
+                continue;
+            }
+            let Some(q_page) = qobj
+                .get("page")
+                .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
+                .filter(|&p| p >= 1)
+            else {
+                grounding_failed = true;
+                errors.push(format!("{q_where}.page must be a positive integer."));
+                continue;
+            };
+            let vq = qobj
+                .get("verbatim_quote")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let norm_vq = norm_text(vq);
+            if norm_vq.len() < 8 {
+                grounding_failed = true;
+                errors.push(format!(
+                    "{q_where}.verbatim_quote must be >= 8 normalized characters."
+                ));
+                continue;
+            }
+            let norm_vq_match = norm_text_for_quote(vq);
+            let quote_hits: Vec<(usize, &Map<String, Value>)> = r_entry
+                .rows_by_page
+                .get(&q_page)
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|(_, _, r_norm)| norm_quote_matches_row(&norm_vq_match, r_norm))
+                        .map(|(r_idx, r_dict, _)| (*r_idx, r_dict))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if quote_hits.is_empty() {
+                grounding_failed = true;
+                errors.push(format!(
+                    "{q_where}.verbatim_quote was not found on page {q_page} of verified Stage 2 reading '{rtid}'."
+                ));
+                continue;
+            }
+
+            let distinct_entities: HashSet<String> = quote_hits
+                .iter()
+                .filter_map(|(_, r)| r.get("entity_name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(norm_text)
+                .collect();
+            let distinct_labels: HashSet<String> = quote_hits
+                .iter()
+                .filter_map(|(_, r)| r.get("label").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(norm_text)
+                .collect();
+            if distinct_entities.len() > 1 {
+                grounding_failed = true;
+                errors.push(format!(
+                    "{q_where}.verbatim_quote is too generic: it matches {} distinct entities on page {q_page} of '{rtid}'. Cite a row-specific quote identifying the audited entity.",
+                    distinct_entities.len()
+                ));
+                continue;
+            }
+            if quote_hits.len() > 1 && distinct_labels.len() > 1 && norm_vq.len() < 24 {
+                grounding_failed = true;
+                errors.push(format!(
+                    "{q_where}.verbatim_quote is too generic: it matches multiple distinct rows on page {q_page} of '{rtid}'."
+                ));
+                continue;
+            }
+
+            for (r_idx, r_dict) in quote_hits {
+                matched_rows_by_key.insert((rtid.to_string(), r_idx), r_dict);
+            }
+            let mut cq = Map::new();
+            cq.insert("reading_task_id".into(), Value::String(rtid.to_string()));
+            cq.insert(
+                "document_sha256".into(),
+                Value::String(r_entry.document_sha256.clone()),
+            );
+            cq.insert("source_url".into(), Value::String(r_entry.source_url.clone()));
+            cq.insert("page".into(), json!(q_page));
+            cq.insert("verbatim_quote".into(), Value::String(vq.to_string()));
+            clean_quotes.push(cq);
+
+            if !all_cited_ids.iter().any(|x| x == rtid) {
+                all_cited_ids.push(rtid.to_string());
+            }
+            let doc_pair = (r_entry.document_sha256.clone(), r_entry.source_url.clone());
+            if !f_doc_pairs.contains(&doc_pair) {
+                f_doc_pairs.push(doc_pair.clone());
+            }
+            if !cited_docs.contains(&doc_pair) {
+                cited_docs.push(doc_pair);
+            }
+        }
+
+        let matched_rows_list: Vec<&Map<String, Value>> =
+            matched_rows_by_key.values().copied().collect();
+        let mut normalized_exp: Option<f64> = None;
+
+        if !clean_quotes.is_empty() && !matched_rows_list.is_empty() {
+            let raw_entity = fobj
+                .get("entity_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let rows_carry_entity = matched_rows_list.iter().any(|r| {
+                r.get("entity_name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
+            let mut entity_rows_for_grounding: Vec<&Map<String, Value>> = matched_rows_list.clone();
+
+            if !raw_entity.is_empty() && raw_entity.contains('<') && raw_entity.contains('>') {
+                grounding_failed = true;
+                errors.push(format!(
+                    "{where_str}.entity_name contains an unset template placeholder."
+                ));
+            } else if rows_carry_entity && raw_entity.is_empty() {
+                grounding_failed = true;
+                errors.push(format!(
+                    "{where_str}.entity_name is required and must match the audited entity printed on the cited row."
+                ));
+            } else if !raw_entity.is_empty() {
+                let entity_matched: Vec<&Map<String, Value>> = matched_rows_list
+                    .iter()
+                    .copied()
+                    .filter(|r| row_matches_entity(raw_entity, r))
+                    .collect();
+                if entity_matched.is_empty() {
+                    grounding_failed = true;
+                    errors.push(format!(
+                        "{where_str}.entity_name ({raw_entity:?}) does not match the entity printed on the cited Stage 2 row(s)."
+                    ));
+                } else {
+                    entity_rows_for_grounding = entity_matched;
+                }
+            }
+
+            let (general_pool, inr_pool) = derive_grounded_metric_pools(&entity_rows_for_grounding);
+            for (mk, mv) in &clean_metrics {
+                if X1_METRIC_SKIP_KEYS.contains(&mk.to_ascii_lowercase().as_str()) {
+                    continue;
+                }
+                if let Some(fval) = mv.as_f64().filter(|_| !mv.is_boolean()) {
+                    if fval.abs() <= 1e-6 {
+                        continue;
+                    }
+                    let ok_metric = match col_name_inr_multiplier(mk) {
+                        Some(mk_mult) if !inr_pool.is_empty() => {
+                            metric_grounded_in_pool(fval * mk_mult, &inr_pool)
+                        }
+                        _ => metric_grounded_in_pool(fval, &general_pool),
+                    };
+                    if !ok_metric {
+                        metrics_failed = true;
+                        errors.push(format!(
+                            "{where_str}.anomaly_metrics['{mk}']={mv} is not grounded in or unit-consistent with the cited verified Stage 2 rows for this entity."
+                        ));
+                    }
+                }
+            }
+
+            if let Some(raw_exp) = fobj.get("monetary_exposure_inr").filter(|v| !v.is_null()) {
+                match strict_exposure_value(raw_exp) {
+                    None => {
+                        metrics_failed = true;
+                        errors.push(format!(
+                            "{where_str}.monetary_exposure_inr must be a non-negative finite number."
+                        ));
+                    }
+                    Some(exp_val) => {
+                        normalized_exp = Some(exp_val);
+                        if exp_val > 1e-6 {
+                            let exposure_eligible_rows: Vec<&Map<String, Value>> =
+                                entity_rows_for_grounding
+                                    .iter()
+                                    .copied()
+                                    .filter(|r| !row_is_purely_recovered(r))
+                                    .collect();
+                            if exposure_eligible_rows.is_empty() {
+                                metrics_failed = true;
+                                errors.push(format!(
+                                    "{where_str}.monetary_exposure_inr must be 0 when all cited rows record already-recovered amounts (record recovered money in anomaly_metrics such as recovered_amount_inr; cite an unrecovered/outstanding balance row to claim exposure)."
+                                ));
+                            } else {
+                                let (exp_gen, exp_inr) =
+                                    derive_grounded_metric_pools(&exposure_eligible_rows);
+                                let exp_pool = if !exp_inr.is_empty() {
+                                    &exp_inr
+                                } else {
+                                    &exp_gen
+                                };
+                                if !metric_grounded_in_pool(exp_val, exp_pool) {
+                                    metrics_failed = true;
+                                    errors.push(format!(
+                                        "{where_str}.monetary_exposure_inr={exp_val} does not match the unit-derived rupee amount of the non-recovered (outstanding) cited Stage 2 rows for this entity."
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(raw_exp) = fobj.get("monetary_exposure_inr").filter(|v| !v.is_null()) {
+            normalized_exp = strict_exposure_value(raw_exp);
+            if normalized_exp.is_none() {
+                metrics_failed = true;
+                errors.push(format!(
+                    "{where_str}.monetary_exposure_inr must be a non-negative finite number."
+                ));
+            }
+        }
+
+        let raw_fy = fobj
+            .get("fiscal_year")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !raw_fy.is_empty() && raw_fy.contains('<') && raw_fy.contains('>') {
+            grounding_failed = true;
+            errors.push(format!(
+                "{where_str}.fiscal_year contains an unset template placeholder."
+            ));
+        }
+
+        if !clean_quotes.is_empty() {
+            let mut sanitized = Map::new();
+            for &k in X1_ALLOWED_FINDING_FIELDS {
+                if let Some(v) = fobj.get(k) {
+                    sanitized.insert(k.to_string(), v.clone());
+                }
+            }
+            if sanitized.contains_key("monetary_exposure_inr") {
+                match normalized_exp {
+                    Some(v) => {
+                        sanitized.insert("monetary_exposure_inr".into(), json!(v));
+                    }
+                    None => {
+                        sanitized.remove("monetary_exposure_inr");
+                    }
+                }
+            }
+            sanitized.insert("title".into(), Value::String(scrub_pii(&title)));
+            sanitized.insert("summary".into(), Value::String(scrub_pii(&summary)));
+            sanitized.insert("severity".into(), Value::String(severity));
+            sanitized.insert(
+                "fiscal_year".into(),
+                Value::String(if raw_fy.is_empty() {
+                    "unspecified".to_string()
+                } else {
+                    raw_fy.to_string()
+                }),
+            );
+            sanitized.insert("benign_explanations".into(), json!(benign_clean));
+            sanitized.insert("anomaly_metrics".into(), Value::Object(clean_metrics));
+            let citations_val: Vec<Value> = clean_quotes
+                .iter()
+                .map(|q| {
+                    json!({
+                        "source": q.get("source_url").cloned().unwrap_or(Value::String(String::new())),
+                        "reading_task_id": q.get("reading_task_id").cloned().unwrap_or(Value::Null),
+                        "page": q.get("page").cloned().unwrap_or(Value::Null),
+                        "quote": q.get("verbatim_quote").cloned().unwrap_or(Value::Null),
+                        "sha256": q.get("document_sha256").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
+            sanitized.insert(
+                "evidence_quotes".into(),
+                Value::Array(clean_quotes.into_iter().map(Value::Object).collect()),
+            );
+            sanitized.insert("citations".into(), Value::Array(citations_val));
+            if let Some((sha, url)) = f_doc_pairs.first() {
+                sanitized.insert("artifact_sha256".into(), Value::String(sha.clone()));
+                sanitized.insert("source_url".into(), Value::String(url.clone()));
+                sanitized.insert("retrieval_url".into(), Value::String(url.clone()));
+            }
+            if let Some((sha2, url2)) = f_doc_pairs.get(1) {
+                sanitized.insert("secondary_sha256".into(), Value::String(sha2.clone()));
+                sanitized.insert("secondary_url".into(), Value::String(url2.clone()));
+            } else {
+                sanitized.insert("secondary_sha256".into(), Value::Null);
+                sanitized.insert("secondary_url".into(), Value::Null);
+            }
+            sanitized_findings.push(Value::Object(sanitized));
+        }
+    }
+
+    if !required_reading_id.is_empty() {
+        let examined_in_metrics: Vec<String> = clean_outer_metrics_opt
+            .as_ref()
+            .and_then(|m| m.get("verified_reading_ids"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !all_cited_ids.iter().any(|x| x == required_reading_id)
+            && !examined_in_metrics.iter().any(|x| x == required_reading_id)
+        {
+            grounding_failed = true;
+            errors.push(format!(
+                "X1 submission must cover its assigned trigger reading '{required_reading_id}' in evidence_quotes or metrics.verified_reading_ids."
+            ));
+        }
+    }
+
+    checks.insert(
+        "evidence_grounding".into(),
+        Value::String(if grounding_failed { "fail" } else { "pass" }.into()),
+    );
+    checks.insert(
+        "neutrality_privacy".into(),
+        Value::String(if safety_failed { "fail" } else { "pass" }.into()),
+    );
+    checks.insert(
+        "benign_explanations".into(),
+        Value::String(if benign_failed { "fail" } else { "pass" }.into()),
+    );
+    checks.insert(
+        "metrics_present".into(),
+        Value::String(if metrics_failed { "fail" } else { "pass" }.into()),
+    );
+    if schema_failed {
+        checks.insert("schema_fields".into(), Value::String("fail".into()));
+    }
+
+    let accepted = errors.is_empty() && !sanitized_findings.is_empty();
+    ensure_not_all_pass_when_rejected(accepted, &mut checks);
+
+    let (primary_sha, primary_url) = cited_docs.first().cloned().unwrap_or_default();
+    let (secondary_sha, secondary_url) = cited_docs.get(1).cloned().unwrap_or_default();
+
+    let mut meta = Map::new();
+    meta.insert("outcome".into(), Value::String("finding".into()));
+    meta.insert("findings_count".into(), json!(sanitized_findings.len()));
+    meta.insert("cited_reading_ids".into(), json!(all_cited_ids));
+    meta.insert("primary_sha256".into(), Value::String(primary_sha));
+    meta.insert("primary_url".into(), Value::String(primary_url));
+    meta.insert("secondary_sha256".into(), Value::String(secondary_sha));
+    meta.insert("secondary_url".into(), Value::String(secondary_url));
+
+    VerificationOutcome {
+        accepted,
+        errors,
+        warnings: Vec::new(),
+        checks,
+        sanitized: Value::Array(sanitized_findings),
+        meta,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const COMMIT_40: &str = "1e12e516748130c15398b2501fb092bfa7413941";
+
+    #[test]
+    fn official_url_blocks_percent_encoded_traversal_and_scopes_github_repos() {
+        let proj_ctx = json!({
+            "seed_urls": [format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/data/x.csv")],
+            "sources": [{"url": "https://github.com/orgB/repoB"}]
+        });
+        let allowed = extract_allowed_domains(&proj_ctx);
+        assert!(allowed.contains("raw.githubusercontent.com/orga/repoa"));
+        assert!(allowed.contains("github.com/orgb/repob"));
+        assert!(allowed.contains("raw.githubusercontent.com/orgb/repob"));
+
+        // Scoped repo allowed
+        assert!(is_official_public_record_url(
+            &format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/file.csv"),
+            &allowed
+        ));
+        // Other repo on same GitHub host rejected!
+        assert!(!is_official_public_record_url(
+            &format!("https://raw.githubusercontent.com/evil/repo/{COMMIT_40}/file.csv"),
+            &allowed
+        ));
+        // Iterative %2e%2e traversal rejected!
+        assert!(!is_official_public_record_url(
+            &format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/%252e%252e/main/x.csv"),
+            &allowed
+        ));
+        // Official .gov.in passes
+        assert!(is_official_public_record_url(
+            "https://www.indiabudget.gov.in/doc/sbe42.pdf",
+            &BTreeSet::new()
+        ));
+    }
+
+    #[test]
+    fn reading_agreement_symmetric_tolerance_polarity_and_field_consistency_gate() {
+        // Symmetric tolerance & comma totals
+        let r1 = json!({
+            "rows": [
+                {"page": 1, "label": "Road Project Alpha", "amount": "1,000.00", "status": "partially recovered", "verbatim_quote": "Road Project Alpha 1,000.00"},
+                {"page": 1, "label": "Bridge Project Beta", "amount": "2,000.00", "status": "pending", "verbatim_quote": "Bridge Project Beta 2,000.00"},
+                {"page": 1, "label": "Water Project Gamma", "amount": "3,000.00", "status": "pending", "verbatim_quote": "Water Project Gamma 3,000.00"},
+                {"page": 1, "label": "Health Project Delta", "amount": "4,000.00", "status": "pending", "verbatim_quote": "Health Project Delta 4,000.00"}
+            ]
+        });
+        let r2 = json!({
+            "rows": [
+                {"page": 1, "label": "Road Project Alpha", "amount": "1,000.00", "status": "recovered", "verbatim_quote": "Road Project Alpha 1,000.00"},
+                {"page": 1, "label": "Bridge Project Beta", "amount": "2,000.00", "status": "pending", "verbatim_quote": "Bridge Project Beta 2,000.00"},
+                {"page": 1, "label": "Water Project Gamma", "amount": "3,000.00", "status": "pending", "verbatim_quote": "Water Project Gamma 3,000.00"},
+                {"page": 1, "label": "Health Project Delta", "amount": "4,000.00", "status": "pending", "verbatim_quote": "Health Project Delta 4,000.00"}
+            ]
+        });
+        let ctx = json!({
+            "document_type": "audit_report",
+            "first_column_sums": {"amount": "10,000.00"},
+            "second_column_sums": {"amount": "10,000.00"}
+        });
+        // 3 of 4 consistent (0.75) -> accepted with divergent "partially recovered" vs "recovered" row quarantined!
+        let res = verify_generalized_reading_agreement(&r1, &r2, &ctx);
+        assert!(res.accepted, "3/4 consistent = 0.75 passes, errors={:?}", res.errors);
+        assert_eq!(res.meta["consistent_rows"], json!(3));
+        assert_eq!(res.meta["uncorroborated_rows_r1"].as_array().map(Vec::len), Some(1));
+        assert_eq!(res.meta["uncorroborated_rows_r2"].as_array().map(Vec::len), Some(1));
+        // Blank vs non-blank status diverges too
+        let r1_blank = json!({"rows": [{"page": 1, "label": "Single Scheme Row", "status": "", "verbatim_quote": "Single Scheme Row 100"}]});
+        let r2_nonblank = json!({"rows": [{"page": 1, "label": "Single Scheme Row", "status": "pending", "verbatim_quote": "Single Scheme Row 100"}]});
+        let res_blank = verify_generalized_reading_agreement(&r1_blank, &r2_nonblank, &json!({"document_type": "audit_report"}));
+        assert!(!res_blank.accepted, "blank vs non-blank string must fail agreement");
+    }
+
+    #[test]
+    fn cross_check_crit05_scales_budget_cols_strict_exposure_and_negated_recovery() {
+        let reading = json!({
+            "reading_task_id": "r-1",
+            "document_sha256": SHA_A,
+            "source_url": "https://www.indiabudget.gov.in/doc/sbe42.pdf",
+            "extraction": {
+                "page": 2,
+                "rows": [{
+                    "page": 2,
+                    "entity_name": "Rural Road Agency",
+                    "label": "Rural Road Scheme",
+                    "be": 100.0,
+                    "actual": 60.0,
+                    "unit": "crore",
+                    "status_text": "Rs 40 crore could not be recovered and remains pending",
+                    "verbatim_quote": "Rural Road Agency BE 100.00 Actual 60.00 crore could not be recovered"
+                }]
+            }
+        });
+
+        // Unscaled string "40" for monetary_exposure_inr must be REJECTED (row unit is crore -> 400_000_000)
+        let bad_sub = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Rural Road Agency shows Rs 40 crore unspent variance",
+                "summary": "Budget estimate was Rs 100 crore and actual expenditure was Rs 60 crore for Rural Road Agency.",
+                "severity": "high",
+                "entity_name": "Rural Road Agency",
+                "monetary_exposure_inr": "40",
+                "anomaly_metrics": {"unspent_crore": 40.0},
+                "benign_explanations": [
+                    "Delayed land acquisition and monsoon weather slowed road construction.",
+                    "Pending utilisation certificates deferred central tranche release."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-1",
+                    "document_sha256": SHA_A,
+                    "page": 2,
+                    "verbatim_quote": "Rural Road Agency BE 100.00 Actual 60.00 crore could not be recovered"
+                }]
+            }]
+        });
+        let bad_res = verify_cross_check_submission(&bad_sub, std::slice::from_ref(&reading), &json!({}));
+        assert!(!bad_res.accepted, "unscaled string '40' must be rejected");
+
+        // Properly scaled 400_000_000.0 (derived from (be - actual) * crore) ACCEPTED and negated recovery NOT treated as recovered!
+        let mut good_sub = bad_sub;
+        good_sub["findings"][0]["monetary_exposure_inr"] = json!("400,000,000");
+        let good_res = verify_cross_check_submission(&good_sub, &[reading], &json!({}));
+        assert!(good_res.accepted, "CRIT-05 scaled budget diff + negated recovery must pass: {:?}", good_res.errors);
+        assert_eq!(good_res.sanitized[0]["monetary_exposure_inr"], json!(400_000_000.0));
+    }
+
+    #[test]
+    fn cross_check_deduplicates_benign_explanations_and_never_all_pass_on_reject() {
+        let reading = json!({
+            "reading_task_id": "r-1",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/rep.pdf",
+            "extraction": {
+                "page": 1,
+                "rows": [{
+                    "page": 1,
+                    "entity_name": "State Power Board",
+                    "label": "Shortfall",
+                    "amount_printed": 5.0,
+                    "unit": "crore",
+                    "verbatim_quote": "State Power Board recorded 5.0 crore shortfall"
+                }]
+            }
+        });
+        // Duplicate benign explanations collapse to 1 -> rejected
+        let sub = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Short", // also fails title len < 10 -> schema_failed
+                "summary": "State Power Board recorded Rs 5 crore shortfall in published report.",
+                "severity": "medium",
+                "entity_name": "State Power Board",
+                "monetary_exposure_inr": 50_000_000.0,
+                "anomaly_metrics": {"amount_crore": 5.0},
+                "benign_explanations": [
+                    "Timing mismatch in accounting settlement.",
+                    "Timing mismatch in accounting settlement!"
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-1",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "State Power Board recorded 5.0 crore shortfall"
+                }]
+            }]
+        });
+        let res = verify_cross_check_submission(&sub, &[reading], &json!({}));
+        assert!(!res.accepted);
+        assert_eq!(res.checks.get("benign_explanations").and_then(Value::as_str), Some("fail"));
+        assert_eq!(res.checks.get("schema_fields").and_then(Value::as_str), Some("fail"));
+
+        // S1 source discovery: short title must fail metadata_schema and never emit all "pass"
+        let s1_bad = verify_source_discovery(
+            &json!([{
+                "url": "https://cag.gov.in/reports/audit-2025.pdf",
+                "sha256": SHA_A,
+                "byte_length": 4096,
+                "content_type": "application/pdf",
+                "title": "Short",
+                "official_publisher": "CAG of India",
+                "relevance_quote": "Official CAG audit report for FY 2024-25"
+            }]),
+            &json!({}),
+        );
+        assert!(!s1_bad.accepted);
+        assert_eq!(s1_bad.checks.get("metadata_schema").and_then(Value::as_str), Some("fail"));
+        assert!(!s1_bad.checks.values().all(|v| v.as_str() == Some("pass")));
+
+        // Negated recovery phrasings are never classified as purely recovered
+        for phrase in [
+            "Amount could not be recovered from the contractor",
+            "Rs 4.50 crore is yet to be recovered",
+            "Balance amount remains to be recovered",
+            "Royalty was not realised from the lessee",
+            "Penalty amount not yet recovered",
+            "Unrecovered excess payment",
+            "Pending recovery of audit objection",
+            "Partially recovered after audit",
+            "Has not been recovered as of March 2025",
+        ] {
+            let row = json!({"status_text": phrase, "label": "Audit Para"})
+                .as_object()
+                .cloned()
+                .expect("obj");
+            assert!(!row_is_purely_recovered(&row), "falsely marked recovered: {phrase}");
+        }
+        let rec_row = json!({"status_text": "Recovered at the instance of audit", "label": "Para 1"})
+            .as_object()
+            .cloned()
+            .expect("obj");
+        assert!(row_is_purely_recovered(&rec_row));
+
+        // Bare dashes must not inject 0.0 into numeric pools
+        let dash_row = json!({"unit": "crore", "be": 50.0, "remarks": "-", "notes": "—", "status": ""})
+            .as_object()
+            .cloned()
+            .expect("obj");
+        let (g_dash, i_dash) = derive_grounded_metric_pools(&[&dash_row]);
+        assert!(!i_dash.contains(&0.0));
+        assert!(!g_dash.contains(&0.0));
+    }
+}

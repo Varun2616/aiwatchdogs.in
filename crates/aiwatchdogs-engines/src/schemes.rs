@@ -1,0 +1,1450 @@
+//! Deterministic Indian welfare & infrastructure scheme verification engine (M7: PMGSY, MPLADS, MGNREGA).
+//!
+//! - **PMGSY**: Financial vs road-km physical progress verification, preserving missing physical progress as `None`
+//!   and marking aggregate/fallback identifiers explicitly.
+//! - **MPLADS**: Deterministic works duration check using explicit `as_of_date` (never wall clock), honest formatting
+//!   for independently observed percentages/amounts/geotag status, space/hyphen status matching, undated ongoing works -> `unevaluable`.
+//! - **MGNREGA**: Requires BOTH paired inputs (`wage_spend` & `material_spend`; `flagged_amount` & `recovered_amount`),
+//!   rejects negative spends/amounts (marking `unevaluable`), clamps negative exposure/audited amounts `>= 0.0`.
+
+use std::sync::LazyLock;
+
+use aiwatchdogs_core::models::{clamp_nonneg_finite, AuditLead, Citation, Severity};
+use chrono::NaiveDate;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use crate::{Context, EngineError, EngineOutput, Record};
+
+const INR_CRORE: f64 = 10_000_000.0;
+const INR_LAKH: f64 = 100_000.0;
+
+static NEUTRAL_REPLACE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))\b",
+    )
+    .expect("valid static regex")
+});
+
+static STATUS_SEP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\s\-]+").expect("valid static regex"));
+
+fn neutralize_text(text: &str) -> String {
+    NEUTRAL_REPLACE_RE
+        .replace_all(text, "compliance-review")
+        .into_owned()
+}
+
+fn round_dp(val: f64, dp: i32) -> f64 {
+    if !val.is_finite() {
+        return 0.0;
+    }
+    let factor = 10_f64.powi(dp);
+    let r = (val * factor).round() / factor;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+fn format_commas_0(val: f64) -> String {
+    let v = if val.is_finite() { val.round() } else { 0.0 };
+    let neg = v < 0.0;
+    let abs_int = v.abs() as u128;
+    let s = abs_int.to_string();
+    let grouped = insert_thousands_commas(&s);
+    if neg && abs_int > 0 {
+        format!("-{grouped}")
+    } else {
+        grouped
+    }
+}
+
+fn insert_thousands_commas(digits: &str) -> String {
+    let len = digits.len();
+    if len <= 3 {
+        return digits.to_string();
+    }
+    let mut out = String::with_capacity(len + len / 3);
+    let rem = len % 3;
+    if rem > 0 {
+        out.push_str(&digits[..rem]);
+    }
+    let mut i = rem;
+    while i < len {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(&digits[i..i + 3]);
+        i += 3;
+    }
+    out
+}
+
+fn title_case(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => {
+                    let mut out = first.to_uppercase().to_string();
+                    out.push_str(&chars.as_str().to_lowercase());
+                    out
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn to_float_opt(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    match v {
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => {
+            let cleaned = s
+                .trim()
+                .replace([',', '₹'], "")
+                .replace("INR", "");
+            let cleaned = cleaned.trim();
+            let low = cleaned.to_lowercase();
+            if cleaned.is_empty()
+                || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none")
+            {
+                return None;
+            }
+            cleaned.parse::<f64>().ok().filter(|x| x.is_finite())
+        }
+    }
+}
+
+fn to_float(val: Option<&Value>, default: f64) -> f64 {
+    to_float_opt(val).unwrap_or(default)
+}
+
+fn first_num_opt(rec: &Record, keys: &[&str]) -> Option<f64> {
+    for key in keys {
+        if let Some(v) = to_float_opt(rec.get(*key)) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn first_num(rec: &Record, keys: &[&str], default: f64) -> f64 {
+    first_num_opt(rec, keys).unwrap_or(default)
+}
+
+fn safe_int(val: Option<&Value>, default: i64) -> i64 {
+    let f = to_float(val, default as f64);
+    if !f.is_finite() || f < (i64::MIN as f64) || f > (i64::MAX as f64) {
+        return default;
+    }
+    f.round() as i64
+}
+
+fn to_bool_opt(val: Option<&Value>) -> Option<bool> {
+    let v = val?;
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Null => None,
+        Value::Number(n) => {
+            if n.as_i64() == Some(1) {
+                Some(true)
+            } else if n.as_i64() == Some(0) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Value::String(s) => {
+            let low = s.trim().to_lowercase();
+            if low.is_empty()
+                || matches!(
+                    low.as_str(),
+                    "na" | "n/a" | "null" | "none" | "unrecorded" | "unknown" | "--" | "-"
+                )
+            {
+                None
+            } else if matches!(low.as_str(), "1" | "true" | "yes" | "y") {
+                Some(true)
+            } else if matches!(low.as_str(), "0" | "false" | "no" | "n") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn to_bool(val: Option<&Value>, default: bool) -> bool {
+    to_bool_opt(val).unwrap_or(default)
+}
+
+fn val_to_clean_str(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Bool(b)) => {
+            if *b {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        }
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string().trim().to_string(),
+    }
+}
+
+fn norm_str(val: Option<&Value>, fallback: &str) -> String {
+    let s = val_to_clean_str(val);
+    if s.is_empty() {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
+
+fn first_nonempty_str(rec: &Record, keys: &[&str], fallback: &str) -> String {
+    for key in keys {
+        let s = val_to_clean_str(rec.get(*key));
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    fallback.to_string()
+}
+
+fn fmt_jurisdiction(val: Option<&Value>, fallback: &str) -> String {
+    let text = val_to_clean_str(val);
+    if text.is_empty() {
+        return fallback.to_string();
+    }
+    if text.starts_with("State:") || text.starts_with("UT:") || text.starts_with("Union") {
+        return text;
+    }
+    format!("State:{}", title_case(&text))
+}
+
+fn parse_date(val: Option<&Value>) -> Option<NaiveDate> {
+    let raw = val_to_clean_str(val);
+    if raw.is_empty() {
+        return None;
+    }
+    let head = raw.split('T').next().unwrap_or(&raw).trim();
+    for fmt in ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d/%b/%Y"] {
+        if let Ok(dt) = NaiveDate::parse_from_str(head, fmt) {
+            return Some(dt);
+        }
+    }
+    None
+}
+
+fn has_nonempty_key(rec: &Record, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|k| !val_to_clean_str(rec.get(*k)).is_empty())
+}
+
+fn detect_scheme(rec: &Record) -> &'static str {
+    let explicit = first_nonempty_str(rec, &["scheme", "scheme_type"], "").to_uppercase();
+    match explicit.as_str() {
+        "PMGSY" => return "PMGSY",
+        "MPLADS" => return "MPLADS",
+        "MGNREGA" => return "MGNREGA",
+        _ => {}
+    }
+    if has_nonempty_key(
+        rec,
+        &[
+            "sanctioned_km",
+            "completed_km",
+            "dpr_cost_inr",
+            "COST_OF_WORKS_SANCTIONED",
+            "EXPENDITURE_OCCURED",
+            "PMGSY_SCHEME",
+            "LENGTH_OF_ROAD_WORK_SANCTIONED",
+        ],
+    ) {
+        return "PMGSY";
+    }
+    if has_nonempty_key(
+        rec,
+        &[
+            "wage_spend_inr",
+            "material_spend_inr",
+            "social_audit_flagged_inr",
+            "Wages(Rs. In Lakhs)",
+            "Material and skilled Wages(Rs. In Lakhs)",
+            "Total Exp(Rs. in Lakhs.)",
+        ],
+    ) {
+        return "MGNREGA";
+    }
+    if has_nonempty_key(
+        rec,
+        &[
+            "months_elapsed",
+            "has_geotag_photo",
+            "constituency",
+            "CONSTITUENCY",
+            "ALLOCATION AMOUNT",
+            "RECOMMENDED DATE",
+            "IDA",
+        ],
+    ) {
+        return "MPLADS";
+    }
+    "UNKNOWN"
+}
+
+fn row_num_for(rec: &Record, idx: usize) -> i64 {
+    let r = safe_int(rec.get("source_row_index"), (idx + 1) as i64);
+    if r > 0 {
+        r
+    } else {
+        (idx + 1) as i64
+    }
+}
+
+fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
+    let mut used_ommas_crore = false;
+    let sanctioned_cost = if to_float_opt(rec.get("sanctioned_cost_inr")).is_some()
+        || to_float_opt(rec.get("sanctioned_inr")).is_some()
+    {
+        first_num(rec, &["sanctioned_cost_inr", "sanctioned_inr"], 0.0)
+    } else {
+        if !val_to_clean_str(rec.get("COST_OF_WORKS_SANCTIONED")).is_empty() {
+            used_ommas_crore = true;
+        }
+        to_float(rec.get("COST_OF_WORKS_SANCTIONED"), 0.0) * INR_CRORE
+    };
+
+    let expenditure = if to_float_opt(rec.get("expenditure_inr")).is_some()
+        || to_float_opt(rec.get("released_inr")).is_some()
+    {
+        first_num(rec, &["expenditure_inr", "released_inr"], 0.0)
+    } else {
+        if !val_to_clean_str(rec.get("EXPENDITURE_OCCURED")).is_empty() {
+            used_ommas_crore = true;
+        }
+        to_float(rec.get("EXPENDITURE_OCCURED"), 0.0) * INR_CRORE
+    };
+
+    let dpr_cost = first_num(rec, &["dpr_cost_inr"], sanctioned_cost);
+    let awarded_cost = first_num(rec, &["awarded_cost_inr"], sanctioned_cost);
+
+    let sanctioned_km = first_num_opt(rec, &["sanctioned_km", "LENGTH_OF_ROAD_WORK_SANCTIONED"]);
+    let completed_km = first_num_opt(rec, &["completed_km", "LENGTH_OF_ROAD_WORK_COMPLETED"]);
+    let delay_months = to_float(rec.get("delay_months"), 0.0);
+    let dlp_unsat = to_bool(rec.get("dlp_quality_unsatisfactory"), false);
+
+    let audited = clamp_nonneg_finite(sanctioned_cost.max(expenditure).max(dpr_cost).max(0.0));
+
+    let explicit_fin_pct = to_float_opt(rec.get("financial_progress_pct"));
+    let fin_pct: Option<f64> = if let Some(ef) = explicit_fin_pct {
+        Some(ef)
+    } else if sanctioned_cost > 0.0 && expenditure >= 0.0 {
+        Some((expenditure / sanctioned_cost) * 100.0)
+    } else {
+        None
+    };
+
+    let explicit_phys_pct = to_float_opt(rec.get("physical_progress_pct"));
+    let phys_pct: Option<f64> = if let Some(ep) = explicit_phys_pct {
+        Some(ep)
+    } else if let (Some(skm), Some(ckm)) = (sanctioned_km, completed_km) {
+        if skm > 0.0 && ckm >= 0.0 {
+            Some((ckm / skm) * 100.0)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let physical_progress_observed = phys_pct.is_some();
+    let low_bid_discount_pct = if dpr_cost > 0.0 && awarded_cost > 0.0 {
+        ((dpr_cost - awarded_cost) / dpr_cost) * 100.0
+    } else {
+        0.0
+    };
+
+    let mut triggers: Vec<String> = Vec::new();
+    if let (Some(fp), Some(pp)) = (fin_pct, phys_pct) {
+        if fp >= 90.0 && pp < 70.0 {
+            triggers.push(format!(
+                "financial_expenditure_vs_sanctioned={fp:.1}% (>=90%) vs completed_road_km_vs_sanctioned={pp:.1}% (<70%)"
+            ));
+        }
+    }
+    if low_bid_discount_pct > 25.0 && delay_months >= 6.0 {
+        triggers.push(format!(
+            "low_bid={low_bid_discount_pct:.1}%_below_DPR_with_{delay_months:.0}m_delay"
+        ));
+    }
+    if dlp_unsat {
+        triggers.push("NQM/SQM_DLP_quality_unsatisfactory".to_string());
+    }
+
+    if triggers.is_empty() {
+        let unevaluable = !physical_progress_observed && sanctioned_km.is_some_and(|km| km > 0.0);
+        return (None, audited, unevaluable);
+    }
+
+    let state_raw = first_nonempty_str(rec, &["STATE_NAME", "state"], "");
+    let district_raw = first_nonempty_str(rec, &["DISTRICT_NAME", "district"], "");
+    let pmgsy_phase = norm_str(rec.get("PMGSY_SCHEME"), "PMGSY");
+
+    let explicit_id = first_nonempty_str(rec, &["work_id", "package_id"], "");
+    let is_fallback_identifier = explicit_id.is_empty();
+    let (work_id, identifier_source, aggregate_level) = if !explicit_id.is_empty() {
+        (explicit_id, "explicit_source_id", "package_work")
+    } else if !district_raw.is_empty() {
+        (
+            format!("{pmgsy_phase}-{}", district_raw.replace(' ', "_")),
+            "synthetic_fallback_phase_district",
+            "district_phase_aggregate",
+        )
+    } else {
+        (
+            format!("PMGSY-{}", idx + 1),
+            "synthetic_fallback_row_index",
+            "district_phase_aggregate",
+        )
+    };
+
+    let financial_unit = if used_ommas_crore {
+        "INR (converted from OMMAS INR Crore)"
+    } else {
+        "INR"
+    };
+    let physical_unit = "kilometres (km)";
+
+    let default_entity = if !district_raw.is_empty() && !state_raw.is_empty() {
+        format!(
+            "SRRDA {} ({pmgsy_phase}, {})",
+            title_case(&district_raw),
+            title_case(&state_raw)
+        )
+    } else {
+        "State Rural Roads Development Agency".to_string()
+    };
+    let entity = neutralize_text(&first_nonempty_str(
+        rec,
+        &["entity_name", "implementing_agency"],
+        &default_entity,
+    ));
+    let jur_val = rec
+        .get("jurisdiction")
+        .filter(|v| !val_to_clean_str(Some(v)).is_empty());
+    let jurisdiction = if jur_val.is_some() {
+        fmt_jurisdiction(jur_val, "Union of India")
+    } else if !state_raw.is_empty() {
+        fmt_jurisdiction(Some(&Value::String(state_raw.clone())), "Union of India")
+    } else {
+        "Union of India".to_string()
+    };
+    let fiscal_year = norm_str(rec.get("fiscal_year"), "Cumulative OMMAS");
+
+    let gap_fraction = match (fin_pct, phys_pct) {
+        (Some(fp), Some(pp)) => ((fp - pp) / 100.0).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let exposure = clamp_nonneg_finite(
+        (expenditure * gap_fraction)
+            .max(if dlp_unsat { expenditure * 0.25 } else { 0.0 })
+            .max(0.0),
+    );
+    let severity = if fin_pct.is_some_and(|f| f >= 95.0) && phys_pct.is_some_and(|p| p < 50.0) {
+        Severity::Critical
+    } else if triggers.len() >= 2 || exposure >= 10_000_000.0 {
+        Severity::High
+    } else {
+        Severity::Medium
+    };
+
+    let row_num = row_num_for(rec, idx);
+    let safe_work_id = neutralize_text(&work_id);
+    let scope_desc = if is_fallback_identifier {
+        format!("district-phase aggregate (synthetic fallback ID '{safe_work_id}' built from phase+district)")
+    } else {
+        format!("road work package '{safe_work_id}'")
+    };
+    let phys_clause = match (phys_pct, completed_km, sanctioned_km) {
+        (Some(pp), Some(ckm), Some(skm)) => {
+            format!("{pp:.1}% physical road length completed ({ckm:.2} km of {skm:.2} km)")
+        }
+        (Some(pp), _, _) => format!("{pp:.1}% physical progress reported"),
+        _ => "physical completion unrecorded in source row".to_string(),
+    };
+    let fin_clause = match fin_pct {
+        Some(fp) => format!(
+            "{fp:.1}% cumulative expenditure vs sanctioned cost (INR {} of INR {}; unit: {financial_unit})",
+            format_commas_0(expenditure),
+            format_commas_0(sanctioned_cost)
+        ),
+        None => format!(
+            "cumulative expenditure INR {} (sanctioned cost unrecorded)",
+            format_commas_0(expenditure)
+        ),
+    };
+
+    let title = match (fin_pct, phys_pct) {
+        (Some(fp), Some(pp)) => format!(
+            "PMGSY Physical-Financial Gap Lead ({fp:.0}% Expended vs {pp:.0}% Road km) — {safe_work_id}"
+        ),
+        _ => format!("PMGSY Scheme Verification Lead — {safe_work_id}"),
+    };
+
+    let mut metrics = Map::new();
+    metrics.insert("scheme".into(), json!("PMGSY"));
+    metrics.insert("work_id".into(), json!(work_id));
+    metrics.insert("aggregate_level".into(), json!(aggregate_level));
+    metrics.insert("is_fallback_identifier".into(), json!(is_fallback_identifier));
+    metrics.insert("identifier_source".into(), json!(identifier_source));
+    metrics.insert("financial_unit".into(), json!(financial_unit));
+    metrics.insert("physical_unit".into(), json!(physical_unit));
+    metrics.insert(
+        "sanctioned_cost_inr".into(),
+        json!(round_dp(sanctioned_cost, 2)),
+    );
+    metrics.insert("expenditure_inr".into(), json!(round_dp(expenditure, 2)));
+    metrics.insert(
+        "financial_progress_pct".into(),
+        fin_pct
+            .map(|v| json!(round_dp(v, 2)))
+            .unwrap_or(Value::Null),
+    );
+    metrics.insert("sanctioned_km".into(), json!(sanctioned_km));
+    metrics.insert("completed_km".into(), json!(completed_km));
+    metrics.insert(
+        "physical_progress_pct".into(),
+        phys_pct
+            .map(|v| json!(round_dp(v, 2)))
+            .unwrap_or(Value::Null),
+    );
+    metrics.insert(
+        "physical_progress_observed".into(),
+        json!(physical_progress_observed),
+    );
+    metrics.insert(
+        "low_bid_discount_pct".into(),
+        json!(round_dp(low_bid_discount_pct, 2)),
+    );
+    metrics.insert("delay_months".into(), json!(delay_months));
+    metrics.insert("dlp_quality_unsatisfactory".into(), json!(dlp_unsat));
+    metrics.insert(
+        "amount_type".into(),
+        json!("cumulative_scheme_expenditure_vs_sanctioned_cost"),
+    );
+
+    let mut cit_extra = Map::new();
+    cit_extra.insert("record_id".into(), json!(work_id));
+    cit_extra.insert("work_id".into(), json!(work_id));
+    cit_extra.insert("row_id".into(), json!(row_num));
+
+    let fin_ex = fin_pct
+        .map(|f| format!("{f:.1}%"))
+        .unwrap_or_else(|| "N/A".to_string());
+    let phys_ex = phys_pct
+        .map(|p| format!("{p:.1}%"))
+        .unwrap_or_else(|| "unrecorded".to_string());
+    let ckm_ex = completed_km
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "N/A".to_string());
+    let skm_ex = sanctioned_km
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "N/A".to_string());
+
+    let lead = AuditLead {
+        title,
+        summary: format!(
+            "Public record anomaly on PMGSY {scope_desc} under {entity} ({jurisdiction}, {fiscal_year}): OMMAS aggregate shows {fin_clause} against {phys_clause} (unit: {physical_unit}). Dated package-level sanction, bridge/cross-drainage, and measurement records are required before inferring loss or contractor performance. Indicators: {}.",
+            triggers.join("; ")
+        ),
+        methodology_code: "M7".to_string(),
+        entity_name: entity.clone(),
+        jurisdiction,
+        fiscal_year: fiscal_year.clone(),
+        fiscal_year_start: Some(fiscal_year.clone()),
+        fiscal_year_end: Some(fiscal_year),
+        source_locator: Some(format!("row={row_num}")),
+        amount_type: Some("cumulative_scheme_expenditure_vs_sanctioned_cost".to_string()),
+        monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure, 2)),
+        severity,
+        anomaly_metrics: metrics,
+        rule_triggered: format!(
+            "PMGSY OMMAS Progress & Quality Rules ({})",
+            triggers.join("; ")
+        ),
+        citations: vec![Citation {
+            source_url: Some(norm_str(rec.get("source_url"), "https://ommas.nic.in")),
+            excerpt: Some(format!(
+                "PMGSY {work_id} ({aggregate_level}, {entity}): fin={fin_ex}, phys={phys_ex} ({ckm_ex}/{skm_ex} km)"
+            )),
+            extra: cit_extra,
+            ..Default::default()
+        }],
+        benign_explanations: vec![
+            "Physical completion data on OMMAS can lag behind actual site progress while final Measurement Book entries await online verification.".to_string(),
+            "Upfront cross-drainage structures, bridges, revised sanctions, or hill-cutting sub-works can legitimately absorb a high share of district-phase outlay before final road surfacing km are logged.".to_string(),
+            "Forest clearance, utility shifting, or monsoon damage can pause final road surfacing despite earlier material procurement disbursements.".to_string(),
+        ],
+        suggested_authority: entity,
+        ..Default::default()
+    };
+
+    (Some(lead), audited, false)
+}
+
+fn eval_mplads(
+    idx: usize,
+    rec: &Record,
+    as_of_override: Option<NaiveDate>,
+) -> (Option<AuditLead>, f64, bool) {
+    let sanctioned_opt = first_num_opt(
+        rec,
+        &["sanctioned_inr", "sanctioned_cost_inr", "ALLOCATION AMOUNT"],
+    );
+    let released_opt = first_num_opt(rec, &["released_inr", "expenditure_inr"]);
+    let explicit_rel_pct = to_float_opt(rec.get("funds_released_pct"));
+
+    let sanctioned = sanctioned_opt.unwrap_or(0.0);
+    let released = released_opt.unwrap_or(0.0);
+    let has_release_col = released_opt.is_some() || explicit_rel_pct.is_some();
+    let audited = clamp_nonneg_finite(sanctioned.max(released).max(0.0));
+
+    let released_pct: Option<f64> = if let Some(ep) = explicit_rel_pct {
+        Some(ep)
+    } else if let (Some(rel), Some(sanc)) = (released_opt, sanctioned_opt) {
+        if sanc > 0.0 && rel >= 0.0 {
+            Some((rel / sanc) * 100.0)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let status_raw =
+        first_nonempty_str(rec, &["work_status", "status", "STATUS"], "in_progress").to_lowercase();
+    let status_norm = STATUS_SEP_RE
+        .replace_all(&status_raw, "_")
+        .trim_matches('_')
+        .to_string();
+    let geotag_opt = to_bool_opt(rec.get("has_geotag_photo"));
+    let has_geotag_col = geotag_opt.is_some();
+
+    if matches!(
+        status_norm.as_str(),
+        "unsanctioned" | "rejected" | "cancelled" | "canceled" | ""
+    ) {
+        return (None, audited, false);
+    }
+
+    let is_completed_status = matches!(status_norm.as_str(), "completed" | "complete" | "finished");
+    let is_ongoing_status = matches!(
+        status_norm.as_str(),
+        "ongoing" | "sanctioned" | "in_progress" | "under_execution" | "work_in_progress"
+    );
+
+    let explicit_elapsed = to_float_opt(rec.get("months_elapsed"));
+    let s_dt = parse_date(
+        rec.get("sanction_date")
+            .or_else(|| rec.get("RECOMMENDED DATE")),
+    );
+    let effective_as_of = as_of_override
+        .or_else(|| parse_date(rec.get("as_of_date")))
+        .or_else(|| parse_date(rec.get("snapshot_date")));
+
+    // Strictly deterministic: NEVER fall back to wall clock!
+    let months_elapsed: Option<f64> = if let Some(ee) = explicit_elapsed.filter(|&v| v >= 0.0) {
+        Some(ee)
+    } else if let (Some(sd), Some(asof)) = (s_dt, effective_as_of) {
+        if asof >= sd {
+            Some((asof - sd).num_days() as f64 / 30.44)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut triggers: Vec<String> = Vec::new();
+    if has_release_col {
+        if let (false, Some(me), Some(rp)) = (is_completed_status, months_elapsed, released_pct) {
+            if me > 12.0 && rp >= 80.0 {
+                triggers.push(format!(
+                    "incomplete_after_{me:.1}m (>12m)_with_{rp:.1}%_released (>=80%)"
+                ));
+            }
+        }
+        if geotag_opt == Some(false) {
+            if let Some(rp) = released_pct {
+                if rp >= 80.0 {
+                    triggers.push(format!("missing_geotag_photo_with_{rp:.1}%_released"));
+                }
+            }
+        }
+    } else if is_ongoing_status {
+        if let Some(me) = months_elapsed {
+            if me > 12.0 && sanctioned > 0.0 {
+                let asof_s = effective_as_of
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|| "recorded".to_string());
+                triggers.push(format!(
+                    "status={status_raw}_exceeding_12m_guideline ({me:.1}m since recommendation as of {asof_s})"
+                ));
+            }
+        }
+    }
+
+    if triggers.is_empty() {
+        let unevaluable = months_elapsed.is_none()
+            && (is_ongoing_status || (has_release_col && !is_completed_status));
+        return (None, audited, unevaluable);
+    }
+
+    let work_text = norm_str(rec.get("WORK"), "");
+    let extracted_wid = if let Some((left, _)) = work_text.split_once(" - ") {
+        if !work_text.starts_with("NA") {
+            left.trim().to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let explicit_wid = {
+        let w = norm_str(rec.get("work_id"), "");
+        if !w.is_empty() {
+            w
+        } else {
+            extracted_wid
+        }
+    };
+    let work_id = if !explicit_wid.is_empty() {
+        explicit_wid.clone()
+    } else {
+        format!("MPLADS-{}", idx + 1)
+    };
+    let constituency = first_nonempty_str(rec, &["CONSTITUENCY", "constituency"], "");
+    let ida = norm_str(rec.get("IDA"), "");
+    let default_entity = if !ida.is_empty() {
+        ida
+    } else if !constituency.is_empty() {
+        format!("MPLADS Nodal Authority — {}", title_case(&constituency))
+    } else {
+        "District MPLADS Nodal Authority".to_string()
+    };
+    let entity = neutralize_text(&first_nonempty_str(
+        rec,
+        &["entity_name", "implementing_agency", "district_authority"],
+        &default_entity,
+    ));
+    let jur_source = rec
+        .get("jurisdiction")
+        .filter(|v| !val_to_clean_str(Some(v)).is_empty())
+        .or_else(|| rec.get("state").filter(|v| !val_to_clean_str(Some(v)).is_empty()))
+        .or_else(|| rec.get("STATE").filter(|v| !val_to_clean_str(Some(v)).is_empty()));
+    let jurisdiction = fmt_jurisdiction(jur_source, "Union of India");
+    let fiscal_year = norm_str(rec.get("fiscal_year"), "MPLADS Registry");
+
+    let exposure = clamp_nonneg_finite(
+        released_opt
+            .filter(|&v| v > 0.0)
+            .or(sanctioned_opt)
+            .unwrap_or(0.0)
+            .max(0.0),
+    );
+    let severity =
+        if triggers.len() >= 2 || months_elapsed.unwrap_or(0.0) >= 24.0 || exposure >= 5_000_000.0
+        {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+    let as_of_iso = effective_as_of.map(|d| d.format("%Y-%m-%d").to_string());
+    let elapsed_str = months_elapsed
+        .map(|m| format!("{m:.1} months"))
+        .unwrap_or_else(|| "elapsed duration unrecorded".to_string());
+    let geotag_str = if has_geotag_col {
+        let g = if geotag_opt == Some(true) {
+            "True"
+        } else {
+            "False"
+        };
+        format!("geotagged verification={g}")
+    } else {
+        "geotagged verification status unrecorded".to_string()
+    };
+
+    let detail_clause = if has_release_col {
+        let funds_clause = match (released_pct, released_opt, sanctioned_opt) {
+            (Some(rp), Some(ro), Some(so)) => format!(
+                "{rp:.1}% of sanctioned funds (INR {} of INR {}) have been released",
+                format_commas_0(ro),
+                format_commas_0(so)
+            ),
+            (Some(rp), None, Some(so)) => format!(
+                "{rp:.1}% of sanctioned funds (sanctioned INR {}; released amount unrecorded) have been released",
+                format_commas_0(so)
+            ),
+            (Some(rp), None, None) => format!(
+                "{rp:.1}% of sanctioned funds (sanctioned and released amounts unrecorded) have been released"
+            ),
+            (None, Some(ro), _) => format!(
+                "INR {} has been released (sanctioned amount and release share unrecorded)",
+                format_commas_0(ro)
+            ),
+            (Some(rp), Some(ro), None) => format!(
+                "{rp:.1}% of sanctioned funds (released INR {}; sanctioned amount unrecorded) have been released",
+                format_commas_0(ro)
+            ),
+            (None, None, _) => "release figures partially unrecorded".to_string(),
+        };
+        format!(
+            "{funds_clause}; status is '{status_raw}' ({elapsed_str}, as_of_date={}) with {geotag_str}.",
+            as_of_iso.as_deref().unwrap_or("unrecorded")
+        )
+    } else {
+        format!(
+            "allocated outlay INR {} remains in '{status_raw}' status after {elapsed_str} since recommendation (as_of_date={}; portal extract omits disbursement/geotag fields).",
+            format_commas_0(sanctioned),
+            as_of_iso.as_deref().unwrap_or("unrecorded")
+        )
+    };
+
+    let row_num = row_num_for(rec, idx);
+    let allocated_excerpt = sanctioned_opt
+        .map(|s| format!("INR {}", format_commas_0(s)))
+        .unwrap_or_else(|| "unrecorded".to_string());
+
+    let title = match months_elapsed {
+        Some(me) => format!("MPLADS Asset Verification Lead: Delayed Work ({me:.0}m) — {work_id}"),
+        None => format!("MPLADS Asset Verification Lead — {work_id}"),
+    };
+
+    let mut metrics = Map::new();
+    metrics.insert("scheme".into(), json!("MPLADS"));
+    metrics.insert("work_id".into(), json!(work_id));
+    metrics.insert("is_fallback_identifier".into(), json!(explicit_wid.is_empty()));
+    metrics.insert(
+        "identifier_source".into(),
+        json!(if !explicit_wid.is_empty() {
+            "explicit_source_id"
+        } else {
+            "synthetic_fallback_row_index"
+        }),
+    );
+    metrics.insert(
+        "sanctioned_inr".into(),
+        sanctioned_opt
+            .map(|v| json!(round_dp(v, 2)))
+            .unwrap_or(Value::Null),
+    );
+    metrics.insert(
+        "released_inr".into(),
+        released_opt
+            .map(|v| json!(round_dp(v, 2)))
+            .unwrap_or(Value::Null),
+    );
+    metrics.insert(
+        "funds_released_pct".into(),
+        released_pct
+            .map(|v| json!(round_dp(v, 2)))
+            .unwrap_or(Value::Null),
+    );
+    metrics.insert(
+        "months_elapsed".into(),
+        months_elapsed
+            .map(|v| json!(round_dp(v, 1)))
+            .unwrap_or(Value::Null),
+    );
+    metrics.insert("as_of_date".into(), json!(as_of_iso));
+    metrics.insert("work_status".into(), json!(status_raw));
+    metrics.insert("has_geotag_photo".into(), json!(geotag_opt));
+    metrics.insert(
+        "amount_type".into(),
+        json!("scheme_allocated_or_released_outlay"),
+    );
+
+    let mut cit_extra = Map::new();
+    cit_extra.insert("record_id".into(), json!(work_id));
+    cit_extra.insert("work_id".into(), json!(work_id));
+    cit_extra.insert("row_id".into(), json!(row_num));
+
+    let me_ex = months_elapsed
+        .map(|m| format!("{m:.1}m"))
+        .unwrap_or_else(|| "N/A".to_string());
+
+    let lead = AuditLead {
+        title,
+        summary: format!(
+            "Public record anomaly on MPLADS work {work_id} under {entity} ({jurisdiction}, {fiscal_year}): {detail_clause} Indicators: {}.",
+            triggers.join("; ")
+        ),
+        methodology_code: "M7".to_string(),
+        entity_name: entity.clone(),
+        jurisdiction,
+        fiscal_year: fiscal_year.clone(),
+        fiscal_year_start: Some(fiscal_year.clone()),
+        fiscal_year_end: Some(fiscal_year),
+        source_locator: Some(format!("row={row_num}")),
+        amount_type: Some("scheme_allocated_or_released_outlay".to_string()),
+        monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure, 2)),
+        severity,
+        anomaly_metrics: metrics,
+        rule_triggered: format!(
+            "MPLADS e-SAKSHI Guidelines (>12m completion limit & asset verification: {})",
+            triggers.join("; ")
+        ),
+        citations: vec![Citation {
+            source_url: Some(norm_str(rec.get("source_url"), "https://mplads.mospi.gov.in")),
+            excerpt: Some(format!(
+                "MPLADS {work_id} ({entity}): status={status_raw}, elapsed={me_ex} (as_of={}), allocated={allocated_excerpt}",
+                as_of_iso.as_deref().unwrap_or("N/A")
+            )),
+            extra: cit_extra,
+            ..Default::default()
+        }],
+        benign_explanations: vec![
+            "Physical work may be substantially finished on the ground while the Implementing Agency awaits final inspection and e-SAKSHI portal status/photo update.".to_string(),
+            "Model Code of Conduct periods, municipal land/NOC clearances, or adverse weather can extend execution past the standard 12-month guideline.".to_string(),
+            "Allocated funds may remain parked in the District Nodal Account pending final Utilization Certificate verification or tendering completion.".to_string(),
+        ],
+        suggested_authority: entity,
+        ..Default::default()
+    };
+
+    (Some(lead), audited, false)
+}
+
+fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
+    let mut used_lakh_unit = false;
+    let mut wage_opt = to_float_opt(rec.get("wage_spend_inr"));
+    if wage_opt.is_none() {
+        if let Some(wl) = to_float_opt(rec.get("Wages(Rs. In Lakhs)")) {
+            wage_opt = Some(wl * INR_LAKH);
+            used_lakh_unit = true;
+        }
+    }
+
+    let mut material_opt = to_float_opt(rec.get("material_spend_inr"));
+    if material_opt.is_none() {
+        if let Some(ml) = to_float_opt(rec.get("Material and skilled Wages(Rs. In Lakhs)")) {
+            material_opt = Some(ml * INR_LAKH);
+            used_lakh_unit = true;
+        }
+    }
+
+    let total_exp_lakh_inr = to_float_opt(rec.get("Total Exp(Rs. in Lakhs.)"))
+        .map(|v| v * INR_LAKH)
+        .unwrap_or(0.0);
+    let sa_flagged_opt = to_float_opt(rec.get("social_audit_flagged_inr"));
+    let sa_recovered_opt = to_float_opt(rec.get("social_audit_recovered_inr"));
+
+    // Require BOTH inputs for each pair and reject negative spends/amounts!
+    let wm_negative =
+        wage_opt.is_some_and(|v| v < 0.0) || material_opt.is_some_and(|v| v < 0.0);
+    let wm_partial = wage_opt.is_some() != material_opt.is_some();
+    let can_eval_ratio =
+        matches!((wage_opt, material_opt), (Some(w), Some(m)) if !wm_negative && (w + m) > 0.0);
+
+    let sa_negative =
+        sa_flagged_opt.is_some_and(|v| v < 0.0) || sa_recovered_opt.is_some_and(|v| v < 0.0);
+    let sa_partial = sa_flagged_opt.is_some() != sa_recovered_opt.is_some();
+    let can_eval_sa = sa_flagged_opt.is_some() && sa_recovered_opt.is_some() && !sa_negative;
+
+    let total_wm = if can_eval_ratio {
+        wage_opt.unwrap_or(0.0) + material_opt.unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let audited = clamp_nonneg_finite(
+        total_wm
+            .max(total_exp_lakh_inr.max(0.0))
+            .max(sa_flagged_opt.filter(|&v| v > 0.0).unwrap_or(0.0))
+            .max(wage_opt.unwrap_or(0.0).max(0.0) + material_opt.unwrap_or(0.0).max(0.0))
+            .max(0.0),
+    );
+
+    let material_share_pct: Option<f64> = if can_eval_ratio {
+        material_opt.map(|m| (m / total_wm) * 100.0)
+    } else {
+        None
+    };
+    let unrecovered: Option<f64> = if can_eval_sa {
+        match (sa_flagged_opt, sa_recovered_opt) {
+            (Some(f), Some(r)) => Some((f - r).max(0.0)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let unrecovered_pct: Option<f64> = if can_eval_sa {
+        match (unrecovered, sa_flagged_opt) {
+            (Some(u), Some(f)) if f > 0.0 => Some((u / f) * 100.0),
+            _ => Some(0.0),
+        }
+    } else {
+        None
+    };
+
+    let mut triggers: Vec<String> = Vec::new();
+    let has_ratio_breach = can_eval_ratio && material_share_pct.is_some_and(|p| p > 40.0);
+    if has_ratio_breach {
+        if let Some(mp) = material_share_pct {
+            triggers.push(format!(
+                "material_ratio={mp:.1}% > 40% statutory ceiling (60:40 breach)"
+            ));
+        }
+    }
+
+    let has_sa_breach = can_eval_sa
+        && sa_flagged_opt.is_some_and(|f| f > 0.0)
+        && unrecovered.is_some_and(|u| u >= 100_000.0)
+        && unrecovered_pct.is_some_and(|up| up >= 50.0);
+    if has_sa_breach {
+        if let (Some(u), Some(up)) = (unrecovered, unrecovered_pct) {
+            triggers.push(format!(
+                "unrecovered_R9.2_social_audit=INR {} ({up:.1}% pending)",
+                format_commas_0(u)
+            ));
+        }
+    }
+
+    if triggers.is_empty() {
+        let unevaluable =
+            (!can_eval_ratio && !can_eval_sa) || wm_partial || wm_negative || sa_partial || sa_negative;
+        return (None, audited, unevaluable);
+    }
+
+    let state_raw = first_nonempty_str(rec, &["state_name", "state"], "");
+    let district_raw = first_nonempty_str(rec, &["district_name", "district"], "");
+    let explicit_wid = first_nonempty_str(rec, &["work_id", "block_code"], "");
+    let default_wid = if !district_raw.is_empty() && !state_raw.is_empty() {
+        let st_pfx: String = state_raw.chars().take(3).collect::<String>().to_uppercase();
+        format!("MGNREGA-{st_pfx}-{}", district_raw.replace(' ', "_"))
+    } else {
+        format!("MGNREGA-{}", idx + 1)
+    };
+    let work_id = if !explicit_wid.is_empty() {
+        explicit_wid.clone()
+    } else {
+        default_wid
+    };
+    let default_entity = if !district_raw.is_empty() && !state_raw.is_empty() {
+        format!(
+            "{} District MGNREGA ({})",
+            title_case(&district_raw),
+            title_case(&state_raw)
+        )
+    } else {
+        "MGNREGA Programme Officer".to_string()
+    };
+    let entity = neutralize_text(&first_nonempty_str(
+        rec,
+        &["entity_name", "gram_panchayat", "block_name"],
+        &default_entity,
+    ));
+    let jur_source = rec
+        .get("jurisdiction")
+        .filter(|v| !val_to_clean_str(Some(v)).is_empty());
+    let jurisdiction = if jur_source.is_some() {
+        fmt_jurisdiction(jur_source, "Union of India")
+    } else if !state_raw.is_empty() {
+        fmt_jurisdiction(Some(&Value::String(state_raw.clone())), "Union of India")
+    } else {
+        "Union of India".to_string()
+    };
+    let fiscal_year = norm_str(rec.get("fiscal_year"), "MGNREGA MIS");
+
+    let excess_material = if has_ratio_breach {
+        (material_opt.unwrap_or(0.0) - 0.40 * total_wm).max(0.0)
+    } else {
+        0.0
+    };
+    let sa_unrecovered_for_exposure = if has_sa_breach {
+        unrecovered.unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let exposure = clamp_nonneg_finite((excess_material + sa_unrecovered_for_exposure).max(0.0));
+    let severity = if material_share_pct.is_some_and(|p| p >= 55.0)
+        || unrecovered.is_some_and(|u| u >= 5_000_000.0)
+        || exposure >= 100_000_000.0
+    {
+        Severity::Critical
+    } else if triggers.len() >= 2 || exposure >= 10_000_000.0 {
+        Severity::High
+    } else {
+        Severity::Medium
+    };
+
+    let row_num = row_num_for(rec, idx);
+    let lead_title = if has_ratio_breach && has_sa_breach {
+        format!(
+            "MGNREGA Compliance Lead: 60:40 Ratio ({:.1}% Material) & R9.2 Social Audit — {entity}",
+            material_share_pct.unwrap_or(0.0)
+        )
+    } else if has_ratio_breach {
+        format!(
+            "MGNREGA Compliance Lead: 60:40 Ratio ({:.1}% Material) — {entity}",
+            material_share_pct.unwrap_or(0.0)
+        )
+    } else {
+        format!(
+            "MGNREGA Compliance Lead: R9.2 Social Audit Unrecovered Outlay ({:.0}% Pending) — {entity}",
+            unrecovered_pct.unwrap_or(0.0)
+        )
+    };
+
+    let ratio_clause = match (can_eval_ratio, material_share_pct, wage_opt, material_opt) {
+        (true, Some(mp), Some(w), Some(m)) => format!(
+            "material expenditure share is {mp:.1}% (wage INR {}, material INR {}; excess above 40% ceiling INR {})",
+            format_commas_0(w),
+            format_commas_0(m),
+            format_commas_0(excess_material)
+        ),
+        _ => "wage/material expenditure ratio unrecorded".to_string(),
+    };
+    let sa_clause = match (can_eval_sa, unrecovered, sa_flagged_opt) {
+        (true, Some(u), Some(f)) => format!(
+            "unrecovered R9.2 Social Audit flagged outlay stands at INR {} of INR {}",
+            format_commas_0(u),
+            format_commas_0(f)
+        ),
+        _ => "R9.2 Social Audit recovery status unrecorded".to_string(),
+    };
+    let excerpt_ratio = match (can_eval_ratio, material_share_pct, wage_opt, material_opt) {
+        (true, Some(mp), Some(w), Some(m)) => format!(
+            "material={mp:.1}% (wage INR {}, mat INR {})",
+            format_commas_0(w),
+            format_commas_0(m)
+        ),
+        _ => match (can_eval_sa, unrecovered, sa_flagged_opt) {
+            (true, Some(u), Some(f)) => format!(
+                "social_audit_unrecovered=INR {} of INR {}",
+                format_commas_0(u),
+                format_commas_0(f)
+            ),
+            _ => "MGNREGA indicators".to_string(),
+        },
+    };
+
+    let mut metrics = Map::new();
+    metrics.insert("scheme".into(), json!("MGNREGA"));
+    metrics.insert("work_id".into(), json!(work_id));
+    metrics.insert(
+        "aggregate_level".into(),
+        json!(if !explicit_wid.is_empty() {
+            "block_or_gp"
+        } else {
+            "district_aggregate"
+        }),
+    );
+    metrics.insert("is_fallback_identifier".into(), json!(explicit_wid.is_empty()));
+    metrics.insert(
+        "identifier_source".into(),
+        json!(if !explicit_wid.is_empty() {
+            "explicit_source_id"
+        } else {
+            "synthetic_fallback_state_district"
+        }),
+    );
+    metrics.insert(
+        "financial_unit".into(),
+        json!(if used_lakh_unit {
+            "INR (converted from MIS Rs. In Lakhs)"
+        } else {
+            "INR"
+        }),
+    );
+    metrics.insert(
+        "wage_spend_inr".into(),
+        if can_eval_ratio {
+            wage_opt.map(|v| json!(round_dp(v, 2))).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    );
+    metrics.insert(
+        "material_spend_inr".into(),
+        if can_eval_ratio {
+            material_opt
+                .map(|v| json!(round_dp(v, 2)))
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    );
+    metrics.insert(
+        "material_share_pct".into(),
+        material_share_pct
+            .map(|v| json!(round_dp(v, 2)))
+            .unwrap_or(Value::Null),
+    );
+    metrics.insert(
+        "wage_share_pct".into(),
+        material_share_pct
+            .map(|v| json!(round_dp(100.0 - v, 2)))
+            .unwrap_or(Value::Null),
+    );
+    metrics.insert(
+        "excess_material_inr".into(),
+        if can_eval_ratio {
+            json!(round_dp(excess_material, 2))
+        } else {
+            Value::Null
+        },
+    );
+    metrics.insert(
+        "social_audit_flagged_inr".into(),
+        if can_eval_sa {
+            sa_flagged_opt
+                .map(|v| json!(round_dp(v, 2)))
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    );
+    metrics.insert(
+        "social_audit_recovered_inr".into(),
+        if can_eval_sa {
+            sa_recovered_opt
+                .map(|v| json!(round_dp(v, 2)))
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    );
+    metrics.insert(
+        "social_audit_unrecovered_inr".into(),
+        unrecovered
+            .map(|v| json!(round_dp(v, 2)))
+            .unwrap_or(Value::Null),
+    );
+    metrics.insert(
+        "unrecovered_pct".into(),
+        unrecovered_pct
+            .map(|v| json!(round_dp(v, 2)))
+            .unwrap_or(Value::Null),
+    );
+    metrics.insert(
+        "amount_type".into(),
+        json!("scheme_wage_and_material_expenditure"),
+    );
+
+    let mut cit_extra = Map::new();
+    cit_extra.insert("record_id".into(), json!(work_id));
+    cit_extra.insert("work_id".into(), json!(work_id));
+    cit_extra.insert("row_id".into(), json!(row_num));
+
+    let lead = AuditLead {
+        title: lead_title,
+        summary: format!(
+            "Public record anomaly in MGNREGA expenditure & social audit records for {entity} ({jurisdiction}, {fiscal_year}): {ratio_clause}; {sa_clause}. Indicators: {}.",
+            triggers.join("; ")
+        ),
+        methodology_code: "M7".to_string(),
+        entity_name: entity.clone(),
+        jurisdiction,
+        fiscal_year: fiscal_year.clone(),
+        fiscal_year_start: Some(fiscal_year.clone()),
+        fiscal_year_end: Some(fiscal_year),
+        source_locator: Some(format!("row={row_num}")),
+        amount_type: Some("scheme_wage_and_material_expenditure".to_string()),
+        monetary_exposure_inr: clamp_nonneg_finite(round_dp(exposure, 2)),
+        severity,
+        anomaly_metrics: metrics,
+        rule_triggered: format!(
+            "MGNREGA Sec 22 / Schedule II (60:40 Ratio) & Sec 17 R9.2 Social Audit ({})",
+            triggers.join("; ")
+        ),
+        citations: vec![Citation {
+            source_url: Some(norm_str(rec.get("source_url"), "https://nrega.nic.in")),
+            excerpt: Some(format!("MGNREGA {entity}: {excerpt_ratio}")),
+            extra: cit_extra,
+            ..Default::default()
+        }],
+        benign_explanations: vec![
+            "Under MGNREGA rules, the 60:40 wage-to-material ratio is formally reconciled at the District level across the full fiscal year rather than at a single interim snapshot.".to_string(),
+            "Spikes in recorded material share can occur when delayed central wage tranches are pending release while prior material bills are cleared.".to_string(),
+            "Social audit recovery proceedings or durable-asset convergence works may be actively undergoing reconciliation through departmental hearings.".to_string(),
+        ],
+        suggested_authority: entity,
+        ..Default::default()
+    };
+
+    (Some(lead), audited, false)
+}
+
+/// M7: Unified deterministic verification for PMGSY, MPLADS, and MGNREGA records.
+pub fn run_m7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+    let as_of_override = parse_date(ctx.get("as_of_date"));
+
+    let mut leads: Vec<AuditLead> = Vec::new();
+    let mut cleared_count: usize = 0;
+    let mut unevaluable_count: usize = 0;
+    let mut total_audited = 0.0_f64;
+
+    for (idx, rec) in records.iter().enumerate() {
+        let scheme = detect_scheme(rec);
+        let (lead, audited, unevaluable) = match scheme {
+            "PMGSY" => eval_pmgsy(idx, rec),
+            "MPLADS" => eval_mplads(idx, rec, as_of_override),
+            "MGNREGA" => eval_mgnrega(idx, rec),
+            _ => (
+                None,
+                clamp_nonneg_finite(first_num(rec, &["sanctioned_inr", "expenditure_inr"], 0.0).max(0.0)),
+                true,
+            ),
+        };
+        total_audited += clamp_nonneg_finite(audited);
+        if let Some(l) = lead {
+            leads.push(l);
+        } else if unevaluable {
+            unevaluable_count += 1;
+        } else {
+            cleared_count += 1;
+        }
+    }
+
+    leads.sort_by(|a, b| {
+        b.monetary_exposure_inr
+            .total_cmp(&a.monetary_exposure_inr)
+            .then_with(|| a.entity_name.cmp(&b.entity_name))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    let total_detected = leads.len();
+    let max_leads = safe_int(ctx.get("max_leads"), 5);
+    if max_leads > 0 && total_detected > (max_leads as usize) {
+        leads.truncate(max_leads as usize);
+    }
+    let omitted_leads = total_detected.saturating_sub(leads.len());
+
+    let lead_note = if total_detected > leads.len() {
+        format!("top {} of {} verification lead(s)", leads.len(), total_detected)
+    } else {
+        format!("{} verification lead(s)", leads.len())
+    };
+    let summary_text = format!(
+        "M7 scanned {} PMGSY/MPLADS/MGNREGA scheme records (INR {} audited): {lead_note}, {cleared_count} cleared record(s), {unevaluable_count} unevaluable record(s).",
+        records.len(),
+        format_commas_0(total_audited)
+    );
+
+    let mut engine_meta = Map::new();
+    engine_meta.insert("summary".into(), json!(summary_text));
+    engine_meta.insert("unevaluable_count".into(), json!(unevaluable_count));
+    engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
+    engine_meta.insert(
+        "as_of_date".into(),
+        json!(as_of_override.map(|d| d.format("%Y-%m-%d").to_string())),
+    );
+    engine_meta.insert(
+        "amount_type".into(),
+        json!("scheme_outlay_and_expenditure"),
+    );
+
+    Ok(EngineOutput {
+        leads,
+        cleared_count,
+        unevaluable_count,
+        monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
+        omitted_leads,
+        amount_type: "scheme_outlay_and_expenditure".to_string(),
+        engine_meta,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(val: Value) -> Record {
+        val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn mgnrega_requires_paired_inputs_and_rejects_negative_wage_spend() {
+        let records = vec![
+            // Missing material_spend -> unevaluable (never defaulted to 0!)
+            rec(json!({"scheme": "MGNREGA", "wage_spend_inr": 1_000_000.0})),
+            // Missing social_audit_recovered_inr -> unevaluable!
+            rec(json!({"scheme": "MGNREGA", "social_audit_flagged_inr": 500_000.0})),
+            // Negative wage_spend_inr -> unevaluable & audited clamped >= 0!
+            rec(json!({"scheme": "MGNREGA", "wage_spend_inr": -50_000.0, "material_spend_inr": 100_000.0})),
+            // Valid 60:40 breach (55% material)
+            rec(json!({"scheme": "MGNREGA", "entity_name": "Block A", "wage_spend_inr": 450_000.0, "material_spend_inr": 550_000.0})),
+        ];
+        let out = run_m7(&records, &Context::new()).expect("m7 mgnrega");
+        assert_eq!(out.unevaluable_count, 3);
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].entity_name, "Block A");
+        assert!(out.monetary_audited_inr >= 0.0);
+        assert!(out.leads[0].monetary_exposure_inr >= 0.0);
+    }
+
+    #[test]
+    fn mplads_handles_space_hyphen_status_undated_unevaluable_and_honest_formatting() {
+        let records = vec![
+            // Undated "in progress" (with space) -> unevaluable!
+            rec(json!({
+                "scheme": "MPLADS",
+                "work_id": "MP-1",
+                "work_status": "in progress",
+                "sanctioned_inr": 2_000_000.0
+            })),
+            // Percentage-only released with no amounts and no geotag -> honest summary (no fake INR 0 or geotag=True)
+            rec(json!({
+                "scheme": "MPLADS",
+                "work_id": "MP-2",
+                "work_status": "in-progress",
+                "funds_released_pct": 90.0,
+                "months_elapsed": 18.0
+            })),
+        ];
+        let out = run_m7(&records, &Context::new()).expect("m7 mplads");
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(out.leads.len(), 1);
+        let summary = &out.leads[0].summary;
+        assert!(
+            summary.contains("sanctioned and released amounts unrecorded"),
+            "must not invent INR 0: {summary}"
+        );
+        assert!(
+            summary.contains("geotagged verification status unrecorded"),
+            "must not invent geotag=True: {summary}"
+        );
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("has_geotag_photo"),
+            Some(&Value::Null)
+        );
+    }
+
+    #[test]
+    fn m7_emits_omitted_leads_when_capped() {
+        let mut recs = Vec::new();
+        for i in 0..7 {
+            recs.push(rec(json!({
+                "scheme": "MGNREGA",
+                "entity_name": format!("Block {i}"),
+                "wage_spend_inr": 400_000.0,
+                "material_spend_inr": 600_000.0 + (i as f64) * 100_000.0
+            })));
+        }
+        let mut ctx = Context::new();
+        ctx.insert("max_leads".into(), json!(3));
+        let out = run_m7(&recs, &ctx).expect("m7 cap");
+        assert_eq!(out.leads.len(), 3);
+        assert_eq!(out.omitted_leads, 4);
+        assert_eq!(out.engine_meta.get("omitted_leads"), Some(&json!(4)));
+    }
+}

@@ -123,6 +123,48 @@ function citationHref(cit: Citation, artifactSha?: string): string | null {
   return resolveCitationHref(cit, artifactSha);
 }
 
+const inFlightFindingViews = new Set<string>();
+
+const UNION_JURISDICTIONS = new Set([
+  'union',
+  'union of india',
+  'all-india',
+  'all india',
+  'central',
+  'government of india',
+  'india',
+]);
+
+function isUnionJurisdiction(raw?: string | null): boolean {
+  const normalized = (raw || '').trim().toLowerCase();
+  return !normalized || UNION_JURISDICTIONS.has(normalized);
+}
+
+function isCentralRtiPortalUrl(rawUrl?: string | null): boolean {
+  if (!rawUrl) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === 'rtionline.gov.in' || host === 'www.rtionline.gov.in';
+  } catch {
+    return false;
+  }
+}
+
+export function resolveIsStateRti(
+  rtiDraft: RtiDraft | null | undefined,
+  finding: Pick<FindingItem, 'jurisdiction'> | null | undefined,
+): boolean {
+  const level = (rtiDraft?.jurisdiction_level || '').trim().toLowerCase();
+  if (level === 'state') return true;
+  if (level === 'central' || level === 'union') return false;
+  if (rtiDraft?.state_name || rtiDraft?.central_portal_warning) return true;
+  const safePortal = safeExternalUrl(rtiDraft?.rti_portal_url);
+  if (safePortal && isCentralRtiPortalUrl(safePortal)) return false;
+  if (safePortal) return true;
+  const effectiveJurisdiction = rtiDraft?.jurisdiction || finding?.jurisdiction;
+  return !isUnionJurisdiction(effectiveJurisdiction);
+}
+
 export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: FindingDrawerProps) {
   const [finding, setFinding] = useState<FindingItem | null>(null);
   const [loading, setLoading] = useState(false);
@@ -130,6 +172,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const [rtiDraft, setRtiDraft] = useState<RtiDraft | null>(null);
   const [rtiLoading, setRtiLoading] = useState(false);
   const [rtiAuthority, setRtiAuthority] = useState('');
+  const [defaultRtiAuthority, setDefaultRtiAuthority] = useState('');
+  const [rtiAuthorityEdited, setRtiAuthorityEdited] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const activeFindingIdRef = useRef<string | number | null>(findingId);
@@ -160,6 +204,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     setRtiDraft(null);
     setRtiLoading(false);
     setCopiedKey(null);
+    setRtiAuthorityEdited(false);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -170,17 +215,40 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
         if (cancelled) return;
         setFinding(data);
         // Count a read for "Most read", once per finding per browser session.
+        // Track in-flight POST separately and only persist the session marker after POST succeeds.
         try {
           const seenKey = `aw.read.${String(findingId)}`;
-          if (!window.sessionStorage.getItem(seenKey)) {
-            window.sessionStorage.setItem(seenKey, '1');
-            void api.recordFindingView(findingId).catch(() => {});
+          if (!window.sessionStorage.getItem(seenKey) && !inFlightFindingViews.has(seenKey)) {
+            inFlightFindingViews.add(seenKey);
+            void api
+              .recordFindingView(findingId)
+              .then(() => {
+                try {
+                  window.sessionStorage.setItem(seenKey, '1');
+                } catch {
+                  // ignore storage write failures
+                }
+              })
+              .catch(() => {
+                // Failed POST is not marked seen so a subsequent visit can count accurately.
+              })
+              .finally(() => {
+                inFlightFindingViews.delete(seenKey);
+              });
           }
         } catch {
           // storage blocked: skip counting rather than count every open
         }
         setRtiDraft(data.rti_draft ?? null);
-        setRtiAuthority((data.rti_draft?.public_authority || data.entity_name || '').slice(0, 160));
+        const suggestedDefault = (
+          data.rti_draft?.public_authority ||
+          data.suggested_authority ||
+          data.entity_name ||
+          ''
+        ).slice(0, 160);
+        setDefaultRtiAuthority(suggestedDefault);
+        setRtiAuthority(suggestedDefault);
+        setRtiAuthorityEdited(false);
       })
       .catch((err) => {
         if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load dossier');
@@ -224,13 +292,24 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       return;
     }
     const targetFindingId = String(finding.id);
+    const shouldSendOverride =
+      rtiAuthorityEdited && trimmedAuthority.length > 0 && trimmedAuthority !== defaultRtiAuthority.trim();
     setRtiLoading(true);
     try {
-      const draft = await api.generateRtiDraft(finding.id, trimmedAuthority || undefined);
+      const draft = await api.generateRtiDraft(
+        finding.id,
+        shouldSendOverride ? trimmedAuthority : undefined,
+      );
       if (!mountedRef.current || String(activeFindingIdRef.current) !== targetFindingId) {
         return;
       }
       setRtiDraft(draft);
+      if (!shouldSendOverride && draft.public_authority) {
+        const nextDefault = draft.public_authority.slice(0, 160);
+        setDefaultRtiAuthority(nextDefault);
+        setRtiAuthority(nextDefault);
+        setRtiAuthorityEdited(false);
+      }
       toast(
         draft.is_preview
           ? `Generated personal RTI preview (${draft.word_count} words — not persisted)`
@@ -251,11 +330,12 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
 
   const handleDownloadRti = () => {
     if (!rtiDraft || !finding) return;
-    const isState = rtiDraft.jurisdiction_level === 'state' || (!rtiDraft.rti_portal_url && finding.jurisdiction.toLowerCase() !== 'union');
+    const isState = resolveIsStateRti(rtiDraft, finding);
+    const stateLabel = rtiDraft.state_name || rtiDraft.jurisdiction || finding.jurisdiction;
     const portalLine = rtiDraft.rti_portal_url
       ? `Filing Portal: ${rtiDraft.rti_portal_url}`
       : isState
-        ? `Filing Channel: ${rtiDraft.filing_channel || `${finding.jurisdiction} State RTI Portal or direct post to State PIO`}`
+        ? `Filing Channel: ${rtiDraft.filing_channel || `${stateLabel} State RTI Portal or direct post to State PIO`}`
         : 'Filing Portal: https://rtionline.gov.in/';
     const feeLine =
       rtiDraft.fee_note ||
@@ -511,14 +591,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       )
     : [];
 
-  const isStateRti =
-    rtiDraft?.jurisdiction_level === 'state' ||
-    (Boolean(finding) &&
-      !isOfficialGovUrl(safeRtiPortalUrl) &&
-      finding!.jurisdiction.toLowerCase() !== 'union' &&
-      finding!.jurisdiction.toLowerCase() !== 'union of india' &&
-      finding!.jurisdiction.toLowerCase() !== 'all-india' &&
-      finding!.jurisdiction.toLowerCase() !== 'central');
+  const isStateRti = resolveIsStateRti(rtiDraft, finding);
+  const stateRtiLabel = rtiDraft?.state_name || rtiDraft?.jurisdiction || finding?.jurisdiction || 'State';
 
   return (
     <div
@@ -2416,6 +2490,10 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         </div>
                         {finding.citations.map((cit, i) => {
                           const citHref = citationHref(cit, finding.artifact_sha256);
+                          const directSourceHref = safeExternalUrl(cit.source_url);
+                          const showSeparateSourceLink = Boolean(
+                            directSourceHref && directSourceHref !== citHref,
+                          );
                           const roleLabel = formatCitationRoleLabel(cit.role);
                           return (
                             <div
@@ -2463,6 +2541,18 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                                 >
                                   <ExternalLink size={12} aria-hidden="true" />
                                   <span>{citHref}</span>
+                                </a>
+                              )}
+                              {showSeparateSourceLink && directSourceHref && (
+                                <a
+                                  href={directSourceHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="provenance-link"
+                                  style={{ marginTop: 4, wordBreak: 'break-all', display: 'inline-flex' }}
+                                >
+                                  <ExternalLink size={12} aria-hidden="true" />
+                                  <span>Document source: {directSourceHref}</span>
                                 </a>
                               )}
                             </div>
@@ -2704,7 +2794,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         type="text"
                         className="input-field drawer-rti-input"
                         value={rtiAuthority}
-                        onChange={(e) => setRtiAuthority(e.target.value)}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setRtiAuthority(nextVal);
+                          setRtiAuthorityEdited(nextVal.trim() !== defaultRtiAuthority.trim());
+                        }}
                         placeholder="Target Public Authority / Ministry (optional personal override)"
                         aria-label="Target Public Authority"
                         maxLength={160}
@@ -2779,8 +2873,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           }}
                         >
                           <div style={{ fontWeight: 600, color: 'var(--ep-rti-fg)', marginBottom: 4 }}>
-                            Human-in-the-Loop Filing Guide ({isStateRti ? `${finding.jurisdiction} State Jurisdiction` : 'Central / Union Jurisdiction'})
+                            Human-in-the-Loop Filing Guide ({isStateRti ? `${stateRtiLabel} State Jurisdiction` : 'Central / Union Jurisdiction'})
                           </div>
+                          {rtiDraft.central_portal_warning && (
+                            <p style={{ margin: '0 0 8px', fontSize: 12.5, color: 'var(--ink-2)', fontWeight: 500 }}>
+                              {rtiDraft.central_portal_warning}
+                            </p>
+                          )}
                           <ol style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
                             <li>
                               AI agents never auto-file legal requests. Review every line above and verify
@@ -2808,7 +2907,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                                   ) : (
                                     <span>
                                       {rtiDraft.filing_channel ||
-                                        `File via the official ${finding.jurisdiction} State RTI Portal or by Registered/Speed Post to the designated State Public Information Officer (SPIO).`}
+                                        `File via the official ${stateRtiLabel} State RTI Portal or by Registered/Speed Post to the designated State Public Information Officer (SPIO).`}
                                     </span>
                                   )}
                                 </>

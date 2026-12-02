@@ -88,9 +88,13 @@ if (typeof window !== 'undefined') {
         if (savedPreference() === 'system') apply(systemTheme());
       });
   }
-  // Keep other open tabs in step.
+  // Keep other open tabs in step, including removeItem() and localStorage.clear().
   window.addEventListener('storage', (event) => {
-    if (event.key === STORAGE_KEY) apply(resolve(savedPreference()));
+    if (event.key !== STORAGE_KEY && event.key !== null) return;
+    if (event.newValue === null) {
+      pagePreference = null;
+    }
+    apply(resolve(savedPreference()));
   });
 }
 

@@ -1,0 +1,169 @@
+#![forbid(unsafe_code)]
+//! Native `aiwatchdogs-hub` server binary (Axum + Tokio + dual PostgreSQL/SQLite WAL).
+
+use aiwatchdogs_hub::{create_hub, HubConfig, HUB_VERSION};
+use clap::Parser;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "aiwatchdogs-hub",
+    version = HUB_VERSION,
+    about = "AI Watchdogs India Coordinator Hub (native Axum + Tokio server)"
+)]
+struct Cli {
+    /// Host IP address to bind to.
+    #[arg(long, env = "AIWATCHDOGS_HOST", default_value = "127.0.0.1")]
+    host: IpAddr,
+
+    /// TCP port to listen on (defaults to $PORT, then $AIWATCHDOGS_PORT, then 8000).
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// Explicit SQLite database file path (ignored when --database-url / DATABASE_URL is set).
+    #[arg(long, env = "AIWATCHDOGS_DB_PATH")]
+    db_path: Option<PathBuf>,
+
+    /// Explicit PostgreSQL connection URL (Neon / PostgreSQL).
+    #[arg(long, env = "DATABASE_URL")]
+    database_url: Option<String>,
+
+    /// Path to the projects/ manifest directory.
+    #[arg(long, env = "AIWATCHDOGS_PROJECTS_DIR")]
+    projects_dir: Option<PathBuf>,
+
+    /// Path to the built frontend web/dist directory.
+    #[arg(long, env = "AIWATCHDOGS_WEB_DIST")]
+    web_dist: Option<PathBuf>,
+
+    /// Explicit public base URL for links, Atom feeds, /join.sh, and OG tags.
+    #[arg(long, env = "AIWATCHDOGS_PUBLIC_URL")]
+    public_url: Option<String>,
+
+    /// Start in strict read-only preview mode (blocks writes except read-only POST /mcp).
+    #[arg(long, env = "AIWATCHDOGS_READ_ONLY", default_value_t = false)]
+    read_only: bool,
+
+    /// Skip syncing project manifests on startup.
+    #[arg(long, default_value_t = false)]
+    no_sync: bool,
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %e, "Failed to install Ctrl+C handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            tracing::info!("Received SIGINT, shutting down Hub gracefully...");
+        }
+        _ = terminate => {
+            tracing::info!("Received SIGTERM, shutting down Hub gracefully...");
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,aiwatchdogs_hub=info,sqlx=warn"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let cli = Cli::parse();
+    let cfg = HubConfig {
+        db_path: cli.db_path,
+        database_url: cli.database_url,
+        projects_dir: cli.projects_dir,
+        web_dist: cli.web_dist,
+        public_url: cli.public_url,
+        read_only: cli.read_only || aiwatchdogs_hub::db::is_read_only_deployment(),
+        require_postgres: aiwatchdogs_hub::db::is_postgres_required(),
+        sync_projects_on_start: !cli.no_sync,
+    };
+
+    let (app, state) = create_hub(cfg)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to start Hub: {e}"))?;
+
+    // Background expired-lease reaper (runs every 60s when not read-only).
+    let reaper_handle = if !state.read_only {
+        let desk = state.desk.clone();
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                match desk.reclaim_expired_leases().await {
+                    Ok(reclaimed) if reclaimed > 0 => {
+                        tracing::info!(reclaimed, "Reclaimed expired task leases");
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Background lease reaper error");
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let port = cli
+        .port
+        .or_else(|| {
+            std::env::var("PORT")
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+        })
+        .or_else(|| {
+            std::env::var("AIWATCHDOGS_PORT")
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+        })
+        .unwrap_or(8000);
+    let addr = SocketAddr::new(cli.host, port);
+    let listener = TcpListener::bind(addr).await?;
+    tracing::info!(
+        addr = %addr,
+        backend = state.db.backend_name(),
+        read_only = state.read_only,
+        version = HUB_VERSION,
+        "AI Watchdogs India Hub listening"
+    );
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
+
+    if let Some(handle) = reaper_handle {
+        handle.abort();
+    }
+    tracing::info!("AI Watchdogs India Hub stopped cleanly.");
+    Ok(())
+}

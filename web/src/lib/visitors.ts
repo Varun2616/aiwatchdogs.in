@@ -19,15 +19,27 @@ export function loadVisitorCount(): Promise<number | null> {
       firstVisit = false; // storage blocked: read only, never double-count
     }
     try {
-      const total = firstVisit ? await api.recordVisit() : await api.getVisitors();
       if (firstVisit) {
         try {
-          window.localStorage.setItem(VISITED_KEY, new Date().toISOString());
-        } catch {
-          // ignore storage errors
+          const total = await api.recordVisit();
+          try {
+            window.localStorage.setItem(VISITED_KEY, new Date().toISOString());
+          } catch {
+            // ignore storage errors
+          }
+          return total;
+        } catch (err) {
+          // POST /api/visitors can return 403/429 (e.g. strict origin or rate-limit);
+          // fall back to read-only GET so visitors still see the real count.
+          const status = (err as { status?: number } | null)?.status;
+          const msg = err instanceof Error ? err.message : '';
+          if (status === 403 || status === 429 || /\b(403|429)\b|too many requests/i.test(msg)) {
+            return await api.getVisitors();
+          }
+          throw err;
         }
       }
-      return total;
+      return await api.getVisitors();
     } catch {
       pending = null;
       return null;

@@ -61,19 +61,36 @@ jobs:
             echo "Invalid commit SHA '${SHA}'; aborting." >&2
             exit 1
           fi
-          # Confirm via the Statuses API that vercel[bot] reported a successful Vercel deployment.
-          vercel_ok=$(gh api "repos/${REPO}/commits/${SHA}/statuses?per_page=100" \
-            --jq 'any(.[]; .context == "Vercel" and .state == "success" and .creator.login == "vercel[bot]")')
+          # Confirm via the Statuses API that the LATEST Vercel status from vercel[bot] is success
+          # (sorted by created_at and id, never accepting a stale earlier success after a failed redeploy).
+          statuses_json=$(gh api "repos/${REPO}/commits/${SHA}/statuses?per_page=100")
+          vercel_ok=$(jq -r \
+            '([.[] | select(.context == "Vercel" and .creator.login == "vercel[bot]")] | sort_by(.created_at, .id) | last) as $latest | ($latest != null and ($latest | .context == "Vercel" and .state == "success" and .creator.login == "vercel[bot]"))' \
+            <<<"${statuses_json}")
           if [ "${vercel_ok}" != "true" ]; then
-            echo "Commit ${SHA} has no successful Vercel status from vercel[bot]; skipping."
+            echo "Commit ${SHA} does not have a latest successful Vercel status from vercel[bot]; skipping."
             exit 0
           fi
-          # Automatic status events announce only the current tip of main; manual workflow_dispatch
-          # also allows historical commits already on main (behind) for backfilling live PRs.
-          rel=$(gh api "repos/${REPO}/compare/main...${SHA}" --jq '.status')
+          vercel_success_count=$(jq -r \
+            '[.[] | select(.context == "Vercel" and .state == "success" and .creator.login == "vercel[bot]")] | length' \
+            <<<"${statuses_json}")
+          # Automatic status events announce commits at the tip of main AND rapid-merge commits
+          # already on main within a short behind-window (behind_by <= 10), deduplicating repeat
+          # success statuses on the same SHA so rapid merges are never silently dropped or double-posted.
+          # Manual workflow_dispatch allows backfilling any commit already on main (identical or behind).
+          compare_json=$(gh api "repos/${REPO}/compare/main...${SHA}")
+          rel=$(jq -r '.status' <<<"${compare_json}")
+          behind_by=$(jq -r '.behind_by // 0' <<<"${compare_json}")
           if [ "${EVENT_NAME}" = "status" ]; then
             if [ "${rel}" != "identical" ]; then
-              echo "Commit ${SHA} is not the tip of main (${rel}); skipping."
+              if [ "${rel}" != "behind" ] || [ "${behind_by}" -gt 10 ]; then
+                echo "Commit ${SHA} is not at or near the tip of main (${rel}, behind_by=${behind_by}); skipping."
+                exit 0
+              fi
+              echo "Commit ${SHA} is behind main by ${behind_by} commit(s) (rapid merge); proceeding."
+            fi
+            if [ "${vercel_success_count}" -gt 1 ]; then
+              echo "Commit ${SHA} already has ${vercel_success_count} successful Vercel statuses; skipping duplicate announcement."
               exit 0
             fi
           else

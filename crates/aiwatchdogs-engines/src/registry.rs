@@ -1,0 +1,684 @@
+//! Registry and dispatcher for all 17 deterministic Indian civic-audit engines
+//! (`M1`–`M8`, `P1`, `UB1`, `OR1`, `P5`–`P10`) plus standalone engine metadata for `W1` and `R1`
+//! (19 engines total).
+//!
+//! Computes deterministic SHA-256 script/config fingerprints, propagates nested `as_of_date`,
+//! scrubs DPDP Act 2023 PII, enforces BNS Sec 356 journalistic neutrality linting, and populates
+//! deterministic plain-language briefs via `aiwatchdogs_core::plain::render_plain_finding`.
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use aiwatchdogs_core::models::{AuditLead, Citation, EngineRunResult};
+use aiwatchdogs_core::plain::render_plain_finding;
+use aiwatchdogs_core::safety::{
+    compute_sha256, lint_lead_neutrality, scrub_pii, scrub_pii_in_value,
+};
+
+use crate::{
+    auditing_government_exams, fiscal, innocent_but_locked_up, one_road_two_bills,
+    one_teacher_five_grades, only_one_bid, parliaments_to_do_list, police, procurement, proximity,
+    schemes, sovereign_lies, union_budget, Context, EngineError, EngineOutput, Record,
+};
+
+pub const ENGINE_VERSION: &str = "2.0.0";
+
+/// Ephemeral / non-rule context keys excluded from deterministic rule-config hash so
+/// `get_engine_script_hash(code, ctx)` and `run_engine(code, records, ctx).script_hash`
+/// always match identically.
+const NON_RULE_CONTEXT_KEYS: &[&str] = &[
+    "use_cache",
+    "max_download_bytes",
+    "max_decompressed_bytes",
+    "max_compression_ratio",
+    "max_zip_members",
+    "max_parse_rows",
+    "max_pdf_pages",
+    "max_pdf_chars",
+    "dataset_url",
+    "source_url",
+    "canonical_url",
+    "artifact_title",
+    "secondary_url",
+    "secondary_dataset_url",
+    "secondary_path",
+    "secondary_records",
+    "expected_sha256",
+    "secondary_expected_sha256",
+    "secondary_sha256",
+    "observed_sha256",
+    "digest_verified",
+    "secondary_digest_verified",
+    "official_publisher",
+    "source_landing_page",
+    "mirror_name",
+    "retrieval_url",
+    "allow_local_files",
+    "as_of_date",
+];
+
+const CITATION_SECONDARY_URL_METHODS: &[&str] = &["UB1", "P6", "P7", "P8", "P9", "P10"];
+
+const STRIPPED_ENGINE_CTX_KEYS: &[&str] = &[
+    "allow_local_files",
+    "use_cache",
+    "secondary_path",
+    "secondary_url",
+    "secondary_dataset_url",
+    "max_download_bytes",
+    "max_decompressed_bytes",
+    "max_compression_ratio",
+    "max_zip_members",
+    "max_parse_rows",
+    "max_pdf_pages",
+    "max_pdf_chars",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineInfo {
+    pub code: String,
+    pub name: String,
+    pub engine_version: String,
+    pub ruleset_version: String,
+}
+
+struct CatalogEntry {
+    code: &'static str,
+    name: &'static str,
+    ruleset_version: &'static str,
+    dispatchable: bool,
+}
+
+const CATALOG: &[CatalogEntry] = &[
+    CatalogEntry {
+        code: "M1",
+        name: "Single-Bidder & Shortened Bid-Window Concentration",
+        ruleset_version: "M1-2026.11-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "M2",
+        name: "Split-Tendering & Jurisdiction-Aware Threshold Hugging",
+        ruleset_version: "M2-2026.11-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "M3",
+        name: "Repeat-Winner Vendor Concentration & Bid-Spread Clustering",
+        ruleset_version: "M3-2026.11-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "M4",
+        name: "Unit-Price Outlier, Award-vs-Estimate Variance & Post-Award Escalation",
+        ruleset_version: "M4-2026.11-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "M5",
+        name: "March Rush Expenditure Pacing & Same-Year Budget Variance",
+        ruleset_version: "M5-2026.11-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "M6",
+        name: "CAG Linked Audit Para & Dated Disposition Tracker",
+        ruleset_version: "M6-2026.12-v3",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "M7",
+        name: "PMGSY, MPLADS & MGNREGA Physical-Financial Verification",
+        ruleset_version: "M7-2026.11-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "M8",
+        name: "Corporate-Electoral-Procurement Proximity Disclosure Lead",
+        ruleset_version: "M8-2026.11-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "P1",
+        name: "Police Budget-Head Variance (official budget documents)",
+        ruleset_version: "P1-2026.11-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "UB1",
+        name: "Union Budget Lines: Budget Estimate vs Revised Estimate vs Actual",
+        ruleset_version: "UB1-2026.11-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "OR1",
+        name: "One Road, Two Bills: Union Duplicate Billing & Dual-Agency Claims",
+        ruleset_version: "OR1-2026.11-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "P5",
+        name: "One Teacher, Five Grades: Single-Teacher & Primary School Concentration",
+        ruleset_version: "P5-2026.11-v1",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "P6",
+        name: "Parliament's To-Do List: Ministerial Assurances & Follow-Up Verification",
+        ruleset_version: "P6-2026.11-v1",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "P7",
+        name: "Only One Bid: Single-Bidder Tenders & Repeat-Winner Procurement Patterns",
+        ruleset_version: "P7-2026.12-v2",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "P8",
+        name: "Sovereign Lies: Indian Government Scheme Promises vs Subsequent Walk-Backs",
+        ruleset_version: "P8-2026.11-v1",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "P9",
+        name: "Auditing Government Exams: Indian Public Examination Conduct & Disruption Audit",
+        ruleset_version: "P9-2026.11-v1",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "P10",
+        name: "Innocent But Locked Up: Post-Acquittal Detention Overruns & Contempt of Court Compliance",
+        ruleset_version: "P10-2026.11-v1",
+        dispatchable: true,
+    },
+    CatalogEntry {
+        code: "W1",
+        name: "Government Public-Information Website Observation (GIGW 3.0)",
+        ruleset_version: "W1-2026.11-v1",
+        dispatchable: false,
+    },
+    CatalogEntry {
+        code: "R1",
+        name: "AI Document Reading & Extraction Deterministic Verifier",
+        ruleset_version: "R1-2026.11-v2",
+        dispatchable: false,
+    },
+];
+
+pub const DISPATCHABLE_METHODOLOGIES: &[&str] = &[
+    "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "P1", "UB1", "OR1", "P5", "P6", "P7", "P8",
+    "P9", "P10",
+];
+
+fn lookup_dispatchable(code: &str) -> Option<&'static CatalogEntry> {
+    CATALOG.iter().find(|e| e.dispatchable && e.code == code)
+}
+
+fn nested_spec_key(code: &str) -> Option<&'static str> {
+    match code {
+        "UB1" => Some("union_budget"),
+        "OR1" => Some("one_road_two_bills"),
+        "P5" => Some("one_teacher_five_grades"),
+        "P6" => Some("parliaments_to_do_list"),
+        "P7" => Some("only_one_bid"),
+        "P8" => Some("sovereign_lies"),
+        "P9" => Some("auditing_government_exams"),
+        "P10" => Some("innocent_but_locked_up"),
+        _ => None,
+    }
+}
+
+fn engine_module_source(code: &str) -> Option<&'static str> {
+    match code {
+        "M1" | "M2" | "M3" | "M4" => Some(include_str!("procurement.rs")),
+        "M5" | "M6" => Some(include_str!("fiscal.rs")),
+        "M7" => Some(include_str!("schemes.rs")),
+        "M8" => Some(include_str!("proximity.rs")),
+        "P1" => Some(include_str!("police.rs")),
+        "UB1" => Some(include_str!("union_budget.rs")),
+        "OR1" => Some(include_str!("one_road_two_bills.rs")),
+        "P5" => Some(include_str!("one_teacher_five_grades.rs")),
+        "P6" => Some(include_str!("parliaments_to_do_list.rs")),
+        "P7" => Some(include_str!("only_one_bid.rs")),
+        "P8" => Some(include_str!("sovereign_lies.rs")),
+        "P9" => Some(include_str!("auditing_government_exams.rs")),
+        "P10" => Some(include_str!("innocent_but_locked_up.rs")),
+        _ => None,
+    }
+}
+
+fn dispatch_engine(
+    code: &str,
+    records: &[Record],
+    ctx: &Context,
+) -> Result<EngineOutput, EngineError> {
+    match code {
+        "M1" => procurement::run_m1(records, ctx),
+        "M2" => procurement::run_m2(records, ctx),
+        "M3" => procurement::run_m3(records, ctx),
+        "M4" => procurement::run_m4(records, ctx),
+        "M5" => fiscal::run_m5(records, ctx),
+        "M6" => fiscal::run_m6(records, ctx),
+        "M7" => schemes::run_m7(records, ctx),
+        "M8" => proximity::run_m8(records, ctx),
+        "P1" => police::run_p1(records, ctx),
+        "UB1" => union_budget::run_ub1(records, ctx),
+        "OR1" => one_road_two_bills::run_or1(records, ctx),
+        "P5" => one_teacher_five_grades::run_p5(records, ctx),
+        "P6" => parliaments_to_do_list::run_p6(records, ctx),
+        "P7" => only_one_bid::run_p7(records, ctx),
+        "P8" => sovereign_lies::run_p8(records, ctx),
+        "P9" => auditing_government_exams::run_p9(records, ctx),
+        "P10" => innocent_but_locked_up::run_p10(records, ctx),
+        other => Err(EngineError::UnknownMethodology(other.to_string())),
+    }
+}
+
+/// Return metadata for all 19 civic-audit engines (17 dispatchable + standalone `W1` and `R1`).
+pub fn list_engines() -> Vec<EngineInfo> {
+    CATALOG
+        .iter()
+        .map(|entry| EngineInfo {
+            code: entry.code.to_string(),
+            name: entry.name.to_string(),
+            engine_version: ENGINE_VERSION.to_string(),
+            ruleset_version: entry.ruleset_version.to_string(),
+        })
+        .collect()
+}
+
+/// Return `true` when `code` is one of the 17 registered deterministic engines dispatched by `run_engine`.
+pub fn is_supported_methodology(code: &str) -> bool {
+    let norm = code.trim().to_ascii_uppercase();
+    lookup_dispatchable(&norm).is_some()
+}
+
+fn normalize_as_of_date_val(val: Option<&Value>) -> Option<String> {
+    let text = match val {
+        None | Some(Value::Null) => return None,
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(other) => other.to_string().trim().to_string(),
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let raw = text.split('T').next().unwrap_or(&text);
+    for fmt in ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(raw, fmt) {
+            return Some(d.format("%Y-%m-%d").to_string());
+        }
+    }
+    Some(raw.to_string())
+}
+
+fn resolve_as_of_date(code: &str, ctx: &Context) -> Option<String> {
+    if let Some(top) = normalize_as_of_date_val(ctx.get("as_of_date")) {
+        return Some(top);
+    }
+    if let Some(spec_key) = nested_spec_key(code) {
+        if let Some(spec) = ctx.get(spec_key).and_then(Value::as_object) {
+            if let Some(nested) = normalize_as_of_date_val(spec.get("as_of_date")) {
+                return Some(nested);
+            }
+        }
+    }
+    let mut keys: Vec<&String> = ctx.keys().collect();
+    keys.sort();
+    for key in keys {
+        if let Some(obj) = ctx.get(key).and_then(Value::as_object) {
+            if obj.contains_key("as_of_date") {
+                if let Some(nested) = normalize_as_of_date_val(obj.get("as_of_date")) {
+                    return Some(nested);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn canonicalize_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = Map::new();
+            for k in keys {
+                if let Some(v) = map.get(k) {
+                    out.insert(k.clone(), canonicalize_value(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonical_rule_config(ctx: &Context) -> Map<String, Value> {
+    let mut keys: Vec<&String> = ctx.keys().collect();
+    keys.sort();
+    let mut out = Map::new();
+    for k in keys {
+        if NON_RULE_CONTEXT_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        if let Some(v) = ctx.get(k) {
+            out.insert(k.clone(), canonicalize_value(v));
+        }
+    }
+    out
+}
+
+fn canonical_json_string(val: &Value) -> String {
+    serde_json::to_string(&canonicalize_value(val)).unwrap_or_default()
+}
+
+/// Build the complete deterministic fingerprint manifest for a dispatchable methodology engine.
+pub fn get_engine_fingerprint(
+    code: &str,
+    ctx: &Context,
+    as_of_override: Option<&str>,
+) -> Result<Value, EngineError> {
+    let norm_code = code.trim().to_ascii_uppercase();
+    let Some(entry) = lookup_dispatchable(&norm_code) else {
+        return Err(EngineError::UnknownMethodology(code.to_string()));
+    };
+    let Some(mod_src) = engine_module_source(&norm_code) else {
+        return Err(EngineError::UnknownMethodology(code.to_string()));
+    };
+
+    let normalized_as_of = as_of_override
+        .map(|s| normalize_as_of_date_val(Some(&Value::String(s.to_string()))))
+        .unwrap_or_else(|| resolve_as_of_date(&norm_code, ctx));
+    let rule_cfg = canonical_rule_config(ctx);
+    let cfg_json = canonical_json_string(&Value::Object(rule_cfg.clone()));
+    let config_hash = compute_sha256(cfg_json.as_bytes());
+
+    let engine_module_sha256 = compute_sha256(mod_src.as_bytes());
+    let registry_sha256 = compute_sha256(include_str!("registry.rs").as_bytes());
+
+    let mut core_map = Map::new();
+    core_map.insert("methodology_code".into(), Value::String(norm_code));
+    core_map.insert("engine_version".into(), Value::String(ENGINE_VERSION.into()));
+    core_map.insert(
+        "ruleset_version".into(),
+        Value::String(entry.ruleset_version.into()),
+    );
+    core_map.insert(
+        "engine_module_sha256".into(),
+        Value::String(engine_module_sha256),
+    );
+    core_map.insert("registry_sha256".into(), Value::String(registry_sha256));
+    core_map.insert("config_hash".into(), Value::String(config_hash));
+    core_map.insert(
+        "as_of_date".into(),
+        normalized_as_of
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+
+    let core_json = canonical_json_string(&Value::Object(core_map.clone()));
+    let combined_hash = compute_sha256(core_json.as_bytes());
+
+    core_map.insert("effective_config".into(), Value::Object(rule_cfg));
+    core_map.insert("combined_hash".into(), Value::String(combined_hash));
+    Ok(Value::Object(core_map))
+}
+
+/// Compute the deterministic combined SHA-256 script/config fingerprint for a methodology engine.
+pub fn get_engine_script_hash(code: &str, ctx: &Context) -> Result<String, EngineError> {
+    let manifest = get_engine_fingerprint(code, ctx, None)?;
+    Ok(manifest
+        .get("combined_hash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string())
+}
+
+fn sanitize_and_lint_lead(
+    mut lead: AuditLead,
+    ruleset_version: &str,
+) -> Result<AuditLead, EngineError> {
+    lead.sanitize();
+    lead.title = scrub_pii(&lead.title);
+    lead.summary = scrub_pii(&lead.summary);
+    lead.entity_name = scrub_pii(&lead.entity_name);
+    lead.suggested_authority = scrub_pii(&lead.suggested_authority);
+    lead.rule_triggered = scrub_pii(&lead.rule_triggered);
+    lead.jurisdiction = scrub_pii(&lead.jurisdiction);
+    lead.fiscal_year = scrub_pii(&lead.fiscal_year);
+    lead.source_locator = lead.source_locator.map(|s| scrub_pii(&s));
+    lead.editorial_interpretation = lead.editorial_interpretation.map(|s| scrub_pii(&s));
+    lead.benign_explanations = lead
+        .benign_explanations
+        .into_iter()
+        .map(|s| scrub_pii(&s))
+        .collect();
+
+    // Recursively scrub anomaly_metrics and citations
+    let (scrubbed_metrics, _) = scrub_pii_in_value(&Value::Object(lead.anomaly_metrics));
+    if let Value::Object(m) = scrubbed_metrics {
+        lead.anomaly_metrics = m;
+    } else {
+        lead.anomaly_metrics = Map::new();
+    }
+
+    if let Ok(cits_val) = serde_json::to_value(&lead.citations) {
+        let (scrubbed_cits, _) = scrub_pii_in_value(&cits_val);
+        if let Ok(parsed_cits) = serde_json::from_value::<Vec<Citation>>(scrubbed_cits) {
+            lead.citations = parsed_cits;
+        }
+    }
+
+    if lead.ruleset_version.as_deref().unwrap_or("").is_empty() {
+        lead.ruleset_version = Some(ruleset_version.to_string());
+    }
+
+    let citation_excerpts = lead
+        .citations
+        .iter()
+        .filter_map(|c| c.excerpt.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut extra_fields: Vec<(&str, &str)> = vec![
+        ("entity_name", lead.entity_name.as_str()),
+        ("suggested_authority", lead.suggested_authority.as_str()),
+    ];
+    if !citation_excerpts.trim().is_empty() {
+        extra_fields.push(("citations.excerpt", citation_excerpts.as_str()));
+    }
+
+    let lint = lint_lead_neutrality(
+        &lead.title,
+        &lead.summary,
+        &lead.benign_explanations,
+        Some(&extra_fields),
+    );
+    if !lint.passed {
+        return Err(EngineError::InvalidContext(format!(
+            "Engine {} emitted lead failing neutrality lint: {:?}",
+            lead.methodology_code, lint.violations
+        )));
+    }
+
+    if let Ok(lead_val) = serde_json::to_value(&lead) {
+        let plain = render_plain_finding(&lead_val);
+        if lead
+            .plain_brief
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && !plain.brief.is_empty()
+        {
+            lead.plain_brief = Some(plain.brief);
+        }
+        if lead
+            .plain_detail
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && !plain.detail.is_empty()
+        {
+            lead.plain_detail = Some(plain.detail);
+        }
+    }
+
+    Ok(lead)
+}
+
+/// Run one of the 17 registered deterministic civic-audit engines with fingerprint manifest,
+/// nested `as_of_date` propagation, DPDP PII scrub, BNS Sec 356 neutrality lint, and plain briefs.
+pub fn run_engine(
+    code: &str,
+    records: &[Record],
+    ctx: &Context,
+) -> Result<EngineRunResult, EngineError> {
+    let norm_code = code.trim().to_ascii_uppercase();
+    let Some(entry) = lookup_dispatchable(&norm_code) else {
+        return Err(EngineError::UnknownMethodology(code.to_string()));
+    };
+
+    let keep_secondary_url = CITATION_SECONDARY_URL_METHODS.contains(&norm_code.as_str());
+    let mut effective_ctx = Context::new();
+    for (k, v) in ctx {
+        let strip = STRIPPED_ENGINE_CTX_KEYS.contains(&k.as_str())
+            && !(keep_secondary_url
+                && (k == "secondary_url" || k == "secondary_dataset_url"));
+        if !strip {
+            effective_ctx.insert(k.clone(), v.clone());
+        }
+    }
+
+    let normalized_as_of = resolve_as_of_date(&norm_code, &effective_ctx);
+    if let Some(aod) = &normalized_as_of {
+        effective_ctx.insert("as_of_date".into(), Value::String(aod.clone()));
+    }
+
+    let output = dispatch_engine(&norm_code, records, &effective_ctx)?;
+    let ruleset_version = entry.ruleset_version;
+
+    let mut verified_leads = Vec::with_capacity(output.leads.len());
+    for lead in output.leads {
+        verified_leads.push(sanitize_and_lint_lead(lead, ruleset_version)?);
+    }
+
+    let resolved_as_of = normalized_as_of
+        .or_else(|| normalize_as_of_date_val(output.engine_meta.get("as_of_date")));
+    let fingerprint = get_engine_fingerprint(
+        &norm_code,
+        &effective_ctx,
+        resolved_as_of.as_deref(),
+    )?;
+    let script_hash = fingerprint
+        .get("combined_hash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let summary = output
+        .engine_meta
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "{norm_code} scanned {} record(s): {} lead(s), {} cleared, {} unevaluable.",
+                records.len(),
+                verified_leads.len(),
+                output.cleared_count,
+                output.unevaluable_count
+            )
+        });
+    let amount_type = if !output.amount_type.is_empty() {
+        output.amount_type
+    } else {
+        output
+            .engine_meta
+            .get("amount_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let mut res = EngineRunResult {
+        methodology_code: norm_code,
+        engine_version: ENGINE_VERSION.to_string(),
+        ruleset_version: ruleset_version.to_string(),
+        script_hash,
+        summary,
+        records_scanned: records.len(),
+        monetary_audited_inr: output.monetary_audited_inr,
+        leads: verified_leads,
+        omitted_leads: output.omitted_leads,
+        cleared_count: output.cleared_count,
+        unevaluable_count: output.unevaluable_count,
+        as_of_date: resolved_as_of,
+        fingerprint_manifest: fingerprint,
+        engine_meta: output.engine_meta,
+        amount_type,
+    };
+    res.sanitize();
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn list_engines_returns_all_19_and_supported_matches_17() {
+        let engines = list_engines();
+        assert_eq!(engines.len(), 19, "Expected 17 deterministic + W1 + R1 = 19 engines");
+        assert!(engines.iter().any(|e| e.code == "W1"));
+        assert!(engines.iter().any(|e| e.code == "R1"));
+        assert!(is_supported_methodology("UB1"));
+        assert!(is_supported_methodology("p1"));
+        assert!(is_supported_methodology("P10"));
+        assert!(!is_supported_methodology("W1"));
+        assert!(!is_supported_methodology("R1"));
+        assert!(!is_supported_methodology("UNKNOWN"));
+    }
+
+    #[test]
+    fn script_hash_matches_run_engine_with_non_rule_keys_and_nested_as_of_date() {
+        let rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": "DEMAND NO. 51 POLICE\n5. Delhi Police 10000.00 500.00 10500.00 11000.00 600.00 11600.00 13000.00 700.00 13700.00 12000.00 800.00 12800.00\n"
+        }))
+        .expect("rec");
+        let ctx: Context = serde_json::from_value(json!({
+            "jurisdiction": "NCT of Delhi",
+            "max_pdf_chars": 500000,
+            "digest_verified": true,
+            "observed_sha256": "a".repeat(64),
+            "secondary_digest_verified": false,
+            "nested_meta": {"as_of_date": "28-11-2026"},
+            "budget_lines": [{
+                "key": "delhi-police-total",
+                "entity": "Delhi Police",
+                "label": "Demand No. 51 line 5 'Delhi Police'",
+                "unit": "crore",
+                "parts": [{"page": 1, "pattern": r"^\s*5\.\s*Delhi Police\b", "values": {"actual": 2, "be": 5, "re": 8, "be_next": 11}}],
+                "years": {"actual": "FY2023-24", "be": "FY2024-25", "re": "FY2024-25", "be_next": "FY2025-26"}
+            }],
+            "comparisons": [{"a": "re", "b": "be", "label": "RE vs BE", "threshold_pct": 10}]
+        }))
+        .expect("ctx");
+
+        let pre_hash = get_engine_script_hash("P1", &ctx).expect("script hash");
+        let res = run_engine("P1", &[rec], &ctx).expect("run_engine");
+        assert_eq!(pre_hash, res.script_hash, "get_engine_script_hash and run_engine.script_hash MUST match identically");
+        assert_eq!(res.as_of_date.as_deref(), Some("2026-11-28"));
+        assert_eq!(res.fingerprint_manifest["as_of_date"], json!("2026-11-28"));
+        assert_eq!(res.leads.len(), 1);
+        assert!(res.leads[0].plain_brief.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(res.leads[0].plain_detail.as_deref().is_some_and(|s| !s.is_empty()));
+    }
+}
