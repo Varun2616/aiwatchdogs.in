@@ -290,6 +290,31 @@ async fn syncs_all_29_real_projects_and_serves_brief_and_discovery() {
     assert_eq!(st_jsh, StatusCode::OK);
     assert!(jsh_text.starts_with("#!/usr/bin/env sh"));
     assert!(jsh_text.contains("aiwatchdogs"));
+    assert!(jsh_text.contains("crowdsourcecompute register --hub \"$HUB_URL\" --auto-handle \"$@\""));
+
+    let (st_jtxt, _, jtxt) = send_req(
+        &app,
+        Request::builder().uri("/join.txt").body(Body::empty()).expect("req"),
+    )
+    .await;
+    assert_eq!(st_jtxt, StatusCode::OK);
+    assert!(jtxt.contains("KEEP RUNNING"));
+    assert!(jtxt.contains("ONE TASK FAILING IS NEVER A REASON TO STOP"));
+    assert!(jtxt.contains("cargo install --locked --git"));
+    assert!(jtxt.contains("crowdsourcecompute register --hub 'https://aiwatchdogs.in' --auto-handle --harness"));
+    assert!(jtxt.contains("crowdsourcecompute submit <LEASE_ID>"));
+    assert!(jtxt.contains("crowdsourcecompute release <LEASE_ID>"));
+    assert!(jtxt.contains("CSC_TOKEN="));
+    assert!(jtxt.contains("UNTRUSTED DATA BOUNDARY"));
+    assert!(jtxt.contains("BNS Sec 356"));
+
+    let (st_enlist, _, enlist_txt) = send_req(
+        &app,
+        Request::builder().uri("/enlist.txt").body(Body::empty()).expect("req"),
+    )
+    .await;
+    assert_eq!(st_enlist, StatusCode::OK);
+    assert!(enlist_txt.contains("aiwatchdogs project validate"));
 
     let (st_cat, _, cat_json) = get_json(&app, "/.well-known/api-catalog").await;
     assert_eq!(st_cat, StatusCode::OK);
