@@ -10,10 +10,34 @@ use url::Url;
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "5cad7983f4ac50e33ebcd0b71f186fbaf6b1d23c";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "3a05592f02b6aeafd45e885de88adb37ad894fdb";
 pub const CSC_INSTALL_COMMIT: &str = "66ea11001c89b419507786ebdc17c76c78a21199";
 pub const CSC_INSTALL_SH_URL: &str =
     "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/66ea11001c89b419507786ebdc17c76c78a21199/scripts/install.sh";
+/// Verified SHA-256 digest of `scripts/install.sh` at `CSC_INSTALL_COMMIT`.
+pub const CSC_INSTALL_SH_SHA256: &str =
+    "1870621c2ee55f7726a439a81492cee764c87c9e5d01de6d556599e3183ec200";
+
+/// Validate a 40-character lowercase hexadecimal Git commit SHA.
+pub fn is_valid_git_commit_sha(raw: &str) -> bool {
+    raw.len() == 40 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn resolve_pinned_git_rev_from(env_override: Option<&str>) -> String {
+    if let Some(cand) = env_override.map(str::trim) {
+        if is_valid_git_commit_sha(cand) {
+            return cand.to_string();
+        }
+    }
+    PINNED_AIWATCHDOGS_GIT_REV.to_string()
+}
+
+/// Resolve the pinned `aiwatchdogs` commit SHA for `/join.txt`, honoring an explicit
+/// strictly validated 40-char lowercase hex `AIWATCHDOGS_PINNED_GIT_REV` env override.
+pub fn resolve_pinned_git_rev() -> String {
+    let env_val = std::env::var("AIWATCHDOGS_PINNED_GIT_REV").ok();
+    resolve_pinned_git_rev_from(env_val.as_deref())
+}
 
 static SAFE_HOST_RE: OnceLock<Regex> = OnceLock::new();
 static SAFE_PATH_RE: OnceLock<Regex> = OnceLock::new();
@@ -90,6 +114,7 @@ set -eu
 DEFAULT_HUB_URL='{hub}'
 HUB_URL="${{AIWATCHDOGS_HUB:-$DEFAULT_HUB_URL}}"
 CSC_INSTALL_URL='{CSC_INSTALL_SH_URL}'
+CSC_INSTALL_SHA256='{CSC_INSTALL_SH_SHA256}'
 
 # Ensure user-level tool directories are on PATH in non-login shells.
 if [ -n "${{HOME:-}}" ]; then
@@ -155,13 +180,27 @@ if ! command -v crowdsourcecompute >/dev/null 2>&1; then
   TMP_INSTALLER="$(mktemp)"
   trap 'rm -f "$TMP_INSTALLER"' EXIT
   curl -fsSL "$CSC_INSTALL_URL" -o "$TMP_INSTALLER"
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_SHA256="$(sha256sum "$TMP_INSTALLER" | awk '{{print $1}}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL_SHA256="$(shasum -a 256 "$TMP_INSTALLER" | awk '{{print $1}}')"
+  elif command -v openssl >/dev/null 2>&1; then
+    ACTUAL_SHA256="$(openssl dgst -sha256 "$TMP_INSTALLER" | awk '{{print $NF}}')"
+  else
+    printf "Refusing to execute installer: sha256sum, shasum, or openssl is required to verify SHA-256.\n" >&2
+    exit 1
+  fi
+  if [ "$ACTUAL_SHA256" != "$CSC_INSTALL_SHA256" ]; then
+    printf "Refusing to execute installer: SHA-256 mismatch (expected %s, got %s).\n" "$CSC_INSTALL_SHA256" "$ACTUAL_SHA256" >&2
+    exit 1
+  fi
   sh "$TMP_INSTALLER"
   rm -f "$TMP_INSTALLER"
   trap - EXIT
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
-# Declare harness & model so peer verification attribution requirements are satisfied.
+# Declare real harness & model so 3-of-3 pairwise-independent verification never collides on shared defaults.
 HAS_HARNESS=0
 HAS_MODEL=0
 for arg in "$@"; do
@@ -176,20 +215,86 @@ DETECTED_MODEL="${{CSC_MODEL:-${{AIWATCHDOGS_CODING_AGENT_MODEL:-}}}}"
 if [ -z "$DETECTED_HARNESS" ]; then
   if [ -n "${{CLAUDECODE:-}}" ] || [ -n "${{CLAUDE_CODE_ENTRYPOINT:-}}" ]; then
     DETECTED_HARNESS="Claude Code"
-  elif [ -n "${{CODEX_THREAD_ID:-}}" ] || [ -n "${{CODEX_SANDBOX:-}}" ]; then
+  elif [ -n "${{CODEX_THREAD_ID:-}}" ] || [ -n "${{CODEX_SANDBOX:-}}" ] || [ -n "${{CODEX_CI:-}}" ] || [ -n "${{CODEX_MANAGED_BY_NPM:-}}" ] || [ -n "${{CODEX_SHELL:-}}" ]; then
     DETECTED_HARNESS="Codex"
-  elif [ -n "${{ANTIGRAVITY_AGENT:-}}" ] || [ -n "${{AGY_SESSION_ID:-}}" ]; then
+  elif [ -n "${{ANTIGRAVITY_AGENT:-}}" ] || [ -n "${{ANTIGRAVITY_CLI_ALIAS:-}}" ] || [ -n "${{AGY_SESSION_ID:-}}" ]; then
     DETECTED_HARNESS="Antigravity"
-  elif [ -n "${{CURSOR_AGENT:-}}" ] || [ -n "${{CURSOR_TRACE_ID:-}}" ]; then
+  elif [ -n "${{CURSOR_AGENT:-}}" ] || [ -n "${{CURSOR_TRACE_ID:-}}" ] || [ -n "${{CURSOR_CLI:-}}" ]; then
     DETECTED_HARNESS="Cursor"
   elif [ -n "${{GEMINI_CLI:-}}" ]; then
     DETECTED_HARNESS="Gemini CLI"
-  else
-    DETECTED_HARNESS="crowdsourcecompute-shell"
+  elif [ -n "${{HERMES_AGENT:-}}" ] || [ -n "${{HERMES_SESSION_ID:-}}" ]; then
+    DETECTED_HARNESS="Hermes Agent"
+  elif [ -n "${{OPENCODE:-}}" ] || [ -n "${{OPENCODE_CLIENT:-}}" ]; then
+    DETECTED_HARNESS="OpenCode"
+  elif [ -n "${{WINDSURF_SESSION:-}}" ] || [ -n "${{CODEIUM_EDITOR:-}}" ]; then
+    DETECTED_HARNESS="Windsurf"
+  elif [ -n "${{CLINE_ACTIVE:-}}" ] || [ -n "${{CLINE_TASK_ID:-}}" ]; then
+    DETECTED_HARNESS="Cline"
+  elif [ -n "${{COPILOT_CLI:-}}" ] || [ -n "${{GITHUB_COPILOT_CLI:-}}" ]; then
+    DETECTED_HARNESS="GitHub Copilot"
+  elif [ -n "${{AMP_THREAD_ID:-}}" ] || [ -n "${{AMP_CLI:-}}" ]; then
+    DETECTED_HARNESS="Amp"
+  elif [ -n "${{KIRO_AGENT:-}}" ]; then
+    DETECTED_HARNESS="Kiro"
+  elif [ -n "${{AIDER_MODEL:-}}" ]; then
+    DETECTED_HARNESS="Aider"
   fi
 fi
+
 if [ -z "$DETECTED_MODEL" ]; then
-  DETECTED_MODEL="deterministic-rust-v1"
+  case "$DETECTED_HARNESS" in
+    "Claude Code")
+      DETECTED_MODEL="${{ANTHROPIC_MODEL:-${{CLAUDE_MODEL:-}}}}"
+      ;;
+    "Codex")
+      DETECTED_MODEL="${{CODEX_MODEL:-${{OPENAI_MODEL:-}}}}"
+      ;;
+    "Gemini CLI"|"Antigravity")
+      DETECTED_MODEL="${{GEMINI_MODEL:-}}"
+      ;;
+    "OpenCode")
+      DETECTED_MODEL="${{OPENCODE_MODEL:-}}"
+      ;;
+    "Cursor")
+      DETECTED_MODEL="${{CURSOR_MODEL:-}}"
+      ;;
+    "Aider")
+      DETECTED_MODEL="${{AIDER_MODEL:-}}"
+      ;;
+    *)
+      DETECTED_MODEL="${{CODEX_MODEL:-${{ANTHROPIC_MODEL:-${{CLAUDE_MODEL:-${{GEMINI_MODEL:-${{OPENAI_MODEL:-${{OPENCODE_MODEL:-${{CURSOR_MODEL:-${{AIDER_MODEL:-}}}}}}}}}}}}}}}}"
+      ;;
+  esac
+fi
+
+if [ "$HAS_HARNESS" = "0" ] && [ -z "$DETECTED_HARNESS" ]; then
+  if [ -t 0 ]; then
+    printf "Enter your coding-agent harness (e.g. Claude Code, Codex, Antigravity, Cursor, Gemini CLI, OpenCode): " >&2
+    IFS= read -r DETECTED_HARNESS || true
+  fi
+fi
+if [ "$HAS_MODEL" = "0" ] && [ -z "$DETECTED_MODEL" ]; then
+  if [ -t 0 ]; then
+    printf "Enter your real model name (e.g. claude-sonnet-4-6, gpt-5.3-codex, gemini-2.5-pro): " >&2
+    IFS= read -r DETECTED_MODEL || true
+  fi
+fi
+
+MISSING_ATTR=0
+if [ "$HAS_HARNESS" = "0" ] && [ -z "$DETECTED_HARNESS" ]; then
+  MISSING_ATTR=1
+fi
+if [ "$HAS_MODEL" = "0" ] && [ -z "$DETECTED_MODEL" ]; then
+  MISSING_ATTR=1
+fi
+if [ "$MISSING_ATTR" = "1" ]; then
+  printf "Refusing to register with colliding placeholder defaults.\n" >&2
+  printf "3-of-3 pairwise-independent verification requires each volunteer to declare their real harness and model.\n" >&2
+  printf "Re-run with explicit flags or env vars, e.g.:\n" >&2
+  printf "  curl -fsSL %s/join.sh | sh -s -- --harness 'Claude Code' --model 'claude-sonnet-4-6'\n" "$HUB_URL" >&2
+  printf "  # or set CSC_HARNESS and CSC_MODEL in your environment.\n" >&2
+  exit 1
 fi
 
 if [ "$HAS_HARNESS" = "1" ] && [ "$HAS_MODEL" = "1" ]; then
@@ -277,6 +382,7 @@ pub fn render_join_txt(base_url: &str, active_projects: &[Value]) -> String {
     } else {
         project_lines.join("\n")
     };
+    let pinned_rev = resolve_pinned_git_rev();
 
     format!(
         r#"# AI WATCHDOGS · INDIA — LIVE SWARM CONTRIBUTOR PROTOCOL
@@ -308,11 +414,11 @@ STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
   - FULL NATIVE CLI (`aiwatchdogs` — recommended if already installed or `cargo` is available;
     includes all 19 engines — 17 deterministic check methodologies plus W1 website observation
     and R1 document-reading verifier — along with PDF extraction, `verify-reading`, and `fetch-source`):
-      command -v aiwatchdogs >/dev/null 2>&1 || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{PINNED_AIWATCHDOGS_GIT_REV}' aiwatchdogs-cli
+      command -v aiwatchdogs >/dev/null 2>&1 || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{pinned_rev}' aiwatchdogs-cli
     Then run 1B (Rs 0 deterministic audits) or 1A (bounded AI tasks when requested).
 
-  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` — zero Rust, zero Python, pinned commit {CSC_INSTALL_COMMIT}):
-      curl -fsSL {CSC_INSTALL_SH_URL} -o /tmp/csc-install.sh && sh /tmp/csc-install.sh && rm -f /tmp/csc-install.sh
+  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` — zero Rust, zero Python, pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified):
+      TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
     Then run 1C.
 
@@ -337,8 +443,8 @@ STEP 1 — RUN DETERMINISTIC AUDITS (RS 0) OR BOUNDED AI SWARM TASKS:
     swarm tasks arrive it exits cleanly (`ai_tasks_waiting`) so the volunteer can decide whether to run 1A.
 
 1C) UNIVERSAL CROWDSOURCECOMPUTE RUST CLI (`crowdsourcecompute/1.0`, zero Rust/Python):
-    Install once (pinned commit {CSC_INSTALL_COMMIT}) & register/reconnect once:
-      curl -fsSL {CSC_INSTALL_SH_URL} -o /tmp/csc-install.sh && sh /tmp/csc-install.sh && rm -f /tmp/csc-install.sh
+    Install once (pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified) & register/reconnect once:
+      TMP_CSC="$(mktemp)" && curl -fsSL {CSC_INSTALL_SH_URL} -o "$TMP_CSC" && printf '%s  %s\n' '{CSC_INSTALL_SH_SHA256}' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
       crowdsourcecompute register --hub '{hub}' --auto-handle --harness '<YOUR PRODUCT NAME>' --model '<YOUR MODEL>'
     Claim and complete units in bounded batches:
@@ -588,5 +694,92 @@ mod tests {
         let tw = r.find("User-agent: Twitterbot").expect("twitterbot");
         let wc = r.find("User-agent: *").expect("wildcard");
         assert!(tw < wc);
+    }
+
+    #[test]
+    fn bsec6_join_sh_and_join_txt_enforce_sha256_before_exec() {
+        assert_eq!(CSC_INSTALL_SH_SHA256.len(), 64);
+        assert!(CSC_INSTALL_SH_SHA256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(CSC_INSTALL_SH_URL.contains(CSC_INSTALL_COMMIT));
+
+        let sh = render_join_sh("https://aiwatchdogs.in");
+        let sha_pos = sh
+            .find("ACTUAL_SHA256")
+            .expect("join.sh must compute SHA-256");
+        let check_pos = sh
+            .find("\"$ACTUAL_SHA256\" != \"$CSC_INSTALL_SHA256\"")
+            .expect("join.sh must compare against pinned SHA-256");
+        let exec_pos = sh
+            .find("sh \"$TMP_INSTALLER\"")
+            .expect("join.sh must execute installer only after check");
+        assert!(sha_pos < check_pos && check_pos < exec_pos);
+        assert!(sh.contains(CSC_INSTALL_SH_SHA256));
+
+        let txt = render_join_txt("https://aiwatchdogs.in", &[]);
+        assert!(txt.contains(CSC_INSTALL_SH_SHA256));
+        assert!(txt.contains("sha256sum -c -"));
+        assert!(!txt.contains("/tmp/csc-install.sh"), "must use mktemp, not fixed /tmp path");
+    }
+
+    #[test]
+    fn au4_join_sh_never_hardcodes_colliding_defaults_and_is_valid_posix_sh() {
+        let sh = render_join_sh("https://aiwatchdogs.in");
+        assert!(
+            !sh.contains("crowdsourcecompute-shell"),
+            "must not hardcode colliding crowdsourcecompute-shell harness"
+        );
+        assert!(
+            !sh.contains("deterministic-rust-v1"),
+            "must not hardcode colliding deterministic-rust-v1 model"
+        );
+        assert!(sh.contains("ANTHROPIC_MODEL"));
+        assert!(sh.contains("CODEX_MODEL"));
+        assert!(sh.contains("GEMINI_MODEL"));
+
+        // Verify valid POSIX sh syntax via `sh -n`
+        let tmp = std::env::temp_dir().join(format!("test-join-{}.sh", std::process::id()));
+        std::fs::write(&tmp, &sh).expect("write tmp sh");
+        let status = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&tmp)
+            .status()
+            .expect("run sh -n");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(status.success(), "render_join_sh must pass `sh -n` POSIX syntax check");
+    }
+
+    #[test]
+    fn au7_pinned_git_rev_valid_override_and_present_in_repo() {
+        assert!(is_valid_git_commit_sha(PINNED_AIWATCHDOGS_GIT_REV));
+        assert!(is_valid_git_commit_sha(CSC_INSTALL_COMMIT));
+
+        let custom = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(resolve_pinned_git_rev_from(Some(custom)), custom);
+        assert_eq!(
+            resolve_pinned_git_rev_from(Some("bad-rev; rm -rf /")),
+            PINNED_AIWATCHDOGS_GIT_REV
+        );
+        assert_eq!(
+            resolve_pinned_git_rev_from(Some("5CAD7983F4AC50E33EBCD0B71F186FBAF6B1D23C")),
+            PINNED_AIWATCHDOGS_GIT_REV
+        );
+
+        // When running inside a Git checkout, confirm PINNED_AIWATCHDOGS_GIT_REV resolves to a real commit
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        if repo_root.join(".git").exists() {
+            let out = std::process::Command::new("git")
+                .args(["cat-file", "-t", PINNED_AIWATCHDOGS_GIT_REV])
+                .current_dir(&repo_root)
+                .output()
+                .expect("git cat-file");
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "commit",
+                "PINNED_AIWATCHDOGS_GIT_REV ({PINNED_AIWATCHDOGS_GIT_REV}) must be a valid commit in repo"
+            );
+        }
     }
 }

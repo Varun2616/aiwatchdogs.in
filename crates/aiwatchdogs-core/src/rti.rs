@@ -23,6 +23,12 @@ const CENTRAL_PORTAL_WARNING: &str =
 const UT_PORTAL_WARNING: &str =
     "Do NOT file Union Territory Administration RTI applications on the Central Ministries portal (rtionline.gov.in) unless the subject belongs to a Central Ministry (e.g. Delhi Police / DDA); file through the concerned UT portal or UT Public Information Officer (PIO).";
 
+/// Marker prepended to RTI draft text whenever the draft or parent finding is on editorial hold.
+pub const EDITORIAL_HOLD_BANNER_TAG: &str = "[EDITORIAL HOLD — DO NOT FILE]";
+
+/// Default editorial hold warning embedded when a held RTI draft has no custom notice text.
+pub const DEFAULT_EDITORIAL_HOLD_NOTICE: &str = "This RTI draft is under editorial review and may contain outdated or unverified figures. Do not copy, download, or submit this application until the editorial hold is lifted.";
+
 /// Metadata for an Indian State or Union Territory RTI filing authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StateRtiInfo {
@@ -505,16 +511,45 @@ const CENTRAL_AUTHORITY_CUES: &[&str] = &[
     "krishna water disputes tribunal",
 ];
 
-const UNION_JURISDICTION_VALUES: &[&str] = &[
-    "",
-    "all-india",
-    "all india",
-    "india",
-    "national",
+const EXPLICIT_UNION_JURISDICTION_VALUES: &[&str] = &[
     "union",
     "union of india",
     "central",
     "government of india",
+];
+
+const BROAD_INDIA_JURISDICTION_VALUES: &[&str] = &["all-india", "all india", "india", "national"];
+
+/// Cues indicating a local, municipal, district, or state-level public authority that must NOT
+/// default to the Central Ministries portal (`rtionline.gov.in`) when jurisdiction is missing or broad.
+const LOCAL_OR_STATE_AUTHORITY_CUES: &[&str] = &[
+    "municipal corporation",
+    "municipality",
+    "nagar nigam",
+    "nagar palika",
+    "nagar parishad",
+    "gram panchayat",
+    "zilla parishad",
+    "zila parishad",
+    "panchayat samiti",
+    "panchayat",
+    "block development",
+    "district collector",
+    "district magistrate",
+    "collectorate",
+    "tehsildar",
+    "taluka",
+    "district court",
+    "sessions court",
+    "high court",
+    "urban local body",
+    "water supply and sewerage board",
+    "jal board",
+    "metropolitan development authority",
+    "state electricity",
+    "state transport",
+    "state public service commission",
+    "state information commission",
 ];
 
 /// Ordered longest-first alias list built once from `STATE_RTI_REGISTRY`.
@@ -735,6 +770,71 @@ fn is_central_authority_text(text: &str) -> bool {
         .any(|cue| lower.contains(cue))
 }
 
+fn is_local_or_state_authority_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    LOCAL_OR_STATE_AUTHORITY_CUES
+        .iter()
+        .any(|cue| lower.contains(cue))
+}
+
+/// Return `true` when a serialized finding indicates an active editorial hold, retraction,
+/// dispute, or quarantine where its RTI draft must not be filed without review.
+pub fn is_finding_under_editorial_hold(finding: &Value) -> bool {
+    if finding
+        .get("editorial_hold")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || finding
+            .get("quarantined")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    let status_low = val_str(finding, "status")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ed_low = val_str(finding, "editorial_status")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        status_low.as_str(),
+        "editorial_hold"
+            | "under_review"
+            | "under_editorial_review"
+            | "retracted"
+            | "retracted_false_positive"
+            | "disputed"
+            | "quarantined"
+    ) || matches!(
+        ed_low.as_str(),
+        "editorial_hold" | "under_review" | "retracted" | "quarantined"
+    )
+}
+
+/// Idempotently prepend a prominent editorial-hold notice banner to an RTI draft body so
+/// copied, downloaded, or API-returned text can never omit the hold warning.
+pub fn apply_editorial_hold_notice(body_text: &str, editorial_notice: Option<&str>) -> String {
+    let trimmed_body = body_text.trim();
+    if trimmed_body.starts_with(EDITORIAL_HOLD_BANNER_TAG) {
+        return trimmed_body.to_string();
+    }
+    let cleaned_notice = editorial_notice
+        .map(|n| clean_single_line(Some(n), 320, ""))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| DEFAULT_EDITORIAL_HOLD_NOTICE.to_string());
+    let header = format!(
+        "{EDITORIAL_HOLD_BANNER_TAG}\nNotice: {cleaned_notice}\n================================================================"
+    );
+    if trimmed_body.is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{trimmed_body}")
+    }
+}
+
 fn title_case_region(s: &str) -> String {
     s.split_whitespace()
         .map(|w| {
@@ -805,14 +905,18 @@ pub fn resolve_rti_jurisdiction_with_authority(
             // Check explicit Central authority cues BEFORE state/UT aliases so Central PSUs
             // and banks naming a state/city (Punjab National Bank, Bank of Maharashtra, etc.)
             // never misroute to a State portal.
-            let combined_auth = format!("{suggested_text} {entity_text}");
+            let combined_auth = format!("{authority_text} {suggested_text} {entity_text}");
             if is_central_authority_text(combined_auth.trim()) {
                 explicit_central = true;
             } else {
                 region = match_region(raw_jurisdiction)
                     .or_else(|| match_region(suggested_text))
                     .or_else(|| match_region(entity_text));
-                if region.is_none() && UNION_JURISDICTION_VALUES.contains(&jur_lower.as_str()) {
+                if region.is_none()
+                    && (EXPLICIT_UNION_JURISDICTION_VALUES.contains(&jur_lower.as_str())
+                        || (BROAD_INDIA_JURISDICTION_VALUES.contains(&jur_lower.as_str())
+                            && !is_local_or_state_authority_text(combined_auth.trim())))
+                {
                     explicit_central = true;
                 }
             }
@@ -1026,11 +1130,268 @@ fn methodology_records(code: &str) -> Vec<String> {
             "Certified copies of archived electronic PDFs or current working official URLs for any public budget, tender, or statutory disclosure document reported broken or inaccessible on the portal.",
             "Certified copy of the Web Information Manager (WIM) designation and latest website accessibility/uptime review note on record.",
         ],
-        _ => &[
-            "Certified copies of the administrative approval and financial sanction order for the referenced public expenditure record.",
-            "Certified copies of the evaluation committee minutes, comparative statement, and utilization or completion certificate on file.",
-            "Certified copies of proactive disclosure records published under Section 4(1)(b) of the RTI Act, 2005 for the referenced activity.",
-        ],
+        _ => return Vec::new(),
+    };
+    slice.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn contains_any_cue(haystack: &str, cues: &[&str]) -> bool {
+    cues.iter().any(|c| haystack.contains(c))
+}
+
+fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<String> {
+    let direct = methodology_records(method_code);
+    if !direct.is_empty() {
+        return direct;
+    }
+
+    let slug = val_str(finding, "mission_slug")
+        .or_else(|| val_str(finding, "project_slug"))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let pillar = val_str(finding, "pillar").unwrap_or("").to_ascii_lowercase();
+    let title = val_str(finding, "title").unwrap_or("").to_ascii_lowercase();
+    let summary = val_str(finding, "summary").unwrap_or("").to_ascii_lowercase();
+    let entity = val_str(finding, "entity_name").unwrap_or("").to_ascii_lowercase();
+    let authority = val_str(finding, "suggested_authority")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let rule = val_str(finding, "rule_triggered")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let combined = format!("{slug} {pillar} {title} {summary} {entity} {authority} {rule}");
+
+    let slice: &[&str] = if slug.contains("bench")
+        || pillar == "justice"
+        || contains_any_cue(
+            &combined,
+            &[
+                "judicial",
+                "judiciary",
+                "high court",
+                "district court",
+                "supreme court",
+                "judge",
+                "judges",
+                "court infrastructure",
+                "njdg",
+                "ecourts",
+                "collegium",
+                "tribunal",
+            ],
+        ) {
+        &[
+            "Certified copies of the latest sanctioned strength, working strength, and vacancy statements (court-wise / cadre-wise) for the referenced judicial posts and reporting period.",
+            "Certified copies of pending recruitment, appointment recommendation status abstracts, and court infrastructure / eCourts fund-utilization progress statements held on record (excluding personal data exempt under Section 8(1)(j)).",
+            "Certified copies of proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 regarding judicial vacancies, case pendency, and court infrastructure timelines.",
+        ]
+    } else if slug.contains("lecture-hall")
+        || contains_any_cue(
+            &combined,
+            &[
+                "faculty",
+                "university",
+                "universities",
+                "scholarship",
+                "fellowship",
+                "iit",
+                "nit",
+                "iim",
+                "higher education",
+                "academic",
+            ],
+        ) {
+        &[
+            "Certified copies of sanctioned versus filled faculty and teaching staff strength statements (department-wise and category-wise) along with recruitment advertisement status for the referenced institution(s).",
+            "Certified copies of scholarship or fellowship fund-release statements, pending disbursement counts, and recorded administrative reasons for delays for the referenced academic year.",
+            "Certified copies of statutory proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 for the referenced educational institution or scholarship scheme.",
+        ]
+    } else if slug.contains("doctor")
+        || contains_any_cue(
+            &combined,
+            &[
+                "doctor",
+                "specialist",
+                "nhm",
+                "national health mission",
+                "hospital",
+                "primary health",
+                "community health",
+                "medical officer",
+                "rural health statistics",
+            ],
+        ) {
+        &[
+            "Certified copies of sanctioned versus in-position staffing statements for doctors, specialists, and paramedical personnel at the referenced public health facilities or districts.",
+            "Certified copies of National Health Mission (NHM) / health programme fund releases, expenditure statements, and unspent balance reconciliations for the referenced fiscal year.",
+            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding public health staffing and recruitment drives.",
+        ]
+    } else if slug.contains("right-to-wait")
+        || contains_any_cue(
+            &combined,
+            &[
+                "rti rejection",
+                "information commission",
+                "pending appeal",
+                "second appeal",
+                "section 20",
+                "section 4(1)(b)",
+            ],
+        ) {
+        &[
+            "Certified copies of annual RTI statistical returns showing applications received, section-wise rejections, pending first and second appeals, and penalties imposed or recovered under Section 20 for the referenced period.",
+            "Certified copies of Section 4(1)(b) proactive disclosure audit reports and compliance action-taken notes for the referenced public authority.",
+            "Certified copies of published official URLs or archival documents corresponding to the referenced public disclosure records.",
+        ]
+    } else if slug.contains("off-the-tracks")
+        || contains_any_cue(
+            &combined,
+            &[
+                "railway",
+                "rrsk",
+                "rashtriya rail sanraksha",
+                "derailment",
+                "loco pilot",
+                "zonal railway",
+            ],
+        ) {
+        &[
+            "Certified copies of sanctioned versus working strength and vacancy statements for safety-category posts across the referenced Railway zone(s) or division(s).",
+            "Certified copies of Rashtriya Rail Sanraksha Kosh (RRSK) / railway safety budget allocations, actual expenditure statements, and unspent balance notes for the referenced fiscal year.",
+            "Certified copies of Commissioner of Railway Safety (CRS) / CAG safety audit Action Taken Notes (ATNs) and safety compliance circulars published under Section 4(1)(b) of the RTI Act, 2005.",
+        ]
+    } else if slug.contains("highway")
+        || slug.contains("black-spot")
+        || slug.contains("metro")
+        || pillar == "infra"
+        || contains_any_cue(
+            &combined,
+            &[
+                "highway",
+                "blackspot",
+                "black spot",
+                "road crash",
+                "accident",
+                "metro rail",
+                "corridor",
+                "expressway",
+            ],
+        ) {
+        &[
+            "Certified copies of the official project / blackspot inventory, baseline schedule, and latest physical milestone or rectification status report for the referenced corridor or stretch.",
+            "Certified copies of safety audit inspection reports, independent engineer progress abstracts, and revised completion timeline approvals on record.",
+            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 showing sanctioned outlay, releases, and physical progress for the referenced infrastructure works.",
+        ]
+    } else if slug.contains("fined-on-paper")
+        || contains_any_cue(
+            &combined,
+            &[
+                "ngt",
+                "national green tribunal",
+                "pollution",
+                "environmental compensation",
+                "cpcb",
+                "spcb",
+                "effluent",
+                "air quality",
+            ],
+        ) {
+        &[
+            "Certified copies of environmental compensation / penalty demand registers showing amounts imposed, collected, and pending recovery pursuant to NGT, CPCB, or SPCB directions.",
+            "Certified copies of compliance affidavits, inspection monitoring reports, and enforcement action-taken status filed for the referenced pollution orders.",
+            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding environmental penalty recovery and remediation fund utilization.",
+        ]
+    } else if slug.contains("written-off")
+        || contains_any_cue(
+            &combined,
+            &[
+                "write-off",
+                "written off",
+                "ibc",
+                "haircut",
+                "insolvency",
+                "npa",
+                "scheduled commercial bank",
+            ],
+        ) {
+        &[
+            "Certified copies of aggregate (institution-level, non-personal) statements of loan write-offs, recoveries against written-off accounts, and IBC resolution realization percentages for the referenced reporting period (excluding third-party borrower data exempt under Section 8(1)(d)/(j)).",
+            "Certified copies of published RBI / IBBI statistical abstracts or parliamentary reply backup tables underlying the referenced aggregate figures.",
+            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding aggregate recovery performance.",
+        ]
+    } else if slug.contains("sewer-death")
+        || contains_any_cue(
+            &combined,
+            &[
+                "sewer",
+                "manual scavenging",
+                "septic tank",
+                "safai karamchari",
+                "namaste scheme",
+            ],
+        ) {
+        &[
+            "Certified copies of official district/state survey counts of manual scavengers and recorded hazardous sewer/septic-tank cleaning fatalities for the referenced period.",
+            "Certified copies of statutory compensation disbursement status statements and rehabilitation/mechanization scheme expenditure records pursuant to the 2013 Act and Supreme Court directions (with personal PII redacted under Section 8(1)(j)).",
+            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 regarding monitoring committee meetings and compliance reports.",
+        ]
+    } else if slug.contains("cess-without-benefit")
+        || slug.contains("smart-on-paper")
+        || pillar == "scheme"
+        || contains_any_cue(
+            &combined,
+            &[
+                "bocw",
+                "construction worker",
+                "district mineral",
+                "dmf",
+                "smart cit",
+                "amrut",
+                "cess",
+            ],
+        ) {
+        &[
+            "Certified copies of statutory cess, grant, or scheme-wise receipts, transfers, actual beneficiary/project expenditure, and closing unspent balance statements for the referenced period.",
+            "Certified copies of physical progress dashboards, project completion status sheets, and official review meeting minutes explaining delays or under-utilization.",
+            "Certified copies of proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 for the referenced public welfare or urban scheme.",
+        ]
+    } else if slug.contains("flagged-and-forgotten")
+        || (pillar == "audit" && contains_any_cue(&combined, &["cag", "audit para", "audit report", "atn"]))
+    {
+        &[
+            "Certified copy of the latest Action Taken Note (ATN) submitted to the Audit Office / APMS addressing the referenced CAG Audit Report paragraph.",
+            "Certified copies of recovery status statements, reconciliation abstracts, or PAC Action Taken Replies (ATRs) held on file for the referenced audit observation.",
+            "Certified copies of proactive disclosures under Section 4(1)(b) of the RTI Act, 2005 relating to settlement of the referenced audit paragraph.",
+        ]
+    } else if pillar == "procurement"
+        || slug.contains("procurement")
+        || contains_any_cue(&combined, &["tender", "procurement", "bidder", "award of contract"])
+    {
+        &[
+            "Certified copies of the tender notice, bid comparative statement, and competent authority sanction or award order for the referenced procurement record.",
+            "Certified copies of Evaluation Committee minutes, audit observations (if any), and payment/reconciliation abstracts on record.",
+            "Certified copies of proactive procurement disclosures published under Section 4(1)(b) of the RTI Act, 2005.",
+        ]
+    } else if pillar == "budget"
+        || contains_any_cue(&combined, &["budget", "subsidy", "subsidies", "appropriation", "expenditure"])
+    {
+        &[
+            "Certified copies of the approved Budget Estimate (BE), Revised Estimate (RE), and Actual expenditure / disbursement statements for the referenced head or scheme.",
+            "Certified copies of surrender orders, re-appropriation memos, or finance reconciliation notes explaining material variances or unspent balances.",
+            "Certified copies of proactive fiscal disclosures published under Section 4(1)(b) of the RTI Act, 2005 for the referenced fiscal year.",
+        ]
+    } else if pillar == "disclosure" {
+        &[
+            "Certified copies of the official published source report, dataset, or circular referenced in this record along with its authoritative portal URL.",
+            "Certified copies of any errata, corrigenda, or departmental status updates issued after publication of the referenced record.",
+            "Certified copies of proactive disclosures maintained under Section 4(1)(b) of the RTI Act, 2005 for the referenced subject.",
+        ]
+    } else {
+        &[
+            "Certified copies of the official published source dataset, statistical statement, or underlying administrative record cited for the referenced finding.",
+            "Certified copies of any official reconciliation note, corrigendum, status update, or departmental action-taken summary held on record for the referenced matter.",
+            "Certified copies of proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 covering the referenced subject and reporting period.",
+        ]
     };
     slice.iter().map(|s| (*s).to_string()).collect()
 }
@@ -1205,7 +1566,7 @@ pub fn generate_rti_draft(
         finding,
         (!cleaned_override.is_empty()).then_some(cleaned_override.as_str()),
     );
-    let jurisdiction = clean_single_line(Some(&resolved.jurisdiction), 100, "Union of India");
+    let jurisdiction = clean_single_line(Some(&resolved.jurisdiction), 100, "Unresolved Jurisdiction");
     let jurisdiction_level = resolved.jurisdiction_level.clone();
     let pio_title = resolved.pio_title.clone();
     let portal_url = resolved.portal_url.clone();
@@ -1220,7 +1581,7 @@ pub fn generate_rti_draft(
         cleaned_entity
     };
     let method_code =
-        clean_single_line(val_str(finding, "methodology_code"), 16, "M1").to_ascii_uppercase();
+        clean_single_line(val_str(finding, "methodology_code"), 16, "").to_ascii_uppercase();
 
     let exposure_inr = finding
         .get("monetary_exposure_inr")
@@ -1237,9 +1598,14 @@ pub fn generate_rti_draft(
         .unwrap_or(0.0);
 
     let cpio_designation = clean_single_line(Some(&format!("{pio_title}, {authority}")), 220, "");
-    let requested_records = methodology_records(&method_code);
+    let requested_records = requested_records_for_finding(&method_code, finding);
     let ref_ids = extract_reference_ids(finding);
     let exposure_str = format_inr(exposure_inr);
+    let exposure_clause = if exposure_inr > 0.0 {
+        format!("; noted record figure approx. {exposure_str}")
+    } else {
+        String::new()
+    };
 
     let raw_subject = format!(
         "RTI Application u/s 6(1) for certified public records regarding {entity_name} ({fiscal_year}, Ref: {ref_ids})"
@@ -1274,7 +1640,18 @@ pub fn generate_rti_draft(
         _ => "Public Authority",
     };
 
-    let body_middle = vec![
+    let mut body_middle: Vec<String> = Vec::new();
+    if is_finding_under_editorial_hold(finding) {
+        let notice = val_str(finding, "editorial_notice")
+            .or_else(|| val_str(finding, "editorial_warning"))
+            .map(|n| clean_single_line(Some(n), 240, ""))
+            .filter(|n| !n.is_empty() && scan_forbidden_terms(n).is_empty())
+            .unwrap_or_else(|| DEFAULT_EDITORIAL_HOLD_NOTICE.to_string());
+        body_middle.push(EDITORIAL_HOLD_BANNER_TAG.to_string());
+        body_middle.push(format!("Notice: {notice}"));
+        body_middle.push(String::new());
+    }
+    body_middle.extend([
         "To,".to_string(),
         format!("The {cpio_designation}"),
         format!("Jurisdiction: {jurisdiction} ({authority_level_label})"),
@@ -1285,13 +1662,13 @@ pub fn generate_rti_draft(
         "Sir/Madam,".to_string(),
         String::new(),
         format!(
-            "Under Section 6(1) read with Section 2(f) and Section 4(1)(b) of the Right to Information Act, 2005, I respectfully request certified copies (electronic PDF or photocopy) of the following existing public records held by {authority} pertaining to {entity_name} for {fiscal_year} (Reference IDs: {ref_ids}; noted record figure approx. {exposure_str}):"
+            "Under Section 6(1) read with Section 2(f) and Section 4(1)(b) of the Right to Information Act, 2005, I respectfully request certified copies (electronic PDF or photocopy) of the following existing public records held by {authority} pertaining to {entity_name} for {fiscal_year} (Reference IDs: {ref_ids}{exposure_clause}):"
         ),
         String::new(),
         numbered_records,
         String::new(),
         "Where any sought record is already proactively published under Section 4(1)(b), kindly provide the exact official URL and document reference.".to_string(),
-    ];
+    ]);
 
     let mut mandatory_footer = vec![format!(
         "Fee & Timeline Note: Prescribed fee: {fee_rules}. Kindly furnish the requested information within the statutory period of 30 days under Section 7(1), or transfer under Section 6(3) within 5 days if held by another public authority. Details of the First Appellate Authority under Section 19(1) may also be indicated in the reply."
@@ -1493,5 +1870,161 @@ mod tests {
             assert!(draft.word_count <= MAX_RTI_WORDS);
             assert!(scan_forbidden_terms(&draft.body_text).is_empty());
         }
+    }
+
+    #[test]
+    fn d69_missing_jurisdiction_local_matter_never_routes_to_union_portal() {
+        for entity in [
+            "Indore Municipal Corporation",
+            "Gram Panchayat Rampur",
+            "District Collectorate, Unlisted District",
+            "Unlisted Town Urban Local Body",
+        ] {
+            let res = resolve_rti_jurisdiction(&json!({
+                "jurisdiction": "",
+                "entity_name": entity,
+            }));
+            assert_eq!(res.jurisdiction_level, "unresolved", "entity={entity}");
+            assert_eq!(res.portal_url, "", "must not route to rtionline.gov.in: {entity}");
+            assert_eq!(res.filing_mode, "verify_jurisdiction");
+            assert!(res.central_portal_warning.is_some());
+
+            let draft = generate_rti_draft(
+                &json!({
+                    "entity_name": entity,
+                    "methodology_code": "S1",
+                    "fiscal_year": "FY2025-26",
+                }),
+                None,
+            )
+            .expect("draft");
+            assert_eq!(draft.jurisdiction_level, "unresolved");
+            assert_eq!(draft.rti_portal_url, "");
+            assert!(!draft.body_text.contains("Online Filing Portal: https://rtionline.gov.in"));
+            assert!(draft.central_portal_warning.is_some());
+        }
+
+        // Broad "India" / "All India" with a local municipal or judicial entity must also stay unresolved
+        let broad_local = resolve_rti_jurisdiction(&json!({
+            "jurisdiction": "All India",
+            "entity_name": "Surat Municipal Corporation",
+        }));
+        assert_eq!(broad_local.jurisdiction_level, "unresolved");
+        assert_eq!(broad_local.portal_url, "");
+
+        // Explicit Central ministry with empty jurisdiction STILL routes to Union
+        let central = resolve_rti_jurisdiction(&json!({
+            "jurisdiction": "",
+            "entity_name": "Ministry of Finance",
+        }));
+        assert_eq!(central.jurisdiction_level, "union");
+        assert_eq!(central.portal_url, CENTRAL_RTI_PORTAL_URL);
+    }
+
+    #[test]
+    fn d70_s1_r1_x1_and_empty_methodology_match_domain_records() {
+        // Judicial vacancy S1 finding (empty-benches) must request vacancy/court records, NOT procurement minutes
+        let judicial = generate_rti_draft(
+            &json!({
+                "mission_slug": "empty-benches",
+                "pillar": "justice",
+                "methodology_code": "S1",
+                "title": "Judicial Vacancies in District Judiciary",
+                "entity_name": "Department of Justice, Ministry of Law and Justice",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26",
+                "monetary_exposure_inr": 0.0
+            }),
+            None,
+        )
+        .expect("judicial draft");
+        assert!(
+            judicial.body_text.contains("sanctioned strength, working strength, and vacancy statements"),
+            "got:\n{}",
+            judicial.body_text
+        );
+        assert!(!judicial.body_text.to_ascii_lowercase().contains("evaluation committee minutes"));
+        assert!(!judicial.body_text.to_ascii_lowercase().contains("single-tender"));
+        assert!(!judicial.body_text.contains("recorded public outlay"));
+        assert!(judicial.word_count <= MAX_RTI_WORDS);
+        assert!(scan_forbidden_terms(&judicial.body_text).is_empty());
+
+        // Other active S1/R1/X1 domains
+        for (slug, pillar, method, expected) in [
+            ("empty-lecture-halls", "scheme", "S1", "faculty and teaching staff strength"),
+            ("no-doctor-on-duty", "scheme", "S1", "doctors, specialists, and paramedical"),
+            ("right-to-wait", "disclosure", "S1", "annual RTI statistical returns"),
+            ("off-the-tracks", "audit", "S1", "Rashtriya Rail Sanraksha Kosh"),
+            ("deadly-highways", "infra", "S1", "blackspot inventory"),
+            ("fined-on-paper", "audit", "R1", "environmental compensation"),
+            ("written-off-never-recovered", "audit", "X1", "loan write-offs"),
+            ("sewer-deaths-vs-manual-scavenging-count", "scheme", "S1", "manual scavengers"),
+            ("cess-without-benefit", "budget", "S1", "statutory cess, grant, or scheme-wise"),
+            ("flagged-and-forgotten", "audit", "S1", "Action Taken Note (ATN)"),
+        ] {
+            let draft = generate_rti_draft(
+                &json!({
+                    "mission_slug": slug,
+                    "pillar": pillar,
+                    "methodology_code": method,
+                    "entity_name": "Ministry of Statistics",
+                    "jurisdiction": "Union of India",
+                    "fiscal_year": "FY2025-26",
+                }),
+                None,
+            )
+            .expect("domain draft");
+            assert!(
+                draft.body_text.contains(expected),
+                "slug={slug} expected={expected:?} got:\n{}",
+                draft.body_text
+            );
+            assert!(draft.word_count <= MAX_RTI_WORDS);
+            assert!(scan_forbidden_terms(&draft.body_text).is_empty());
+        }
+
+        // Empty methodology_code must NOT default to M1 single-tender procurement minutes
+        let empty_method = generate_rti_draft(
+            &json!({
+                "methodology_code": "",
+                "entity_name": "Ministry of Culture",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26",
+            }),
+            None,
+        )
+        .expect("empty method draft");
+        assert!(!empty_method.body_text.to_ascii_lowercase().contains("single-tender"));
+        assert!(!empty_method.body_text.to_ascii_lowercase().contains("evaluation committee minutes"));
+        assert!(empty_method.body_text.contains("official published source dataset"));
+    }
+
+    #[test]
+    fn d71_editorial_hold_notice_embedded_and_idempotent() {
+        let held = generate_rti_draft(
+            &json!({
+                "methodology_code": "UB1",
+                "status": "editorial_hold",
+                "editorial_notice": "Figures under verification against revised Appropriation Accounts.",
+                "entity_name": "Ministry of Finance",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2024-25",
+            }),
+            None,
+        )
+        .expect("held draft");
+        assert!(held.body_text.starts_with(EDITORIAL_HOLD_BANNER_TAG));
+        assert!(held.body_text.contains("Figures under verification"));
+        assert!(held.word_count <= MAX_RTI_WORDS);
+
+        let wrapped = apply_editorial_hold_notice("To,\nThe CPIO", Some("Do not file pending re-audit."));
+        assert!(wrapped.starts_with(EDITORIAL_HOLD_BANNER_TAG));
+        assert!(wrapped.contains("Do not file pending re-audit."));
+        assert!(wrapped.contains("To,\nThe CPIO"));
+        // Idempotent when applied twice
+        assert_eq!(apply_editorial_hold_notice(&wrapped, Some("Other")), wrapped);
+        // Uses default notice when empty
+        let fallback = apply_editorial_hold_notice("To,\nThe CPIO", Some("   "));
+        assert!(fallback.contains(DEFAULT_EDITORIAL_HOLD_NOTICE));
     }
 }
