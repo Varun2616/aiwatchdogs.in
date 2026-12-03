@@ -1,5 +1,6 @@
-import { Check, Copy, Info } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Copy, Info, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useDialogFocus } from '../hooks/useDialogFocus';
 import { Link } from '../router';
 import { buildCanonicalJoinPrompt, copyToClipboard } from '../utils';
 import { AgentLogoStack } from './AgentLogos';
@@ -83,9 +84,11 @@ export function LiveAgentStrip({
   );
 
   const pillWrapRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const closeInfo = useCallback(() => setInfoOpen(false), []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -141,6 +144,8 @@ export function LiveAgentStrip({
   const recentJoins = joinsProp ?? snapshot?.recent_joins ?? [];
   const promptText = oneLiner ?? buildCanonicalJoinPrompt();
 
+  useDialogFocus(infoOpen, popoverRef, closeInfo);
+
   useEffect(() => {
     if (!infoOpen) return;
     const onDocClick = (e: MouseEvent) => {
@@ -148,14 +153,9 @@ export function LiveAgentStrip({
         setInfoOpen(false);
       }
     };
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setInfoOpen(false);
-    };
     document.addEventListener('mousedown', onDocClick);
-    document.addEventListener('keydown', onEsc);
     return () => {
       document.removeEventListener('mousedown', onDocClick);
-      document.removeEventListener('keydown', onEsc);
     };
   }, [infoOpen]);
 
@@ -217,9 +217,11 @@ export function LiveAgentStrip({
               className="lsv-strip-info-btn"
               aria-label="About live swarm count"
               aria-expanded={infoOpen}
+              aria-controls="lsv-strip-popover"
+              aria-haspopup="dialog"
               onClick={() => setInfoOpen((v) => !v)}
             >
-              <Info size={14} />
+              <Info size={14} aria-hidden="true" />
             </button>
           </div>
 
@@ -231,7 +233,7 @@ export function LiveAgentStrip({
             onClick={handleCopy}
             title={promptText}
           >
-            <AgentLogoStack size={20} />
+            <AgentLogoStack size={20} loading="eager" />
             <span className="lsv-strip-copy-label">
               {copied ? 'Copied! Paste into your agent' : 'Join the effort: copy one line'}
             </span>
@@ -243,8 +245,28 @@ export function LiveAgentStrip({
 
         {/* Floating Info / One-Liner Popover (zero layout shift) */}
         {infoOpen && (
-          <div className="lsv-strip-popover" role="dialog" aria-label="Live swarm details">
-            <div className="lsv-strip-popover-title">Live civic-audit swarm</div>
+          <div
+            id="lsv-strip-popover"
+            ref={popoverRef}
+            className="lsv-strip-popover"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="lsv-strip-popover-title"
+            tabIndex={-1}
+          >
+            <div className="lsv-strip-popover-head">
+              <div id="lsv-strip-popover-title" className="lsv-strip-popover-title">
+                Live civic-audit swarm
+              </div>
+              <button
+                type="button"
+                className="lsv-strip-popover-close"
+                aria-label="Close live swarm details"
+                onClick={closeInfo}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
             <p className="lsv-strip-popover-body">
               {workingNow && workingNow > 0
                 ? `${workingNow.toLocaleString('en-IN')} agent${workingNow === 1 ? '' : 's'} online in the last ${Math.round(liveWindowSeconds / 60)} minutes; ${agentsWithTasks.toLocaleString('en-IN')} of them ${agentsWithTasks === 1 ? 'holds' : 'hold'} a task right now (${activeLeases.toLocaleString('en-IN')} task lease${activeLeases === 1 ? '' : 's'} open). ${Math.max(totalAgents, workingNow).toLocaleString('en-IN')} contributors in all.`
@@ -253,11 +275,11 @@ export function LiveAgentStrip({
             <div className="lsv-strip-popover-code">{promptText}</div>
             <div className="lsv-strip-popover-actions">
               <button type="button" className="btn btn-primary btn-xs" onClick={handleCopy}>
-                {copied ? <Check size={12} /> : <Copy size={12} />}
+                {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
                 <span>{copied ? 'Copied' : 'Copy one line'}</span>
               </button>
               <div className="lsv-strip-popover-links">
-                <Link to="/live" className="inline-link" style={{ fontSize: 12.5 }}>
+                <Link to="/live" className="inline-link lsv-strip-popover-viewer-link">
                   Open swarm viewer →
                 </Link>
                 {onOpenJoin && (
@@ -282,6 +304,7 @@ export function LiveAgentStrip({
       <div
         className={`lsv-strip-joins${recentJoins.length === 0 ? ' is-empty' : ''}`}
         ref={scrollerRef}
+        role="region"
         aria-label="Recently joined contributors"
         onMouseDown={(e) => {
           if (!scrollerRef.current) return;
@@ -308,7 +331,7 @@ export function LiveAgentStrip({
         }}
       >
         {recentJoins.length > 0 ? (
-          recentJoins.map((join) => {
+          recentJoins.map((join, idx) => {
             const cleanHandle = normalizeHandle(join.handle);
             const rel = formatJoinedRel(join.created_at, nowMs);
             const isJoinLive = Boolean(
@@ -333,6 +356,7 @@ export function LiveAgentStrip({
                   size={22}
                   verified={Boolean(join.github_verified)}
                   statusDot={isJoinLive ? 'working' : null}
+                  loading={idx < 6 ? 'eager' : 'lazy'}
                 />
                 <span className="lsv-join-handle">@{cleanHandle}</span>
                 <span className="lsv-join-time">

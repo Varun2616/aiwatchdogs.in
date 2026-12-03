@@ -11,7 +11,8 @@ const webDir = path.resolve(__dirname, '..');
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p8-web-test-'));
 const utilsOut = path.join(tmpDir, 'utils.mjs');
-const visualsOut = path.join(tmpDir, 'ProjectVisuals.mjs');
+const visualsOut = path.join(tmpDir, 'SovereignLiesVisualiser.mjs');
+const helpersOut = path.join(tmpDir, 'p8Helpers.mjs');
 const clientOut = path.join(tmpDir, 'client.mjs');
 const tagsOut = path.join(tmpDir, 'tags.mjs');
 const webmcpOut = path.join(tmpDir, 'webmcp.mjs');
@@ -59,13 +60,20 @@ await Promise.all([
     outfile: utilsOut,
   }),
   esbuild.build({
-    entryPoints: [path.join(webDir, 'src/components/ProjectVisuals.tsx')],
+    entryPoints: [path.join(webDir, 'src/components/visuals/SovereignLiesVisualiser.tsx')],
     bundle: true,
     format: 'esm',
     platform: 'neutral',
     jsx: 'automatic',
     outfile: visualsOut,
     plugins: [uiStubPlugin],
+  }),
+  esbuild.build({
+    entryPoints: [path.join(webDir, 'src/components/visuals/p8Helpers.ts')],
+    bundle: true,
+    format: 'esm',
+    platform: 'neutral',
+    outfile: helpersOut,
   }),
   esbuild.build({
     entryPoints: [path.join(webDir, 'src/api/client.ts')],
@@ -91,7 +99,12 @@ await Promise.all([
 ]);
 
 const utilsMod = await import(pathToFileURL(utilsOut).href);
-const visualsMod = await import(pathToFileURL(visualsOut).href);
+const { loadWebModule } = await import('./helpers/renderHarness.mjs');
+const visualsMod = {
+  ...(await import(pathToFileURL(helpersOut).href)),
+  ...(await import(pathToFileURL(visualsOut).href)),
+  ...(await loadWebModule('src/components/ProjectVisuals.tsx')),
+};
 const clientMod = await import(pathToFileURL(clientOut).href);
 const tagsMod = await import(pathToFileURL(tagsOut).href);
 const webmcpMod = await import(pathToFileURL(webmcpOut).href);
@@ -456,7 +469,7 @@ test('SovereignLiesVisualiser helpers normalize tiers, 7 mechanisms, categories,
 
   // Regression guards for zero-done bar width, leads-only mechanism bar, singular/plural labels, numeric year formatting, and clipped card delta
   const visualsSrcCheck = fs.readFileSync(
-    path.join(webDir, 'src/components/ProjectVisuals.tsx'),
+    path.join(webDir, 'src/components/visuals/SovereignLiesVisualiser.tsx'),
     'utf8',
   );
   assert.match(visualsSrcCheck, /donePct > 0 \?/);
@@ -601,11 +614,11 @@ test('P8 frontend copy strictly complies with BNS Sec 356 neutrality rules (zero
     );
   }
 
-  // Also scan P8 section of ProjectVisuals.tsx and BriefPage.tsx
-  const visualsSrc = fs.readFileSync(path.join(webDir, 'src/components/ProjectVisuals.tsx'), 'utf8');
-  const p8Start = visualsSrc.indexOf('/* ---------- 3H. P8 Sovereign Lies');
-  assert.ok(p8Start > 0);
-  const p8VisualsSlice = visualsSrc.slice(p8Start);
+  // Also scan P8 visualiser modules and BriefPage.tsx
+  const p8VisualsSlice =
+    fs.readFileSync(path.join(webDir, 'src/components/visuals/p8Helpers.ts'), 'utf8') +
+    '\n' +
+    fs.readFileSync(path.join(webDir, 'src/components/visuals/SovereignLiesVisualiser.tsx'), 'utf8');
   assert.equal(forbidden.test(p8VisualsSlice), false, 'Forbidden accusatory term found in P8 visualiser code');
 
   const briefSrc = fs.readFileSync(path.join(webDir, 'src/pages/BriefPage.tsx'), 'utf8');

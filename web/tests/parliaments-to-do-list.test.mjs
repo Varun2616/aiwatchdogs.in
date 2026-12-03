@@ -57,7 +57,7 @@ await Promise.all([
     outfile: utilsOut,
   }),
   esbuild.build({
-    entryPoints: [path.join(webDir, 'src/components/ProjectVisuals.tsx')],
+    entryPoints: [path.join(webDir, 'src/components/visuals/p6Helpers.ts')],
     bundle: true,
     format: 'esm',
     platform: 'neutral',

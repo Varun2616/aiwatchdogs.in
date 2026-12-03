@@ -106,6 +106,10 @@ export interface GitHubAvatarProps {
   activeRing?: boolean;
   /** Only load the live GitHub avatar when handle ownership has been cryptographically verified. */
   verified?: boolean;
+  /** Image loading hint; defaults to 'lazy' for below-the-fold lists, pass 'eager' for above-the-fold heroes. */
+  loading?: 'lazy' | 'eager';
+  /** Optional browser fetch priority hint. */
+  fetchPriority?: 'high' | 'low' | 'auto';
 }
 
 /**
@@ -122,6 +126,8 @@ export function GitHubAvatar({
   statusDot = null,
   activeRing = false,
   verified = false,
+  loading = 'lazy',
+  fetchPriority,
 }: GitHubAvatarProps) {
   const cleanHandle = normalizeHandle(handle);
   const cacheKey = cleanHandle.toLowerCase();
@@ -146,13 +152,8 @@ export function GitHubAvatar({
   useEffect(() => {
     const img = imgRef.current;
     if (!img || !imgUrl) return;
-    if (img.complete) {
-      if (img.naturalWidth > 0) {
-        setLoadedHandle(cacheKey);
-      } else {
-        FAILED_GITHUB_HANDLES.add(cacheKey);
-        setFailedHandle(cacheKey);
-      }
+    if (img.complete && img.naturalWidth > 0) {
+      setLoadedHandle(cacheKey);
     }
   }, [imgUrl, cacheKey]);
 
@@ -200,7 +201,9 @@ export function GitHubAvatar({
             alt={alt}
             width={size}
             height={size}
+            loading={loading}
             decoding="async"
+            fetchPriority={fetchPriority}
             referrerPolicy="no-referrer"
             className={`lsv-avatar-img${isLoaded ? ' is-loaded' : ''}`}
             onLoad={(e) => {
