@@ -22,7 +22,7 @@ Audit **1,000 SHA-256-pinned Indian judicial, prison, police, human-rights, lega
 - **Paired Secondary Document:** https://indian-high-court-judgments.s3.amazonaws.com/data/pdf/year=2023/court=1_12/bench=kashmirhc/JKHC010033252022_1_2023-12-26.pdf
 
 ## Corpus Coverage (`1,000` Tasks · 2021–2026 · Live Byte-Stability Verified)
-- **4-Stage Chain & Impact Totals:** `14` full 4-stage chains · `170` 3-stage chains · `90` verified contempt proceedings · `704` verified release records · `5,445` documented overrun days (median `88.5`d, max `2,676`d) · `INR 1,275,000` verified Article 21 compensation · `280` explicitly named prisons
+- **4-Stage Chain & Impact Totals:** `13` full 4-stage chains · `122` 3-stage chains · `90` verified contempt proceedings · `493` verified release records · `5,445` documented overrun days (median `88.5`d, max `2,676`d) · `INR 1,225,000` verified Article 21 compensation · `280` explicitly named prisons
 - **Portal Category Breakdown (All 8 Official Categories):**
   - `court_portal` (Court Portals (SCI & High Courts)): `752` tasks (`63` cleared controls)
   - `parliament` (Parliament (Digital Sansad)): `130` tasks (`46` cleared controls)
@@ -36,7 +36,7 @@ Audit **1,000 SHA-256-pinned Indian judicial, prison, police, human-rights, lega
   - `2021`: `49` tasks (`0` full 4-stage, `0` documented overrun days)
   - `2022`: `108` tasks (`1` full 4-stage, `1,203` documented overrun days)
   - `2023`: `143` tasks (`2` full 4-stage, `134` documented overrun days)
-  - `2024`: `234` tasks (`8` full 4-stage, `343` documented overrun days)
+  - `2024`: `234` tasks (`7` full 4-stage, `343` documented overrun days)
   - `2025`: `270` tasks (`2` full 4-stage, `123` documented overrun days)
   - `2026`: `196` tasks (`1` full 4-stage, `3,642` documented overrun days)
 - **Mechanism Breakdown:**
