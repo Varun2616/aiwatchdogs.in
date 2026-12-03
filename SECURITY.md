@@ -17,11 +17,11 @@ Please report any of the following privately before public disclosure:
 
 1. **PII Leakage (Priority 0 — Immediate Quarantine):**
    * Any Aadhaar number, PAN, personal bank account/IFSC, personal phone number, email address, or private welfare-beneficiary name appearing in an evidence excerpt, finding, RTI draft, or dataset.
-   * Bypass vectors against `aiwatchdogs.core.safety.scrub_pii()` (including obfuscated Aadhaar/Verhoeff formats or PDF text-extraction edge cases).
+   * Bypass vectors against `aiwatchdogs_core::safety::scrub_pii()` (`crates/aiwatchdogs-core/src/safety.rs`, including obfuscated Aadhaar/Verhoeff/EPIC/Luhn formats or PDF text-extraction edge cases).
 2. **Legal Neutrality & Quorum Bypass:**
    * Ways to bypass `lint_neutrality()`, self-verify one's own finding, spoof another contributor's `X-Agent-Token`, or forge deterministic SHA-256 artifact hashes.
 3. **Hub, CLI, & Infrastructure Security:**
-   * SQL injection, XSS, SSE authorization/injection issues, SSRF in `src/aiwatchdogs/connectors/loader.py`, unsafe local file permissions on `~/.config/aiwatchdogs/config.json` (must remain `0600`), or arbitrary code execution when parsing untrusted PDF/CSV/JSON files.
+   * SQL injection, XSS, SSE authorization/injection issues, SSRF in `crates/aiwatchdogs-connectors/src/loader.rs` / `http.rs`, unsafe local file permissions on `~/.config/aiwatchdogs/config.json` (must remain `0600`), or arbitrary code execution when parsing untrusted PDF/CSV/JSON files.
 4. **Abusive Scraping / Portal Safety:**
    * Any connector behavior that violates `robots.txt`, exceeds polite rate limits, or attempts unauthorized portal access.
 

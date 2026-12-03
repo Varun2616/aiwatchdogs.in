@@ -1,7 +1,12 @@
+/**
+ * Optional Server-Sent Events (SSE) client for self-hosted / stateful hub deployments.
+ * Stateless deployments (such as Vercel) disable SSE and use adaptive HTTP polling on
+ * `/api/swarm/live`; Vite tree-shakes `useSwarmStream` out of the production bundle when unused.
+ */
 import { useEffect, useRef, useState } from 'react';
-import type { WhisperItem } from '../types';
+import type { SseStatus, WhisperItem } from '../types';
 
-export type SseStatus = 'connecting' | 'live' | 'reconnecting' | 'offline';
+export type { SseStatus };
 
 export interface SseEventPacket {
   id?: number;

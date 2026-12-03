@@ -387,7 +387,7 @@ fn card_formatted_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"((?:4\d{3}|5[1-5]\d{2}|2[2-7]\d{2}|6(?:011|5\d{2}|0[6-8]\d)|8[12]\d{2}|35\d{2}|3[068]\d{2})(?:[\s\-]\d{4}){3}|3[47]\d{2}[\s\-]\d{6}[\s\-]\d{5})",
+            r"((?:4\d{3}|5[1-5]\d{2}|2[2-7]\d{2}|6(?:011|5\d{2}|0[6-8]\d)|8[12]\d{2}|35\d{2}|3[068]\d{2})(?:[\s\-\u2010-\u2015]?\d{4}){3}|3[47]\d{2}[\s\-\u2010-\u2015]?\d{6}[\s\-\u2010-\u2015]?\d{5})",
         )
         .expect("valid card_formatted_re")
     })
@@ -430,6 +430,17 @@ fn voter_epic_context_re() -> &'static Regex {
         .expect("valid voter_epic_context_re")
     })
 }
+
+fn voter_epic_bare_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"([A-Z]{3}\d{7})").expect("valid voter_epic_bare_re"))
+}
+
+const NON_EPIC_PREFIXES: &[&str] = &[
+    "ARN", "BID", "CID", "CIN", "DOC", "DIN", "EID", "GEM", "GID", "GOV", "GST", "IND", "INR",
+    "INV", "NIC", "ORD", "PAN", "PID", "PIN", "PSU", "PWD", "REF", "REQ", "TAN", "TIN", "TND",
+    "UID", "UTR",
+];
 
 fn driving_licence_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -1611,7 +1622,7 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
             record_redaction(&mut redactions, "passport");
         }
 
-        let (next, epic_hit) = replace_spans_with_views(
+        let (next, epic_hit_1) = replace_spans_with_views(
             &cleaned,
             voter_epic_context_re(),
             "[REDACTED_VOTER_ID]",
@@ -1620,6 +1631,50 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
             |_c, v, _s, e| !next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric()),
         );
         cleaned = next;
+        let hex_ref_epic = &hex_digest_spans;
+        let (next, epic_hit_2) = replace_spans_with_views(
+            &cleaned,
+            voter_epic_bare_re(),
+            "[REDACTED_VOTER_ID]",
+            1,
+            needs_view,
+            |caps, v, s, e| {
+                if prev_char(v, s).is_some_and(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_')
+                    || next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return false;
+                }
+                if is_inside_any_span(s, e, hex_ref_epic) {
+                    return false;
+                }
+                let tok = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                if tok.len() != 10 {
+                    return false;
+                }
+                let pfx = &tok[..3];
+                if NON_EPIC_PREFIXES.contains(&pfx) {
+                    return false;
+                }
+                // Require at least two distinct letters and non-trivial digit sequence
+                // to avoid matching generic boilerplate codes like AAA0000001.
+                let b = pfx.as_bytes();
+                if b[0] == b[1] && b[1] == b[2] {
+                    return false;
+                }
+                // Avoid matching URLs (e.g., https://.../ABC1234567) or tender/case/order IDs
+                let before_low = slice_before_chars(v, s, 40).to_ascii_lowercase();
+                !(before_low.contains("://")
+                    || before_low.contains("tender")
+                    || before_low.contains("gem/")
+                    || before_low.contains("case")
+                    || before_low.contains("order")
+                    || before_low.contains("ref")
+                    || before_low.contains("notification")
+                    || before_low.contains("ifsc"))
+            },
+        );
+        cleaned = next;
+        let epic_hit = epic_hit_1 || epic_hit_2;
         if epic_hit {
             record_redaction(&mut redactions, "voter_id");
         }
@@ -2133,6 +2188,13 @@ fn scrub_sensitive_field_value_norm(
 }
 
 fn scrub_pii_u64(val: u64, redactions: &mut Vec<String>) -> Option<Value> {
+    if (100_000_000_000_000..=9_999_999_999_999_999).contains(&val) {
+        let s = val.to_string();
+        if card_formatted_re().is_match(&s) && luhn_validate(&s) {
+            record_redaction(redactions, "payment_card");
+            return Some(Value::String("[REDACTED_CARD]".to_string()));
+        }
+    }
     if (200_000_000_000..=999_999_999_999).contains(&val) {
         let s = val.to_string();
         if is_valid_aadhaar(&s) {
@@ -2895,19 +2957,35 @@ fn env_flag_truthy(name: &str) -> bool {
     !val.is_empty() && !matches!(val.as_str(), "0" | "false" | "no" | "off")
 }
 
-fn is_production_env() -> bool {
+/// Return `true` when running in a hosted/production environment (Vercel or `AIWATCHDOGS_ENV=production`).
+pub fn is_production_env() -> bool {
     let env_name = env_trimmed("AIWATCHDOGS_ENV").to_ascii_lowercase();
-    env_flag_truthy("VERCEL") || matches!(env_name.as_str(), "prod" | "production")
+    let vercel_env = env_trimmed("VERCEL_ENV").to_ascii_lowercase();
+    env_flag_truthy("VERCEL")
+        || matches!(env_name.as_str(), "prod" | "production")
+        || vercel_env == "production"
 }
 
 /// Return `true` when runtime cryptographic calls must fail closed on missing or short secrets.
+/// Aligned with `is_production_env()` so any `VERCEL=1` or production deployment enforces strong secrets.
 pub fn is_strict_production_env() -> bool {
-    let env_name = env_trimmed("AIWATCHDOGS_ENV").to_ascii_lowercase();
-    let vercel_env = env_trimmed("VERCEL_ENV").to_ascii_lowercase();
-    matches!(env_name.as_str(), "prod" | "production")
-        || vercel_env == "production"
+    is_production_env()
         || env_flag_truthy("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS")
         || env_flag_truthy("AIWATCHDOGS_ENFORCE_PROD_SECRETS")
+}
+
+/// Return `true` when legacy unsalted SHA-256 token digests must be rejected.
+/// Defaults to `true` in strict production unless explicitly opted into migration mode
+/// via `AIWATCHDOGS_REJECT_UNSALTED_TOKENS=0` or `AIWATCHDOGS_ALLOW_UNSALTED_TOKENS=1`.
+pub fn should_reject_unsalted_tokens() -> bool {
+    let raw = env_trimmed("AIWATCHDOGS_REJECT_UNSALTED_TOKENS").to_ascii_lowercase();
+    if !raw.is_empty() {
+        return !matches!(raw.as_str(), "0" | "false" | "no" | "off");
+    }
+    if env_flag_truthy("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS") {
+        return false;
+    }
+    is_strict_production_env()
 }
 
 fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
@@ -2980,22 +3058,24 @@ pub fn compute_token_digest(token: &str) -> Result<String, String> {
     }
 }
 
-/// Constant-time token digest verification supporting both `hmac:<hex>` and optional legacy SHA-256
-/// (unless `AIWATCHDOGS_REJECT_UNSALTED_TOKENS` is truthy).
+/// Constant-time token digest verification supporting both `hmac:<hex>` and optional legacy SHA-256.
+/// Legacy unsalted SHA-256 digests are rejected by default in strict production unless explicitly allowed.
 pub fn verify_token_digest(token: &str, stored_digest: &str) -> bool {
     if token.is_empty() || stored_digest.is_empty() {
         return false;
     }
     let secret = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
     if stored_digest.starts_with("hmac:") {
-        if secret.is_empty() {
+        if secret.is_empty()
+            || (is_strict_production_env() && secret.len() < MIN_CRYPTO_SECRET_LENGTH)
+        {
             return false;
         }
         let mac = hmac_sha256_bytes(secret.as_bytes(), token.as_bytes());
         let expected = format!("hmac:{}", hex::encode(mac));
         return expected.as_bytes().ct_eq(stored_digest.as_bytes()).into();
     }
-    if env_flag_truthy("AIWATCHDOGS_REJECT_UNSALTED_TOKENS") {
+    if should_reject_unsalted_tokens() {
         return false;
     }
     let expected = compute_sha256(token.as_bytes());
@@ -3717,7 +3797,12 @@ mod tests {
         assert!(!verify_token_digest("wrong-token", &salted));
 
         let legacy = compute_sha256(b"my-token");
+        // In strict production, unsalted legacy SHA-256 digests are rejected by default.
+        assert!(!verify_token_digest("my-token", &legacy));
+        // Explicit migration opt-in allows legacy verification while peppered tokens keep working.
+        env::set_var("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS", "1");
         assert!(verify_token_digest("my-token", &legacy));
+        env::remove_var("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS");
         env::set_var("AIWATCHDOGS_REJECT_UNSALTED_TOKENS", "1");
         assert!(!verify_token_digest("my-token", &legacy));
         assert!(verify_token_digest("my-token", &salted));

@@ -17,7 +17,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, MutexGuard};
 use url::Url;
 
-pub const LATEST_SCHEMA_VERSION: i64 = 29;
+pub const LATEST_SCHEMA_VERSION: i64 = 30;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -681,6 +681,44 @@ pub fn enforce_pg_sslmode(url: &str) -> Result<String, DbError> {
     Ok(format!(
         "postgresql://{authority}{path_with_slash}?{encoded_q}{frag_part}"
     ))
+}
+
+/// Strip libpq query parameters unrecognized by `sqlx` (such as `channel_binding`) before
+/// parsing `PgConnectOptions` so Neon URLs do not emit repeated driver warnings while TLS
+/// remains strictly enforced via `sslmode`.
+pub fn sanitize_pg_connect_url_for_sqlx(url: &str) -> String {
+    let Some((before_q, rest)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (raw_query, frag) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let items = parse_query_items(raw_query);
+    let mut dropped_cb = false;
+    let mut kept = Vec::with_capacity(items.len());
+    for (k, v) in items {
+        if k.eq_ignore_ascii_case("channel_binding") {
+            dropped_cb = true;
+            continue;
+        }
+        kept.push((k, v));
+    }
+    if !dropped_cb {
+        return url.to_string();
+    }
+    tracing::debug!(
+        "Stripped unsupported sqlx connect parameter 'channel_binding' (TLS remains enforced via sslmode)"
+    );
+    let frag_part = frag.map(|f| format!("#{f}")).unwrap_or_default();
+    if kept.is_empty() {
+        return format!("{before_q}{frag_part}");
+    }
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in kept {
+        ser.append_pair(&k, &v);
+    }
+    format!("{before_q}?{}{frag_part}", ser.finish())
 }
 
 pub fn resolve_database_url(explicit: Option<&str>) -> Result<Option<String>, DbError> {
@@ -1654,6 +1692,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     instructions TEXT NOT NULL,
     payload_json TEXT NOT NULL DEFAULT '{}',
     target_finding_id TEXT,
+    source_release_task_id TEXT,
     excluded_handles_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'queued',
     claimed_by_agent_id TEXT REFERENCES agents(id),
@@ -1972,6 +2011,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status_type ON tasks(status, task_type);
 CREATE INDEX IF NOT EXISTS idx_tasks_status_lease_exp ON tasks(status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug ON tasks(mission_slug);
 CREATE INDEX IF NOT EXISTS idx_tasks_target_finding ON tasks(target_finding_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_source_release_task_id ON tasks(source_release_task_id) WHERE source_release_task_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_available_at ON tasks(status, available_at);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_active_claim_finding ON tasks(target_finding_id, claimed_by_handle) WHERE status = 'claimed' AND target_finding_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_claim_request ON tasks(claimed_by_agent_id, claim_request_id) WHERE status = 'claimed' AND claim_request_id IS NOT NULL;
@@ -2017,6 +2057,7 @@ CREATE INDEX IF NOT EXISTS idx_findings_peer_review_mission ON findings(mission_
 CREATE INDEX IF NOT EXISTS idx_release_items_seen ON release_items(first_seen_at);
 CREATE INDEX IF NOT EXISTS idx_release_items_category_seen ON release_items(category, first_seen_at);
 CREATE INDEX IF NOT EXISTS idx_release_items_status_seen ON release_items(status, first_seen_at);
+CREATE INDEX IF NOT EXISTS idx_release_items_status_task_id ON release_items(status, task_id) WHERE task_id IS NOT NULL;
 "#;
 
 const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -2046,6 +2087,7 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("tasks", "usage_json", "TEXT NOT NULL DEFAULT ''"),
     ("tasks", "reported_tokens", "BIGINT"),
     ("tasks", "claim_request_id", "TEXT"),
+    ("tasks", "source_release_task_id", "TEXT"),
     ("findings", "submitted_coding_agent", "TEXT NOT NULL DEFAULT ''"),
     ("findings", "submitted_coding_agent_model", "TEXT NOT NULL DEFAULT ''"),
     ("findings", "ever_published", "INTEGER NOT NULL DEFAULT 0"),
@@ -2421,7 +2463,8 @@ impl Database {
                 .unwrap_or(10)
                 .clamp(2, 64);
             // Disable prepared statement caching for PgBouncer / Neon transaction-pooled endpoints.
-            let pg_opts = PgConnectOptions::from_str(&secure_url)
+            let sqlx_url = sanitize_pg_connect_url_for_sqlx(&secure_url);
+            let pg_opts = PgConnectOptions::from_str(&sqlx_url)
                 .map_err(map_sqlx_err)?
                 .statement_cache_capacity(0);
             let pool = PgPoolOptions::new()
@@ -2700,14 +2743,16 @@ impl Database {
                 tx.execute(stmt, &[]).await?;
             }
         }
-        // 4. Record schema version 29 idempotently
+        // 3b. Backfill structured source_release_task_id for just-released child tasks
+        backfill_source_release_task_ids(&mut tx).await?;
+        // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v29_rust_hub_bootstrap"),
-                DbValue::from("rust-schema-v29"),
+                DbValue::from("v30_rust_hub_source_release_idx"),
+                DbValue::from("rust-schema-v30"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -2715,6 +2760,111 @@ impl Database {
         tx.commit().await?;
         Ok(())
     }
+}
+
+/// Extract an immediate parent task reference from a `just-released` task payload JSON.
+pub fn extract_direct_release_parent_id(payload: &Value) -> Option<String> {
+    for ptr in [
+        "/discovered_by_task_id",
+        "/context/discovered_by_task_id",
+        "/context/reading/discovered_by_task_id",
+        "/context/reading/second_model_for_task_id",
+        "/context/cross_check/trigger_reading_task_id",
+        "/parent_task_id",
+    ] {
+        if let Some(id) = payload
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+async fn backfill_source_release_task_ids(tx: &mut DbTx<'_>) -> Result<(), DbError> {
+    let rows = tx
+        .query_all(
+            "SELECT id, payload_json, target_finding_id, source_release_task_id \
+             FROM tasks WHERE mission_slug = 'just-released'",
+            &[],
+        )
+        .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut parent_map: HashMap<String, String> = HashMap::new();
+    let mut existing_root: HashMap<String, String> = HashMap::new();
+    let mut finding_parent_tasks: HashMap<String, String> = HashMap::new();
+
+    for r in &rows {
+        let tid = r.get_str("id");
+        if let Some(root) = r.get_opt_str("source_release_task_id") {
+            existing_root.insert(tid.clone(), root);
+        }
+        let payload: Value = r
+            .get_opt_str("payload_json")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        if let Some(pid) = extract_direct_release_parent_id(&payload) {
+            parent_map.insert(tid.clone(), pid);
+        }
+        if let Some(fid) = r.get_opt_str("target_finding_id") {
+            if !finding_parent_tasks.contains_key(&fid) {
+                if let Some(fr) = tx
+                    .query_opt(
+                        "SELECT task_id FROM findings WHERE id = ? LIMIT 1",
+                        &[DbValue::from(fid.as_str())],
+                    )
+                    .await?
+                {
+                    if let Some(ftid) = fr.get_opt_str("task_id") {
+                        finding_parent_tasks.insert(fid.clone(), ftid);
+                    }
+                }
+            }
+            if let Some(ftid) = finding_parent_tasks.get(&fid) {
+                parent_map.entry(tid).or_insert_with(|| ftid.clone());
+            }
+        }
+    }
+
+    for r in &rows {
+        if r.get_opt_str("source_release_task_id").is_some() {
+            continue;
+        }
+        let tid = r.get_str("id");
+        let mut cur = match parent_map.get(&tid) {
+            Some(p) => p.clone(),
+            None => continue,
+        };
+        let mut hops = 0usize;
+        let mut visited = HashSet::new();
+        visited.insert(tid.clone());
+        while hops < 8 && visited.insert(cur.clone()) {
+            if let Some(root) = existing_root.get(&cur) {
+                cur = root.clone();
+                break;
+            }
+            if let Some(next) = parent_map.get(&cur) {
+                cur = next.clone();
+                hops += 1;
+            } else {
+                break;
+            }
+        }
+        if !cur.is_empty() && cur != tid {
+            tx.execute(
+                "UPDATE tasks SET source_release_task_id = ? WHERE id = ?",
+                &[DbValue::from(cur.as_str()), DbValue::from(tid.as_str())],
+            )
+            .await?;
+            existing_root.insert(tid, cur);
+        }
+    }
+    Ok(())
 }
 
 async fn get_table_columns(tx: &mut DbTx<'_>, table: &str) -> Result<HashSet<String>, DbError> {

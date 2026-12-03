@@ -17,14 +17,15 @@ body:
     attributes:
       label: Affected Component
       options:
-        - Deterministic Audit Engines (M1–M8)
-        - Data Connectors & Loader (connectors/loader.py)
-        - Contributor CLI (aiwatchdogs join / run / audit-file)
-        - Coordinator Hub API / Desk / Quorum (hub/)
-        - RTI Act 2005 Draft Generator (core/rti.py)
-        - Safety / PII Scrubber / Neutrality Linter (core/safety.py)
+        - Deterministic Audit Engines (crates/aiwatchdogs-engines: M1–M8, P1, UB1, OR1, P5–P10, W1, R1)
+        - Data Connectors & Loader (crates/aiwatchdogs-connectors)
+        - Contributor CLI (crates/aiwatchdogs-cli: aiwatchdogs join / run / audit-file / reproduce)
+        - Coordinator Hub API / Desk / Quorum / Protocol (crates/aiwatchdogs-hub)
+        - RTI Act 2005 Draft Generator (crates/aiwatchdogs-core/src/rti.rs)
+        - Safety / PII Scrubber / Neutrality Linter (crates/aiwatchdogs-core/src/safety.rs)
+        - Project Manifests & Validator (projects/ & crates/aiwatchdogs-projects)
         - Web Dashboard (web/)
-        - Docker / Deployment / CI
+        - Docker / Vercel Container / CI
     validations:
       required: true
 
@@ -42,7 +43,7 @@ body:
       label: Steps to Reproduce
       description: Include the exact command, endpoint, or synthetic/redacted input needed to reproduce the issue.
       placeholder: |
-        1. Run `uv run aiwatchdogs ...`
+        1. Run `aiwatchdogs ...` (or `cargo run --release --bin aiwatchdogs -- ...`)
         2. Observe ...
     validations:
       required: true
@@ -59,8 +60,8 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: OS, Python version, uv version, Node version (if web), or browser.
-      placeholder: "Ubuntu 24.04 / Python 3.14 / uv 0.13.x / Node 26"
+      description: OS, Rust/Cargo version, pdftotext version, Node version (if web), or browser.
+      placeholder: "Ubuntu 24.04 / rustc 1.100.1 / pdftotext 24.x / Node 22"
 
   - type: checkboxes
     id: safety_confirm

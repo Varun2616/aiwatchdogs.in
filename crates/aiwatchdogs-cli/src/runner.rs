@@ -757,7 +757,7 @@ pub fn extract_target_ref(
         "url",
         "path",
     ];
-    for container_key in ["provenance", "artifact"] {
+    for container_key in ["context", "provenance", "artifact"] {
         if let Some(nested) = payload.get(container_key).and_then(Value::as_object) {
             for key in NESTED_KEYS {
                 if let Some(val) = nested.get(*key).and_then(Value::as_str) {
@@ -773,25 +773,29 @@ pub fn extract_target_ref(
         return None;
     }
 
+    // Prefer explicit artifact/PDF retrieval keys across finding, provenance, agent_trace, and
+    // citations BEFORE falling back to generic `source_url`/`url` (which often holds a publisher
+    // HTML landing page rather than the checksummed PDF/CSV artifact).
     if let Some(finding) = payload.get("finding").and_then(Value::as_object) {
-        for key in [
+        const EXPLICIT_ARTIFACT_KEYS: &[&str] = &[
             "retrieval_url",
             "dataset_url",
             "canonical_url",
             "dataset_path",
             "source_ref",
             "artifact_path",
-            "source_url",
-        ] {
-            if let Some(val) = finding.get(key).and_then(Value::as_str) {
+            "file_path",
+        ];
+        for key in EXPLICIT_ARTIFACT_KEYS {
+            if let Some(val) = finding.get(*key).and_then(Value::as_str) {
                 if !val.trim().is_empty() {
                     return Some(resolve_dataset_ref(val, allow_local_files));
                 }
             }
         }
         if let Some(prov) = finding.get("provenance").and_then(Value::as_object) {
-            for key in ["retrieval_url", "dataset_url", "canonical_url", "source_ref"] {
-                if let Some(val) = prov.get(key).and_then(Value::as_str) {
+            for key in EXPLICIT_ARTIFACT_KEYS {
+                if let Some(val) = prov.get(*key).and_then(Value::as_str) {
                     if !val.trim().is_empty() {
                         return Some(resolve_dataset_ref(val, allow_local_files));
                     }
@@ -799,14 +803,8 @@ pub fn extract_target_ref(
             }
         }
         if let Some(trace) = finding.get("agent_trace").and_then(Value::as_object) {
-            for key in [
-                "retrieval_url",
-                "dataset_url",
-                "canonical_url",
-                "dataset_path",
-                "source_ref",
-            ] {
-                if let Some(val) = trace.get(key).and_then(Value::as_str) {
+            for key in EXPLICIT_ARTIFACT_KEYS {
+                if let Some(val) = trace.get(*key).and_then(Value::as_str) {
                     if !val.trim().is_empty() {
                         return Some(resolve_dataset_ref(val, allow_local_files));
                     }
@@ -816,16 +814,47 @@ pub fn extract_target_ref(
         if let Some(cits) = finding.get("citations").and_then(Value::as_array) {
             for cit in cits {
                 if let Some(obj) = cit.as_object() {
-                    for key in [
-                        "retrieval_url",
-                        "dataset_url",
-                        "canonical_url",
-                        "source_ref",
-                        "dataset_path",
-                        "file_path",
-                        "source_url",
-                        "url",
-                    ] {
+                    for key in EXPLICIT_ARTIFACT_KEYS {
+                        if let Some(val) = obj.get(*key).and_then(Value::as_str) {
+                            if !val.trim().is_empty() {
+                                return Some(resolve_dataset_ref(val, allow_local_files));
+                            }
+                        }
+                    }
+                }
+            }
+            // Prefer a citation carrying a sha256 pin (i.e. primary document artifact) over a
+            // top-level finding `source_url` landing page.
+            for cit in cits {
+                if let Some(obj) = cit.as_object() {
+                    let has_sha = obj
+                        .get("source_sha256")
+                        .or_else(|| obj.get("sha256"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_sha {
+                        for key in ["source_url", "url"] {
+                            if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                                if !val.trim().is_empty() {
+                                    return Some(resolve_dataset_ref(val, allow_local_files));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for key in ["source_url", "url"] {
+            if let Some(val) = finding.get(key).and_then(Value::as_str) {
+                if !val.trim().is_empty() {
+                    return Some(resolve_dataset_ref(val, allow_local_files));
+                }
+            }
+        }
+        if let Some(cits) = finding.get("citations").and_then(Value::as_array) {
+            for cit in cits {
+                if let Some(obj) = cit.as_object() {
+                    for key in ["source_url", "url"] {
                         if let Some(val) = obj.get(key).and_then(Value::as_str) {
                             if !val.trim().is_empty() {
                                 return Some(resolve_dataset_ref(val, allow_local_files));
@@ -3886,9 +3915,64 @@ impl AgentRunner {
                 ..LoadDatasetOptions::default()
             };
 
-            return load_dataset(target, &opts)
-                .await
-                .map_err(Self::map_connector_error);
+            let primary_err = match load_dataset(target, &opts).await {
+                Ok(ds) => return Ok(ds),
+                Err(err) => err,
+            };
+
+            // T4 archival rollover resilience: when a pinned Union Budget / official URL
+            // rolls over (e.g. indiabudget.gov.in `/doc/eb/sbe*.pdf` moving to
+            // `/budget<YYYY-YY>/doc/eb/sbe*.pdf`), try checksum-pinned archival fallback URLs
+            // while enforcing the exact same expected SHA-256 digest(s).
+            let retryable = matches!(
+                primary_err,
+                ConnectorError::Http(_) | ConnectorError::DigestMismatch { .. }
+            );
+            if retryable {
+                let pri_fallbacks = derive_fallback_urls(target, payload, false);
+                let sec_fallbacks = secondary_url
+                    .as_deref()
+                    .map(|s| derive_fallback_urls(s, payload, true))
+                    .unwrap_or_default();
+
+                // Build candidate (primary, secondary) pairs where at least one URL is a fallback.
+                let mut pairs: Vec<(String, Option<String>)> = Vec::new();
+                if opts.expected_sha256.is_some() {
+                    for pf in &pri_fallbacks {
+                        pairs.push((pf.clone(), opts.secondary_url.clone()));
+                    }
+                }
+                if opts.secondary_expected_sha256.is_some() {
+                    for sf in &sec_fallbacks {
+                        pairs.push((target.clone(), Some(sf.clone())));
+                    }
+                }
+                if opts.expected_sha256.is_some() && opts.secondary_expected_sha256.is_some() {
+                    for pf in &pri_fallbacks {
+                        for sf in &sec_fallbacks {
+                            pairs.push((pf.clone(), Some(sf.clone())));
+                        }
+                    }
+                }
+
+                for (cand_pri, cand_sec) in pairs {
+                    if !self.allow_local_files && !is_http_url(&cand_pri) {
+                        continue;
+                    }
+                    if let Some(ref cs) = cand_sec {
+                        if !self.allow_local_files && !is_http_url(cs) {
+                            continue;
+                        }
+                    }
+                    let mut retry_opts = opts.clone();
+                    retry_opts.secondary_url = cand_sec;
+                    if let Ok(ds) = load_dataset(&cand_pri, &retry_opts).await {
+                        return Ok(ds);
+                    }
+                }
+            }
+
+            return Err(Self::map_connector_error(primary_err));
         }
 
         if let Some(inline_arr) = payload.get("records").and_then(Value::as_array) {
@@ -4413,7 +4497,7 @@ impl AgentRunner {
             engine_res.engine_version.clone()
         };
         let ruleset_version = if engine_res.ruleset_version.trim().is_empty() {
-            format!("{methodology_code}-v2")
+            format!("{methodology_code}-v3")
         } else {
             engine_res.ruleset_version.clone()
         };
@@ -5279,7 +5363,7 @@ impl AgentRunner {
                 repro.engine_version.clone()
             };
             let rs_ver = if repro.ruleset_version.trim().is_empty() {
-                format!("{methodology_code}-v2")
+                format!("{methodology_code}-v3")
             } else {
                 repro.ruleset_version.clone()
             };
@@ -5430,6 +5514,8 @@ impl AgentRunner {
             "claim_id": finding_id,
             "review_type": "computational_reproduction",
             "verdict": verdict,
+            "artifact_sha256": observed_primary_sha,
+            "observed_artifact_sha256": observed_primary_sha,
             "checks": checks_map,
             "source_locator": bound_source_locator,
             "engine_version": bound_engine_version,
@@ -6100,6 +6186,92 @@ impl AgentRunner {
     }
 }
 
+/// Derive checksum-verified archival fallback URLs (e.g. `indiabudget.gov.in` annual archive
+/// rollover `/doc/eb/<file>` <-> `/budget<YYYY-YY>/doc/eb/<file>`, plus explicit `archive_url`
+/// / `fallback_urls` in the task payload).
+pub fn derive_fallback_urls(
+    url: &str,
+    payload: &Map<String, Value>,
+    is_secondary: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |cand: &str| {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty()
+            && trimmed != url
+            && is_http_url(trimmed)
+            && !out.iter().any(|existing| existing == trimmed)
+        {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    let single_key = if is_secondary {
+        "secondary_archive_url"
+    } else {
+        "archive_url"
+    };
+    let list_key = if is_secondary {
+        "secondary_fallback_urls"
+    } else {
+        "fallback_urls"
+    };
+    let ctx_obj = payload.get("context").and_then(Value::as_object);
+
+    for container in [Some(payload), ctx_obj].into_iter().flatten() {
+        if let Some(u) = container.get(single_key).and_then(Value::as_str) {
+            push_unique(u);
+        }
+        if let Some(arr) = container.get(list_key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(u) = item.as_str() {
+                    push_unique(u);
+                }
+            }
+        }
+    }
+
+    // Automatic `indiabudget.gov.in` archive rollover fallback using the task's `union_budget`
+    // document metadata (`estimates_document.budget` / `actuals_document.budget`).
+    if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
+        if parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("www.indiabudget.gov.in") || h.eq_ignore_ascii_case("indiabudget.gov.in"))
+        {
+            let path = parsed.path();
+            if path.starts_with("/doc/") {
+                let doc_key = if is_secondary {
+                    "actuals_document"
+                } else {
+                    "estimates_document"
+                };
+                if let Some(budget_yr) = ctx_obj
+                    .and_then(|c| c.get("union_budget"))
+                    .and_then(Value::as_object)
+                    .and_then(|ub| ub.get(doc_key))
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("budget"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|b| b.len() == 7 && b.as_bytes()[4] == b'-')
+                {
+                    let scheme = parsed.scheme();
+                    let host = parsed.host_str().unwrap_or("www.indiabudget.gov.in");
+                    push_unique(&format!("{scheme}://{host}/budget{budget_yr}{path}"));
+                }
+            } else if let Some(rest) = path.strip_prefix("/budget") {
+                if let Some(doc_idx) = rest.find("/doc/") {
+                    let scheme = parsed.scheme();
+                    let host = parsed.host_str().unwrap_or("www.indiabudget.gov.in");
+                    push_unique(&format!("{scheme}://{host}{}", &rest[doc_idx..]));
+                }
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6187,5 +6359,74 @@ mod tests {
             assert!(!pid_is_alive(own_pid, Some(st.wrapping_add(99999)), None));
         }
         assert!(!pid_is_alive(0, None, None));
+    }
+
+    #[test]
+    fn extract_target_ref_prefers_pdf_retrieval_url_over_landing_page_source_url() {
+        let payload = json!({
+            "finding": {
+                "source_url": "https://www.indiabudget.gov.in/",
+                "provenance": {
+                    "retrieval_url": "https://www.indiabudget.gov.in/budget2025-26/doc/eb/sbe87.pdf"
+                },
+                "citations": [{
+                    "source_url": "https://www.indiabudget.gov.in/budget2025-26/doc/eb/sbe87.pdf",
+                    "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }]
+            }
+        });
+        let got = extract_target_ref(payload.as_object().expect("obj"), false, true);
+        assert_eq!(
+            got.as_deref(),
+            Some("https://www.indiabudget.gov.in/budget2025-26/doc/eb/sbe87.pdf")
+        );
+
+        // Even without provenance, prefer sha256-pinned citation URL over finding landing page.
+        let payload_cit = json!({
+            "finding": {
+                "source_url": "https://www.indiabudget.gov.in/",
+                "citations": [{
+                    "source_url": "https://www.indiabudget.gov.in/doc/eb/sbe87.pdf",
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }]
+            }
+        });
+        let got_cit = extract_target_ref(payload_cit.as_object().expect("obj"), false, true);
+        assert_eq!(
+            got_cit.as_deref(),
+            Some("https://www.indiabudget.gov.in/doc/eb/sbe87.pdf")
+        );
+    }
+
+    #[test]
+    fn derive_fallback_urls_synthesizes_indiabudget_archive_rollover() {
+        let payload = json!({
+            "archive_url": "https://www.indiabudget.gov.in/budget2026-27/doc/eb/sbe87.pdf",
+            "context": {
+                "union_budget": {
+                    "estimates_document": {"budget": "2026-27", "demand_no": 87},
+                    "actuals_document": {"budget": "2026-27", "demand_no": 87}
+                }
+            }
+        });
+        let pri = derive_fallback_urls(
+            "https://www.indiabudget.gov.in/doc/eb/sbe87.pdf",
+            payload.as_object().expect("obj"),
+            false,
+        );
+        assert_eq!(
+            pri,
+            vec!["https://www.indiabudget.gov.in/budget2026-27/doc/eb/sbe87.pdf"]
+        );
+
+        let sec = derive_fallback_urls(
+            "https://www.indiabudget.gov.in/doc/eb/sbe87.pdf",
+            payload.as_object().expect("obj"),
+            true,
+        );
+        assert_eq!(
+            sec,
+            vec!["https://www.indiabudget.gov.in/budget2026-27/doc/eb/sbe87.pdf"]
+        );
     }
 }

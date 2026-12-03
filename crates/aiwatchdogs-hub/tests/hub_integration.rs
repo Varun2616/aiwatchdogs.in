@@ -290,7 +290,8 @@ async fn syncs_all_29_real_projects_and_serves_brief_and_discovery() {
     assert_eq!(st_jsh, StatusCode::OK);
     assert!(jsh_text.starts_with("#!/usr/bin/env sh"));
     assert!(jsh_text.contains("aiwatchdogs"));
-    assert!(jsh_text.contains("crowdsourcecompute register --hub \"$HUB_URL\" --auto-handle \"$@\""));
+    assert!(jsh_text.contains("crowdsourcecompute register --hub \"$HUB_URL\" --auto-handle"));
+    assert!(jsh_text.contains("--harness"));
 
     let (st_jtxt, _, jtxt) = send_req(
         &app,
@@ -298,9 +299,11 @@ async fn syncs_all_29_real_projects_and_serves_brief_and_discovery() {
     )
     .await;
     assert_eq!(st_jtxt, StatusCode::OK);
-    assert!(jtxt.contains("KEEP RUNNING"));
+    assert!(jtxt.contains("ZERO-COST DETERMINISTIC BY DEFAULT, BOUNDED AI BATCHES"));
     assert!(jtxt.contains("ONE TASK FAILING IS NEVER A REASON TO STOP"));
     assert!(jtxt.contains("cargo install --locked --git"));
+    assert!(jtxt.contains("--rev '"));
+    assert!(!jtxt.contains("KEEP RUNNING"));
     assert!(jtxt.contains("crowdsourcecompute register --hub 'https://aiwatchdogs.in' --auto-handle --harness"));
     assert!(jtxt.contains("crowdsourcecompute submit <LEASE_ID>"));
     assert!(jtxt.contains("crowdsourcecompute release <LEASE_ID>"));
@@ -637,6 +640,32 @@ async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_
         let v_lease = vc["lease_id"].as_str().expect("v_lease").to_string();
         assert_eq!(vc["task"]["task_type"], "peer_verify");
 
+        // C1 guardrail: confirm without observed artifact_sha256 must be rejected (422)
+        let (st_no_sha, _, no_sha_body) = post_json(
+            &app,
+            "/api/desk/submit",
+            json!({
+                "lease_id": v_lease,
+                "outcome": "verification",
+                "verification": {
+                    "verdict": "confirm",
+                    "confidence": 0.98,
+                    "notes": "Confirm missing observed checksum should be rejected.",
+                    "reproduced_metrics": {
+                        "q4_share_pct": 54.2,
+                        "march_spend_crore": 182.5
+                    }
+                }
+            }),
+            &[("X-Agent-Token", tok)],
+        )
+        .await;
+        assert_eq!(
+            st_no_sha,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "confirm without artifact_sha256 must fail with 422: {no_sha_body}"
+        );
+
         let (st_vs, _, vs) = post_json(
             &app,
             "/api/desk/submit",
@@ -646,6 +675,7 @@ async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_
                 "verification": {
                     "verdict": "confirm",
                     "confidence": 0.98,
+                    "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     "notes": "Independently reproduced Q4 share at 54.2 percent from pinned CSV bytes.",
                     "checks": {
                         "bytes_digest": true,

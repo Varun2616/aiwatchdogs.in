@@ -557,12 +557,21 @@ async fn health(State(state): State<HubState>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE
     };
     let payload = if is_production_env() {
-        json!({
+        let mut obj = json!({
             "status": if db_ok { "ok" } else { "degraded" },
             "db_ok": db_ok,
             "release_watch_configured": release_watch_configured,
             "timestamp": utc_now_iso(),
-        })
+        });
+        if !release_watch_configured {
+            if let Some(m) = obj.as_object_mut() {
+                m.insert(
+                    "release_watch_warning".into(),
+                    json!("CRON_SECRET / AIWATCHDOGS_RELEASES_SECRET is missing or < 16 chars; /api/releases/scan returns 503."),
+                );
+            }
+        }
+        obj
     } else {
         let schema_ver = if db_ok {
             state.db.schema_version().await
@@ -2025,6 +2034,7 @@ async fn api_desk_next(
             max_concurrent_leases: None,
             allowed_task_types: None,
             review_type_filter: None,
+            difficulties: None,
         })
         .await?;
 
@@ -2185,6 +2195,14 @@ struct EditorialCorrectionRequest {
     rti_editorial_notice: Option<String>,
     #[serde(default)]
     clear_quarantine: bool,
+    #[serde(default)]
+    updated_title: Option<String>,
+    #[serde(default)]
+    updated_summary: Option<String>,
+    #[serde(default)]
+    updated_anomaly_metrics: Option<Value>,
+    #[serde(default)]
+    updated_monetary_exposure_inr: Option<f64>,
 }
 
 fn default_editorial_reviewer() -> String {
@@ -2217,6 +2235,10 @@ async fn api_admin_finding_correction(
                 reviewed_by: body.reviewed_by,
                 rti_editorial_notice: body.rti_editorial_notice,
                 clear_quarantine: body.clear_quarantine,
+                updated_title: body.updated_title,
+                updated_summary: body.updated_summary,
+                updated_anomaly_metrics: body.updated_anomaly_metrics,
+                updated_monetary_exposure_inr: body.updated_monetary_exposure_inr,
             },
         )
         .await?;
@@ -2861,6 +2883,39 @@ async fn inject_spa_route_metadata(
     out
 }
 
+/// Return `true` iff `norm_path` (without leading/trailing slashes) matches a known React SPA route
+/// declared in `web/src/App.tsx`. Unknown paths still serve `index.html` for browser UX, but with
+/// HTTP 404 Not Found instead of 200 OK (M-N12 / L-N10).
+fn is_known_spa_route(norm_path: &str) -> bool {
+    if matches!(
+        norm_path,
+        "" | "projects"
+            | "missions"
+            | "findings"
+            | "graveyard"
+            | "live"
+            | "contributors"
+            | "leaderboard"
+            | "brief"
+            | "releases"
+            | "changelog"
+            | "how-it-works"
+            | "ledger"
+            | "sponsors"
+            | "back"
+    ) {
+        return true;
+    }
+    for prefix in ["projects/", "missions/", "findings/", "a/"] {
+        if let Some(rest) = norm_path.strip_prefix(prefix) {
+            if !rest.is_empty() && !rest.contains('/') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
@@ -2983,18 +3038,28 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         let index_path: PathBuf = dist_canon.join("index.html");
         if index_path.is_file() {
             if let Ok(raw_html) = tokio::fs::read_to_string(&index_path).await {
+                let known_route = is_known_spa_route(norm_path);
+                let resp_status = if known_route {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                };
                 let mut h = HeaderMap::new();
                 h.insert(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("text/html; charset=utf-8"),
                 );
                 h.insert(header::VARY, HeaderValue::from_static("Accept"));
+                h.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(if known_route { "no-cache" } else { "no-store" }),
+                );
                 if let Ok(link) =
                     HeaderValue::from_str(&build_link_header(Some(md_alt.as_deref().unwrap_or("/index.md"))))
                 {
                     h.insert(header::LINK, link);
                 }
-                let final_html = if norm_path.is_empty() {
+                let final_html = if norm_path.is_empty() || !known_route {
                     raw_html
                 } else {
                     inject_spa_route_metadata(
@@ -3006,7 +3071,7 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
                     )
                     .await
                 };
-                return (StatusCode::OK, h, final_html).into_response();
+                return (resp_status, h, final_html).into_response();
             }
         }
     }
@@ -3016,12 +3081,22 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     }
 
     // Minimal dev fallback HTML when `web/dist` has not been built locally
+    let known_route = is_known_spa_route(norm_path);
+    let resp_status = if known_route {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
     let mut h = HeaderMap::new();
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     h.insert(header::VARY, HeaderValue::from_static("Accept"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if known_route { "no-cache" } else { "no-store" }),
+    );
     if let Ok(link) = HeaderValue::from_str(&build_link_header(Some(
         md_alt.as_deref().unwrap_or("/index.md"),
     ))) {
@@ -3035,12 +3110,12 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
 <li><a href='/llms.txt'>/llms.txt</a></li><li><a href='/mcp'>/mcp</a></li>\
 <li><a href='/.well-known/crowdsourcecompute.json'>/.well-known/crowdsourcecompute.json</a></li></ul>\
 </body></html>";
-    let final_html = if norm_path.is_empty() {
+    let final_html = if norm_path.is_empty() || !known_route {
         dev_html.to_string()
     } else {
         inject_spa_route_metadata(&state, dev_html, &base, norm_path, md_alt.as_deref()).await
     };
-    (StatusCode::OK, h, final_html).into_response()
+    (resp_status, h, final_html).into_response()
 }
 
 /// Build the complete Axum `Router` with all routes, protocol router, and security middlewares.

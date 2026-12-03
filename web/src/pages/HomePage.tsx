@@ -1,16 +1,14 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { LiveAgentStrip } from '../components/LiveAgentStrip';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
-  LiveSwarmViewer,
   computeEffectiveWorkingNow,
   isNodeFreshlyLive,
   isTimestampFreshlyLive,
-} from '../components/LiveSwarmViewer';
+} from '../lib/liveSwarmHelpers';
 import { ChangelogCard } from '../components/ChangelogCard';
 import { TimelineCard, type TimelineItem, type TimelineTone } from '../components/TimelineCard';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
-import type { SseStatus } from '../hooks/useSwarmStream';
 import {
   getFindingTag,
 } from '../lib/tags';
@@ -20,7 +18,12 @@ import type {
   HeadData,
   LiveSwarmProgress,
   LiveSwarmSnapshot,
+  SseStatus,
 } from '../types';
+
+const LiveSwarmViewer = lazy(() =>
+  import('../components/LiveSwarmViewer').then((m) => ({ default: m.LiveSwarmViewer })),
+);
 import {
   buildCanonicalJoinPrompt,
   formatRelativeTime,
@@ -342,16 +345,18 @@ export function HomePage({
           />
         </div>
 
-        <LiveSwarmViewer
-          snapshot={swarmLive}
-          sseStatus={sseStatus}
-          loading={swarmLiveLoading && !swarmLive}
-          oneLiner={canonicalJoinPrompt}
-          onOpenJoin={onOpenJoin}
-          onSelectFinding={onSelectFinding}
-          title="Live swarm viewer"
-          headingAs="h1"
-        />
+        <Suspense fallback={<div className="state-banner">Loading live swarm canvas…</div>}>
+          <LiveSwarmViewer
+            snapshot={swarmLive}
+            sseStatus={sseStatus}
+            loading={swarmLiveLoading && !swarmLive}
+            oneLiner={canonicalJoinPrompt}
+            onOpenJoin={onOpenJoin}
+            onSelectFinding={onSelectFinding}
+            title="Live swarm viewer"
+            headingAs="h1"
+          />
+        </Suspense>
 
         <div className="home-live-foot" style={{ justifyContent: 'flex-end' }}>
           <Link to="/live" className="inline-link" style={{ fontSize: 13.5, fontWeight: 500 }}>

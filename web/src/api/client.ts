@@ -1313,13 +1313,27 @@ export const api = {
     return normalizeFinding(raw);
   },
 
-  async generateRtiDraft(id: string | number, publicAuthority?: string): Promise<RtiDraft> {
+  async generateRtiDraft(
+    id: string | number,
+    publicAuthority?: string,
+    options?: { preview?: boolean },
+  ): Promise<RtiDraft> {
+    const trimmed = publicAuthority?.trim();
+    const body: Record<string, unknown> = {};
+    if (trimmed) {
+      body.public_authority = trimmed;
+      // Citizen addressee edits must always produce a private non-persisted preview so one
+      // visitor cannot overwrite the shared canonical RTI draft served to other citizens.
+      body.preview = true;
+    } else if (options?.preview) {
+      body.preview = true;
+    }
     const raw = await fetchJson<Record<string, unknown>>(
       `/api/findings/${encodeURIComponent(String(id))}/rti-draft`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(publicAuthority ? { public_authority: publicAuthority } : {}),
+        body: JSON.stringify(body),
       },
     );
     const draft = normalizeRtiDraft((raw.rti_draft ?? raw) as Record<string, unknown>);

@@ -11,11 +11,11 @@ import {
   isTimestampFreshlyLive,
   type LiveRecentJoin,
   type LiveSwarmSnapshot,
-} from './LiveSwarmViewer';
+} from '../lib/liveSwarmHelpers';
 import { useToast } from './Toast';
 import '../styles/live-swarm-viewer.css';
 
-export type { LiveRecentJoin, LiveSwarmSnapshot } from './LiveSwarmViewer';
+export type { LiveRecentJoin, LiveSwarmSnapshot } from '../lib/liveSwarmHelpers';
 
 export interface LiveAgentStripProps {
   /** Optional full snapshot from GET /api/swarm/live (convenience shorthand). */

@@ -6,7 +6,13 @@ import { VoteButtons } from '../components/VoteButtons';
 import { FINDING_FILTER_OPTIONS, getFindingTag } from '../lib/tags';
 import { useRouter } from '../router';
 import type { FindingItem, MissionItem } from '../types';
-import { formatRelativeTime, isProposalMission, projectCodeFor, safeExternalUrl } from '../utils';
+import {
+  SLUG_PROJECT_CODES,
+  formatRelativeTime,
+  isProposalMission,
+  projectCodeFor,
+  safeExternalUrl,
+} from '../utils';
 
 interface FindingsPageProps {
   onSelectFinding: (id: string | number) => void;
@@ -29,41 +35,52 @@ const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
 
 const MAX_SEARCH_LENGTH = 120;
 
-// Each active project (P1–P29), keyed by mission slug, used as fallback when /api/missions
-// cannot be reached. Live project counts and newly enlisted projects always load from /api/missions.
-const TOPICS: Array<{ slug: string; code: string; label: string }> = [
-  { slug: 'police-finances', code: 'P1', label: 'Police Finances' },
-  { slug: 'gov-in-public-information', code: 'P2', label: 'Gov.in Public Information' },
-  { slug: 'union-budget-unspent-funds', code: 'P3', label: 'Unspent Union Budget' },
-  { slug: 'one-road-two-bills', code: 'P4', label: 'One Road, Two Bills' },
-  { slug: 'one-teacher-five-grades', code: 'P5', label: 'One Teacher, Five Grades' },
-  { slug: 'parliaments-to-do-list', code: 'P6', label: "Parliament's To-Do List" },
-  { slug: 'only-one-bid', code: 'P7', label: 'Only One Bid' },
-  { slug: 'sovereign-lies', code: 'P8', label: 'Sovereign Lies' },
-  { slug: 'auditing-government-exams', code: 'P9', label: 'Auditing Government Exams' },
-  { slug: 'innocent-but-locked-up', code: 'P10', label: 'Innocent But Locked Up' },
-  { slug: 'flagged-and-forgotten', code: 'P11', label: 'Flagged & Forgotten' },
-  { slug: 'no-doctor-on-duty', code: 'P12', label: 'No Doctor on Duty' },
-  { slug: 'empty-benches', code: 'P13', label: 'Empty Benches' },
-  { slug: 'right-to-wait', code: 'P14', label: 'Right to Wait' },
-  { slug: 'written-off-never-recovered', code: 'P15', label: 'Written Off, Never Recovered' },
-  { slug: 'cess-without-benefit', code: 'P16', label: 'Cess Without Benefit' },
-  { slug: 'off-the-tracks', code: 'P17', label: 'Off the Tracks' },
-  { slug: 'fined-on-paper', code: 'P18', label: 'Fined on Paper' },
-  { slug: 'deadly-highways', code: 'P19', label: 'Deadly Highways' },
-  { slug: 'smart-on-paper', code: 'P20', label: 'Smart on Paper' },
-  { slug: 'empty-lecture-halls', code: 'P21', label: 'Empty Lecture Halls' },
-  { slug: 'subsidies-ranked', code: 'P22', label: 'Subsidies, Ranked' },
-  { slug: 'sewer-deaths-vs-manual-scavenging-count', code: 'P23', label: 'Sewer Deaths vs. Manual Scavenging' },
-  { slug: 'road-black-spots-rectification-audit', code: 'P24', label: 'Road Black Spots Rectification' },
-  { slug: 'karnataka-public-health-procurement-cag', code: 'P25', label: 'Karnataka Public Health Procurement' },
-  { slug: 'east-singhbhum-public-spending', code: 'P26', label: 'East Singhbhum Public Spending' },
-  { slug: 'chennai-metro-phase-2-porur-connectivity', code: 'P27', label: 'Chennai Metro Phase II (Porur)' },
-  { slug: 'just-released', code: 'P28', label: 'Just Released' },
-  { slug: 'ap-liquor-procurement', code: 'P29', label: 'AP Liquor Procurement' },
-];
+// Short human-readable fallback titles keyed by slug; project codes derive from the
+// canonical `SLUG_PROJECT_CODES` map in `../utils` so new projects are registered once.
+const TOPIC_LABELS: Record<string, string> = {
+  'police-finances': 'Police Finances',
+  'gov-in-public-information': 'Gov.in Public Information',
+  'union-budget-unspent-funds': 'Unspent Union Budget',
+  'one-road-two-bills': 'One Road, Two Bills',
+  'one-teacher-five-grades': 'One Teacher, Five Grades',
+  'parliaments-to-do-list': "Parliament's To-Do List",
+  'only-one-bid': 'Only One Bid',
+  'sovereign-lies': 'Sovereign Lies',
+  'auditing-government-exams': 'Auditing Government Exams',
+  'innocent-but-locked-up': 'Innocent But Locked Up',
+  'flagged-and-forgotten': 'Flagged & Forgotten',
+  'no-doctor-on-duty': 'No Doctor on Duty',
+  'empty-benches': 'Empty Benches',
+  'right-to-wait': 'Right to Wait',
+  'written-off-never-recovered': 'Written Off, Never Recovered',
+  'cess-without-benefit': 'Cess Without Benefit',
+  'off-the-tracks': 'Off the Tracks',
+  'fined-on-paper': 'Fined on Paper',
+  'deadly-highways': 'Deadly Highways',
+  'smart-on-paper': 'Smart on Paper',
+  'empty-lecture-halls': 'Empty Lecture Halls',
+  'subsidies-ranked': 'Subsidies, Ranked',
+  'sewer-deaths-vs-manual-scavenging-count': 'Sewer Deaths vs. Manual Scavenging',
+  'road-black-spots-rectification-audit': 'Road Black Spots Rectification',
+  'karnataka-public-health-procurement-cag': 'Karnataka Public Health Procurement',
+  'east-singhbhum-public-spending': 'East Singhbhum Public Spending',
+  'chennai-metro-phase-2-porur-connectivity': 'Chennai Metro Phase II (Porur)',
+  'just-released': 'Just Released',
+  'ap-liquor-procurement': 'AP Liquor Procurement',
+};
 
-const TOPIC_LABELS: Record<string, string> = Object.fromEntries(TOPICS.map((t) => [t.slug, t.label]));
+const TOPICS: Array<{ slug: string; code: string; label: string }> = Object.entries(
+  SLUG_PROJECT_CODES,
+).map(([slug, code]) => ({
+  slug,
+  code,
+  label:
+    TOPIC_LABELS[slug] ??
+    slug
+      .split('-')
+      .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+      .join(' '),
+}));
 
 function clip(text: string, max: number): string {
   const clean = text.replace(/\s+/g, ' ').trim();

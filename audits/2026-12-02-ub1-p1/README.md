@@ -26,7 +26,7 @@ The other three Demand 62 candidates concern the National River Conservation Pla
 
 ## Police finances
 
-All 100 P1 tasks had no explicit lead limit. V1 and v2 each produced 277 signals and zero unevaluable comparisons. All 271 published task/line/rule/year matches reproduce their metrics, exposure and citation tuples (source SHA-256, page and printed text). All 271 public dossiers were checked for redaction markers. Four tasks reached exactly eight signals under each revision: Union CAPF Modernisation and Union Police Infrastructure, each in 2025–26 and 2026–27. Their 32 finding IDs appear as controls. **No published P1 record needs a cap or redaction correction in this snapshot.** The four-cell `Total 2055` example and the ten-signal example remain regression fixtures. [Published comparison inputs](published.jsonl) · [Police total fixture](../../tests/test_union_budget.py) · [Explicit cap fixture](../../tests/test_swarm_readiness.py)
+All 100 P1 tasks had no explicit lead limit. V1 and v2 each produced 277 signals and zero unevaluable comparisons. All 271 published task/line/rule/year matches reproduce their metrics, exposure and citation tuples (source SHA-256, page and printed text). All 271 public dossiers were checked for redaction markers. Four tasks reached exactly eight signals under each revision: Union CAPF Modernisation and Union Police Infrastructure, each in 2025–26 and 2026–27. Their 32 finding IDs appear as controls. **No published P1 record needs a cap or redaction correction in this snapshot.** The four-cell `Total 2055` example and the ten-signal example remain regression fixtures in the native Rust engine test suites. [Published comparison inputs](published.jsonl) · [UB1 Rust engine tests](../../crates/aiwatchdogs-engines/src/union_budget.rs) · [P1 Rust engine tests](../../crates/aiwatchdogs-engines/src/police.rs)
 
 | P1 task | Published finding ID | Published / v1 / v2 count | Maintainer action |
 | --- | --- | ---: | --- |
@@ -51,28 +51,20 @@ The replay used the original historical tasks, 225 distinct SHA-256-verified PDF
 | [readings.jsonl](readings.jsonl) | Changed UB1 line readings, including those without a published finding. Amounts are crore. A negative shortfall means actuals exceeded BE. |
 | [renames.jsonl](renames.jsonl) | Each estimates/actuals locator contains row number, printed name, PDF page, SHA-256 and URL, in that order. An empty finding-ID list denotes a line without a public finding. |
 
-## Reproduce the manifest
+## Reproduce the manifest & apply live corrections
 
-From the repository root in a POSIX shell, use a fresh cache and the committed public baseline. The script performs read-only network requests and local computation. The PDFs are keyed by their complete digest. A rotated document can be replaced in the cache by an archived copy with the same SHA-256.
+> **Historical note:** The `v1` (`7599589db`) vs `v2` (`45343313f`) comparison below was captured against the pre-Rust Python revisions before the native Rust rewrite. Current UB1/P1 engine verification runs natively via `cargo test --release -p aiwatchdogs-engines` and `aiwatchdogs reproduce --project union-budget-unspent-funds`. To apply the 32 audited corrections in `financial_changes.csv` to a live native Rust Hub, run `python3 audits/2026-12-02-ub1-p1/apply_corrections.py` (dry-run by default; pass `--apply` with `AIWATCHDOGS_ADMIN_SECRET` set).
+
+To replay the historical pre-Rust baseline from git history, check out those two historical commits in detached worktrees where `scripts/historical_reaudit.py` lived:
 
 ```sh
 set -eu
 cache="$PWD/data/reproduce-47"
 report="audits/2026-12-02-ub1-p1"
-script="scripts/historical_reaudit.py"
 mkdir -p "$cache"
 git worktree add --detach "$cache/v1" 7599589db746e85a93ecd7ffd090bf9fc5960cd8
 git worktree add --detach "$cache/v2" 45343313f442fb11b36411dba82e4065e3c94aa4
-uv sync --frozen
-PYTHONPATH="$cache/v2/src" uv run --frozen python "$script" --cache "$cache" --prepare
-for revision in v1 v2; do
-  PYTHONPATH="$cache/$revision/src" uv run --frozen python "$script" --cache "$cache" --replay "$revision"
-done
-PYTHONPATH="$cache/v2/src" uv run --frozen python "$script" --cache "$cache" \
-  --compare --baseline "$report" --output "$cache/result"
-for file in financial_changes.csv manifest.jsonl tasks.csv readings.jsonl renames.jsonl; do
-  diff --strip-trailing-cr "$report/$file" "$cache/result/$file"
-done
+# Run scripts/historical_reaudit.py inside the historical v2 worktree, then diff against $report/*.
 ```
 
 To check for completed reruns on a later date, use a **new cache**, run `--prepare`, then `--snapshot --output "$cache/live"`. Compare that inventory, its rulesets, corrections and task-level signal identities with the frozen baseline before queuing work. Reusing a cache intentionally reuses the saved public API pages. Note that the default `/api/findings` endpoint omits `quarantined` records (query `?status=quarantined` separately if quarantining during remediation), and `--snapshot` records any live findings whose task IDs are absent from the checked-in project files under `unmatched_task_findings`.
@@ -82,5 +74,5 @@ To check for completed reruns on a later date, use a **new cache**, run `--prepa
 1. **Start with the two changed Ganga findings and the FY2024–25 rename control.** Save the public dossier, original payload, ruleset, citations and peer history for each. Compare both digests and the page-2 rows. A change of URL requires the original pinned bytes. Confirm v2 on the actual runner before releasing the next batch.
 2. **Stage the 30 tasks in the financial changes CSV.** Deduplicate on hub task ID, retain every line in each payload, and reconcile by task + line + rule + comparison year. Link verified v2 replacements to the 14 old leads. Record the two measured sub-threshold outcomes and the sixteen specific unevaluable reasons against the historical records. Include the new line 46.01 in its parent task’s review. Use the hub’s editorial correction mechanism for history and separately publish the replacement evidence with fresh v2 peer checks. A correction notice alone does not update financial fields.
 3. **Reconcile the remainder of the task queue.** Filter nonempty `follow_up` in the task CSV and skip task IDs already completed above. Reconcile changes to scope, individual readings and audited totals. For the two P1 gaps, compare the original submission and editorial history, then recover any eligible missing signals. Retain existing IDs for matching signals. Keep the original audit fiscal-year input on multi-year P1 tasks. Check the two synthetic regressions and the four eight-signal controls when validating a runner upgrade.
-4. **Rebuild UB1 coverage in staging.** Run the builder on the complete archived statement set with `--out` pointing at a staging directory and `--report` at a new JSON file. Diff the published and rebuilt task sets by fiscal year, document pins and row locators, since grouped task IDs can change. Include MGNREGA and inspect the full-population task totals. Reconcile the eleven R1 tasks separately when promoting a rebuilt project. [Builder](../../scripts/build_union_budget_project.py)
+4. **Validate UB1 coverage in staging.** Re-validate the checked-in manifest and deterministic outputs with `aiwatchdogs project validate projects/union-budget-unspent-funds.json` and `aiwatchdogs reproduce --project union-budget-unspent-funds`. Diff task sets by fiscal year, document pins and row locators, include MGNREGA (`ub-2024-25-d087-l8`, `ub-2025-26-d087-l8`), and reconcile the eleven R1 tasks separately. [Apply corrections script](apply_corrections.py) · [UB1 manifest](../../projects/union-budget-unspent-funds.json)
 5. **Close the loop on #47.** Record the old finding ID, replacement or correction ID, old/new rulesets, pins, decision and peer status for each actionable row. Re-query public dossiers and mission totals after publication. Keep an unevaluable comparison out of both unspent and audited totals. Use this ledger on retries to avoid duplicate findings, exposure and peer work.

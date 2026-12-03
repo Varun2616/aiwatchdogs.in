@@ -106,6 +106,124 @@ static FORBIDDEN_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
 const PART_LABELS: &[&str] = &["revenue", "capital", "loans", "loans and advances"];
 const SMALL_WORDS: &[&str] = &["of", "and", "the", "for", "in", "to", "on", "with"];
 
+/// Canonical Statement of Budget Estimates (SBE) section headings that start a new
+/// grouping rather than continuing a wrapped line label immediately above them.
+const SBE_SECTION_HEADINGS: &[&str] = &[
+    "others",
+    "other expenditure",
+    "establishment expenditure of the centre",
+    "central sector schemes/projects",
+    "central sector schemes",
+    "other central sector expenditure",
+    "centrally sponsored schemes",
+    "core of the core schemes",
+    "core schemes",
+    "major central sector schemes",
+    "statutory grants",
+    "finance commission grants",
+    "other grants/loans/transfers",
+    "transfers to states",
+    "transfers to union territories",
+    "transfers to uts",
+    "assistance to states",
+    "autonomous bodies",
+    "public sector undertakings",
+    "external aided projects",
+    "externally aided projects",
+    "recoveries",
+    "deduct recoveries",
+    "net",
+    "gross",
+    "plan",
+    "non-plan",
+    "major head",
+];
+
+fn is_sbe_section_heading(label: &str) -> bool {
+    let low = collapse_ws(label).to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    if SBE_SECTION_HEADINGS.contains(&low.as_str())
+        || PART_LABELS.contains(&low.as_str())
+        || TOTAL_LABEL_RE.is_match(label)
+        || GRAND_TOTAL_RE.is_match(label)
+        || UNIT_OR_SECTION_HEADER_RE.is_match(label)
+        || is_page_furniture(label)
+    {
+        return true;
+    }
+    // Headings prefixed with "A. ", "B. ", "C. ", "Note:" start new document sections.
+    let bytes = label.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_uppercase()
+        && bytes[1] == b'.'
+        && bytes[2] == b' '
+    {
+        return true;
+    }
+    low.starts_with("note:") || low.starts_with("notes:")
+}
+
+fn looks_like_unindented_wrapped_continuation(prev_label: &str, next_label: &str) -> bool {
+    if is_sbe_section_heading(next_label) {
+        return false;
+    }
+    let prev = prev_label.trim();
+    let next = next_label.trim();
+    if prev.is_empty() || next.is_empty() {
+        return false;
+    }
+    // Unclosed parenthesis or trailing hyphen/slash/comma in previous line.
+    let open_parens = prev.chars().filter(|&c| c == '(').count();
+    let close_parens = prev.chars().filter(|&c| c == ')').count();
+    if open_parens > close_parens {
+        return true;
+    }
+    if prev.ends_with(['-', '/', ',', '&', '(']) {
+        return true;
+    }
+    // Previous line ends with a connector word (e.g. "National Institute of Rural Development and").
+    if let Some(last_word) = prev.split_whitespace().last() {
+        let lw = last_word
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if matches!(
+            lw.as_str(),
+            "and"
+                | "of"
+                | "for"
+                | "to"
+                | "in"
+                | "on"
+                | "the"
+                | "with"
+                | "by"
+                | "at"
+                | "under"
+                | "from"
+                | "as"
+                | "or"
+                | "through"
+                | "their"
+                | "its"
+                | "other"
+                | "related"
+        ) {
+            return true;
+        }
+    }
+    // Continuation line begins with lowercase, punctuation, or parenthesis (e.g. "(NRDWP)").
+    if let Some(first_ch) = next.chars().next() {
+        if first_ch.is_ascii_lowercase() || matches!(first_ch, '(' | ')' | ',' | '-' | '/' | '&') {
+            return true;
+        }
+    }
+    // Long SBE description wrapped near the column width (~30+ chars) whose next unnumbered line
+    // is not a known SBE section header.
+    prev.chars().count() >= 28 && !next.ends_with(':')
+}
+
 const BENIGN_ACTUAL: &[&str] = &[
     "Spending can fall short of the budget estimate because of delayed approvals, tendering or land, vacant posts, or lower demand in a demand-driven scheme.",
     "Fresh releases are often held back while money released earlier is still unspent with States or implementing agencies, or their utilisation certificates are pending.",
@@ -668,15 +786,25 @@ fn read_line_block(head: &SbeRow, block: &[&SbeRow]) -> Option<LineReading> {
             if !figure_rows.is_empty() {
                 // Layout-preserving PDF extractors (e.g. `pdftotext -layout`) place figures on
                 // the first wrapped line and indent continuation label lines immediately below it.
+                // Non-layout extractors (e.g. pure-Rust `lopdf`) emit zero leading spaces, so
+                // also detect wrapped continuation lines by SBE heading/wrap heuristics when both
+                // head and row have zero indentation.
+                let is_indented_continuation = row.indent > head.indent;
+                let is_unindented_continuation = head.indent == 0
+                    && row.indent == 0
+                    && name_parts
+                        .last()
+                        .is_some_and(|prev| looks_like_unindented_wrapped_continuation(prev, label));
                 if head.has_values()
                     && figure_rows.len() == 1
                     && row.page == head.page
                     && !row.after_blank
-                    && row.indent > head.indent
+                    && (is_indented_continuation || is_unindented_continuation)
                     && !label.is_empty()
                     && !TOTAL_LABEL_RE.is_match(label)
                     && !GRAND_TOTAL_RE.is_match(label)
                     && !PART_LABELS.contains(&label.to_ascii_lowercase().as_str())
+                    && !is_sbe_section_heading(label)
                 {
                     name_parts.push(label);
                     continue;
@@ -1886,6 +2014,51 @@ mod tests {
         .join("\n");
         let mut pages = BTreeMap::new();
         pages.insert(1, layout_page);
+        let doc = parse_statement(&pages);
+        let by_num: HashMap<String, LineReading> = numbered_lines(&doc)
+            .into_iter()
+            .map(|r| (r.number.clone(), r))
+            .collect();
+        assert_eq!(by_num["1"].name, "Secretariat");
+        assert_eq!(
+            by_num["2"].name,
+            "Management Support to Rural Development Programs and Strengthening of District Planning Process"
+        );
+        assert_eq!(
+            by_num["4"].name,
+            "National Institute of Rural Development and Panchayati Raj, Hyderabad"
+        );
+    }
+
+    #[test]
+    fn lopdf_unindented_wrapped_continuation_lines_preserved_without_swallowing_section_headers() {
+        let lopdf_page = [
+            "Notes on Demands for Grants, 2024-2025 299",
+            "MINISTRY OF RURAL DEVELOPMENT",
+            "DEMAND NO. 87",
+            "Department of Rural Development",
+            "(In ` crores)",
+            "Actual 2022-2023 Budget 2023-2024 Revised 2023-2024 Budget 2024-2025",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "A. The Budget allocations, net of recoveries, are given below:",
+            "Establishment Expenditure of the Centre",
+            "1. Secretariat 85.60 ... 85.60 60.50 3.52 64.02 93.26 3.64 96.90 101.54 4.14 105.68",
+            "Central Sector Schemes/Projects",
+            "2. Management Support to Rural Development 125.56 ... 125.56 113.49 ... 113.49 100.00 ... 100.00 153.00 ... 153.00",
+            "Programs and Strengthening of District Planning",
+            "Process",
+            "3. Grants to NIRD 75.80 ... 75.80 ... ... ... ... ... ... 97.53 ... 97.53",
+            "Total-Central Sector Schemes/Projects 201.36 ... 201.36 113.49 ... 113.49 100.00 ... 100.00 250.53 ... 250.53",
+            "Other Central Sector Expenditure",
+            "4. National Institute of Rural Development and ... ... ... 115.00 ... 115.00 91.38 ... 91.38 10.84 ... 10.84",
+            "Panchayati Raj, Hyderabad",
+            "Others",
+            "5. Recoveries -8.21 ... -8.21 ... ... ... ... ... ... ... ... ...",
+            "Grand Total 278.75 ... 278.75 288.99 3.52 292.51 284.64 3.64 288.28 363.91 4.14 368.05",
+        ]
+        .join("\n");
+        let mut pages = BTreeMap::new();
+        pages.insert(1, lopdf_page);
         let doc = parse_statement(&pages);
         let by_num: HashMap<String, LineReading> = numbered_lines(&doc)
             .into_iter()

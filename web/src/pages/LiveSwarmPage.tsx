@@ -3,16 +3,15 @@ import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import { ProviderModelBadge, resolveHarnessModel } from '../components/AgentLogos';
 import { GitHubAvatar } from '../components/GitHubAvatar';
+import { LiveSwarmViewer } from '../components/LiveSwarmViewer';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
-  LiveSwarmViewer,
   computeEffectiveWorkingNow,
   isTimestampFreshlyLive,
-} from '../components/LiveSwarmViewer';
-import type { SseStatus } from '../hooks/useSwarmStream';
+} from '../lib/liveSwarmHelpers';
 import { getVerdictTag } from '../lib/tags';
 import { Link } from '../router';
-import type { LiveData, LiveSwarmSnapshot, MissionItem, WhisperItem } from '../types';
+import type { LiveData, LiveSwarmSnapshot, MissionItem, SseStatus, WhisperItem } from '../types';
 import { buildCanonicalJoinPrompt, formatRelativeTime } from '../utils';
 
 interface LiveSwarmPageProps {

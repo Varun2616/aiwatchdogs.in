@@ -372,6 +372,22 @@ pub fn resolve_provider_config(
             .map(ToString::to_string)
             .unwrap_or_else(|| "llama3.2".to_string());
         let is_loopback = is_loopback_url(&eff_base);
+        let endpoint_key_env = if normalized == "ollama" {
+            "OLLAMA_API_KEY"
+        } else {
+            "OPENAI_COMPATIBLE_API_KEY"
+        };
+        let has_endpoint_key = env::var(endpoint_key_env)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        // Never bind Ollama or third-party OpenAI-compatible endpoints to OPENAI_API_KEY, and
+        // leave local loopback requests unauthenticated by default unless an endpoint-specific
+        // key env var is explicitly set.
+        let api_key_env = if !is_loopback || has_endpoint_key {
+            Some(endpoint_key_env.to_string())
+        } else {
+            None
+        };
         return ProviderInfo {
             provider: normalized.clone(),
             model: chosen_model.clone(),
@@ -380,7 +396,7 @@ pub fn resolve_provider_config(
             is_local: is_loopback,
             zero_cost: is_loopback,
             base_url: Some(eff_base),
-            api_key_env: Some("OPENAI_API_KEY".to_string()),
+            api_key_env,
             detected_models: vec![chosen_model],
         };
     }
@@ -1378,13 +1394,21 @@ pub async fn call_llm_provider_with_usage(
             format!("{base}/v1/chat/completions")
         };
 
-        let key_env = provider_cfg.api_key_env.as_deref().unwrap_or(match provider.as_str() {
-            "openrouter" => "OPENROUTER_API_KEY",
-            _ => "OPENAI_API_KEY",
-        });
-        let api_key = env::var(key_env).unwrap_or_default().trim().to_string();
+        let is_loopback = is_loopback_url(&base);
+        let key_env = resolve_provider_api_key_env(
+            &provider,
+            provider_cfg.api_key_env.as_deref(),
+            is_loopback,
+        );
+        let api_key = key_env
+            .and_then(|env_name| env::var(env_name).ok())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         if api_key.is_empty() && !is_local_provider_name(&provider) {
-            return Err(ProviderError::MissingApiKey(key_env.to_string()));
+            return Err(ProviderError::MissingApiKey(
+                key_env.unwrap_or("OPENAI_API_KEY").to_string(),
+            ));
         }
 
         let mut headers = HeaderMap::new();
@@ -2106,7 +2130,90 @@ pub fn describe_outbound_destinations(
     })
 }
 
+/// Resolve the endpoint-specific credential environment variable for OpenAI-family providers.
+///
+/// Crucially prevents `OPENAI_API_KEY` from ever being attached to `ollama` or third-party
+/// `openai-compatible` endpoints (even if loaded from a legacy saved config), and leaves
+/// local loopback endpoints unauthenticated by default unless an endpoint-specific key is
+/// explicitly configured.
+pub fn resolve_provider_api_key_env<'a>(
+    provider: &str,
+    configured_env: Option<&'a str>,
+    is_loopback: bool,
+) -> Option<&'a str> {
+    let norm = provider.trim().to_ascii_lowercase();
+    let cfg_clean = configured_env.map(str::trim).filter(|s| !s.is_empty());
+    match norm.as_str() {
+        "openai" => Some(cfg_clean.unwrap_or("OPENAI_API_KEY")),
+        "openrouter" => Some(cfg_clean.unwrap_or("OPENROUTER_API_KEY")),
+        "ollama" => match cfg_clean {
+            Some(env_name) if !env_name.eq_ignore_ascii_case("OPENAI_API_KEY") => Some(env_name),
+            _ if is_loopback => None,
+            _ => Some("OLLAMA_API_KEY"),
+        },
+        "openai-compatible" => match cfg_clean {
+            Some(env_name) if !env_name.eq_ignore_ascii_case("OPENAI_API_KEY") => Some(env_name),
+            _ if is_loopback => None,
+            _ => Some("OPENAI_COMPATIBLE_API_KEY"),
+        },
+        _ => cfg_clean,
+    }
+}
+
 /// Ensure a path exists for SpendLedger helper when called with Option<&Path>.
 pub fn ledger_path_from_opt(p: Option<&Path>) -> Option<PathBuf> {
     p.map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ollama_and_openai_compatible_never_use_openai_api_key() {
+        let ollama_local = resolve_provider_config(
+            Some("ollama"),
+            Some("llama3.2"),
+            Some("http://127.0.0.1:11434/v1"),
+            false,
+        );
+        assert_ne!(ollama_local.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+        assert_eq!(
+            resolve_provider_api_key_env("ollama", Some("OPENAI_API_KEY"), true),
+            None,
+            "local Ollama must stay unauthenticated even if a legacy config had OPENAI_API_KEY"
+        );
+        assert_eq!(
+            resolve_provider_api_key_env("ollama", Some("OPENAI_API_KEY"), false),
+            Some("OLLAMA_API_KEY")
+        );
+
+        let compat_remote = resolve_provider_config(
+            Some("openai-compatible"),
+            Some("qwen2.5"),
+            Some("https://llm.example.org/v1"),
+            true,
+        );
+        assert_eq!(
+            compat_remote.api_key_env.as_deref(),
+            Some("OPENAI_COMPATIBLE_API_KEY")
+        );
+        assert_eq!(
+            resolve_provider_api_key_env("openai-compatible", Some("OPENAI_API_KEY"), false),
+            Some("OPENAI_COMPATIBLE_API_KEY")
+        );
+        assert_eq!(
+            resolve_provider_api_key_env("openai-compatible", None, true),
+            None
+        );
+
+        assert_eq!(
+            resolve_provider_api_key_env("openai", None, false),
+            Some("OPENAI_API_KEY")
+        );
+        assert_eq!(
+            resolve_provider_api_key_env("openrouter", None, false),
+            Some("OPENROUTER_API_KEY")
+        );
+    }
 }

@@ -344,7 +344,7 @@ struct ProtocolExecCliArgs {
 struct ReleaseArgs {
     /// Active lease ID to release.
     lease_id: String,
-    #[arg(long, default_value = "released")]
+    #[arg(long, default_value = "other")]
     reason: String,
     #[arg(long)]
     notes: Option<String>,

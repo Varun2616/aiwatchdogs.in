@@ -299,6 +299,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       const draft = await api.generateRtiDraft(
         finding.id,
         shouldSendOverride ? trimmedAuthority : undefined,
+        shouldSendOverride ? { preview: true } : undefined,
       );
       if (!mountedRef.current || String(activeFindingIdRef.current) !== targetFindingId) {
         return;
@@ -2771,7 +2772,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       </div>
                     </div>
 
-                    {(hasEditorialNotice || rtiDraft?.editorial_warning) && (
+                    {(hasEditorialNotice || rtiDraft?.editorial_warning || rtiDraft?.status === 'editorial_hold') && (
                       <div
                         style={{
                           marginBottom: 12,
@@ -2783,9 +2784,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           color: 'var(--red)',
                         }}
                       >
-                        <strong>Editorial Caution:</strong>{' '}
+                        <strong>
+                          {rtiDraft?.status === 'editorial_hold' ? 'Editorial Hold:' : 'Editorial Caution:'}
+                        </strong>{' '}
                         {rtiDraft?.editorial_warning ||
-                          'This dossier carries an active editorial review or correction notice. Read the Correction History above before filing any RTI based on this record.'}
+                          (rtiDraft?.status === 'editorial_hold'
+                            ? 'This RTI draft is currently on editorial hold pending revised verified figures. Do not file until the updated dossier is finalized.'
+                            : 'This dossier carries an active editorial review or correction notice. Read the Correction History above before filing any RTI based on this record.')}
                       </div>
                     )}
 
@@ -2813,9 +2818,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         <span>
                           {rtiLoading
                             ? 'Drafting…'
-                            : rtiDraft
-                              ? 'Preview / Update Draft'
-                              : 'Generate RTI Act 2005 Draft'}
+                            : rtiAuthorityEdited && rtiAuthority.trim() !== defaultRtiAuthority.trim()
+                              ? 'Preview Personal Draft'
+                              : rtiDraft
+                                ? 'Refresh Draft'
+                                : 'Generate RTI Act 2005 Draft'}
                         </span>
                       </button>
                     </div>

@@ -6,7 +6,7 @@ import { copyToClipboard, formatRelativeTime } from '../utils';
 import { AgentBadge, isKnownAgent } from './AgentLogos';
 import { GitHubAvatar, normalizeHandle } from './GitHubAvatar';
 import { JoinOneLineButton } from './JoinOneLineButton';
-import { githubProfileUrl } from './LiveSwarmViewer';
+import { githubProfileUrl } from '../lib/liveSwarmHelpers';
 import { useToast } from './Toast';
 
 export type LeaderboardMetric = 'points' | 'checks';

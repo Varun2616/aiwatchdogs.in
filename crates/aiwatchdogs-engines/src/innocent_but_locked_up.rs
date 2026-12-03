@@ -175,6 +175,134 @@ struct TokenVerification {
     excerpt: String,
 }
 
+#[derive(Debug, Clone)]
+struct StagePassageEvidence {
+    stage: u8,
+    claimed: bool,
+    verified: bool,
+    locator: Option<String>,
+    excerpt: Option<String>,
+    matched_cue: Option<String>,
+}
+
+static STAGE_1_PASSAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:acquit(?:ted|tal)|released?\s+forthwith|direct(?:ed|s|ing)?\s+(?:the\s+)?(?:prisoner|petitioner|appellant|accused|detenu|convict|applicant|he|she|him|her)\s+(?:to\s+)?be\s+released|enlarged?\s+on\s+bail|grant(?:ed|ing)?\s+(?:anticipatory\s+|interim\s+|regular\s+)?bail|bail\s+order|release\s+(?:order|warrant)|quash(?:ed|ing)?\s+(?:the\s+)?detention|detention\s+order[^.\n]{0,60}quashed|set\s+at\s+liberty|premature\s+release|completed\s+(?:the\s+)?(?:actual\s+)?(?:imprisonment|sentence)|sentence\s+completed|remission\s+(?:order|register|granted)|discharge(?:d)?\s+from\s+custody)\b",
+    )
+    .expect("valid STAGE_1_PASSAGE_RE")
+});
+
+static STAGE_2_PASSAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:delayed?\s+(?:in\s+)?releas(?:e|ing)|delay\s+in\s+releas(?:e|ing)|continued\s+(?:detention|incarceration|custody|confinement)|remained\s+(?:in\s+|under\s+)?(?:illegal\s+|unlawful\s+)?(?:jail|prison|custody|confinement|detention)|illegal\s+(?:confinement|detention|custody)|unlawful\s+(?:detention|custody|confinement)|wrongful\s+(?:confinement|detention)|custody\s+overrun|over[\s-]*detention|not\s+released|failed\s+to\s+release|non[\s-]*release|detained\s+(?:beyond|despite|illegally|unlawfully|till|until)|held\s+beyond|kept\s+in\s+(?:jail|prison|custody)|(?:willful|wilful)\s+disobedience|gross\s+violation\s+of\s+(?:the\s+)?(?:court|supreme\s+court|high\s+court)?\s*order|violation\s+of\s+(?:the\s+)?(?:bail|release|court)\s+order|contempt\s+of\s+(?:the\s+)?order|in\s+custody\s+despite|overstay(?:ed)?\s+in\s+(?:jail|prison|custody))\b",
+    )
+    .expect("valid STAGE_2_PASSAGE_RE")
+});
+
+static STAGE_3_PASSAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:contempt(?:\s+of\s+court|\s+petition|\s+case|\s+proceeding|\s+notice|\s+action|\s+jurisdiction)?|contemnor|cocp|cont\.?\s*cas|ccp\s*\(|article\s*215|art\.?\s*215|habeas\s+corpus|compensation|exemplary\s+costs|costs\s+of\s+(?:rs\.?|inr|₹)|show[\s-]*cause\s+notice|judicial\s+inquiry|departmental\s+enquir(?:y|ies)|disciplinary\s+action)\b",
+    )
+    .expect("valid STAGE_3_PASSAGE_RE")
+});
+
+static STAGE_4_PASSAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:actually\s+released|actual\s+release|has\s+been\s+released|was\s+(?:subsequently\s+|finally\s+|eventually\s+|duly\s+)?released|been\s+released|released\s+from\s+(?:prison|jail|custody|detention)|released\s+on\s+(?:bail|\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}-\d{2}-\d{2})|released\s+(?:the\s+)?(?:petitioner|appellant|prisoner|detenu|accused|convict)|set\s+at\s+liberty|handed\s+over|handover\s+of\s+(?:the\s+)?(?:detenu|prisoner)|release\s+(?:confirmed|complied|order\s+dated)|discharged\s+from\s+(?:prison|jail|custody)|not\s+to\s+surrender|complied\s+with\s+(?:the\s+)?(?:release|bail|acquittal)\s+order)\b",
+    )
+    .expect("valid STAGE_4_PASSAGE_RE")
+});
+
+fn parse_stage_tokens(spec: &Map<String, Value>, key: &str) -> Vec<String> {
+    spec.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn verify_stage_passage(
+    stage: u8,
+    claimed: bool,
+    explicit_tokens: &[String],
+    segments: &[TextSegment],
+    preferred_page: Option<u32>,
+) -> StagePassageEvidence {
+    if !claimed || segments.is_empty() {
+        return StagePassageEvidence {
+            stage,
+            claimed,
+            verified: false,
+            locator: None,
+            excerpt: None,
+            matched_cue: None,
+        };
+    }
+
+    // If explicit stage-specific tokens were supplied in the task spec, require all of them
+    // to match in verified document bytes first.
+    if !explicit_tokens.is_empty() {
+        let tok_ver = verify_evidence_tokens(explicit_tokens, segments, preferred_page);
+        if !tok_ver.all_matched {
+            return StagePassageEvidence {
+                stage,
+                claimed,
+                verified: false,
+                locator: None,
+                excerpt: None,
+                matched_cue: None,
+            };
+        }
+    }
+
+    let stage_re: &Regex = match stage {
+        1 => &STAGE_1_PASSAGE_RE,
+        2 => &STAGE_2_PASSAGE_RE,
+        3 => &STAGE_3_PASSAGE_RE,
+        _ => &STAGE_4_PASSAGE_RE,
+    };
+
+    // Prefer preferred_page segment if it matches, else first segment containing a stage passage.
+    let mut best: Option<(&TextSegment, String)> = None;
+    for seg in segments {
+        if let Some(m) = stage_re.find(&seg.raw_text) {
+            let cue = m.as_str().trim().to_string();
+            if preferred_page.is_some() && seg.page == preferred_page {
+                best = Some((seg, cue));
+                break;
+            }
+            if best.is_none() {
+                best = Some((seg, cue));
+            }
+        }
+    }
+
+    if let Some((seg, cue)) = best {
+        let excerpt = extract_verbatim_window(&seg.raw_text, &cue, 260);
+        StagePassageEvidence {
+            stage,
+            claimed,
+            verified: true,
+            locator: Some(seg.locator.clone()),
+            excerpt: Some(excerpt),
+            matched_cue: Some(cue),
+        }
+    } else {
+        StagePassageEvidence {
+            stage,
+            claimed,
+            verified: false,
+            locator: None,
+            excerpt: None,
+            matched_cue: None,
+        }
+    }
+}
+
 fn portal_category_label(cat: &str) -> &str {
     match cat {
         "court_portal" => "Court Portals (SCI & High Courts)",
@@ -1318,11 +1446,13 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }
     }
 
-    let stage_1 = spec.get("stage_1_acquittal_verified") == Some(&Value::Bool(true));
-    let stage_2 = spec.get("stage_2_continued_detention_verified") == Some(&Value::Bool(true));
-    let stage_3 = spec.get("stage_3_contempt_verified") == Some(&Value::Bool(true));
-    let stage_4 = spec.get("stage_4_release_verified") == Some(&Value::Bool(true));
-    let release_verified = (spec.get("release_verified") == Some(&Value::Bool(true))) || stage_4;
+    let claimed_stage_1 = spec.get("stage_1_acquittal_verified") == Some(&Value::Bool(true));
+    let claimed_stage_2 =
+        spec.get("stage_2_continued_detention_verified") == Some(&Value::Bool(true));
+    let claimed_stage_3 = spec.get("stage_3_contempt_verified") == Some(&Value::Bool(true));
+    let claimed_stage_4 = spec.get("stage_4_release_verified") == Some(&Value::Bool(true));
+    let claimed_release =
+        (spec.get("release_verified") == Some(&Value::Bool(true))) || claimed_stage_4;
 
     let mut overrun_days = parse_optional_nonneg_int(spec.get("overrun_days"));
     if overrun_days.is_none() {
@@ -1333,7 +1463,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
 
     // Never clear timely_release_or_compliant when overrun_days > 1, stage_2, or stage_3 contempt is set.
     if overrun_mechanism == "timely_release_or_compliant"
-        && (overrun_days.is_some_and(|d| d > 1) || stage_2 || stage_3)
+        && (overrun_days.is_some_and(|d| d > 1) || claimed_stage_2 || claimed_stage_3)
     {
         return Ok(make_unevaluable(
             meta,
@@ -1715,6 +1845,88 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 &case_key,
             ));
         }
+    }
+
+    // Ground each claimed stage (1..4) to an actual passage in the verified document bytes
+    // rather than trusting predeclared boolean flags in the task manifest.
+    let all_stage_segments: Vec<TextSegment> = custody_segments
+        .iter()
+        .cloned()
+        .chain(contempt_segments.iter().cloned())
+        .collect();
+    let s1_ev = verify_stage_passage(
+        1,
+        claimed_stage_1,
+        &parse_stage_tokens(spec, "stage_1_evidence_tokens"),
+        custody_segments,
+        order_page_hint,
+    );
+    let s2_ev = verify_stage_passage(
+        2,
+        claimed_stage_2,
+        &parse_stage_tokens(spec, "stage_2_evidence_tokens"),
+        &all_stage_segments,
+        contempt_page_hint.or(order_page_hint),
+    );
+    let s3_ev = verify_stage_passage(
+        3,
+        claimed_stage_3,
+        &parse_stage_tokens(spec, "stage_3_evidence_tokens"),
+        contempt_segments,
+        contempt_page_hint,
+    );
+    let s4_ev = verify_stage_passage(
+        4,
+        claimed_stage_4 || claimed_release,
+        &parse_stage_tokens(spec, "stage_4_evidence_tokens"),
+        &all_stage_segments,
+        contempt_page_hint,
+    );
+
+    let stage_1 = s1_ev.verified;
+    let stage_2 = s2_ev.verified;
+    let stage_3 = s3_ev.verified;
+    let stage_4 = s4_ev.verified && claimed_stage_4;
+    let release_verified = s4_ev.verified && claimed_release;
+    let unverified_claimed_stages: Vec<u8> = [&s1_ev, &s2_ev, &s3_ev, &s4_ev]
+        .iter()
+        .filter(|ev| ev.claimed && !ev.verified)
+        .map(|ev| ev.stage)
+        .collect();
+    let stage_passages_json = json!({
+        "stage_1_order": {
+            "claimed": s1_ev.claimed,
+            "verified": stage_1,
+            "locator": s1_ev.locator,
+            "excerpt": s1_ev.excerpt,
+            "matched_cue": s1_ev.matched_cue,
+        },
+        "stage_2_continued_detention": {
+            "claimed": s2_ev.claimed,
+            "verified": stage_2,
+            "locator": s2_ev.locator,
+            "excerpt": s2_ev.excerpt,
+            "matched_cue": s2_ev.matched_cue,
+        },
+        "stage_3_contempt_or_action": {
+            "claimed": s3_ev.claimed,
+            "verified": stage_3,
+            "locator": s3_ev.locator,
+            "excerpt": s3_ev.excerpt,
+            "matched_cue": s3_ev.matched_cue,
+        },
+        "stage_4_release_outcome": {
+            "claimed": s4_ev.claimed,
+            "verified": stage_4,
+            "locator": s4_ev.locator,
+            "excerpt": s4_ev.excerpt,
+            "matched_cue": s4_ev.matched_cue,
+        },
+    });
+    // Do not synthesize an overrun day count from spec dates when continued detention was not
+    // grounded in document bytes.
+    if !stage_2 && spec.get("overrun_days").is_none() {
+        overrun_days = None;
     }
 
     // Clean & neutralize metadata fields.
@@ -2183,6 +2395,11 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     anomaly_metrics.insert("is_anchor_case".into(), json!(is_anchor_case));
     anomaly_metrics.insert("stages_verified_count".into(), json!(stages_verified_count));
     anomaly_metrics.insert("chain_status".into(), json!(chain_status));
+    anomaly_metrics.insert("stage_passages".into(), stage_passages_json.clone());
+    anomaly_metrics.insert(
+        "unverified_claimed_stages".into(),
+        json!(unverified_claimed_stages),
+    );
     anomaly_metrics.insert("stage_1_acquittal_verified".into(), json!(stage_1));
     anomaly_metrics.insert("acquittal_order_date".into(), json!(acquittal_order_date_iso));
     anomaly_metrics.insert("acquittal_court".into(), json!(acquittal_court));
@@ -2287,6 +2504,11 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     meta.insert("court_tier".into(), json!(court_tier));
     meta.insert("chain_status".into(), json!(chain_status));
     meta.insert("stages_verified_count".into(), json!(stages_verified_count));
+    meta.insert("stage_passages".into(), stage_passages_json);
+    meta.insert(
+        "unverified_claimed_stages".into(),
+        json!(unverified_claimed_stages),
+    );
     meta.insert("overrun_days".into(), json!(overrun_days));
     meta.insert("unevaluable_count".into(), json!(0));
     meta.insert("omitted_leads".into(), json!(0));
@@ -2395,7 +2617,7 @@ mod tests {
 
         let records = vec![make_rec(
             "primary",
-            "Supreme Court order in Crl.A. 1234/2025 directed prisoner be released forthwith. District Jail Ghaziabad delayed release; Court ordered Rs 5 lakh compensation.",
+            "Supreme Court order in Crl.A. 1234/2025 directed prisoner be released forthwith. District Jail Ghaziabad delayed release; Court ordered Rs 5 lakh compensation and recorded prisoner was subsequently released on 2025-06-24.",
             None,
             None,
         )];
@@ -2414,6 +2636,70 @@ mod tests {
         assert_eq!(
             lead.anomaly_metrics.get("stages_verified_count"),
             Some(&json!(4))
+        );
+        assert_eq!(
+            lead.anomaly_metrics.get("unverified_claimed_stages"),
+            Some(&json!([]))
+        );
+    }
+
+    #[test]
+    fn rejects_predeclared_four_stage_flags_without_grounded_passages() {
+        let mut spec = base_spec("bail_or_release_order_contempt");
+        spec.insert("is_anchor_case".into(), json!(false));
+        spec.insert("overrun_days".into(), Value::Null);
+        spec.insert("compensation_inr".into(), Value::Null);
+        spec.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["open prison since", "Open Prison"]),
+        );
+        spec.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["disposed of", "petition"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
+
+        // Document only mentions open prison transfer and petition disposal — no acquittal/release
+        // order, no continued detention overrun, no contempt action, and no actual release.
+        let records = vec![make_rec(
+            "primary",
+            "Order of the Court: The prisoner has been sent in Open Prison since June 2024 and his name stands entered in the register. Accordingly the petition is disposed of.",
+            None,
+            None,
+        )];
+
+        let out = run_p10(&records, &ctx).expect("run_p10 succeeds");
+        assert_eq!(out.leads.len(), 1);
+        let lead = &out.leads[0];
+        assert_eq!(
+            lead.anomaly_metrics.get("stages_verified_count"),
+            Some(&json!(0)),
+            "predeclared stage flags without matching passages must not count as verified"
+        );
+        assert_eq!(
+            lead.anomaly_metrics.get("chain_status"),
+            Some(&json!("institutional_record"))
+        );
+        assert_eq!(
+            lead.anomaly_metrics.get("stage_1_acquittal_verified"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            lead.anomaly_metrics.get("stage_2_continued_detention_verified"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            lead.anomaly_metrics.get("stage_3_contempt_verified"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            lead.anomaly_metrics.get("stage_4_release_verified"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            lead.anomaly_metrics.get("unverified_claimed_stages"),
+            Some(&json!([1, 2, 3, 4]))
         );
     }
 

@@ -22,7 +22,7 @@ use crate::{
     schemes, sovereign_lies, union_budget, Context, EngineError, EngineOutput, Record,
 };
 
-pub const ENGINE_VERSION: &str = "2.0.0";
+pub const ENGINE_VERSION: &str = "3.0.0";
 
 /// Ephemeral / non-rule context keys excluded from deterministic rule-config hash so
 /// `get_engine_script_hash(code, ctx)` and `run_engine(code, records, ctx).script_hash`
@@ -94,115 +94,115 @@ const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         code: "M1",
         name: "Single-Bidder & Shortened Bid-Window Concentration",
-        ruleset_version: "M1-2026.11-v2",
+        ruleset_version: "M1-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M2",
         name: "Split-Tendering & Jurisdiction-Aware Threshold Hugging",
-        ruleset_version: "M2-2026.11-v2",
+        ruleset_version: "M2-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M3",
         name: "Repeat-Winner Vendor Concentration & Bid-Spread Clustering",
-        ruleset_version: "M3-2026.11-v2",
+        ruleset_version: "M3-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M4",
         name: "Unit-Price Outlier, Award-vs-Estimate Variance & Post-Award Escalation",
-        ruleset_version: "M4-2026.11-v2",
+        ruleset_version: "M4-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M5",
         name: "March Rush Expenditure Pacing & Same-Year Budget Variance",
-        ruleset_version: "M5-2026.11-v2",
+        ruleset_version: "M5-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M6",
         name: "CAG Linked Audit Para & Dated Disposition Tracker",
-        ruleset_version: "M6-2026.12-v3",
+        ruleset_version: "M6-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M7",
         name: "PMGSY, MPLADS & MGNREGA Physical-Financial Verification",
-        ruleset_version: "M7-2026.11-v2",
+        ruleset_version: "M7-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M8",
         name: "Corporate-Electoral-Procurement Proximity Disclosure Lead",
-        ruleset_version: "M8-2026.11-v2",
+        ruleset_version: "M8-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P1",
         name: "Police Budget-Head Variance (official budget documents)",
-        ruleset_version: "P1-2026.11-v2",
+        ruleset_version: "P1-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "UB1",
         name: "Union Budget Lines: Budget Estimate vs Revised Estimate vs Actual",
-        ruleset_version: "UB1-2026.11-v2",
+        ruleset_version: "UB1-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "OR1",
         name: "One Road, Two Bills: Union Duplicate Billing & Dual-Agency Claims",
-        ruleset_version: "OR1-2026.11-v2",
+        ruleset_version: "OR1-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P5",
         name: "One Teacher, Five Grades: Single-Teacher & Primary School Concentration",
-        ruleset_version: "P5-2026.11-v1",
+        ruleset_version: "P5-2026.12-v2",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P6",
         name: "Parliament's To-Do List: Ministerial Assurances & Follow-Up Verification",
-        ruleset_version: "P6-2026.11-v1",
+        ruleset_version: "P6-2026.12-v2",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P7",
         name: "Only One Bid: Single-Bidder Tenders & Repeat-Winner Procurement Patterns",
-        ruleset_version: "P7-2026.12-v2",
+        ruleset_version: "P7-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P8",
         name: "Sovereign Lies: Indian Government Scheme Promises vs Subsequent Walk-Backs",
-        ruleset_version: "P8-2026.11-v1",
+        ruleset_version: "P8-2026.12-v2",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P9",
         name: "Auditing Government Exams: Indian Public Examination Conduct & Disruption Audit",
-        ruleset_version: "P9-2026.11-v1",
+        ruleset_version: "P9-2026.12-v2",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P10",
         name: "Innocent But Locked Up: Post-Acquittal Detention Overruns & Contempt of Court Compliance",
-        ruleset_version: "P10-2026.11-v1",
+        ruleset_version: "P10-2026.12-v2",
         dispatchable: true,
     },
     CatalogEntry {
         code: "W1",
         name: "Government Public-Information Website Observation (GIGW 3.0)",
-        ruleset_version: "W1-2026.11-v1",
+        ruleset_version: "W1-2026.12-v2",
         dispatchable: false,
     },
     CatalogEntry {
         code: "R1",
         name: "AI Document Reading & Extraction Deterministic Verifier",
-        ruleset_version: "R1-2026.11-v2",
+        ruleset_version: "R1-2026.12-v3",
         dispatchable: false,
     },
 ];

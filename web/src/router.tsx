@@ -79,7 +79,12 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
   const scrollToHashWhenMounted = useCallback(
     (hash: string) => {
       cancelPendingHashScroll();
-      const targetId = decodeURIComponent(hash.replace(/^#/, ''));
+      let targetId = '';
+      try {
+        targetId = decodeURIComponent(hash.replace(/^#/, ''));
+      } catch {
+        targetId = hash.replace(/^#/, '');
+      }
       if (!targetId) return;
       let attempts = 0;
       const maxAttempts = 15;

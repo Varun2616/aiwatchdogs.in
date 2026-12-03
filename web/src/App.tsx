@@ -5,14 +5,13 @@ import { AgentViewPanel, AgentViewProvider, useAgentView } from './components/Ag
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
-import { computeEffectiveWorkingNow } from './components/LiveSwarmViewer';
+import { computeEffectiveWorkingNow } from './lib/liveSwarmHelpers';
 import { ToastProvider } from './components/Toast';
-import type { SseStatus } from './hooks/useSwarmStream';
 import { HomePage } from './pages/HomePage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { initAnalytics } from './lib/analytics';
 import { RouterProvider, useRouter } from './router';
-import type { HeadData, LiveSwarmSnapshot, WhisperItem } from './types';
+import type { HeadData, LiveSwarmSnapshot, SseStatus, WhisperItem } from './types';
 import { safeDecodeURIComponent } from './utils';
 
 // Code-split secondary pages and heavy interactive overlays to keep initial JS lean

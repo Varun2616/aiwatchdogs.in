@@ -8,14 +8,14 @@ import {
   type LiveSwarmProgress,
   type LiveSwarmSnapshot,
   type LiveSwarmWhisper,
-} from './LiveSwarmViewer';
+} from '../lib/liveSwarmHelpers';
 import '../styles/live-swarm-viewer.css';
 
 export type {
   LiveSwarmProgress,
   LiveSwarmSnapshot,
   LiveSwarmWhisper,
-} from './LiveSwarmViewer';
+} from '../lib/liveSwarmHelpers';
 
 export interface HeroLiveFeedProps {
   /** Optional full snapshot from GET /api/swarm/live (convenience shorthand). */

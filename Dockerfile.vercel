@@ -56,11 +56,15 @@ RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release --locked --bin aiwatchdogs-hub \
     && /app/target/release/aiwatchdogs-hub --version | grep -q "aiwatchdogs-hub"
 
-# Stage 3: Minimal zero-Python runtime listening on 0.0.0.0:$PORT (default 80 for Vercel Container Runtime)
+# Stage 3: Minimal non-root, zero-Python runtime listening on 0.0.0.0:$PORT (default 80 for Vercel Container Runtime)
 FROM debian:bookworm-slim AS runtime
 
+ARG INSTALL_POPPLER=1
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && PACKAGES="ca-certificates curl libcap2-bin" \
+    && if [ "${INSTALL_POPPLER}" = "1" ]; then PACKAGES="${PACKAGES} poppler-utils"; fi \
+    && apt-get install -y --no-install-recommends ${PACKAGES} \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -77,6 +81,18 @@ COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs-hub /
 COPY --chown=root:root projects/ /app/projects/
 COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
 
+# Run as unprivileged non-root user while preserving ability to bind default PORT=80 on Vercel
+# Container Runtime (and honoring any $PORT override). /tmp remains writable for ephemeral cache.
+RUN useradd --create-home --shell /usr/sbin/nologin aiwatchdogs \
+    && setcap 'cap_net_bind_service=+ep' /usr/local/bin/aiwatchdogs-hub \
+    && apt-get purge -y --auto-remove libcap2-bin \
+    && rm -rf /var/lib/apt/lists/*
+
+USER aiwatchdogs
+
 EXPOSE 80
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${PORT:-80}/health" | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
 
 CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]

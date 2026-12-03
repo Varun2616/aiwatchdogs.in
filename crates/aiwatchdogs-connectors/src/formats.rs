@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use csv::ReaderBuilder;
 use lopdf::Document as PdfDocument;
@@ -35,6 +36,43 @@ pub const DEFAULT_MAX_PDF_PAGES: usize = 1000;
 pub const DEFAULT_MAX_PDF_CHARS: usize = 50_000_000;
 /// Maximum shared strings permitted in an XLSX `sharedStrings.xml` table.
 pub const DEFAULT_MAX_SHARED_STRINGS: usize = 500_000;
+/// Default subprocess timeout (seconds) for `pdftotext -layout`.
+pub const DEFAULT_PDFTOTEXT_TIMEOUT_SECS: u64 = 60;
+
+static PDFTOTEXT_AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
+    Command::new("pdftotext")
+        .arg("-v")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+});
+
+/// Return `true` when Poppler's `pdftotext` binary is installed and executable on `PATH`.
+pub fn pdftotext_available() -> bool {
+    *PDFTOTEXT_AVAILABLE
+}
+
+fn require_pdftotext_env() -> bool {
+    std::env::var("AIWATCHDOGS_REQUIRE_PDFTOTEXT")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+fn pdftotext_timeout() -> Duration {
+    let secs = std::env::var("AIWATCHDOGS_PDFTOTEXT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_PDFTOTEXT_TIMEOUT_SECS)
+        .clamp(5, 300);
+    Duration::from_secs(secs)
+}
 
 static ALPHA_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z]").expect("valid static regex"));
@@ -2843,11 +2881,47 @@ fn run_pdftotext_fallback(
         .spawn()?;
 
     let max_stdout_bytes = (max_pdf_chars.saturating_mul(4)).saturating_add(4096) as u64;
-    let mut stdout_buf = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout.take(max_stdout_bytes).read_to_end(&mut stdout_buf)?;
-    }
-    let status = child.wait()?;
+    let reader_handle = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = stdout.take(max_stdout_bytes).read_to_end(&mut buf);
+            res.map(|_| buf)
+        })
+    });
+
+    let deadline = Instant::now() + pdftotext_timeout();
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = reader_handle {
+                        let _ = h.join();
+                    }
+                    return Err(ConnectorError::Parse(format!(
+                        "pdftotext timed out on {source_ref}"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+
+    let stdout_buf = match reader_handle {
+        Some(h) => match h.join() {
+            Ok(Ok(buf)) => buf,
+            Ok(Err(e)) => return Err(ConnectorError::Io(e)),
+            Err(_) => {
+                return Err(ConnectorError::Parse(format!(
+                    "pdftotext stdout reader panicked on {source_ref}"
+                )));
+            }
+        },
+        None => Vec::new(),
+    };
+
     if !status.success() {
         return Err(ConnectorError::Parse(format!(
             "pdftotext failed with exit status {status} on {source_ref}"
@@ -2885,6 +2959,59 @@ fn run_pdftotext_fallback(
     Ok(pages)
 }
 
+/// Extract PDF text page-by-page along with the extractor name (`"pdftotext"` or `"lopdf"`).
+pub fn extract_pdf_pages_with_extractor(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_pdf_pages: usize,
+    max_pdf_chars: usize,
+    allow_pdftotext_fallback: Option<bool>,
+) -> Result<(Vec<PdfPage>, &'static str), ConnectorError> {
+    let fallback_allowed = pdftotext_fallback_enabled(allow_pdftotext_fallback);
+    let require_pdftotext = require_pdftotext_env() && fallback_allowed;
+    if fallback_allowed && raw_bytes.starts_with(b"%PDF-") {
+        match run_pdftotext_fallback(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars) {
+            Ok(fb_pages) if !pdf_text_looks_empty_or_garbled(&fb_pages) => {
+                tracing::debug!(
+                    source = source_ref,
+                    pages = fb_pages.len(),
+                    "Extracted layout-preserving PDF text via pdftotext"
+                );
+                return Ok((fb_pages, "pdftotext"));
+            }
+            Err(ConnectorError::PdfLimitExceeded(msg)) => {
+                return Err(ConnectorError::PdfLimitExceeded(msg));
+            }
+            Ok(_) => {
+                if require_pdftotext {
+                    return Err(ConnectorError::Parse(format!(
+                        "AIWATCHDOGS_REQUIRE_PDFTOTEXT is set, but pdftotext returned empty or garbled output on {source_ref}."
+                    )));
+                }
+                tracing::warn!(
+                    source = source_ref,
+                    "pdftotext produced empty/garbled output; falling back to pure-Rust lopdf extractor"
+                );
+            }
+            Err(err) => {
+                if require_pdftotext {
+                    return Err(ConnectorError::Parse(format!(
+                        "AIWATCHDOGS_REQUIRE_PDFTOTEXT is set, but pdftotext failed on {source_ref}: {err}"
+                    )));
+                }
+                tracing::warn!(
+                    source = source_ref,
+                    error = %err,
+                    "pdftotext unavailable or failed; falling back to pure-Rust lopdf extractor (install poppler-utils for layout-preserving table extraction)"
+                );
+            }
+        }
+    }
+
+    let pages = extract_pdf_pages_pure_rust(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars)?;
+    Ok((pages, "lopdf"))
+}
+
 /// Extract PDF text page-by-page, preferring `pdftotext -layout` (no shell!) when enabled and
 /// installed so columnar budget/government tables preserve row alignment, and falling back to
 /// pure Rust `lopdf` when `pdftotext` is disabled, unavailable, or returns empty/garbled output.
@@ -2895,25 +3022,14 @@ pub fn extract_pdf_pages_with_fallback(
     max_pdf_chars: usize,
     allow_pdftotext_fallback: Option<bool>,
 ) -> Result<Vec<PdfPage>, ConnectorError> {
-    let fallback_allowed = pdftotext_fallback_enabled(allow_pdftotext_fallback);
-    if fallback_allowed && raw_bytes.starts_with(b"%PDF-") {
-        match run_pdftotext_fallback(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars) {
-            Ok(fb_pages) if !pdf_text_looks_empty_or_garbled(&fb_pages) => {
-                tracing::debug!(
-                    source = source_ref,
-                    pages = fb_pages.len(),
-                    "Extracted layout-preserving PDF text via pdftotext"
-                );
-                return Ok(fb_pages);
-            }
-            Err(ConnectorError::PdfLimitExceeded(msg)) => {
-                return Err(ConnectorError::PdfLimitExceeded(msg));
-            }
-            _ => {}
-        }
-    }
-
-    extract_pdf_pages_pure_rust(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars)
+    let (pages, _) = extract_pdf_pages_with_extractor(
+        raw_bytes,
+        source_ref,
+        max_pdf_pages,
+        max_pdf_chars,
+        allow_pdftotext_fallback,
+    )?;
+    Ok(pages)
 }
 
 /// Extract PDF `/Info` dictionary string values for pre-cache PII inspection.
@@ -2961,7 +3077,7 @@ pub fn parse_pdf_bytes(
     max_pdf_chars: usize,
     allow_pdftotext_fallback: Option<bool>,
 ) -> Result<ParsedFormatTuple, ConnectorError> {
-    let pages = extract_pdf_pages_with_fallback(
+    let (pages, extractor_name) = extract_pdf_pages_with_extractor(
         raw_bytes,
         source_ref,
         max_pdf_pages,
@@ -2993,6 +3109,7 @@ pub fn parse_pdf_bytes(
         rec.insert("source_ref".into(), Value::String(source_ref.to_string()));
         rec.insert("source_url".into(), Value::String(source_url.clone()));
         rec.insert("jurisdiction".into(), Value::String(jurisdiction.clone()));
+        rec.insert("pdf_extractor".into(), Value::String(extractor_name.to_string()));
         records.push(rec);
     }
 

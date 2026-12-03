@@ -68,16 +68,23 @@ pub const GENERIC_AGENT_HANDLES: &[&str] = &[
 /// Canonical task release reasons for which the Hub excludes the releasing
 /// handle from reclaiming the same task (preventing reclaim loops and burned retries).
 pub const TASK_SKIP_REASONS_EXCLUDE_RELEASER: &[&str] = &[
+    "released",
+    "other",
     "content_not_found",
     "unreadable_source",
     "unevaluable_source",
     "digest_mismatch",
     "source_http_forbidden",
     "source_403", // older CLIs (read-claim / swarm-claim)
+    "source_unavailable",
+    "source_integrity_failed",
+    "statement_seems_false",
+    "invalid_unit",
     "policy_blocked",
     "reading_verification_failed",
     "ruleset_mismatch",
     "unsupported_task_type",
+    "unsupported_methodology",
     "protocol_other",
 ];
 

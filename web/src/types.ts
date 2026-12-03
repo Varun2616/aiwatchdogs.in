@@ -2067,3 +2067,5 @@ export interface SponsorPledgePayload {
   url?: string;
   message?: string;
 }
+
+export type SseStatus = 'connecting' | 'live' | 'reconnecting' | 'offline';

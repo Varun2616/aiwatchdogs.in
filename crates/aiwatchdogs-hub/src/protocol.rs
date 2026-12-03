@@ -9,14 +9,15 @@
 use crate::agent_access::is_mcp_http_enabled;
 use crate::db::{utc_now_iso, DbValue};
 use crate::desk::{
-    ClaimParams, DeskService, HIDDEN_RELEASE_TASK_SQL, MAX_CONCURRENT_LEASES_PER_AGENT,
-    TASK_NOT_QUARANTINED_SQL,
+    effective_max_concurrent_leases, task_difficulty, ClaimParams, DeskService,
+    HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL,
 };
+use crate::router::OptPeerAddr;
 use crate::templates::{normalize_base_url, TRUST_ANCHOR_REPO_URL};
 use crate::{HubError, HubState};
 use aiwatchdogs_core::coding_agents::{normalize_coding_agent, normalize_coding_agent_model};
 use aiwatchdogs_core::constants::{is_generic_agent_handle, is_reserved_handle};
-use aiwatchdogs_core::safety::{compute_token_digest, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{compute_sha256, compute_token_digest, validate_safe_http_url_opts};
 use aiwatchdogs_core::usage::{UsageReport, MAX_DURATION_SECONDS, MAX_TOKENS};
 use aiwatchdogs_projects::KNOWN_METHODOLOGIES;
 use axum::extract::{Path, Query, State};
@@ -37,9 +38,41 @@ use url::Url;
 
 const INACTIVE_PROJECT_STATUSES: &[&str] = &["archived", "needs_data", "paused"];
 const VALID_UNIT_KINDS: &[&str] = &["discover", "extract", "execute", "verify", "adjudicate"];
-const SUPPORTED_DIFFICULTIES: &[&str] = &["solid", "standard", "medium"];
 const KNOWN_DIFFICULTIES: &[&str] = &["easy", "quick", "solid", "standard", "medium", "hard", "deep"];
 const MAX_USAGE_INT: i64 = 1_000_000_000_000_000_000;
+
+fn is_sse_stream_enabled() -> bool {
+    let is_vercel = aiwatchdogs_core::safety::is_production_env()
+        && !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
+    let sse_override = matches!(
+        std::env::var("AIWATCHDOGS_ENABLE_SSE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    !is_vercel || sse_override
+}
+
+fn canonical_json_bytes(val: &Value) -> Vec<u8> {
+    fn sort_val(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let mut out = Map::new();
+                for k in keys {
+                    out.insert(k.clone(), sort_val(&map[k]));
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => Value::Array(arr.iter().map(sort_val).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_vec(&sort_val(val)).unwrap_or_default()
+}
 
 static SHA256_RE: OnceLock<Regex> = OnceLock::new();
 static STRICT_ASCII_INT_RE: OnceLock<Regex> = OnceLock::new();
@@ -333,7 +366,10 @@ fn unit_state_for_task_status(raw: &str, lease_expires_at: Option<&str>) -> &'st
     let st = raw.trim().to_ascii_lowercase();
     if st == "claimed" {
         if let Some(exp) = lease_expires_at {
-            if exp <= utc_now_iso().as_str() {
+            let expired = chrono::DateTime::parse_from_rfc3339(exp.trim())
+                .map(|dt| dt.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+                .unwrap_or_else(|_| exp.replace("+00:00", "Z").as_str() <= utc_now_iso().as_str());
+            if expired {
                 return "open";
             }
         }
@@ -563,7 +599,7 @@ fn mission_to_protocol_project(mission: &Value, base_url: &str) -> Value {
         "progress_pct": pct,
         "weighted_progress_pct": weighted,
         "lease_defaults": {
-            "max_concurrent_per_agent": MAX_CONCURRENT_LEASES_PER_AGENT,
+            "max_concurrent_per_agent": effective_max_concurrent_leases(),
         }
     })
 }
@@ -690,6 +726,8 @@ async fn well_known_csc(State(state): State<HubState>, headers: HeaderMap) -> Re
     if mcp_on {
         capabilities.push("mcp_read_only");
     }
+    let sse_on = is_sse_stream_enabled();
+    let max_leases = effective_max_concurrent_leases();
     let mut card = json!({
         "protocol": PROTOCOL_ID,
         "version": PROTOCOL_VERSION,
@@ -699,7 +737,7 @@ async fn well_known_csc(State(state): State<HubState>, headers: HeaderMap) -> Re
         "join_url": format!("{origin}/join.txt"),
         "enlist_url": format!("{origin}/enlist.txt"),
         "llms_url": format!("{origin}/llms.txt"),
-        "events_stream_url": format!("{origin}/v1/events/stream"),
+        "events_url": format!("{origin}/v1/events"),
         "endpoints": {
             "register": format!("{origin}/v1/agents/register"),
             "verify": format!("{origin}/v1/agents/verify"),
@@ -711,9 +749,14 @@ async fn well_known_csc(State(state): State<HubState>, headers: HeaderMap) -> Re
         "capabilities": capabilities,
         "min_client_version": MIN_CLIENT_VERSION,
         "data_boundary": DATA_BOUNDARY_HEADER,
-        "max_concurrent_per_agent": MAX_CONCURRENT_LEASES_PER_AGENT,
+        "max_concurrent_per_agent": max_leases,
         "projects": projects,
     });
+    if sse_on {
+        if let Some(obj) = card.as_object_mut() {
+            obj.insert("events_stream_url".into(), json!(format!("{origin}/v1/events/stream")));
+        }
+    }
     if mcp_on {
         if let Some(obj) = card.as_object_mut() {
             obj.insert("mcp_url".into(), json!(format!("{origin}/mcp")));
@@ -754,6 +797,7 @@ struct ProtoRegisterReq {
 
 async fn v1_register(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
     Json(body): Json<ProtoRegisterReq>,
 ) -> Response {
@@ -761,7 +805,7 @@ async fn v1_register(
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
-    let client_ip = state.extract_client_ip(&headers, None);
+    let client_ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&client_ip);
 
     let harness = normalize_coding_agent(&body.agent.harness);
@@ -990,6 +1034,7 @@ struct ProtoVerifyReq {
 
 async fn v1_verify(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
     Json(body): Json<ProtoVerifyReq>,
 ) -> Response {
@@ -1004,7 +1049,7 @@ async fn v1_verify(
         ));
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) = state
         .desk
         .check_rate_limit(&format!("gh_verify_confirm:{rate_ip}"), 15, 600)
@@ -1041,12 +1086,24 @@ async fn v1_verify(
     }
 }
 
-async fn v1_rotate_token(State(state): State<HubState>, headers: HeaderMap) -> Response {
+async fn v1_rotate_token(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
     let base_url = state.resolve_public_url(&headers);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = state
+        .desk
+        .check_rate_limit(&format!("rotate:{rate_ip}"), 10, 60)
+        .await
+    {
+        return protocol_error_response(e);
+    }
     match state.desk.rotate_agent_token(tok.as_deref()).await {
         Ok(mut res) => {
             if let Some(m) = res.as_object_mut() {
@@ -1058,12 +1115,24 @@ async fn v1_rotate_token(State(state): State<HubState>, headers: HeaderMap) -> R
     }
 }
 
-async fn v1_revoke_token(State(state): State<HubState>, headers: HeaderMap) -> Response {
+async fn v1_revoke_token(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
     let base_url = state.resolve_public_url(&headers);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = state
+        .desk
+        .check_rate_limit(&format!("revoke:{rate_ip}"), 10, 60)
+        .await
+    {
+        return protocol_error_response(e);
+    }
     match state.desk.revoke_agent_token(tok.as_deref()).await {
         Ok(mut res) => {
             if let Some(m) = res.as_object_mut() {
@@ -1105,6 +1174,7 @@ fn default_true() -> bool {
 
 async fn v1_claim(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
     body: Option<Json<ProtoClaimReq>>,
 ) -> Response {
@@ -1113,7 +1183,7 @@ async fn v1_claim(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) = enforce_desk_write_rate_limit(
         &state.desk,
         &rate_ip,
@@ -1167,24 +1237,7 @@ async fn v1_claim(
             format!("Unsupported difficulty values: {}", invalid_diffs.join(", ")),
         ));
     }
-
-    if !diffs.is_empty() && !diffs.iter().any(|d| SUPPORTED_DIFFICULTIES.contains(&d.as_str())) {
-        if let Err(e) = state.desk.authenticate_agent(tok.as_deref(), true).await {
-            return protocol_error_response(e);
-        }
-        let open_ai = state.desk.count_open_ai_tasks(tok.as_deref()).await;
-        let mut h = protocol_headers(Some("no-store"));
-        h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
-        if let Ok(v) = HeaderValue::from_str(&open_ai.to_string()) {
-            h.insert("x-crowdsourcecompute-open-units", v);
-        }
-        return (
-            StatusCode::OK,
-            h,
-            Json(json!({"lease": null, "unit": null, "retry_after_s": 15, "open_units": open_ai})),
-        )
-            .into_response();
-    }
+    let eff_difficulties = if diffs.is_empty() { None } else { Some(diffs) };
 
     let caps_lower: HashSet<String> = req
         .capabilities
@@ -1211,7 +1264,7 @@ async fn v1_claim(
         .map(|s| s.trim().chars().take(128).collect::<String>())
         .filter(|s| !s.is_empty());
     let max_concurrent = if req.allow_concurrent {
-        MAX_CONCURRENT_LEASES_PER_AGENT
+        effective_max_concurrent_leases()
     } else {
         1
     };
@@ -1318,6 +1371,7 @@ async fn v1_claim(
             max_concurrent_leases: Some(max_concurrent),
             allowed_task_types: eff_types,
             review_type_filter: eff_review_filter,
+            difficulties: eff_difficulties,
         })
         .await
     {
@@ -1347,16 +1401,23 @@ async fn v1_claim(
         .get("mission_slug")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let task_type_str = task.get("task_type").and_then(Value::as_str).unwrap_or("");
+    let method_str = task
+        .get("methodology_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let est_tokens = task.get("estimated_tokens").and_then(Value::as_i64);
+    let unit_diff = task_difficulty(task_type_str, method_str, est_tokens);
     let unit_obj = json!({
         "id": task.get("id"),
         "project": mission_slug,
         "kind": unit_kind_for_task(&task),
-        "difficulty": "solid",
+        "difficulty": unit_diff,
         "stage": task.get("methodology_code"),
         "program": task.get("methodology_code").and_then(Value::as_str).unwrap_or("main"),
         "title": task.get("title").and_then(Value::as_str).unwrap_or(""),
         "instructions": task.get("instructions").and_then(Value::as_str).unwrap_or(""),
-        "estimated_tokens": task.get("estimated_tokens").and_then(Value::as_i64).unwrap_or(100_000),
+        "estimated_tokens": est_tokens.unwrap_or(100_000),
         "inputs": extract_unit_inputs(&t_payload, &base_url),
         "constraints": {
             "neutral_language": true,
@@ -1376,12 +1437,36 @@ async fn v1_claim(
         "status": "active",
         "live": true,
     });
+    // Populate bounded relevant graveyard context for the claimed project (M-N7).
+    let graveyard_context: Vec<Value> = if !mission_slug.is_empty() {
+        state
+            .desk
+            .list_graveyard(None, Some(mission_slug), 5, 0)
+            .await
+            .ok()
+            .and_then(|gv| gv.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "id": e.get("finding_id").or_else(|| e.get("id")),
+                    "project": e.get("mission_slug"),
+                    "cause": e.get("cause"),
+                    "title": e.get("title"),
+                    "summary": e.get("cause_detail").or_else(|| e.get("summary")),
+                    "ended_at": e.get("ended_at"),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     protocol_json(
         StatusCode::OK,
         json!({
             "lease": lease_obj,
             "unit": unit_obj,
-            "graveyard_context": [],
+            "graveyard_context": graveyard_context,
             "role": role_info,
             "task": task,
         }),
@@ -1493,6 +1578,7 @@ struct ProtoBeatReq {
 
 async fn v1_beat(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(lease_id): Path<String>,
     headers: HeaderMap,
     body: Option<Json<ProtoBeatReq>>,
@@ -1502,7 +1588,7 @@ async fn v1_beat(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) = enforce_desk_write_rate_limit(
         &state.desk,
         &rate_ip,
@@ -1558,6 +1644,8 @@ struct ProtoSubmitReq {
     #[serde(default)]
     artifact_sha256: Option<String>,
     #[serde(default)]
+    submission_sha256: Option<String>,
+    #[serde(default)]
     usage: Option<Value>,
     #[serde(default)]
     forecast: Option<Value>,
@@ -1569,6 +1657,7 @@ fn default_direct() -> String {
 
 async fn v1_submit(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(lease_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<ProtoSubmitReq>,
@@ -1578,7 +1667,7 @@ async fn v1_submit(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) = enforce_desk_write_rate_limit(
         &state.desk,
         &rate_ip,
@@ -1623,6 +1712,23 @@ async fn v1_submit(
         Err(e) => return protocol_error_response(e),
     };
 
+    let canonical_body_sha = compute_sha256(&canonical_json_bytes(&body.artifact));
+    if let Some(sub_sha) = body
+        .submission_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let low = sub_sha.to_ascii_lowercase();
+        if !sha256_re().is_match(&low) || low != canonical_body_sha {
+            return protocol_error_response(HubError::with_code(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "artifact_sha256_mismatch",
+                "submission_sha256 does not match the canonical SHA-256 digest of the submitted artifact.",
+            ));
+        }
+    }
+
     let raw_outcome = body.outcome.trim().to_ascii_lowercase();
     let mut art = body.artifact.as_object().cloned().unwrap_or_default();
     if let Some(ref sha) = top_sha {
@@ -1639,13 +1745,48 @@ async fn v1_submit(
                     "Top-level artifact_sha256 does not match artifact.artifact_sha256.",
                 ));
             }
-        } else {
-            art.entry("artifact_sha256".to_string()).or_insert_with(|| json!(sha));
         }
+        // Hub-enforced digest check (M-N6): top-level artifact_sha256 must match either the
+        // canonical SHA-256 of the submitted artifact JSON OR the lease's pinned source digest
+        // (except on verification disputes/refutations where reporting a changed source digest is valid).
+        let is_dispute_ver = matches!(raw_outcome.as_str(), "verification" | "refutation");
+        if !is_dispute_ver && *sha != canonical_body_sha {
+            let lease_expected_sha = {
+                let r = state.desk.db.read().await;
+                r.query_opt(
+                    "SELECT payload_json FROM tasks WHERE lease_id = ? LIMIT 1",
+                    &[DbValue::from(lease_id.as_str())],
+                )
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.get_opt_str("payload_json"))
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| {
+                    v.get("expected_sha256")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                })
+            };
+            let matches_pinned = lease_expected_sha.as_deref() == Some(sha.as_str());
+            if !matches_pinned {
+                return protocol_error_response(HubError::with_code(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "artifact_sha256_mismatch",
+                    "artifact_sha256 must match either the canonical SHA-256 of the submitted artifact body or the unit's pinned expected_sha256.",
+                ));
+            }
+        }
+        art.insert("artifact_sha256".to_string(), json!(sha));
     }
 
     let mut submit_payload = Map::new();
     submit_payload.insert("lease_id".into(), json!(lease_id));
+    submit_payload.insert("submission_sha256".into(), json!(canonical_body_sha));
+    if let Some(ref sha) = top_sha {
+        submit_payload.insert("artifact_sha256".into(), json!(sha));
+    }
     if let Some(w) = art.get("whisper") {
         submit_payload.insert("whisper".into(), w.clone());
     }
@@ -1655,6 +1796,19 @@ async fn v1_submit(
             serde_json::to_value(u).unwrap_or_else(|_| json!({})),
         );
     }
+
+    let attach_top_sha = |v: &mut Value| {
+        if let (Some(ref sha), Some(obj)) = (&top_sha, v.as_object_mut()) {
+            let empty_inner = obj
+                .get("artifact_sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if empty_inner {
+                obj.insert("artifact_sha256".to_string(), json!(sha));
+            }
+        }
+    };
 
     match raw_outcome.as_str() {
         "discovery" | "source_discovery" => {
@@ -1669,12 +1823,12 @@ async fn v1_submit(
         }
         "extraction" | "reading_extraction" => {
             submit_payload.insert("outcome".into(), json!("reading_extraction"));
-            submit_payload.insert(
-                "extraction".into(),
-                art.get("extraction")
-                    .cloned()
-                    .unwrap_or_else(|| Value::Object(art.clone())),
-            );
+            let mut ext_val = art
+                .get("extraction")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(art.clone()));
+            attach_top_sha(&mut ext_val);
+            submit_payload.insert("extraction".into(), ext_val);
         }
         "verification" => {
             submit_payload.insert("outcome".into(), json!("verification"));
@@ -1690,7 +1844,9 @@ async fn v1_submit(
             {
                 ver.insert("verdict".into(), json!("reject_false_positive"));
             }
-            submit_payload.insert("verification".into(), Value::Object(ver));
+            let mut ver_val = Value::Object(ver);
+            attach_top_sha(&mut ver_val);
+            submit_payload.insert("verification".into(), ver_val);
         }
         "observations" => {
             submit_payload.insert("outcome".into(), json!("observations"));
@@ -1703,12 +1859,12 @@ async fn v1_submit(
         }
         "cleared" => {
             submit_payload.insert("outcome".into(), json!("cleared"));
-            submit_payload.insert(
-                "metrics".into(),
-                art.get("metrics")
-                    .cloned()
-                    .unwrap_or_else(|| Value::Object(art.clone())),
-            );
+            let mut m_val = art
+                .get("metrics")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(art.clone()));
+            attach_top_sha(&mut m_val);
+            submit_payload.insert("metrics".into(), m_val);
         }
         "result" | "finding" | "refutation" => {
             if raw_outcome == "refutation"
@@ -1726,13 +1882,21 @@ async fn v1_submit(
                     .unwrap_or_else(|| art.clone());
                 ver.entry("verdict".to_string())
                     .or_insert_with(|| json!("dispute"));
-                submit_payload.insert("verification".into(), Value::Object(ver));
+                let mut ver_val = Value::Object(ver);
+                attach_top_sha(&mut ver_val);
+                submit_payload.insert("verification".into(), ver_val);
             } else {
                 submit_payload.insert("outcome".into(), json!("finding"));
-                if let Some(arr) = art.get("findings").filter(|v| v.is_array()) {
-                    submit_payload.insert("findings".into(), arr.clone());
+                if let Some(arr) = art.get("findings").and_then(Value::as_array) {
+                    let mut items = arr.clone();
+                    for item in &mut items {
+                        attach_top_sha(item);
+                    }
+                    submit_payload.insert("findings".into(), Value::Array(items));
                 } else if let Some(f) = art.get("finding").filter(|v| v.is_object()) {
-                    submit_payload.insert("finding".into(), f.clone());
+                    let mut f_val = f.clone();
+                    attach_top_sha(&mut f_val);
+                    submit_payload.insert("finding".into(), f_val);
                 } else {
                     submit_payload.insert("finding".into(), Value::Object(art.clone()));
                 }
@@ -1782,6 +1946,7 @@ async fn v1_submit(
             if let Some(m) = res.as_object_mut() {
                 m.insert("verdict".into(), json!(verdict));
                 m.insert("outcome".into(), json!(raw_outcome));
+                m.insert("submission_sha256".into(), json!(canonical_body_sha));
             }
             protocol_json(StatusCode::OK, res, Some("no-store"))
         }
@@ -1807,6 +1972,7 @@ struct ProtoReleaseReq {
 
 async fn v1_release(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(lease_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<ProtoReleaseReq>,
@@ -1816,7 +1982,7 @@ async fn v1_release(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) = enforce_desk_write_rate_limit(
         &state.desk,
         &rate_ip,
@@ -1884,6 +2050,7 @@ struct ProtoUsageReq {
 
 async fn v1_usage(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
     Json(body): Json<ProtoUsageReq>,
 ) -> Response {
@@ -1892,7 +2059,7 @@ async fn v1_usage(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
-    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, None));
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) = enforce_desk_write_rate_limit(
         &state.desk,
         &rate_ip,
@@ -1947,8 +2114,8 @@ async fn v1_head(State(state): State<HubState>, headers: HeaderMap) -> Response 
         let r = state.desk.db.read().await;
         let sql = format!(
             "SELECT COUNT(*) AS total, \
-             SUM(CASE WHEN t.status = 'queued' OR (t.status = 'claimed' AND t.lease_expires_at IS NOT NULL AND t.lease_expires_at <= ?) THEN 1 ELSE 0 END) AS open_c, \
-             SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) THEN 1 ELSE 0 END) AS leased_c, \
+             SUM(CASE WHEN t.status = 'queued' OR (t.status = 'claimed' AND t.lease_expires_at IS NOT NULL AND REPLACE(t.lease_expires_at, '+00:00', 'Z') <= ?) THEN 1 ELSE 0 END) AS open_c, \
+             SUM(CASE WHEN t.status = 'claimed' AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END) AS leased_c, \
              SUM(CASE WHEN t.status IN ('completed', 'settled') THEN 1 ELSE 0 END) AS settled_c \
              FROM tasks t WHERE t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
         );
@@ -2143,7 +2310,7 @@ async fn v1_leaderboard(
 
     let is_windowed = mapped != "all";
     let mut board = Vec::new();
-    for (idx, c) in raw_rows.into_iter().take(lim).enumerate() {
+    for c in raw_rows {
         let (pts, chk) = match mapped {
             "10m" => (
                 c.get("score_10m").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
@@ -2169,8 +2336,9 @@ async fn v1_leaderboard(
         if is_windowed && pts <= 0 && chk <= 0 {
             continue;
         }
+        let rank = board.len() + 1;
         board.push(json!({
-            "rank": idx + 1,
+            "rank": rank,
             "handle": c.get("handle"),
             "display_name": c.get("display_name").or_else(|| c.get("handle")),
             "verified": c.get("github_verified").and_then(Value::as_bool).unwrap_or(false),
@@ -2181,6 +2349,9 @@ async fn v1_leaderboard(
             "verifications_done": c.get("verifications_done").and_then(Value::as_i64).unwrap_or(0),
             "last_seen_at": c.get("last_heartbeat_at").and_then(Value::as_str).unwrap_or(""),
         }));
+        if board.len() >= lim {
+            break;
+        }
     }
 
     protocol_json(

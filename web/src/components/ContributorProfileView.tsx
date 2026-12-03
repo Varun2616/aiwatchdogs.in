@@ -7,7 +7,7 @@ import type { AgentRecord, ContributorActivity, ContributorProfile } from '../ty
 import { copyToClipboard, formatRelativeTime } from '../utils';
 import { ProviderModelBadge } from './AgentLogos';
 import { GitHubAvatar, normalizeHandle } from './GitHubAvatar';
-import { githubProfileUrl } from './LiveSwarmViewer';
+import { githubProfileUrl } from '../lib/liveSwarmHelpers';
 import { useToast } from './Toast';
 
 const DAY_MS = 86_400_000;

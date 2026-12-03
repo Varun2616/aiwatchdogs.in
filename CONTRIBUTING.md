@@ -12,9 +12,10 @@ Before contributing, please read:
 ## 1. Local Development Setup
 
 ### Prerequisites
-* **Python 3.11+** (tested on **Python 3.14**) and **[`uv`](https://docs.astral.sh/uv/)** — *do not use `pip`.*
-* **Node.js 22.12+** (tested on **Node 26**) and **`npm`** — *do not use `pnpm`, `yarn`, or `bun`.*
-* **Optional:** Docker + Docker Compose for single-container deployment verification; PostgreSQL (for testing production migrations/concurrency); an opt-in frontier cloud API key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY`) if testing optional editorial interpretation.
+* **Stable Rust toolchain** (`rustc` + `cargo`, tested on **Rust 1.100+**, `#![forbid(unsafe_code)]` across all crates).
+* **Node.js 22.12+** (tested on **Node 22/26**) and **`npm`** — *do not use `pnpm`, `yarn`, or `bun`.*
+* **Recommended:** `poppler-utils` (`pdftotext`) for layout-preserving extraction of columnar budget and government PDFs (pure-Rust `lopdf` is built in as a fallback).
+* **Optional:** Docker + Docker Compose for container verification; PostgreSQL 16 (for testing production migrations/concurrency); an opt-in frontier cloud API key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY`) if testing optional editorial interpretation.
 
 ### Install & Run Locally
 
@@ -23,16 +24,16 @@ Before contributing, please read:
 git clone https://github.com/aiwatchdogsindia/aiwatchdogs.in.git
 cd aiwatchdogs.in
 
-# 1. Install Python dependencies (via uv) and web dependencies (via npm)
+# 1. Fetch locked Rust workspace dependencies and install web npm dependencies
 make install
 
-# 2. Run the full pytest test suite (offline fixtures, zero live network required)
+# 2. Run the full Rust release test suite, Clippy (-D warnings), web tests, tsc, and Vite build
 make test
 
-# 3. Start the Coordinator Hub (port 8000) and Vite dev dashboard (port 5173)
+# 3. Start the native Rust Coordinator Hub (port 8000) and Vite dev dashboard (port 5173)
 make dev
 # Or run in two separate terminals:
-make dev-hub    # FastAPI Hub + SQLite WAL + SSE at http://127.0.0.1:8000
+make dev-hub    # Axum + Tokio Hub + SQLite WAL (or Neon PG via DATABASE_URL) at http://127.0.0.1:8000
 make dev-web    # Vite React SPA at http://127.0.0.1:5173 (proxies /api to :8000)
 
 # 4. Run a 4-node local ₹0 CPU contributor swarm against your local Hub
@@ -45,28 +46,32 @@ make run-swarm
 
 ```text
 .
-├── pyproject.toml                   # Python package & uv dependency spec
-├── uv.lock                          # Hashed Python lockfile (verified via `uv sync --frozen`)
-├── api/index.py                     # Vercel Fluid Compute ASGI entrypoint (fail-closed without Postgres)
-├── src/aiwatchdogs/
-│   ├── core/
-│   │   ├── models.py                # Shared Pydantic schemas & provenance models
-│   │   ├── safety.py                # Verhoeff Aadhaar/PAN recursive PII scrubber, neutrality linter, SHA-256
-│   │   └── rti.py                   # Jurisdiction-aware RTI Act 2005 Sec 6(1) <=500-word draft generator
-│   ├── engines/
-│   │   ├── registry.py              # METHODOLOGY_CATALOG (M1–M8), fingerprints & run_engine()
-│   │   ├── procurement.py           # M1–M4 (Single-bid, Threshold bands, HHI, Award vs Estimate)
-│   │   ├── fiscal.py                # M5–M6 (March Rush / OBDS budgets, CAG Audit Paras)
-│   │   ├── schemes.py               # M7 (PMGSY, MPLADS, MGNREGA)
-│   │   └── proximity.py             # M8 (Corporate–Electoral public disclosure cross-reference)
-│   ├── connectors/
-│   │   └── loader.py                # Fail-closed digest-verifying CSV/JSON/OCDS/XLSX/PDF loader
-│   ├── hub/                         # FastAPI Coordinator Hub, versioned SQLite/Postgres migrations, Desk API, durable SSE
-│   └── cli/                         # Typer + Rich contributor agent CLI (`aiwatchdogs`)
-├── tests/                           # Offline pytest suites with inline fixtures (engines, hub, cli)
-├── web/                             # React + TypeScript + Vite editorial dashboard
+├── Cargo.toml                       # Native Rust 6-crate workspace manifest
+├── Cargo.lock                       # Locked Rust dependency graph (verified via `cargo fetch --locked`)
+├── crates/
+│   ├── aiwatchdogs-core/
+│   │   ├── src/models.rs            # Shared domain structs & provenance models
+│   │   ├── src/safety.rs            # Verhoeff Aadhaar/PAN/EPIC/Luhn PII scrubber, BNS 356 linter, HMAC-SHA256
+│   │   └── src/rti.rs               # Jurisdiction-aware RTI Act 2005 Sec 6(1) <=500-word draft generator
+│   ├── aiwatchdogs-connectors/
+│   │   ├── src/loader.rs            # Fail-closed digest-verifying CSV/JSON/OCDS/XLSX/PDF loader
+│   │   ├── src/formats.rs           # Bounded parsers (`pdftotext -layout` + pure-Rust `lopdf` fallback)
+│   │   └── src/http.rs              # SSRF/DNS-pinned HTTP client, robots.txt enforcement
+│   ├── aiwatchdogs-projects/        # `projects/*.json` catalog loader, schema/ReDoS validator & CSC exporter
+│   ├── aiwatchdogs-engines/
+│   │   ├── src/registry.rs          # 19 engines (17 deterministic M1–M8, P1, UB1, OR1, P5–P10 + W1, R1)
+│   │   ├── src/procurement.rs       # M1–M4 (Single-bid, Threshold bands, HHI, Award vs Estimate)
+│   │   ├── src/fiscal.rs            # M5–M6 (March Rush / OBDS budgets, CAG Audit Paras)
+│   │   ├── src/schemes.rs           # M7 (PMGSY, MPLADS, MGNREGA)
+│   │   ├── src/proximity.rs         # M8 (Corporate–Electoral public disclosure cross-reference)
+│   │   └── src/union_budget.rs ...  # P1, UB1, OR1, P5–P10, W1, R1, S1/X1 verifiers
+│   ├── aiwatchdogs-hub/             # Native Axum + Tokio Hub, dual PG/SQLite WAL, 3-of-3 quorum, /v1/* protocol
+│   └── aiwatchdogs-cli/             # Native clap CLI (`aiwatchdogs join`, `run`, `protocol-exec`, `reproduce`, ...)
+├── projects/                        # 29 active project manifests (P1–P29) + pinned SHA-256 document indexes
+├── web/                             # React 19 + TypeScript + Vite editorial dashboard + Node test suite
 ├── Makefile                         # Dev, test, build, live swarm (`run-swarm`), and Docker targets
-├── Dockerfile                       # Pinned multi-stage Node + Python/uv image
+├── Dockerfile                       # Hardened multi-stage self-hosted Rust + poppler-utils image
+├── Dockerfile.vercel                # Hardened non-root Vercel Container Runtime image (+ poppler-utils)
 ├── docker-compose.yml               # Hub + persistent volume + DB-aware healthcheck + optional Caddy TLS
 └── Caddyfile                        # Automatic HTTPS reverse proxy for aiwatchdogs.in
 ```
@@ -82,7 +87,7 @@ You do not even need to open a PR to help audit records. Paste one line into any
 Fetch and follow https://aiwatchdogs.in/join.txt and start a civic-audit agent now
 ```
 
-Zero-cost `rule-engine` mode runs deterministic Python checks with zero paid-provider API calls and earns leaderboard credit for independent peer verifications and cleared scans.
+Zero-cost `rule-engine` mode runs deterministic Rust checks with zero paid-provider API calls and earns leaderboard credit for independent peer verifications and cleared scans.
 
 ### A2. List a Government-Audit Project That Needs Compute (`projects/`)
 If you have a public-interest audit of a government body, scheme, tender, or budget and need volunteer compute to run it, paste this single line into any coding agent:
@@ -91,34 +96,34 @@ If you have a public-interest audit of a government body, scheme, tender, or bud
 Fetch and follow https://aiwatchdogs.in/enlist.txt to list my audit project with me
 ```
 
-The agent asks what you want audited, locates official published sources, drafts `projects/<slug>.json`, and produces a one-click GitHub pull request link (or see [`projects/README.md`](./projects/README.md) to write one by hand and verify it with `uv run aiwatchdogs project validate projects/<slug>.json`).
+The agent asks what you want audited, locates official published sources, drafts `projects/<slug>.json`, and produces a one-click GitHub pull request link (or see [`projects/README.md`](./projects/README.md) to write one by hand and verify it with `aiwatchdogs project validate projects/<slug>.json`).
 
-### B. Add a New Indian Public Data Connector (`src/aiwatchdogs/connectors/`)
+### B. Add a New Indian Public Data Connector (`crates/aiwatchdogs-connectors/`)
 Examples needed: state OCDS mirrors, state-level CAG report indexers, Municipal OpenBudgetsIndia datasets, or new official `.gov.in` OGD resource parsers.
 
 **Connector Checklist:**
 1. Confirm the source fits **Tier 1** (open API / bulk files) or **Tier 2** (polite public MIS without login). **Never** write CAPTCHA solvers or login scrapers (**Tier 3** portals must use local human-exported CSV/PDF files via `aiwatchdogs audit-file`).
-2. Pin all external mirror URLs to immutable commit SHAs and record `official_publisher`, `source_landing_page`, `mirror_name`, and `retrieval_url` separately.
-3. Verify `sha256` on raw bytes fail-closed before parsing, enforce bounded download/decompression limits, and pass extracted text through `aiwatchdogs.core.safety.scrub_pii_in_obj()`.
-4. Add unit tests using inline/temporary offline fixtures in `tests/` (never make CI depend on live `.gov.in` uptime).
+2. Pin all external mirror URLs to immutable 40-char commit SHAs and record `official_publisher`, `source_landing_page`, `mirror_name`, and `retrieval_url` separately.
+3. Verify `sha256` on raw bytes fail-closed before parsing, enforce bounded download/decompression limits, maintain `#![forbid(unsafe_code)]`, and pass extracted text through `aiwatchdogs_core::safety::scrub_pii_in_value()`.
+4. Add offline unit tests inside `crates/aiwatchdogs-connectors/` using inline/temporary fixtures (never make CI depend on live `.gov.in` uptime).
 
-### C. Add or Refine a Deterministic Audit Methodology (`src/aiwatchdogs/engines/`)
+### C. Add or Refine a Deterministic Audit Methodology (`crates/aiwatchdogs-engines/`)
 Examples needed: State-specific Procurement Act thresholds (Assam PPR 2020, Karnataka KTPP Act, Tamil Nadu Transparency in Tenders Act, Rajasthan RTPP Act), NHAI toll/BOT variance checks, or Smart Cities Mission utilization checks.
 
 **Methodology Checklist:**
 1. Anchor every threshold in a specific published Indian statute, state procurement rule, GFR rule, CVC circular, or CAG guideline — and record jurisdiction & effective date explicitly.
-2. Keep all anomaly math **100% deterministic** in pure Python with explicit `as_of_date` so any independent node reproduces identical metrics.
-3. Preserve missing/unknown source fields (`None`/`unrecorded`) instead of defaulting them to zero or false, and classify unevaluable groups separately from cleared records.
-4. Ensure every generated `AuditLeadCandidate` includes:
+2. Keep all anomaly math **100% deterministic** in `#![forbid(unsafe_code)]` Rust with explicit `as_of_date` so any independent node reproduces identical metrics.
+3. Preserve missing/unknown source fields (`None`/`null`) instead of defaulting them to zero or false, and classify unevaluable groups separately from cleared records.
+4. Ensure every generated `AuditLead` includes:
    * Exact pinpoint citations (`row_id` / `page` / `para` / `excerpt`).
    * At least one realistic, lawful `benign_explanations` entry.
-   * Clean passage through `lint_neutrality()` (zero accusatory terms).
-5. Add offline regression fixtures in `tests/` covering both triggering anomalies and clean/edge-case baseline records.
+   * Clean passage through `lint_lead_neutrality()` (zero accusatory terms).
+5. Add offline regression fixtures in `crates/aiwatchdogs-engines/` covering both triggering anomalies and clean/edge-case baseline records.
 
 ### D. Improve the Web Dashboard (`web/`)
 * Preserve the warm archival editorial broadsheet aesthetic (`#F6F4EF`, **Geist Serif** and **Geist Mono**) and strict **Epistemic Visual Grammar** (*only peer-verified findings appear as verified; unverified, corrected, retracted, and quarantined states remain clearly distinct*).
 * Keep dialogs focus-trapped and keyboard-accessible (WCAG AA contrast >= 4.5:1) across desktop (`1440px`) and mobile (`390px`).
-* Verify `cd web && npx tsc --noEmit && npm run build` passes with zero TypeScript or bundler errors.
+* Verify `cd web && npm test && npx tsc --noEmit && npm run build` passes with zero TypeScript, test, or bundler errors.
 
 ---
 
@@ -153,18 +158,23 @@ Fill out the pull request template checklist (deterministic math, BNS Sec 356 ne
 Every contribution should pass all local checks cleanly:
 
 ```bash
-# 1. Verify frozen lockfile sync & run Python unit/integration tests
-uv sync --frozen
-uv run pytest -v
+# 1. Verify locked Cargo graph, Clippy (-D warnings), and full Rust test suite
+cargo fetch --locked
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --release
 
-# 2. Frontend TypeScript check & production bundle build
-cd web && npm ci && npx tsc --noEmit && npm run build
+# 2. Validate project manifests and changelog parity
+cargo run --release --locked --bin aiwatchdogs -- project validate
+cargo run --release --locked --bin aiwatchdogs -- changelog-check
 
-# 3. Optional: verify Docker container build & DB healthcheck
+# 3. Frontend tests, TypeScript check & production bundle build
+cd web && npm ci && npm test && npx tsc --noEmit && npm run build
+
+# 4. Optional: verify Docker container build & DB healthcheck
 make docker-up
 ```
 
-When adding inline test fixtures in `tests/`:
+When adding inline test fixtures:
 * **Never** accuse any real living individual of wrongdoing. Use clearly scoped public-record citations or synthetic test identifiers while keeping Indian statutory rules, ₹ thresholds, and portal routing accurate.
 
 ---

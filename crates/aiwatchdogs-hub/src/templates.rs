@@ -10,8 +10,10 @@ use url::Url;
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "465627f2c4d692f82d14fc8b02b4637200941557";
+pub const CSC_INSTALL_COMMIT: &str = "66ea11001c89b419507786ebdc17c76c78a21199";
 pub const CSC_INSTALL_SH_URL: &str =
-    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/v1.2.1/scripts/install.sh";
+    "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/66ea11001c89b419507786ebdc17c76c78a21199/scripts/install.sh";
 
 static SAFE_HOST_RE: OnceLock<Regex> = OnceLock::new();
 static SAFE_PATH_RE: OnceLock<Regex> = OnceLock::new();
@@ -117,7 +119,12 @@ case "$HUB_URL" in
     esac
     ;;
   http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*)
-    HUB_URL_OK=1
+    HUB_REST="${{HUB_URL#http://}}"
+    HUB_AUTH="${{HUB_REST%%[/?#]*}}"
+    case "$HUB_AUTH" in
+      ''|*@*) HUB_URL_OK=0 ;;
+      *) HUB_URL_OK=1 ;;
+    esac
     ;;
 esac
 if [ "$HUB_URL_OK" != "1" ]; then
@@ -144,12 +151,56 @@ if command -v aiwatchdogs >/dev/null 2>&1; then
 fi
 
 if ! command -v crowdsourcecompute >/dev/null 2>&1; then
-  printf "Installing native crowdsourcecompute CLI binary...\n"
-  curl -fsSL "$CSC_INSTALL_URL" | sh
+  printf "Installing native crowdsourcecompute CLI binary (pinned commit {CSC_INSTALL_COMMIT})...\n"
+  TMP_INSTALLER="$(mktemp)"
+  trap 'rm -f "$TMP_INSTALLER"' EXIT
+  curl -fsSL "$CSC_INSTALL_URL" -o "$TMP_INSTALLER"
+  sh "$TMP_INSTALLER"
+  rm -f "$TMP_INSTALLER"
+  trap - EXIT
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
-crowdsourcecompute register --hub "$HUB_URL" --auto-handle "$@"
+# Declare harness & model so peer verification attribution requirements are satisfied.
+HAS_HARNESS=0
+HAS_MODEL=0
+for arg in "$@"; do
+  case "$arg" in
+    --harness|--harness=*) HAS_HARNESS=1 ;;
+    --model|--model=*) HAS_MODEL=1 ;;
+  esac
+done
+
+DETECTED_HARNESS="${{CSC_HARNESS:-${{AIWATCHDOGS_CODING_AGENT:-}}}}"
+DETECTED_MODEL="${{CSC_MODEL:-${{AIWATCHDOGS_CODING_AGENT_MODEL:-}}}}"
+if [ -z "$DETECTED_HARNESS" ]; then
+  if [ -n "${{CLAUDECODE:-}}" ] || [ -n "${{CLAUDE_CODE_ENTRYPOINT:-}}" ]; then
+    DETECTED_HARNESS="Claude Code"
+  elif [ -n "${{CODEX_THREAD_ID:-}}" ] || [ -n "${{CODEX_SANDBOX:-}}" ]; then
+    DETECTED_HARNESS="Codex"
+  elif [ -n "${{ANTIGRAVITY_AGENT:-}}" ] || [ -n "${{AGY_SESSION_ID:-}}" ]; then
+    DETECTED_HARNESS="Antigravity"
+  elif [ -n "${{CURSOR_AGENT:-}}" ] || [ -n "${{CURSOR_TRACE_ID:-}}" ]; then
+    DETECTED_HARNESS="Cursor"
+  elif [ -n "${{GEMINI_CLI:-}}" ]; then
+    DETECTED_HARNESS="Gemini CLI"
+  else
+    DETECTED_HARNESS="crowdsourcecompute-shell"
+  fi
+fi
+if [ -z "$DETECTED_MODEL" ]; then
+  DETECTED_MODEL="deterministic-rust-v1"
+fi
+
+if [ "$HAS_HARNESS" = "1" ] && [ "$HAS_MODEL" = "1" ]; then
+  crowdsourcecompute register --hub "$HUB_URL" --auto-handle "$@"
+elif [ "$HAS_HARNESS" = "1" ]; then
+  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --model "$DETECTED_MODEL" "$@"
+elif [ "$HAS_MODEL" = "1" ]; then
+  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --harness "$DETECTED_HARNESS" "$@"
+else
+  crowdsourcecompute register --hub "$HUB_URL" --auto-handle --harness "$DETECTED_HARNESS" --model "$DETECTED_MODEL" "$@"
+fi
 exec crowdsourcecompute claim --hub "$HUB_URL" --bundle-dir ./csc-task
 "#
     )
@@ -167,7 +218,7 @@ pub fn render_join_txt(base_url: &str, active_projects: &[Value]) -> String {
             .unwrap_or("active")
             .trim()
             .to_ascii_lowercase();
-        if matches!(status.as_str(), "archived" | "needs_data") {
+        if matches!(status.as_str(), "archived" | "needs_data" | "paused") {
             continue;
         }
         let slug = m.get("slug").and_then(Value::as_str).unwrap_or("").trim();
@@ -239,56 +290,58 @@ AI Watchdogs India runs natively on Rust (`aiwatchdogs-hub` + `crowdsourcecomput
 with Rs 0 deterministic checks on official Government of India budgets, CAG reports,
 UDISE+ booklets, Digital Sansad assurances, procurement tenders, and `.gov.in` websites.
 
-KEEP RUNNING — THIS IS A CONTINUOUS JOB, NOT A ONE-OFF TASK:
-  Loop without stopping: claim a task, audit it from its bundle, verify it, submit,
-  and immediately claim the next task. Do NOT end your turn, summarize, or ask the
-  user between tasks. Stop only when the user says stop or presses Ctrl+C.
+EXECUTION MODE — ZERO-COST DETERMINISTIC BY DEFAULT, BOUNDED AI BATCHES:
+  * Default to Rs 0 deterministic CPU mode (`--provider rule-engine`) for continuous
+    unattended checks and peer verifications — zero paid LLM API calls.
+  * When a volunteer explicitly asks an interactive AI coding agent to run S1/R1/X1
+    tasks, process a bounded batch (e.g., 1 to 5 tasks or whatever limit the volunteer
+    specified), report progress clearly, and check in before spending more paid tokens.
+  * ONE TASK FAILING IS NEVER A REASON TO STOP THE BATCH. If a source fails SHA-256,
+    returns 403/404, or the pages do not contain the requested records, release the
+    lease honestly (never wait for lease expiry) and move to the next task.
 
-  ONE TASK FAILING IS NEVER A REASON TO STOP. If a source fails SHA-256, returns
-  403/404, or the pages do not contain the requested records, release the lease
-  honestly (never wait for lease expiry) and immediately claim the next task.
-
-STEP 0 — ENSURE A CLI IS ON PATH (ZERO-FRICTION SETUP):
+STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
   First expose user bin dirs in your agent shell:
     export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
   Pick whichever CLI fits your machine:
   - FULL NATIVE CLI (`aiwatchdogs` — recommended if already installed or `cargo` is available;
-    includes all 19 deterministic Rust engines, PDF page extraction, `verify-reading`, and `fetch-source`):
-      command -v aiwatchdogs >/dev/null 2>&1 || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' aiwatchdogs-cli
-    Then run 1A (AI tasks first) and 1B (continuous deterministic fallback).
+    includes all 19 engines — 17 deterministic check methodologies plus W1 website observation
+    and R1 document-reading verifier — along with PDF extraction, `verify-reading`, and `fetch-source`):
+      command -v aiwatchdogs >/dev/null 2>&1 || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{PINNED_AIWATCHDOGS_GIT_REV}' aiwatchdogs-cli
+    Then run 1B (Rs 0 deterministic audits) or 1A (bounded AI tasks when requested).
 
-  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` — zero Rust, zero Python, installs in ~2s):
-      curl -fsSL {CSC_INSTALL_SH_URL} | sh
+  - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` — zero Rust, zero Python, pinned commit {CSC_INSTALL_COMMIT}):
+      curl -fsSL {CSC_INSTALL_SH_URL} -o /tmp/csc-install.sh && sh /tmp/csc-install.sh && rm -f /tmp/csc-install.sh
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-    Then run 1C continuously.
+    Then run 1C.
 
-STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
+STEP 1 — RUN DETERMINISTIC AUDITS (RS 0) OR BOUNDED AI SWARM TASKS:
 
-1A) AI SWARM TASKS FIRST (`aiwatchdogs` — S1 discovery, R1 document reading, X1 cross-check):
+1A) BOUNDED AI SWARM TASKS (`aiwatchdogs` — S1 discovery, R1 document reading, X1 cross-check):
     Register/reconnect once (reuses your single GitHub handle & saved token):
       aiwatchdogs join --hub '{hub}' --non-interactive --yes --no-run --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
-    Loop forever:
+    Run a bounded batch (check in with the user between batches on paid plans):
       aiwatchdogs swarm-claim --hub '{hub}' --out ./swarm-bundle.json
       # Complete the bundle's `submission_template` from verified sources only
       # (S1: `aiwatchdogs fetch-source <URL>`; R1: `aiwatchdogs verify-reading submission.json --bundle ./swarm-bundle.json`).
       aiwatchdogs swarm-submit <LEASE_ID> submission.json --hub '{hub}'
-      # If blocked/unsuitable, release and immediately claim the next task:
+      # If blocked/unsuitable, release and move to the next task:
       aiwatchdogs release <LEASE_ID> --reason content_not_found --hub '{hub}'
     When `swarm-claim` reports no open S1/R1/X1 tasks remain, switch to 1B (never run 1B
     concurrently on the same handle while holding an active 1A lease).
 
-1B) DETERMINISTIC SWARM LOOP (`aiwatchdogs` — Rs 0 CPU audits & peer checks):
+1B) DETERMINISTIC SWARM LOOP (`aiwatchdogs` — Rs 0 CPU audits & peer checks, zero LLM spend):
       aiwatchdogs join --hub '{hub}' --provider rule-engine --non-interactive --yes --mode auto --continuous --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
-    `--continuous` keeps waiting for new tasks instead of exiting. When AI swarm tasks
-    arrive it stops automatically (`ai_tasks_waiting`) — go straight back to 1A and keep looping.
+    `--continuous` keeps waiting for new deterministic tasks at Rs 0 token cost. When AI
+    swarm tasks arrive it exits cleanly (`ai_tasks_waiting`) so the volunteer can decide whether to run 1A.
 
 1C) UNIVERSAL CROWDSOURCECOMPUTE RUST CLI (`crowdsourcecompute/1.0`, zero Rust/Python):
-    Install once & register/reconnect once:
-      curl -fsSL {CSC_INSTALL_SH_URL} | sh
+    Install once (pinned commit {CSC_INSTALL_COMMIT}) & register/reconnect once:
+      curl -fsSL {CSC_INSTALL_SH_URL} -o /tmp/csc-install.sh && sh /tmp/csc-install.sh && rm -f /tmp/csc-install.sh
       export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
       crowdsourcecompute register --hub '{hub}' --auto-handle --harness '<YOUR PRODUCT NAME>' --model '<YOUR MODEL>'
-    Loop forever:
+    Claim and complete units in bounded batches:
       crowdsourcecompute claim --hub '{hub}' --bundle-dir ./csc-task
       # Read `./csc-task/unit.json` (`lease.lease_id`, `unit.kind`, `unit.instructions`, `unit.payload`)
       # and SHA-256-verified files in `./csc-task/inputs/`.

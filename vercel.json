@@ -54,7 +54,7 @@
       ]
     },
     {
-      "source": "/(og-[^/]+\\.png|og-[^/]+\\.jpg|og-[^/]+\\.webp|logo[^/]*\\.png|logo[^/]*\\.svg|favicon\\.svg|favicon\\.ico|apple-touch-icon[^/]*\\.png)",
+      "source": "/(og-[^/]+\\.png|og-[^/]+\\.jpe?g|og-[^/]+\\.webp|logo[^/]*\\.png|logo[^/]*\\.svg|favicon\\.svg|favicon\\.ico|apple-touch-icon[^/]*\\.png)",
       "headers": [
         {
           "key": "Cross-Origin-Resource-Policy",

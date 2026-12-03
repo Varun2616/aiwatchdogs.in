@@ -1,5 +1,6 @@
 //! Shared 3-of-3 pairwise cross-harness, cross-model, and Sybil-resistant peer-verification quorum rules.
 
+use aiwatchdogs_core::coding_agents::{normalize_coding_agent, normalize_coding_agent_model};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -63,6 +64,38 @@ pub fn is_unsupported_engine_note(notes: &str) -> bool {
 
 pub fn norm_attr(val: &str) -> String {
     val.trim().to_lowercase()
+}
+
+fn canonical_independence_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_sep = false;
+        } else if matches!(lower, '-' | '_' | '.' | ' ' | '\t' | '/') {
+            if !out.is_empty() && !prev_sep {
+                out.push('-');
+                prev_sep = true;
+            }
+        } else {
+            out.push(lower);
+            prev_sep = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+pub fn norm_harness(val: &str) -> String {
+    canonical_independence_key(&normalize_coding_agent(val))
+}
+
+pub fn norm_model(val: &str) -> String {
+    canonical_independence_key(&normalize_coding_agent_model(val))
 }
 
 pub fn is_known_dispute_verdict(verdict: &str) -> bool {
@@ -256,10 +289,15 @@ pub fn check_pairwise_verifier_independence(
 ) -> Option<String> {
     let cand_handle_raw = candidate.handle.trim();
     let cand_handle = norm_attr(cand_handle_raw);
+    if cand_handle.is_empty() {
+        return Some(format!(
+            "Verifier handle is required to evaluate independence for finding '{finding_id}'."
+        ));
+    }
     let cand_harness_raw = candidate.coding_agent.trim();
-    let cand_harness = norm_attr(cand_harness_raw);
+    let cand_harness = norm_harness(cand_harness_raw);
     let cand_model_raw = candidate.coding_agent_model.trim();
-    let cand_model = norm_attr(cand_model_raw);
+    let cand_model = norm_model(cand_model_raw);
     let cand_gh_uid = norm_attr(&candidate.github_user_id);
     let cand_ip = norm_attr(&candidate.registered_ip_hash);
 
@@ -296,8 +334,8 @@ pub fn check_pairwise_verifier_independence(
 
     let mut used_harnesses: HashSet<String> = HashSet::new();
     let mut used_models: HashSet<String> = HashSet::new();
-    let a_harness = norm_attr(&author.coding_agent);
-    let a_model = norm_attr(&author.coding_agent_model);
+    let a_harness = norm_harness(&author.coding_agent);
+    let a_model = norm_model(&author.coding_agent_model);
     if !a_harness.is_empty() {
         used_harnesses.insert(a_harness);
     }
@@ -338,8 +376,8 @@ pub fn check_pairwise_verifier_independence(
                 "Sybil independence guard: unverified accounts from the same network cannot both peer-verify finding '{finding_id}'. Run `aiwatchdogs verify-github` to prove distinct GitHub identities."
             ));
         }
-        let nh = norm_attr(&entry.coding_agent);
-        let nm = norm_attr(&entry.coding_agent_model);
+        let nh = norm_harness(&entry.coding_agent);
+        let nm = norm_model(&entry.coding_agent_model);
         if !nh.is_empty() {
             used_harnesses.insert(nh);
         }
@@ -429,8 +467,8 @@ pub fn evaluate_pairwise_quorum(
 ) -> QuorumEvaluation {
     let author_h_raw = author.handle.trim().to_string();
     let author_h = norm_attr(&author_h_raw);
-    let author_har = norm_attr(&author.coding_agent);
-    let author_mod = norm_attr(&author.coding_agent_model);
+    let author_har = norm_harness(&author.coding_agent);
+    let author_mod = norm_model(&author.coding_agent_model);
     let author_gh_uid = norm_attr(&author.github_user_id);
     let author_ip = norm_attr(&author.registered_ip_hash);
 
@@ -502,8 +540,8 @@ pub fn evaluate_pairwise_quorum(
             voter_handles.insert(raw_handle.to_string());
         }
         let v_handle = norm_attr(raw_handle);
-        let v_harness = norm_attr(&v.coding_agent);
-        let v_model = norm_attr(&v.coding_agent_model);
+        let v_harness = norm_harness(&v.coding_agent);
+        let v_model = norm_model(&v.coding_agent_model);
         let v_gh_uid = norm_attr(&v.github_user_id);
         let v_ip = norm_attr(&v.registered_ip_hash);
 
@@ -554,10 +592,12 @@ pub fn evaluate_pairwise_quorum(
             if enforce_attr && (v_harness.is_empty() || v_model.is_empty()) {
                 continue;
             }
-            if !v_harness.is_empty() && seen_harnesses.contains(&v_harness) {
+            if !seen_harnesses.is_empty()
+                && (v_harness.is_empty() || seen_harnesses.contains(&v_harness))
+            {
                 continue;
             }
-            if !v_model.is_empty() && seen_models.contains(&v_model) {
+            if !seen_models.is_empty() && (v_model.is_empty() || seen_models.contains(&v_model)) {
                 continue;
             }
             if has_identity_conflict(&seen_identities, v.github_verified, &v_gh_uid, &v_ip) {

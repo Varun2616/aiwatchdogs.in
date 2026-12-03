@@ -24,27 +24,27 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust stable toolchain (clippy + rustfmt)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache Cargo registry and target directory
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Verify Cargo.lock consistency
         run: cargo fetch --locked
 
       - name: Lint Rust workspace with Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run Rust workspace test suite
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Validate project manifests (projects/*.json)
-        run: cargo run --release --bin aiwatchdogs -- project validate
+        run: cargo run --release --locked --bin aiwatchdogs -- project validate
 
       - name: Verify canonical changelog JSON parity & schema
-        run: cargo run --release --bin aiwatchdogs -- changelog-check
+        run: cargo run --release --locked --bin aiwatchdogs -- changelog-check
 
   postgres-integration:
     name: PostgreSQL 16 Migrations & Concurrency (Rust Hub)
@@ -71,15 +71,15 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Cache Cargo registry and target directory
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run Rust Hub PostgreSQL integration tests
         env:
           TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/aiwatchdogs_test
-        run: cargo test -p aiwatchdogs-hub -- --nocapture
+        run: cargo test --locked -p aiwatchdogs-hub -- --nocapture
 
       - name: Verify live PostgreSQL 16 schema bootstrap & /health via aiwatchdogs-hub
         shell: bash
@@ -144,7 +144,7 @@ jobs:
           persist-credentials: false
 
       - name: Audit Cargo.lock dependencies (RustSec)
-        uses: rustsec/audit-check@v2
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           # RUSTSEC-2023-0071: uncompiled optional sqlx-mysql -> rsa 0.9 feature in sqlx 0.8 (we only enable postgres)
@@ -171,16 +171,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Dockerfile pins base images, ships zero Python, and has no missing datasets/ copy
+      - name: Verify Dockerfiles pin base images, ship zero Python, run non-root, and have no missing datasets/ copy
         run: |
-          ! grep -E '^FROM .*:latest' Dockerfile
-          ! grep -Ei '^FROM .*python' Dockerfile
-          ! grep -E 'COPY[[:space:]]+datasets/' Dockerfile
+          for df in Dockerfile Dockerfile.vercel; do
+            ! grep -E '^FROM .*:latest' "$df"
+            ! grep -Ei '^FROM .*python' "$df"
+            ! grep -E 'COPY[[:space:]]+datasets/' "$df"
+            grep -Eq '^USER[[:space:]]+aiwatchdogs$' "$df"
+          done
 
-      - name: Build production native Rust Docker image
-        run: docker build -t aiwatchdogs-hub:ci .
+      - name: Build production native Rust Docker images (self-host & Vercel)
+        run: |
+          docker build -t aiwatchdogs-hub:ci .
+          docker build -f Dockerfile.vercel -t aiwatchdogs-hub:vercel-ci .
 
-      - name: Boot hardened container and verify /health, /join.sh & CrowdsourceCompute endpoints
+      - name: Verify non-root UID and poppler-utils (pdftotext) in both container images
+        run: |
+          for img in aiwatchdogs-hub:ci aiwatchdogs-hub:vercel-ci; do
+            UID_OUT="$(docker run --rm --entrypoint id "$img" -u)"
+            test "$UID_OUT" != "0"
+            docker run --rm --entrypoint pdftotext "$img" -v
+          done
+
+      - name: Boot hardened self-host container and verify /health, /join.sh & CrowdsourceCompute endpoints
         shell: bash
         run: |
           set -euo pipefail
@@ -206,5 +219,30 @@ jobs:
             fi
             sleep 1
           done
-          echo "Container failed /health readiness check"
+          echo "Self-host container failed /health readiness check"
+          exit 1
+
+      - name: Boot hardened Vercel container (Dockerfile.vercel) as non-root and verify /health & /v1/projects
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name awd-ci-vercel -p 18080:80 \
+            --read-only \
+            --tmpfs /tmp:noexec,nosuid,size=64m \
+            --memory 768m \
+            -e AIWATCHDOGS_ENV=production \
+            -e AIWATCHDOGS_DB_PATH=/tmp/vercel-smoke.db \
+            -e AIWATCHDOGS_TOKEN_PEPPER=ci-smoke-token-pepper-0123456789abcdef \
+            -e AIWATCHDOGS_IP_HASH_SECRET=ci-smoke-ip-hash-secret-0123456789abcdef \
+            -e AIWATCHDOGS_VOTE_SALT=ci-smoke-vote-salt-0123456789abcdef \
+            aiwatchdogs-hub:vercel-ci
+          trap 'docker logs awd-ci-vercel || true; docker rm -fv awd-ci-vercel || true' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18080/health | grep -q '"db_ok":true'; then
+              curl -fsS http://127.0.0.1:18080/v1/projects | grep -q '"projects"'
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Vercel container failed /health readiness check"
           exit 1

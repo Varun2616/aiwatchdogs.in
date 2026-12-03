@@ -7,7 +7,7 @@ import {
   DEFAULT_LIVE_WINDOW_SECONDS,
   githubProfileUrl,
   isTimestampFreshlyLive,
-} from '../components/LiveSwarmViewer';
+} from '../lib/liveSwarmHelpers';
 import { ContributorProfileView } from '../components/ContributorProfileView';
 import { Link, useRouter } from '../router';
 import type { AgentRecord, ContributorProfile } from '../types';

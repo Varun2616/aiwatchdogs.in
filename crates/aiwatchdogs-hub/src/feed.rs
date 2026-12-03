@@ -5,6 +5,7 @@
 //! previously published findings, and excludes hidden `non_english` releases and quarantined tasks.
 
 use crate::db::{Database, DbError, DbValue};
+use crate::desk::HIDDEN_RELEASE_TASK_SQL;
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::Writer;
@@ -15,11 +16,11 @@ pub const FEED_LIMIT: usize = 50;
 pub const ID_BASE: &str = "https://aiwatchdogs.in";
 pub const EPOCH: &str = "1970-01-01T00:00:00Z";
 
-const PUBLISHED_SQL: &str = "('verified', 'rti_filed', 'cleared', 'resolved_explained')";
+const PUBLISHED_SQL: &str = "('verified', 'rti_filed', 'corrected', 'cleared', 'resolved_explained')";
 const VISIBLE_SQL: &str =
     "COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.is_demo_sample, 0) = 0";
 const GRAVEYARD_SQL: &str =
-    "('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review', 'corrected')";
+    "('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review')";
 
 const PATH_SEG_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -81,7 +82,7 @@ fn graveyard_label_and_term(status: &str) -> (&'static str, &'static str) {
         "retracted_false_positive" => ("False positive", "graveyard_false_positive"),
         "retracted" => ("Retracted", "graveyard_retracted"),
         "disputed" => ("Peer dispute", "graveyard_disputed"),
-        "under_review" | "under_editorial_review" | "corrected" => {
+        "under_review" | "under_editorial_review" => {
             ("Withdrawn for review", "graveyard_withdrawn")
         }
         _ => ("Retired", "graveyard_retired"),
@@ -126,7 +127,7 @@ pub async fn feed_entries(
     for r in read.query_all(&sql_findings, &params_f).await? {
         let fid = r.get_str("id");
         let status = r.get_str("status");
-        let verified = matches!(status.as_str(), "verified" | "rti_filed");
+        let verified = matches!(status.as_str(), "verified" | "rti_filed" | "corrected");
         let verif_note = if verified {
             let confirm_cnt = r.get_i64("confirm_count").max(0);
             let peer_cnt = r.get_i64("peer_confirm_count").max(0);
@@ -143,7 +144,13 @@ pub async fn feed_entries(
         } else {
             "Explained or within limits.".to_string()
         };
-        let label = if verified { "Verified" } else { "Cleared" };
+        let label = if status == "corrected" {
+            "Corrected"
+        } else if verified {
+            "Verified"
+        } else {
+            "Cleared"
+        };
         entries.push(FeedEntry {
             key: format!("finding-{fid}-{}", if verified { "verified" } else { "cleared" }),
             updated: r.get_opt_str("at").unwrap_or_else(|| EPOCH.to_string()),
@@ -194,11 +201,13 @@ pub async fn feed_entries(
         });
     }
 
-    // 3. RTI drafts for verified/rti_filed non-quarantined findings
+    // 3. Ready-to-file RTI drafts for verified/rti_filed/corrected non-quarantined findings (never held drafts)
     let sql_rti = format!(
         "SELECT d.id, d.finding_id, d.public_authority, d.created_at, f.title \
          FROM rti_drafts d JOIN findings f ON f.id = d.finding_id \
-         WHERE d.status != 'quarantined' AND f.status IN ('verified', 'rti_filed') \
+         WHERE d.status NOT IN ('quarantined', 'editorial_hold') \
+         AND f.status IN ('verified', 'rti_filed', 'corrected') \
+         AND COALESCE(f.editorial_status, 'none') NOT IN ('under_review', 'retracted', 'quarantined') \
          AND {VISIBLE_SQL}{where_f} ORDER BY d.created_at DESC LIMIT ?"
     );
     for r in read.query_all(&sql_rti, &params_f).await? {
@@ -224,19 +233,7 @@ pub async fn feed_entries(
          FROM tasks t JOIN missions m ON m.id = t.mission_id \
          WHERE t.status = 'completed' AND t.task_type != 'peer_verify' AND t.completed_at IS NOT NULL \
          AND m.is_community_project = 1 AND m.status != 'archived' \
-         AND NOT EXISTS (\
-           SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND (\
-             ri.task_id = t.id \
-             OR (COALESCE(t.mission_slug, '') = 'just-released' AND (\
-               t.payload_json LIKE '%\"discovered_by_task_id\":\"' || ri.task_id || '\"%' \
-               OR (t.methodology_code = 'X1' AND EXISTS (\
-                 SELECT 1 FROM tasks r WHERE r.mission_slug = 'just-released' AND r.methodology_code = 'R1' \
-                 AND t.payload_json LIKE '%\"trigger_reading_task_id\":\"' || r.id || '\"%' \
-                 AND r.payload_json LIKE '%\"discovered_by_task_id\":\"' || ri.task_id || '\"%'\
-               ))\
-             ))\
-           )\
-         ) \
+         AND {HIDDEN_RELEASE_TASK_SQL} \
          AND NOT EXISTS (\
            SELECT 1 FROM findings fq WHERE fq.task_id = t.id \
            AND (COALESCE(fq.quarantined, 0) = 1 OR fq.status = 'quarantined')\

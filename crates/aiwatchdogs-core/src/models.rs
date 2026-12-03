@@ -52,7 +52,7 @@ where
 }
 
 fn default_engine_version() -> String {
-    "2.0.0".to_string()
+    "3.0.0".to_string()
 }
 
 /// Outcome of the automated BNS Sec 356 neutrality and fairness linter.

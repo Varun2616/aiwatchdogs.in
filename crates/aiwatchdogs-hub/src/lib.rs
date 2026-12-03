@@ -283,6 +283,32 @@ pub struct InMemoryRateLimiter {
     max_buckets: usize,
 }
 
+/// Return `true` when `AIWATCHDOGS_DISABLE_RATE_LIMIT` is truthy AND the hub is NOT running
+/// in a production environment. Never disables rate limits in production.
+pub fn is_rate_limit_disabled() -> bool {
+    let requested = matches!(
+        std::env::var("AIWATCHDOGS_DISABLE_RATE_LIMIT")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    if !requested {
+        return false;
+    }
+    if is_production_env() || is_strict_production_env() {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                "Ignoring AIWATCHDOGS_DISABLE_RATE_LIMIT in production environment; rate limits remain active."
+            );
+        }
+        return false;
+    }
+    true
+}
+
 impl InMemoryRateLimiter {
     pub fn new() -> Self {
         Self {
@@ -292,14 +318,7 @@ impl InMemoryRateLimiter {
     }
 
     pub fn check(&self, bucket_key: &str, limit: i64, window_seconds: i64, cost: i64) -> Result<(), HubError> {
-        if matches!(
-            std::env::var("AIWATCHDOGS_DISABLE_RATE_LIMIT")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "yes"
-        ) {
+        if is_rate_limit_disabled() {
             return Ok(());
         }
         let now_sec = chrono::Utc::now().timestamp();
@@ -347,21 +366,13 @@ impl Default for InMemoryRateLimiter {
 
 /// Return `true` when running on Vercel or `AIWATCHDOGS_ENV=prod|production`.
 pub fn is_production_env() -> bool {
-    let vercel = !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
-    let env_name = std::env::var("AIWATCHDOGS_ENV")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let vercel_env = std::env::var("VERCEL_ENV")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    vercel || matches!(env_name.as_str(), "prod" | "production") || vercel_env == "production"
+    aiwatchdogs_core::safety::is_production_env()
 }
 
-/// Fail closed at startup in strict production when required crypto secrets are missing or `< 16` chars.
+/// Fail closed at startup in production (including Vercel deployments) when required crypto
+/// secrets are missing or `< 16` chars.
 pub fn validate_hub_production_secrets(force: bool) -> Result<(), String> {
-    if !force && !is_strict_production_env() {
+    if !force && !is_production_env() && !is_strict_production_env() {
         return Ok(());
     }
     validate_production_crypto_secrets_opts(true)?;
@@ -795,9 +806,15 @@ pub fn resolve_web_dist(explicit: Option<&Path>) -> PathBuf {
 pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubError> {
     validate_hub_production_secrets(false).map_err(HubError::internal)?;
     if !is_release_watch_configured() {
-        tracing::warn!(
-            "Release watcher cron auth is not configured (CRON_SECRET / AIWATCHDOGS_RELEASES_SECRET missing or < 16 chars); POST /api/releases/scan will return HTTP 503."
-        );
+        if is_production_env() {
+            tracing::error!(
+                "Release watcher cron auth is not configured in production (CRON_SECRET / AIWATCHDOGS_RELEASES_SECRET missing or < 16 chars); scheduled POST /api/releases/scan will fail with HTTP 503."
+            );
+        } else {
+            tracing::warn!(
+                "Release watcher cron auth is not configured (CRON_SECRET / AIWATCHDOGS_RELEASES_SECRET missing or < 16 chars); POST /api/releases/scan will return HTTP 503."
+            );
+        }
     }
 
     let db = Database::open(

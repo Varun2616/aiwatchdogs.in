@@ -1717,6 +1717,31 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let scheduled_date_iso = sched_dt.format("%Y-%m-%d").to_string();
     let actual_or_event_date_iso = event_dt.format("%Y-%m-%d").to_string();
     let delay_days = parse_optional_nonneg_int(spec.get("delay_days"), MAX_DELAY_DAYS);
+    let explicit_conduct_dt = parse_iso_date(spec.get("conduct_date"));
+    let explicit_notice_dt = parse_iso_date(
+        spec.get("notice_date")
+            .or_else(|| spec.get("outcome_publication_date")),
+    );
+    let conduct_dt = explicit_conduct_dt.unwrap_or_else(|| {
+        if disruption_type == "flawless_conduct"
+            && event_dt != sched_dt
+            && delay_days.unwrap_or(0) == 0
+        {
+            sched_dt
+        } else {
+            event_dt
+        }
+    });
+    let outcome_publication_dt = explicit_notice_dt.or_else(|| {
+        if disruption_type == "flawless_conduct" && event_dt != conduct_dt {
+            Some(event_dt)
+        } else {
+            None
+        }
+    });
+    let conduct_date_iso = conduct_dt.format("%Y-%m-%d").to_string();
+    let outcome_publication_date_iso =
+        outcome_publication_dt.map(|d| d.format("%Y-%m-%d").to_string());
     let affected_candidates_count =
         parse_optional_nonneg_int(spec.get("affected_candidates_count"), MAX_CANDIDATES_COUNT);
     let affected_candidates_basis = {
@@ -1798,9 +1823,14 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     if !flagged {
         let cleared_summary = clean_exam_str(
-            &format!(
-                "P9 cleared ({case_key}, flawless_conduct): {exam_name} ({cycle_or_stage}; {jurisdiction}) — scheduled for {scheduled_date_iso} ({schedule_document_ref}) and confirmed conducted as scheduled on {actual_or_event_date_iso} ({outcome_document_ref}): {outcome_summary}"
-            ),
+            &match &outcome_publication_date_iso {
+                Some(pub_iso) if pub_iso != &conduct_date_iso => format!(
+                    "P9 cleared ({case_key}, flawless_conduct): {exam_name} ({cycle_or_stage}; {jurisdiction}) — scheduled for {scheduled_date_iso} ({schedule_document_ref}) and confirmed conducted on {conduct_date_iso} (post-conduct notice dated {pub_iso}, {outcome_document_ref}): {outcome_summary}"
+                ),
+                _ => format!(
+                    "P9 cleared ({case_key}, flawless_conduct): {exam_name} ({cycle_or_stage}; {jurisdiction}) — scheduled for {scheduled_date_iso} ({schedule_document_ref}) and confirmed conducted as scheduled on {conduct_date_iso} ({outcome_document_ref}): {outcome_summary}"
+                ),
+            },
             Some(1200),
         );
         meta.insert("verdict".into(), json!("cleared_flawless_conduct"));
@@ -1811,6 +1841,13 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "disruption_reason_category".into(),
             json!(reason_category),
         );
+        meta.insert("scheduled_date".into(), json!(scheduled_date_iso));
+        meta.insert("conduct_date".into(), json!(conduct_date_iso));
+        meta.insert(
+            "outcome_publication_date".into(),
+            json!(outcome_publication_date_iso),
+        );
+        meta.insert("actual_or_event_date".into(), json!(actual_or_event_date_iso));
         meta.insert("schedule_tokens_matched".into(), json!(safe_schedule_tokens));
         meta.insert("outcome_tokens_matched".into(), json!(safe_outcome_tokens));
         meta.insert("unevaluable_count".into(), json!(0));
@@ -2023,6 +2060,11 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     anomaly_metrics.insert("authority_type".into(), json!(authority_type));
     anomaly_metrics.insert("exam_category".into(), json!(exam_category));
     anomaly_metrics.insert("scheduled_date".into(), json!(scheduled_date_iso));
+    anomaly_metrics.insert("conduct_date".into(), json!(conduct_date_iso));
+    anomaly_metrics.insert(
+        "outcome_publication_date".into(),
+        json!(outcome_publication_date_iso),
+    );
     anomaly_metrics.insert("actual_or_event_date".into(), json!(actual_or_event_date_iso));
     anomaly_metrics.insert("delay_days".into(), json!(delay_days));
     anomaly_metrics.insert("disruption_type".into(), json!(disruption_type));
@@ -2405,5 +2447,46 @@ mod tests {
         assert!(match_token_in_norm("paper i", "paper i answer key").is_some());
         assert!(match_token_in_norm("2024", "id 20240 issued").is_none());
         assert!(match_token_in_norm("18.06.2024", "dated 18.06.2024 notice").is_some());
+    }
+
+    #[test]
+    fn flawless_conduct_separates_conduct_date_from_post_conduct_notice_date() {
+        let mut spec = base_spec("flawless_conduct", "none_flawless", false);
+        spec.insert("scheduled_date".into(), json!("2025-04-07"));
+        spec.insert("actual_or_event_date".into(), json!("2025-05-15"));
+        spec.insert("delay_days".into(), json!(0));
+        spec.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["07.04.2025", "interview"]),
+        );
+        spec.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["15.05.2025", "selected candidates"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        let recs = vec![page_rec(
+            "primary",
+            "Public Service Commission notice dated 15.05.2025: Following the interview held on 07.04.2025 as scheduled, the list of selected candidates is published.",
+            None,
+        )];
+        let out = run_p9(&recs, &ctx).expect("run_p9 succeeds");
+        assert_eq!(out.cleared_count, 1);
+        assert_eq!(out.engine_meta.get("conduct_date"), Some(&json!("2025-04-07")));
+        assert_eq!(
+            out.engine_meta.get("outcome_publication_date"),
+            Some(&json!("2025-05-15"))
+        );
+        let summary = out
+            .engine_meta
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            summary.contains("confirmed conducted on 2025-04-07")
+                && summary.contains("post-conduct notice dated 2025-05-15"),
+            "clearance summary must not report notice date as conduct date: {summary}"
+        );
+        assert!(!summary.contains("conducted as scheduled on 2025-05-15"));
     }
 }

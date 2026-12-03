@@ -27,6 +27,10 @@ export default defineConfig({
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
+      '/enlist.txt': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
       '/health': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
@@ -78,5 +82,17 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
+            return 'vendor-react';
+          }
+          if (id.includes('node_modules/lucide-react/')) {
+            return 'vendor-icons';
+          }
+        },
+      },
+    },
   },
 });
