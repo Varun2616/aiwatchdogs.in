@@ -2724,10 +2724,16 @@ impl<'a> DbRead<'a> {
                 let Some(translated) = translate_sql_for_postgres(sql) else {
                     return Ok(Vec::new());
                 };
+                // Pin a single backend connection across sqlx's Parse+Describe+Sync and
+                // Bind+Execute messages when using unnamed statements (`persistent(false)`) behind
+                // Neon / PgBouncer transaction pooling — avoids both `unnamed prepared statement
+                // does not exist` and `cached plan must not change result type`.
+                let mut tx = pool.begin().await.map_err(map_sqlx_err)?;
                 let rows = bind_pg_query(&translated, params)
-                    .fetch_all(*pool)
+                    .fetch_all(&mut *tx)
                     .await
                     .map_err(map_sqlx_err)?;
+                tx.commit().await.map_err(map_sqlx_err)?;
                 Ok(rows.iter().map(pg_row_to_db_row).collect())
             }
         }
