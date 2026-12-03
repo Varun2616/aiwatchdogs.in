@@ -2555,7 +2555,11 @@ fn bind_pg_query<'a>(
     sql: &'a str,
     params: &'a [DbValue],
 ) -> sqlx::query::Query<'a, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    let mut q = sqlx::query(sql);
+    // Use unnamed prepared statements (`persistent(false)`) alongside
+    // `statement_cache_capacity(0)` so Neon / PgBouncer transaction pooling never
+    // retains stale server-side named statement plans across additive DDL migrations
+    // (`cached plan must not change result type`, SQLSTATE 0A000).
+    let mut q = sqlx::query(sql).persistent(false);
     for p in params {
         q = match p {
             DbValue::Null => q.bind(Option::<String>::None),
@@ -3360,5 +3364,16 @@ mod tests {
             .is_ok(),
             "non-production dev override remains allowed"
         );
+
+        // Neon / PgBouncer safety: every Postgres query must use unnamed statements
+        // (`persistent(false)`) so DDL migrations never trigger `cached plan must not change result type`.
+        {
+            let params = [DbValue::from("f1")];
+            let q = bind_pg_query("SELECT * FROM findings WHERE id = $1", &params);
+            assert!(
+                !sqlx::Execute::persistent(&q),
+                "bind_pg_query must disable persistent named statements for PgBouncer compatibility"
+            );
+        }
     }
 }

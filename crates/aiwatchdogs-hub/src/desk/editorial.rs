@@ -580,12 +580,20 @@ impl DeskService {
             }
         }
 
-        // A-U5: Prevent silently stamping 'verified'/'rti_filed'/'corrected' without full pairwise
-        // independence quorum unless 'editorially_verified'.
+        // A-U5: Prevent silently promoting an unverified/disputed/retracted finding to
+        // 'verified'/'rti_filed'/'corrected' without full pairwise independence quorum unless
+        // 'editorially_verified'. Allow in-place figure/title/metric corrections on findings that
+        // are already published ('verified'/'rti_filed'/'corrected') so stale figures (e.g. Issue
+        // #47) can always be corrected cleanly.
         let req_q = row
             .get_i64("required_quorum")
             .max(DEFAULT_REQUIRED_QUORUM as i64) as usize;
+        let is_in_place_figure_correction =
+            matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected")
+                && eff_status == "corrected"
+                && has_revised_content;
         if !is_quar
+            && !is_in_place_figure_correction
             && matches!(eff_status, "verified" | "rti_filed" | "corrected")
             && new_ed != "editorially_verified"
         {
