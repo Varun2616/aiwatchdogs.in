@@ -81,8 +81,8 @@ impl Default for FetchOptions {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             require_https: true,
             allow_private: false,
-            respect_robots: false,
-            min_request_interval: Duration::ZERO,
+            respect_robots: true,
+            min_request_interval: Duration::from_secs_f64(DEFAULT_POLITE_INTERVAL_SECS),
             user_agent: USER_AGENT.to_string(),
             check_captcha_and_waf: true,
             max_retries: 2,
@@ -1007,6 +1007,8 @@ mod tests {
         let opts = FetchOptions {
             require_https: false,
             allow_private: true,
+            respect_robots: false,
+            min_request_interval: Duration::ZERO,
             max_retries: 0,
             ..Default::default()
         };
@@ -1047,6 +1049,8 @@ mod tests {
         let opts = FetchOptions {
             require_https: false,
             allow_private: true,
+            respect_robots: false,
+            min_request_interval: Duration::ZERO,
             timeout: Duration::from_secs(10),
             total_timeout: Some(Duration::from_millis(250)),
             max_retries: 0,
@@ -1077,6 +1081,8 @@ mod tests {
         let opts = FetchOptions {
             require_https: false,
             allow_private: true,
+            respect_robots: false,
+            min_request_interval: Duration::ZERO,
             max_download_bytes: 500,
             max_redirects: 3,
             max_retries: 0,
@@ -1158,6 +1164,8 @@ mod tests {
         let opts = FetchOptions {
             require_https: false,
             allow_private: true,
+            respect_robots: false,
+            min_request_interval: Duration::ZERO,
             max_retries: 0,
             ..Default::default()
         };
@@ -1203,6 +1211,8 @@ mod tests {
         let opts = FetchOptions {
             require_https: false,
             allow_private: true,
+            respect_robots: false,
+            min_request_interval: Duration::ZERO,
             max_retries: 0,
             ..Default::default()
         };
@@ -1234,5 +1244,68 @@ mod tests {
             .await
             .expect_err("HTML robots.txt must fail closed");
         assert!(matches!(err_robots, ConnectorError::AccessDenied(_)));
+    }
+
+    #[tokio::test]
+    async fn fetch_options_default_enforces_robots_and_polite_spacing_d52() {
+        let def = FetchOptions::default();
+        assert!(def.respect_robots, "FetchOptions::default() must enforce robots.txt");
+        assert_eq!(
+            def.min_request_interval,
+            Duration::from_secs_f64(DEFAULT_POLITE_INTERVAL_SECS),
+            "FetchOptions::default() must enforce conservative polite request spacing"
+        );
+
+        let robots_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let robots_hits_clone = robots_hits.clone();
+        let (addr, _h) = spawn_one_shot_http(move |req| {
+            let hits = robots_hits_clone.clone();
+            async move {
+                if req.starts_with("GET /robots.txt ") {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let b = b"User-agent: *\nDisallow: /disallowed\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        b.len()
+                    )
+                    .into_bytes()
+                    .into_iter()
+                    .chain(b.iter().copied())
+                    .collect()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+                }
+            }
+        })
+        .await;
+
+        // Rely directly on Default::default() for respect_robots and min_request_interval
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        let err = fetch_url(&format!("http://{addr}/disallowed"), &opts)
+            .await
+            .expect_err("default FetchOptions must honor robots.txt Disallow");
+        assert!(matches!(err, ConnectorError::AccessDenied(_)));
+        assert!(
+            robots_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "default FetchOptions must fetch /robots.txt"
+        );
+
+        // Allowed path fetches /robots.txt then enforces >=1s polite spacing before fetching /ok
+        let started = Instant::now();
+        let ok = fetch_url(&format!("http://{addr}/ok"), &opts)
+            .await
+            .expect("allowed path succeeds with default FetchOptions");
+        let elapsed = started.elapsed();
+        assert_eq!(ok.bytes, b"ok");
+        assert!(
+            elapsed >= Duration::from_millis(850),
+            "default FetchOptions must enforce polite spacing between requests (elapsed={elapsed:?})"
+        );
     }
 }

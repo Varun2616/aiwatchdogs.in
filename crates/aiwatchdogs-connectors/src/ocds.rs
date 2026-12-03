@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 use url::Url;
@@ -165,7 +165,61 @@ pub fn to_int_opt(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// Parse flexible ISO-8601 and Indian NIC/eProcure datetime strings into UTC `NaiveDateTime`.
+const IST_OFFSET_SECS: i32 = 5 * 3600 + 30 * 60;
+
+fn ist_offset() -> FixedOffset {
+    FixedOffset::east_opt(IST_OFFSET_SECS).expect("valid IST +05:30 offset")
+}
+
+/// Return `true` if an OCDS/procurement award status indicates a cancelled, unsuccessful,
+/// rejected, or otherwise inactive award that must be excluded from financial exposure.
+pub fn is_inactive_award_status(status: &str) -> bool {
+    let low = status.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "cancel",
+        "unsuccessful",
+        "rejected-aoc",
+        "rejected_aoc",
+        "rejected-",
+        "rejected_",
+        "annul",
+        "revok",
+        "void",
+        "withdraw",
+        "retender",
+        "re-tender",
+    ];
+    if PREFIXES.iter().any(|p| low.starts_with(p)) {
+        return true;
+    }
+    matches!(
+        low.as_str(),
+        "cancelled"
+            | "canceled"
+            | "unsuccessful"
+            | "rejected"
+            | "revoked"
+            | "void"
+            | "voided"
+            | "annulled"
+            | "withdrawn"
+            | "failed"
+            | "aborted"
+            | "dropped"
+            | "retendered"
+            | "re-tendered"
+            | "superseded"
+            | "terminated"
+    )
+}
+
+/// Parse flexible ISO-8601 and Indian NIC/eProcure datetime strings into IST (+05:30) `NaiveDateTime`.
+///
+/// Timezone-aware RFC 3339 timestamps are converted to India Standard Time (`+05:30`) so they
+/// align with naive Indian portal wall-clock datetimes and India's 1 April financial-year boundary.
 pub fn parse_datetime_flex(value: &str) -> Option<NaiveDateTime> {
     let raw = value.trim();
     if raw.is_empty() || matches!(raw, "--" | "-" | "NA" | "N/A") {
@@ -174,12 +228,12 @@ pub fn parse_datetime_flex(value: &str) -> Option<NaiveDateTime> {
 
     // 1. RFC 3339 / ISO-8601 with timezone (e.g. `2024-06-01T10:30:00Z` or `+05:30`)
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.naive_utc());
+        return Some(dt.with_timezone(&ist_offset()).naive_local());
     }
     if let Some(prefix) = raw.strip_suffix('z') {
         let cand = format!("{prefix}+00:00");
         if let Ok(dt) = DateTime::parse_from_rfc3339(&cand) {
-            return Some(dt.naive_utc());
+            return Some(dt.with_timezone(&ist_offset()).naive_local());
         }
     }
 
@@ -342,7 +396,7 @@ fn contains_alpha_word(haystack_lower: &str, token: &str) -> bool {
     false
 }
 
-/// Infer Indian State / UT / Union jurisdiction from a URL, filename, or publisher hint.
+/// Infer Indian State / UT / Union jurisdiction from a URL, filename, or explicit jurisdiction tag.
 pub fn infer_ocds_jurisdiction(source_ref: &str, explicit: Option<&str>) -> String {
     if let Some(exp) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return exp.to_string();
@@ -446,6 +500,7 @@ pub fn is_ocds_flat_row(headers: &HashSet<String>) -> bool {
 
 struct ParsedAward {
     id: String,
+    status: String,
     date: String,
     value: Option<f64>,
     currency: String,
@@ -457,6 +512,9 @@ impl ParsedAward {
     fn to_value(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("id".into(), Value::String(self.id.clone()));
+        if !self.status.is_empty() {
+            obj.insert("status".into(), Value::String(self.status.clone()));
+        }
         obj.insert("date".into(), Value::String(self.date.clone()));
         obj.insert("value".into(), opt_f64_to_value(self.value));
         obj.insert("currency".into(), Value::String(self.currency.clone()));
@@ -502,7 +560,11 @@ pub fn flatten_ocds_release(
     let procuring_entity = unwrap_dict(tender.get("procuringEntity")).unwrap_or(&empty_map);
 
     let raw_awards = unwrap_list_of_dicts(release.get("awards"));
-    let first_award = raw_awards.first().copied().unwrap_or(&empty_map);
+    let first_active_raw_award = raw_awards
+        .iter()
+        .copied()
+        .find(|aw| !is_inactive_award_status(&val_to_str(aw.get("status"))))
+        .unwrap_or(&empty_map);
 
     let mut parsed_awards: Vec<ParsedAward> = Vec::new();
     let mut all_supplier_dicts: Vec<(String, String)> = Vec::new();
@@ -512,6 +574,10 @@ pub fn flatten_ocds_release(
     let mut inr_award_values: Vec<f64> = Vec::new();
 
     for aw in &raw_awards {
+        let aw_status = val_to_str(aw.get("status"));
+        if is_inactive_award_status(&aw_status) {
+            continue;
+        }
         let aw_id = val_to_str(aw.get("id"));
         let aw_val_obj = unwrap_dict(aw.get("value")).unwrap_or(&empty_map);
         let aw_cur_raw = normalize_currency(aw_val_obj.get("currency"));
@@ -557,6 +623,7 @@ pub fn flatten_ocds_release(
 
         parsed_awards.push(ParsedAward {
             id: aw_id,
+            status: aw_status,
             date: aw_date,
             value: aw_amt_opt,
             currency: aw_effective_cur,
@@ -605,9 +672,13 @@ pub fn flatten_ocds_release(
     ]);
     let release_date = val_to_str(release.get("date"));
 
+    let inverted_window = match (parse_datetime_flex(&start_date), parse_datetime_flex(&end_date)) {
+        (Some(s), Some(e)) => e < s,
+        _ => false,
+    };
     let mut bid_window_days = parse_iso_days(&start_date, &end_date);
-    if bid_window_days.is_none() {
-        bid_window_days = to_int_opt(period.get("durationInDays"));
+    if bid_window_days.is_none() && !inverted_window {
+        bid_window_days = to_int_opt(period.get("durationInDays")).filter(|&d| d >= 0);
     }
 
     let mut bid_count = to_int_opt(tender.get("numberOfTenderers"));
@@ -765,7 +836,7 @@ pub fn flatten_ocds_release(
     let procurement_method_details = val_to_str(tender.get("procurementMethodDetails"));
     let exemption_reason = first_non_empty([
         val_to_str(tender.get("procurementMethodRationale")).as_str(),
-        val_to_str(first_award.get("rationale")).as_str(),
+        val_to_str(first_active_raw_award.get("rationale")).as_str(),
     ]);
 
     let first_winner_name = first_supplier
@@ -991,9 +1062,30 @@ pub fn normalize_ocds_flat_row(
     let mut all_supplier_names: Vec<String> = Vec::new();
     let mut seen_supplier_names: HashSet<String> = HashSet::new();
     let mut inr_award_values: Vec<f64> = Vec::new();
+    let mut excluded_inactive_awards: usize = 0;
+    let mut award0_inactive = false;
 
     for aidx in award_indices {
         let prefix = format!("awards/{aidx}");
+        let aw_status = first_non_empty([
+            val_to_str(row.get(&format!("{prefix}/status"))).as_str(),
+            if aidx == 0 {
+                first_non_empty([
+                    val_to_str(row.get("award_status")).as_str(),
+                    val_to_str(row.get("award/status")).as_str(),
+                ])
+            } else {
+                String::new()
+            }
+            .as_str(),
+        ]);
+        if is_inactive_award_status(&aw_status) {
+            excluded_inactive_awards += 1;
+            if aidx == 0 {
+                award0_inactive = true;
+            }
+            continue;
+        }
         let aw_id = val_to_str(row.get(&format!("{prefix}/id")));
         let aw_amt_opt = to_float_opt_strict(row.get(&format!("{prefix}/value/amount")));
         let aw_cur_raw = normalize_currency(row.get(&format!("{prefix}/value/currency")));
@@ -1050,6 +1142,7 @@ pub fn normalize_ocds_flat_row(
         {
             parsed_awards.push(ParsedAward {
                 id: aw_id,
+                status: aw_status,
                 date: aw_date_item,
                 value: aw_amt_opt,
                 currency: aw_effective_cur,
@@ -1093,9 +1186,13 @@ pub fn normalize_ocds_flat_row(
     let end_date = val_to_str(row.get("tender/tenderPeriod/endDate"));
     let bid_opening_date = extract_bid_opening_date_from_row(row);
 
+    let inverted_window = match (parse_datetime_flex(&start_date), parse_datetime_flex(&end_date)) {
+        (Some(s), Some(e)) => e < s,
+        _ => false,
+    };
     let mut bid_window_days = parse_iso_days(&start_date, &end_date);
-    if bid_window_days.is_none() {
-        bid_window_days = to_int_opt(row.get("tender/tenderPeriod/durationInDays"));
+    if bid_window_days.is_none() && !inverted_window {
+        bid_window_days = to_int_opt(row.get("tender/tenderPeriod/durationInDays")).filter(|&d| d >= 0);
     }
 
     let bid_count = to_int_opt(row.get("tender/numberOfTenderers"));
@@ -1119,24 +1216,42 @@ pub fn normalize_ocds_flat_row(
     let first_sup = first_award_parsed
         .and_then(|a| a.suppliers.first())
         .or_else(|| all_supplier_dicts.first());
-    let vendor_name = first_non_empty([
-        val_to_str(row.get("awards/0/suppliers/0/name")).as_str(),
-        first_sup.map(|(_, n)| n.as_str()).unwrap_or(""),
-    ]);
-    let vendor_id = first_non_empty([
-        val_to_str(row.get("awards/0/suppliers/0/id")).as_str(),
-        first_sup.map(|(i, _)| i.as_str()).unwrap_or(""),
-    ]);
-    let award_id = first_non_empty([
-        val_to_str(row.get("awards/0/id")).as_str(),
-        first_award_parsed.map(|a| a.id.as_str()).unwrap_or(""),
-    ]);
-    let award_date = first_non_empty([
-        val_to_str(row.get("award/date")).as_str(),
-        val_to_str(row.get("awards/0/date")).as_str(),
-        val_to_str(row.get("awards/0/contractPeriod/startDate")).as_str(),
-        first_award_parsed.map(|a| a.date.as_str()).unwrap_or(""),
-    ]);
+    let vendor_name = if award0_inactive {
+        first_sup.map(|(_, n)| n.clone()).unwrap_or_default()
+    } else {
+        first_non_empty([
+            first_sup.map(|(_, n)| n.as_str()).unwrap_or(""),
+            val_to_str(row.get("awards/0/suppliers/0/name")).as_str(),
+        ])
+    };
+    let vendor_id = if award0_inactive {
+        first_sup.map(|(i, _)| i.clone()).unwrap_or_default()
+    } else {
+        first_non_empty([
+            first_sup.map(|(i, _)| i.as_str()).unwrap_or(""),
+            val_to_str(row.get("awards/0/suppliers/0/id")).as_str(),
+        ])
+    };
+    let award_id = if award0_inactive {
+        first_award_parsed.map(|a| a.id.clone()).unwrap_or_default()
+    } else {
+        first_non_empty([
+            first_award_parsed.map(|a| a.id.as_str()).unwrap_or(""),
+            val_to_str(row.get("awards/0/id")).as_str(),
+        ])
+    };
+    let award_date = if award0_inactive {
+        first_award_parsed
+            .map(|a| a.date.clone())
+            .unwrap_or_default()
+    } else {
+        first_non_empty([
+            first_award_parsed.map(|a| a.date.as_str()).unwrap_or(""),
+            val_to_str(row.get("award/date")).as_str(),
+            val_to_str(row.get("awards/0/date")).as_str(),
+            val_to_str(row.get("awards/0/contractPeriod/startDate")).as_str(),
+        ])
+    };
     let source_url = if is_http_url(source_ref) {
         source_ref.to_string()
     } else {
@@ -1174,11 +1289,15 @@ pub fn normalize_ocds_flat_row(
     set_if_empty(
         &mut out,
         "exemption_reason",
-        first_non_empty([
-            val_to_str(row.get("tender/procurementMethodRationale")).as_str(),
-            val_to_str(row.get("awards/0/rationale")).as_str(),
-        ]),
+        val_to_str(row.get("tender/procurementMethodRationale")),
     );
+    if !award0_inactive {
+        set_if_empty(
+            &mut out,
+            "exemption_reason",
+            val_to_str(row.get("awards/0/rationale")),
+        );
+    }
     if out.get("bid_count").is_none_or(Value::is_null) {
         out.insert("bid_count".into(), opt_i64_to_value(bid_count));
     }
@@ -1200,8 +1319,13 @@ pub fn normalize_ocds_flat_row(
     if out.get("bid_window_days").is_none_or(Value::is_null) {
         out.insert("bid_window_days".into(), opt_i64_to_value(bid_window_days));
     }
-    set_if_empty(&mut out, "award_id", award_id);
-    set_if_empty(&mut out, "award_date", award_date.clone());
+    if excluded_inactive_awards > 0 {
+        out.insert("award_id".into(), Value::String(award_id));
+        out.insert("award_date".into(), Value::String(award_date.clone()));
+    } else {
+        set_if_empty(&mut out, "award_id", award_id);
+        set_if_empty(&mut out, "award_date", award_date.clone());
+    }
     out.insert("has_award".into(), Value::Bool(has_award));
     out.insert("currency".into(), Value::String(currency));
     out.insert("estimate_currency".into(), Value::String(estimate_currency));
@@ -1249,10 +1373,16 @@ pub fn normalize_ocds_flat_row(
         "unrecorded"
     };
     out.insert("amount_type".into(), Value::String(amount_type.to_string()));
-    set_if_empty(&mut out, "vendor_name", vendor_name);
-    let effective_vendor = val_to_str(out.get("vendor_name"));
-    set_if_empty(&mut out, "winner_name", effective_vendor);
-    set_if_empty(&mut out, "vendor_id", vendor_id);
+    if excluded_inactive_awards > 0 {
+        out.insert("vendor_name".into(), Value::String(vendor_name.clone()));
+        out.insert("winner_name".into(), Value::String(vendor_name));
+        out.insert("vendor_id".into(), Value::String(vendor_id));
+    } else {
+        set_if_empty(&mut out, "vendor_name", vendor_name);
+        let effective_vendor = val_to_str(out.get("vendor_name"));
+        set_if_empty(&mut out, "winner_name", effective_vendor);
+        set_if_empty(&mut out, "vendor_id", vendor_id);
+    }
     set_if_empty(&mut out, "item_category", item_category);
     set_if_empty(
         &mut out,
@@ -1503,5 +1633,142 @@ mod tests {
             Some(&json!(["Vendor One", "Vendor Two"]))
         );
         assert_eq!(flat.get("jurisdiction"), Some(&json!("State:Assam")));
+    }
+
+    #[test]
+    fn cancelled_and_unsuccessful_awards_excluded_in_nested_and_flat_ocds_d16() {
+        // 1. Nested release with cancelled + unsuccessful + active replacement awards
+        let rel = as_map(json!({
+            "ocid": "ocds-d16-rel",
+            "tender": {"id": "T-C1", "value": {"amount": 500_000, "currency": "INR"}},
+            "awards": [
+                {
+                    "id": "AW-CANC",
+                    "status": "cancelled",
+                    "date": "2024-05-01",
+                    "value": {"amount": 800_000, "currency": "INR"},
+                    "suppliers": [{"id": "S-OLD", "name": "Cancelled Co"}]
+                },
+                {
+                    "id": "AW-UNSUCC",
+                    "status": "unsuccessful",
+                    "date": "2024-05-10",
+                    "value": {"amount": 750_000, "currency": "INR"},
+                    "suppliers": [{"id": "S-FAIL", "name": "Failed Co"}]
+                },
+                {
+                    "id": "AW-OK",
+                    "status": "active",
+                    "date": "2024-06-01",
+                    "value": {"amount": 600_000, "currency": "INR"},
+                    "suppliers": [{"id": "S-NEW", "name": "Active Winner Co"}]
+                }
+            ]
+        }));
+        let rec = flatten_ocds_release(&rel, &Map::new(), 1);
+        assert_eq!(rec.get("award_count"), Some(&json!(1)));
+        assert_eq!(rec.get("total_award_value_inr"), Some(&json!(600_000.0)));
+        assert_eq!(rec.get("award_value_inr"), Some(&json!(600_000.0)));
+        assert_eq!(rec.get("award_id"), Some(&json!("AW-OK")));
+        assert_eq!(rec.get("award_date"), Some(&json!("2024-06-01")));
+        assert_eq!(rec.get("winner_name"), Some(&json!("Active Winner Co")));
+        assert_eq!(rec.get("all_suppliers"), Some(&json!(["Active Winner Co"])));
+        let awards = rec.get("awards").and_then(Value::as_array).expect("awards");
+        assert_eq!(awards.len(), 1);
+        assert_eq!(awards[0].get("status"), Some(&json!("active")));
+
+        // 2. All awards cancelled -> has_award=false, award values null, falls back to tender_estimate
+        let rel_all_canc = as_map(json!({
+            "ocid": "ocds-d16-all-canc",
+            "tender": {"id": "T-C2", "value": {"amount": 400_000, "currency": "INR"}},
+            "awards": [
+                {
+                    "id": "AW-CANC-ONLY",
+                    "status": "cancelled",
+                    "value": {"amount": 450_000, "currency": "INR"},
+                    "suppliers": [{"id": "S1", "name": "Old Co"}]
+                }
+            ]
+        }));
+        let rec_all_canc = flatten_ocds_release(&rel_all_canc, &Map::new(), 2);
+        assert_eq!(rec_all_canc.get("has_award"), Some(&json!(false)));
+        assert_eq!(rec_all_canc.get("award_count"), Some(&json!(0)));
+        assert_eq!(rec_all_canc.get("total_award_value_inr"), Some(&Value::Null));
+        assert_eq!(rec_all_canc.get("award_value_inr"), Some(&Value::Null));
+        assert_eq!(rec_all_canc.get("amount_type"), Some(&json!("tender_estimate")));
+        assert_eq!(rec_all_canc.get("winner_name"), Some(&json!("")));
+
+        // 3. Flat OCDS row with awards/0 cancelled and awards/1 active
+        let flat_in = as_map(json!({
+            "ocid": "ocds-d16-flat",
+            "tender/id": "TF-C1",
+            "awards/0/id": "A0",
+            "awards/0/status": "cancelled",
+            "awards/0/value/amount": "900000",
+            "awards/0/suppliers/0/name": "Cancelled Flat Co",
+            "awards/1/id": "A1",
+            "awards/1/status": "active",
+            "awards/1/date": "2024-07-15",
+            "awards/1/value/amount": "550000",
+            "awards/1/suppliers/0/name": "Active Flat Co"
+        }));
+        let flat = normalize_ocds_flat_row(&flat_in, "https://assam.tenders.gov.in/f.csv", 3);
+        assert_eq!(flat.get("award_count"), Some(&json!(1)));
+        assert_eq!(flat.get("total_award_value_inr"), Some(&json!(550_000.0)));
+        assert_eq!(flat.get("award_value_inr"), Some(&json!(550_000.0)));
+        assert_eq!(flat.get("award_id"), Some(&json!("A1")));
+        assert_eq!(flat.get("vendor_name"), Some(&json!("Active Flat Co")));
+        assert_eq!(flat.get("all_suppliers"), Some(&json!(["Active Flat Co"])));
+    }
+
+    #[test]
+    fn ist_fy_boundary_and_mixed_timezone_duration_d51_and_bbug16() {
+        // Early-April IST (+05:30) between 00:00 and 05:29:59 MUST stay in new Indian FY!
+        assert_eq!(
+            infer_fy_from_date("2024-04-01T00:00:00+05:30", "Unspecified"),
+            "FY 2024-25"
+        );
+        assert_eq!(
+            infer_fy_from_date("2024-04-01T02:15:00+05:30", "Unspecified"),
+            "FY 2024-25"
+        );
+        assert_eq!(
+            infer_fy_from_date("2024-04-01T05:29:59+05:30", "Unspecified"),
+            "FY 2024-25"
+        );
+        // Late-March IST stays in previous FY
+        assert_eq!(
+            infer_fy_from_date("2024-03-31T23:59:59+05:30", "Unspecified"),
+            "FY 2023-24"
+        );
+        // UTC timestamp that crosses midnight IST (18:30Z on 31 Mar = 00:00 IST on 1 Apr) -> new FY!
+        assert_eq!(
+            infer_fy_from_date("2024-03-31T18:30:00Z", "Unspecified"),
+            "FY 2024-25"
+        );
+        assert_eq!(
+            infer_fy_from_date("2024-03-31T18:29:59Z", "Unspecified"),
+            "FY 2023-24"
+        );
+
+        // Flattened OCDS release with early-April IST award date gets FY 2024-25 (not FY 2023-24)
+        let rel = as_map(json!({
+            "ocid": "ocds-ist-fy-1",
+            "tender": {"id": "T-IST-1"},
+            "awards": [{
+                "id": "AW-1",
+                "status": "active",
+                "date": "2024-04-01T01:30:00+05:30",
+                "value": {"amount": 100_000, "currency": "INR"}
+            }]
+        }));
+        let rec = flatten_ocds_release(&rel, &Map::new(), 1);
+        assert_eq!(rec.get("fiscal_year"), Some(&json!("FY 2024-25")));
+
+        // Mixing naive Indian portal IST datetime with RFC 3339 +05:30 in parse_iso_days has ZERO 5.5h drift
+        assert_eq!(
+            parse_iso_days("01-Apr-2024 02:00 AM", "2024-04-11T02:00:00+05:30"),
+            Some(10)
+        );
     }
 }
