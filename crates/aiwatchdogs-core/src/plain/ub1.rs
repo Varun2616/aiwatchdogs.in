@@ -1106,7 +1106,7 @@ pub fn render(finding: &Value) -> (String, String) {
     static YR_RE: OnceLock<Regex> = OnceLock::new();
     let fy_raw = fiscal_year(finding);
     let year = if YR_RE
-        .get_or_init(|| Regex::new(r"\A\d{4}-\d{2,4}\z").expect("valid"))
+        .get_or_init(|| Regex::new(r"\A[0-9]{4}-[0-9]{2,4}\z").expect("valid"))
         .is_match(&fy_raw)
     {
         fy_raw

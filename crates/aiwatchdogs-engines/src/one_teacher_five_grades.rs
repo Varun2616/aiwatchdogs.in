@@ -115,20 +115,28 @@ pub struct UdiseStateMetrics {
 }
 
 impl UdiseStateMetrics {
-    pub fn single_teacher_share_pct(&self) -> f64 {
+    pub fn single_teacher_share_pct_raw(&self) -> f64 {
         if self.total_schools <= 0 {
             0.0
         } else {
-            round2(100.0 * (self.single_teacher_schools as f64) / (self.total_schools as f64))
+            100.0 * (self.single_teacher_schools as f64) / (self.total_schools as f64)
+        }
+    }
+
+    pub fn single_teacher_share_pct(&self) -> f64 {
+        round2(self.single_teacher_share_pct_raw())
+    }
+
+    pub fn students_per_single_teacher_raw(&self) -> f64 {
+        if self.single_teacher_schools <= 0 {
+            0.0
+        } else {
+            (self.single_teacher_enrolments as f64) / (self.single_teacher_schools as f64)
         }
     }
 
     pub fn students_per_single_teacher(&self) -> f64 {
-        if self.single_teacher_schools <= 0 {
-            0.0
-        } else {
-            round2((self.single_teacher_enrolments as f64) / (self.single_teacher_schools as f64))
-        }
+        round2(self.students_per_single_teacher_raw())
     }
 
     pub fn gov_school_share_pct(&self) -> f64 {
@@ -139,14 +147,16 @@ impl UdiseStateMetrics {
         }
     }
 
-    pub fn gov_primary_teachers_per_school(&self) -> Option<f64> {
+    pub fn gov_primary_teachers_per_school_raw(&self) -> Option<f64> {
         if self.gov_primary_1_5_schools <= 0 {
             None
         } else {
-            Some(round2(
-                (self.gov_primary_1_5_teachers as f64) / (self.gov_primary_1_5_schools as f64),
-            ))
+            Some((self.gov_primary_1_5_teachers as f64) / (self.gov_primary_1_5_schools as f64))
         }
+    }
+
+    pub fn gov_primary_teachers_per_school(&self) -> Option<f64> {
+        self.gov_primary_teachers_per_school_raw().map(round2)
     }
 
     pub fn gov_overall_ptr(&self) -> Option<f64> {
@@ -432,9 +442,10 @@ pub fn extract_state_metrics_from_pages(
 pub fn evaluate_state_metrics(
     m: &UdiseStateMetrics,
 ) -> (bool, Vec<&'static str>, &'static str, &'static str, Severity) {
-    let share_pct = m.single_teacher_share_pct();
-    let per_teacher = m.students_per_single_teacher();
-    let gov_avg = m.gov_primary_teachers_per_school();
+    // Compare raw unrounded ratios against thresholds and severity cutoffs before display rounding.
+    let share_pct = m.single_teacher_share_pct_raw();
+    let per_teacher = m.students_per_single_teacher_raw();
+    let gov_avg = m.gov_primary_teachers_per_school_raw();
 
     let high_share = m.single_teacher_schools >= MIN_SINGLE_TEACHER_SCHOOLS_FOR_SHARE
         && share_pct >= HIGH_CONCENTRATION_SHARE_PCT;
@@ -605,16 +616,39 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         "UDISE+ {academic_year} Table 2.2 (p.{}), Table 3.3 (p.{}), Table 4.3 (p.{}), Table 5.2 (p.{})",
         m.table_2_2_page, m.table_3_3_page, m.table_4_3_page, m.table_5_2_page
     );
-    let gov_avg_str = match m.gov_primary_teachers_per_school() {
-        Some(v) => format!("{v:.2}"),
+    let gov_avg_str = match m.gov_primary_teachers_per_school_raw() {
+        Some(raw) => {
+            let disp = round2(raw);
+            if raw < GOV_PRIMARY_MIN_AVG_TEACHERS && disp >= GOV_PRIMARY_MIN_AVG_TEACHERS {
+                format!("{raw:.4}")
+            } else {
+                format!("{disp:.2}")
+            }
+        }
         None => "n/a".to_string(),
     };
+    let share_pct_raw = m.single_teacher_share_pct_raw();
     let share_pct = m.single_teacher_share_pct();
+    let per_teacher_raw = m.students_per_single_teacher_raw();
     let per_teacher = m.students_per_single_teacher();
+    let share_pct_2_str = if share_pct_raw < HIGH_CONCENTRATION_SHARE_PCT
+        && share_pct >= HIGH_CONCENTRATION_SHARE_PCT
+    {
+        format!("{share_pct_raw:.4}")
+    } else {
+        format!("{share_pct:.2}")
+    };
+    let per_teacher_1_str = if per_teacher_raw > SEVERE_OVERCROWDING_STUDENTS_PER_TEACHER
+        && format!("{per_teacher:.1}") == "30.0"
+    {
+        format!("{per_teacher_raw:.4}")
+    } else {
+        format!("{per_teacher:.1}")
+    };
 
     if !flagged {
         let summary = format!(
-            "P5 cleared {state_name} ({academic_year}): {} single-teacher schools ({share_pct:.2}% of {} schools; {} enrolled, {per_teacher:.1} students/school; Government Primary I-V avg {gov_avg_str} teachers/school across {} schools). Source: {source_locator}.",
+            "P5 cleared {state_name} ({academic_year}): {} single-teacher schools ({share_pct_2_str}% of {} schools; {} enrolled, {per_teacher_1_str} students/school; Government Primary I-V avg {gov_avg_str} teachers/school across {} schools). Source: {source_locator}.",
             format_int_commas(m.single_teacher_schools),
             format_int_commas(m.total_schools),
             format_int_commas(m.single_teacher_enrolments),
@@ -647,7 +681,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             format_int_commas(m.single_teacher_schools)
         ),
         "severe_single_teacher_overcrowding" => format!(
-            "{state_name} ({academic_year}): {per_teacher:.1} students/single-teacher school across {} schools ({} pupils)",
+            "{state_name} ({academic_year}): {per_teacher_1_str} students/single-teacher school across {} schools ({} pupils)",
             format_int_commas(m.single_teacher_schools),
             format_int_commas(m.single_teacher_enrolments)
         ),
@@ -664,7 +698,7 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
     let summary_full = format!(
         "Official UDISE+ {academic_year} records for {state_name} show {} single-teacher schools out of {} total schools \
-         ({share_pct:.2}%, {} enrolled students; {per_teacher:.1} students per single-teacher school). \
+         ({share_pct_2_str}%, {} enrolled students; {per_teacher_1_str} students per single-teacher school). \
          Government schools make up {:.1}% of all schools ({} of {}), with {} Government Primary (Classes I-V) schools staffed by {} teachers \
          ({gov_avg_str} teachers per school; Government overall PTR {gov_ptr_str} across {} Government pupils and {} teachers). \
          Triggered rule(s): {}. Note: Table 2.2 single-teacher totals cover all school managements combined; Tables 3.3, 4.3, and 5.2 isolate Government-managed schools.",
@@ -893,5 +927,76 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
         assert_eq!(good.leads.len(), 1);
         assert_eq!(good.leads[0].rule_triggered, "P5-CONCENTRATION-OVERCROWDING");
         assert_eq!(good.leads[0].severity, Severity::Critical);
+    }
+
+    #[test]
+    fn evaluates_raw_unrounded_ratios_against_thresholds_and_severity_cutoffs() {
+        let base_metrics = UdiseStateMetrics {
+            academic_year: "2025-26".into(),
+            state_name: "Boundary State".into(),
+            state_key: "boundary-state".into(),
+            table_2_2_page: 32,
+            table_3_3_page: 42,
+            table_4_3_page: 54,
+            table_5_2_page: 86,
+            total_schools: 20_000,
+            total_enrolments: 1_000_000,
+            total_teachers: 60_000,
+            overall_ptr: 17,
+            avg_teachers_per_school: 3,
+            avg_enrolments_per_school: 50,
+            zero_enrolment_schools: 0,
+            teachers_in_zero_enrolment_schools: 0,
+            single_teacher_schools: 1_000,
+            single_teacher_enrolments: 20_000,
+            gov_total_schools: 10_000,
+            gov_primary_1_5_schools: 2_000,
+            gov_upper_primary_1_8_schools: 1_000,
+            gov_total_teachers: 30_000,
+            gov_primary_1_5_teachers: 4_000,
+            gov_upper_primary_1_8_teachers: 5_000,
+            gov_total_enrolments: 500_000,
+            gov_primary_enrolments: 100_000,
+        };
+
+        // 1. D-39: 3,999 teachers / 2,000 gov primary schools = 1.9995 (< 2.0) must FLAG, not round to 2.00 and clear.
+        let mut understaffed = base_metrics.clone();
+        understaffed.gov_primary_1_5_teachers = 3_999;
+        assert_eq!(understaffed.gov_primary_teachers_per_school(), Some(2.0));
+        let (flagged, triggered, _, rule, sev) = evaluate_state_metrics(&understaffed);
+        assert!(flagged, "1.9995 teachers/school must trigger < 2.0");
+        assert_eq!(triggered, vec!["gov_primary_avg_teachers_lt_2"]);
+        assert_eq!(rule, "P5-GOV-PRIMARY-UNDERSTAFFED");
+        assert_eq!(sev, Severity::Medium);
+
+        // 2. 2,999 / 30,000 = 9.99666...% (< 10.0%) must CLEAR, not round to 10.00% and flag.
+        let mut below_share = base_metrics.clone();
+        below_share.total_schools = 30_000;
+        below_share.single_teacher_schools = 2_999;
+        below_share.single_teacher_enrolments = 20_000;
+        assert_eq!(below_share.single_teacher_share_pct(), 10.0);
+        let (flagged_s, triggered_s, _, _, _) = evaluate_state_metrics(&below_share);
+        assert!(
+            !flagged_s && triggered_s.is_empty(),
+            "9.9967% single-teacher share must clear < 10.0%"
+        );
+
+        // 3. 30,004 / 1,000 = 30.004 students/teacher (> 30.0) must FLAG, not round to 30.00 and clear.
+        let mut overcrowded = base_metrics.clone();
+        overcrowded.single_teacher_schools = 1_000;
+        overcrowded.single_teacher_enrolments = 30_004;
+        assert_eq!(overcrowded.students_per_single_teacher(), 30.0);
+        let (flagged_o, triggered_o, _, rule_o, _) = evaluate_state_metrics(&overcrowded);
+        assert!(flagged_o, "30.004 students/teacher must trigger > 30.0");
+        assert_eq!(triggered_o, vec!["students_per_single_teacher_gt_30"]);
+        assert_eq!(rule_o, "P5-SEVERE-OVERCROWDING");
+
+        // 4. Severity cutoff: 3,699 / 2,000 = 1.8495 (< 1.85) must be Critical, not Medium after rounding to 1.85.
+        let mut crit_understaffed = base_metrics;
+        crit_understaffed.gov_primary_1_5_teachers = 3_699;
+        assert_eq!(crit_understaffed.gov_primary_teachers_per_school(), Some(1.85));
+        let (flagged_c, _, _, _, sev_c) = evaluate_state_metrics(&crit_understaffed);
+        assert!(flagged_c);
+        assert_eq!(sev_c, Severity::Critical);
     }
 }

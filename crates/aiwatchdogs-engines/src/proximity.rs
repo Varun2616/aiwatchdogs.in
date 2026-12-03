@@ -445,24 +445,25 @@ fn run_electoral_bond_csr_disclosure(
 
     let mut entities: BTreeMap<String, EbEntity> = BTreeMap::new();
     let mut total_audited = 0.0_f64;
+    let mut unevaluable_records: usize = 0;
 
     for (idx, rec) in eb_rows.iter().enumerate() {
         let amt = first_num(rec, &["amount", "Denominations"], 0.0);
-        total_audited += amt.max(0.0);
-        let mut purchaser =
+        let purchaser =
             first_nonempty_str(rec, &["purchaser_name", "Name of the Purchaser"], "");
         let party = first_nonempty_str(
             rec,
             &["political_party_name", "Name of the Political Party"],
             "Undisclosed / Unmatched Party",
         );
-        if purchaser.is_empty() {
-            purchaser = party.clone();
-        }
+        // Never substitute the redeeming political party as the bond purchaser when
+        // purchaser_name is absent (e.g., encashment-only rows).
         let (strict_k, core_k) = normalize_company_name(&purchaser);
-        if strict_k.is_empty() {
+        if purchaser.is_empty() || strict_k.is_empty() {
+            unevaluable_records += 1;
             continue;
         }
+        total_audited += amt.max(0.0);
 
         let bond_source_cin = {
             let s = first_nonempty_str(rec, &["bond_source_cin", "cin"], "");
@@ -1032,7 +1033,7 @@ fn run_electoral_bond_csr_disclosure(
         format!("{} neutral disclosure lead(s)", leads.len())
     };
     let summary_text = format!(
-        "M8 scanned {} electoral bond records across {} entities (INR {} Cr in disclosed_bond_value): {lead_note}, {cleared_records} cleared record(s).",
+        "M8 scanned {} electoral bond records across {} entities (INR {} Cr in disclosed_bond_value): {lead_note}, {cleared_records} cleared record(s), {unevaluable_records} unevaluable record(s).",
         eb_rows.len(),
         leads.len() + cleared_records,
         format_commas_2(total_audited / INR_CRORE)
@@ -1040,14 +1041,14 @@ fn run_electoral_bond_csr_disclosure(
 
     let mut engine_meta = Map::new();
     engine_meta.insert("summary".into(), json!(summary_text));
-    engine_meta.insert("unevaluable_count".into(), json!(0));
+    engine_meta.insert("unevaluable_count".into(), json!(unevaluable_records));
     engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
     engine_meta.insert("amount_type".into(), json!("disclosed_bond_value"));
 
     Ok(EngineOutput {
         leads,
         cleared_count: cleared_records,
-        unevaluable_count: 0,
+        unevaluable_count: unevaluable_records,
         monetary_audited_inr: clamp_nonneg_finite(round_dp(total_audited, 2)),
         omitted_leads,
         amount_type: "disclosed_bond_value".to_string(),
@@ -1527,5 +1528,46 @@ mod tests {
         assert_eq!(m.get("exact_identifier_verified"), Some(&json!(true)));
         assert_eq!(m.get("join_basis"), Some(&json!("exact_cin")));
         assert_eq!(m.get("cin"), Some(&json!("L12345MH2000PLC000001")));
+    }
+
+    #[test]
+    fn blank_purchaser_never_copies_redeeming_political_party_as_purchaser() {
+        // D-12: Encashment-only rows with blank purchaser_name must never emit a lead
+        // attributing the redeeming political party as the bond purchaser.
+        let records = vec![
+            rec(json!({
+                "Name of the Political Party": "Example Political Party",
+                "Date of Encashment": "2023-04-12",
+                "Bond Number": "EB-1001",
+                "Denominations": 600_000_000.0
+            })),
+            rec(json!({
+                "purchaser_name": "   ",
+                "political_party_name": "Example Political Party",
+                "bond_number": "EB-1002",
+                "amount": 500_000_000.0
+            })),
+        ];
+        let out = run_m8(&records, &Context::new()).expect("m8 blank purchaser");
+        assert!(
+            out.leads.is_empty(),
+            "redeeming political party must never be promoted into purchaser_name: {:?}",
+            out.leads
+        );
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 2);
+        assert_eq!(out.engine_meta.get("unevaluable_count"), Some(&json!(2)));
+        assert_eq!(out.monetary_audited_inr, 0.0);
+
+        // Even if a CSR record happens to share a party's name, blank purchaser rows stay unevaluable.
+        let mut with_csr = records;
+        with_csr.push(rec(json!({
+            "cin": "U99999DL2000NPL000001",
+            "company_name": "Example Political Party",
+            "csr_total": 10.0
+        })));
+        let out_csr = run_m8(&with_csr, &Context::new()).expect("m8 blank purchaser csr");
+        assert!(out_csr.leads.is_empty());
+        assert_eq!(out_csr.unevaluable_count, 2);
     }
 }

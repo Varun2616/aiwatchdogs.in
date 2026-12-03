@@ -740,7 +740,10 @@ fn fy_val(value: Option<&Value>) -> String {
         return String::new();
     };
     let mut text = clean_str(s);
-    if text.len() >= 2 && text[..2].eq_ignore_ascii_case("fy") {
+    if text
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fy"))
+    {
         text = text[2..].to_string();
     }
     if fy_re().is_match(&text) {
@@ -1519,4 +1522,18 @@ pub fn render(finding: &Value) -> (String, String) {
         return (String::new(), String::new());
     }
     (headline, brief)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fy_val_handles_devanagari_and_multibyte_utf8_without_panic() {
+        assert_eq!(fy_val(Some(&json!("FY2024-25"))), "2024-25");
+        assert_eq!(fy_val(Some(&json!("वर्ष 2024-25"))), "");
+        assert_eq!(fy_val(Some(&json!("२०२४-२५"))), "");
+        assert_eq!(fy_val(Some(&json!("अ"))), "");
+    }
 }

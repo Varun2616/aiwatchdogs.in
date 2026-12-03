@@ -412,7 +412,10 @@ pub fn place(finding: &Value) -> String {
 /// `"FY2024-25"` -> `"2024-25"`.
 pub fn fiscal_year(finding: &Value) -> String {
     let raw = clean_val(finding.get("fiscal_year"));
-    if raw.len() >= 2 && raw[..2].eq_ignore_ascii_case("fy") {
+    if raw
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fy"))
+    {
         raw[2..].to_string()
     } else {
         raw
@@ -456,4 +459,22 @@ pub fn generic(finding: &Value) -> (String, String) {
         title
     };
     (headline, summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fiscal_year_handles_devanagari_and_multibyte_utf8_without_panic() {
+        assert_eq!(fiscal_year(&json!({"fiscal_year": "FY2024-25"})), "2024-25");
+        assert_eq!(fiscal_year(&json!({"fiscal_year": "fy2024-25"})), "2024-25");
+        assert_eq!(
+            fiscal_year(&json!({"fiscal_year": "वर्ष 2024-25"})),
+            "वर्ष 2024-25"
+        );
+        assert_eq!(fiscal_year(&json!({"fiscal_year": "२०२४-२५"})), "२०२४-२५");
+        assert_eq!(fiscal_year(&json!({"fiscal_year": "अ"})), "अ");
+    }
 }

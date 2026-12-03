@@ -1343,6 +1343,10 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         } else {
             full_year_flag == Some(true) || has_all_four_quarters_cols
         };
+        let actual_is_partial_year = full_year_flag == Some(false)
+            || months_covered_opt.is_some_and(|mc| mc < 12.0)
+            || quarters_covered_opt.is_some_and(|qc| qc < 4.0)
+            || months_elapsed_opt.is_some_and(|me| me < 12.0);
 
         let (alloc_inr, allocation_basis) = if let (true, Some(re)) = (has_re_pos, re_inr) {
             (re, "revised_estimate")
@@ -1356,8 +1360,6 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             unevaluable_count += 1;
             continue;
         };
-
-        total_audited += actual_inr.unwrap_or(0.0).max(alloc_inr).max(0.0);
 
         let explicit_q4_pct = to_float_opt(rec.get("q4_pct"));
         let explicit_march_pct = to_float_opt(rec.get("march_pct"));
@@ -1380,12 +1382,18 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             march_inr_opt.map(|_| (march_inr / alloc_inr) * 100.0)
         };
 
+        // Never compare partial-year actuals against full-year BE/RE as a shortfall;
+        // only an already-realized overrun (actual > annual BE/RE) is evaluable mid-year.
         let be_var_pct: Option<f64> = match (has_be, has_actual, be_inr, actual_inr) {
-            (true, true, Some(be), Some(act)) => Some(((act - be) / be) * 100.0),
+            (true, true, Some(be), Some(act)) if !actual_is_partial_year || act > be => {
+                Some(((act - be) / be) * 100.0)
+            }
             _ => None,
         };
         let re_var_pct: Option<f64> = match (has_re_pos, has_actual, re_inr, actual_inr) {
-            (true, true, Some(re), Some(act)) => Some(((act - re) / re) * 100.0),
+            (true, true, Some(re), Some(act)) if !actual_is_partial_year || act > re => {
+                Some(((act - re) / re) * 100.0)
+            }
             _ => None,
         };
         let be_re_shift_pct: Option<f64> = match (has_be, has_re, be_inr, re_inr) {
@@ -1404,9 +1412,16 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             || be_re_shift_pct.is_some_and(|v| v.abs() > variance_ceiling_pct);
 
         if !(q4_breach || march_breach || variance_breach) {
-            cleared_count += 1;
+            if actual_is_partial_year {
+                // Incomplete-year spending cannot be certified as full-year cleared.
+                unevaluable_count += 1;
+            } else {
+                total_audited += actual_inr.unwrap_or(0.0).max(alloc_inr).max(0.0);
+                cleared_count += 1;
+            }
             continue;
         }
+        total_audited += actual_inr.unwrap_or(0.0).max(alloc_inr).max(0.0);
 
         let mut rules_hit: Vec<String> = Vec::new();
         if q4_breach {
@@ -1440,10 +1455,14 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         let mut comparable_vars: Vec<f64> = Vec::new();
         if let (true, true, Some(act), Some(re)) = (has_actual, has_re, actual_inr, re_inr) {
-            comparable_vars.push((act - re).abs());
+            if !actual_is_partial_year || act > re {
+                comparable_vars.push((act - re).abs());
+            }
         }
         if let (true, true, Some(act), Some(be)) = (has_actual, has_be, actual_inr, be_inr) {
-            comparable_vars.push((act - be).abs());
+            if !actual_is_partial_year || act > be {
+                comparable_vars.push((act - be).abs());
+            }
         }
         if let (true, true, Some(be), Some(re)) = (has_be, has_re, be_inr, re_inr) {
             comparable_vars.push((re - be).abs());
@@ -2894,5 +2913,146 @@ mod tests {
         assert_eq!(out.leads.len(), 2);
         assert_eq!(out.omitted_leads, 5);
         assert_eq!(out.engine_meta.get("omitted_leads"), Some(&json!(5)));
+    }
+
+    #[test]
+    fn m5_partial_year_spending_against_annual_be_is_not_flagged_as_shortfall() {
+        // D-9: 50 Cr spent in 6 months against 100 Cr annual BE must NOT flag as -50% shortfall.
+        let partial_cases = vec![
+            rec(json!({
+                "ministry_name": "Six Month Dept",
+                "be_crore": 100.0,
+                "actual_crore": 50.0,
+                "months_covered": 6
+            })),
+            rec(json!({
+                "ministry_name": "Incomplete Flag Dept",
+                "be_crore": 100.0,
+                "actual_crore": 50.0,
+                "full_year_coverage": false
+            })),
+            rec(json!({
+                "ministry_name": "IsFullYear False Dept",
+                "be_crore": 100.0,
+                "actual_crore": 50.0,
+                "is_full_year": false
+            })),
+            rec(json!({
+                "ministry_name": "Two Quarter Dept",
+                "be_crore": 100.0,
+                "actual_crore": 50.0,
+                "quarters_covered": 2
+            })),
+            rec(json!({
+                "ministry_name": "Elapsed Six Months Dept",
+                "be_crore": 100.0,
+                "actual_crore": 50.0,
+                "months_elapsed": 6
+            })),
+        ];
+        let out = run_m5(&partial_cases, &Context::new()).expect("m5 partial year");
+        assert!(
+            out.leads.is_empty(),
+            "partial-year spending below annual BE must not emit shortfall leads: {:?}",
+            out.leads
+        );
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 5);
+
+        // Partial-year monthly treasury rollup carrying be_inr (6 months Apr-Sep, 50 Cr / 100 Cr BE)
+        let monthly_rows: Vec<Record> = ["Apr", "May", "Jun", "Jul", "Aug", "Sep"]
+            .into_iter()
+            .map(|m| {
+                rec(json!({
+                    "District": "Guntur",
+                    "Major Head": "2210",
+                    "Major Head Description": "Medical and Public Health",
+                    "Year": 2025,
+                    "Month": m,
+                    "Amount": (50.0 / 6.0) * INR_CRORE,
+                    "be_inr": 100.0 * INR_CRORE
+                }))
+            })
+            .collect();
+        let rollup_out = run_m5(&monthly_rows, &Context::new()).expect("m5 monthly partial");
+        assert!(rollup_out.leads.is_empty());
+        assert_eq!(rollup_out.unevaluable_count, 1);
+
+        // Partial-year mid-year overrun (140 Cr spent in 6 months vs 100 Cr annual BE) DOES flag!
+        let overrun = vec![rec(json!({
+            "ministry_name": "Midyear Overrun Dept",
+            "be_crore": 100.0,
+            "actual_crore": 140.0,
+            "months_covered": 6
+        }))];
+        let overrun_out = run_m5(&overrun, &Context::new()).expect("m5 partial overrun");
+        assert_eq!(overrun_out.leads.len(), 1);
+        assert_eq!(
+            overrun_out.leads[0].anomaly_metrics.get("be_variance_pct"),
+            Some(&json!(40.0))
+        );
+
+        // Partial-year RE-vs-BE shift (BE=100, RE=140, partial actual=50) flags ONLY the 40 Cr RE-vs-BE shift, not 90 Cr!
+        let re_shift = vec![rec(json!({
+            "ministry_name": "RE Shift Partial Dept",
+            "be_crore": 100.0,
+            "re_crore": 140.0,
+            "actual_crore": 50.0,
+            "months_covered": 6
+        }))];
+        let shift_out = run_m5(&re_shift, &Context::new()).expect("m5 partial re shift");
+        assert_eq!(shift_out.leads.len(), 1);
+        assert_eq!(
+            shift_out.leads[0].anomaly_metrics.get("be_variance_pct"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            shift_out.leads[0].anomaly_metrics.get("re_variance_pct"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            shift_out.leads[0].anomaly_metrics.get("re_vs_be_shift_pct"),
+            Some(&json!(40.0))
+        );
+        assert!((shift_out.leads[0].monetary_exposure_inr - 40.0 * INR_CRORE).abs() < 1.0);
+    }
+
+    #[test]
+    fn checked_in_sovereign_lies_sgb_tasks_do_not_double_count_principal_exposure() {
+        // D-32: Only the SGB anchor (67,322 Cr outstanding stock) and the separate CAG prior-period
+        // adjustment (2,022 Cr) carry non-null SGB exposure; individual tranches and summary views
+        // (0002..0043, 0071, 0072) must have null estimated_exposure_inr to avoid double-counting.
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/sovereign-lies.json");
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(&manifest_path).expect("read sovereign-lies.json"),
+        )
+        .expect("parse sovereign-lies.json");
+        let tasks = manifest
+            .get("tasks")
+            .and_then(Value::as_array)
+            .expect("tasks");
+
+        let mut sgb_nonnull: Vec<(String, f64)> = Vec::new();
+        for task in tasks {
+            let tid = task.get("id").and_then(Value::as_str).unwrap_or("");
+            let sl = task
+                .get("payload")
+                .and_then(|p| p.get("context"))
+                .and_then(|c| c.get("sovereign_lies"))
+                .and_then(Value::as_object)
+                .expect("sovereign_lies");
+            if sl.get("scheme_slug").and_then(Value::as_str) != Some("sovereign-gold-bond") {
+                continue;
+            }
+            if let Some(exp) = sl.get("estimated_exposure_inr").and_then(Value::as_f64) {
+                sgb_nonnull.push((tid.to_string(), exp));
+            }
+        }
+        assert_eq!(sgb_nonnull.len(), 2, "unexpected non-null SGB exposures: {sgb_nonnull:?}");
+        assert_eq!(sgb_nonnull[0].0, "p8-union-sgb-anchor-0001");
+        assert!((sgb_nonnull[0].1 - 673_220_000_000.0).abs() < 1.0);
+        assert_eq!(sgb_nonnull[1].0, "p8-union-sovereign-gold-bond-scheme-0069");
+        assert!((sgb_nonnull[1].1 - 20_220_000_000.0).abs() < 1.0);
     }
 }

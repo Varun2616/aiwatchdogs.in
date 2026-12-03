@@ -28,7 +28,7 @@ const FIGURES: &[&str] = &["be", "be_next", "re", "actual", "be_of_actual_year"]
 
 fn year_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\A\d{4}-\d{2}\z").expect("valid year_re"))
+    RE.get_or_init(|| Regex::new(r"\A[0-9]{4}-[0-9]{2}\z").expect("valid year_re"))
 }
 
 fn summary_years_re() -> &'static Regex {
@@ -228,7 +228,10 @@ fn papers(finding: &Value) -> String {
 
 fn year_val(value: Option<&Value>) -> String {
     let mut text = text_val(value);
-    if text.len() >= 2 && text[..2].eq_ignore_ascii_case("fy") {
+    if text
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fy"))
+    {
         text = text[2..].to_string();
     }
     if year_re().is_match(&text) {
@@ -624,4 +627,38 @@ pub fn render(finding: &Value) -> (String, String) {
         return (String::new(), String::new());
     }
     (headline, brief)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn year_val_handles_devanagari_and_multibyte_utf8_without_panic() {
+        assert_eq!(year_val(Some(&json!("FY2024-25"))), "2024-25");
+        assert_eq!(year_val(Some(&json!("fy2024-25"))), "2024-25");
+        assert_eq!(year_val(Some(&json!("वर्ष 2024-25"))), "");
+        assert_eq!(year_val(Some(&json!("२०२४-२५"))), "");
+        assert_eq!(year_val(Some(&json!("अ"))), "");
+        assert_eq!(year_val(Some(&json!("é2024-25"))), "");
+
+        let finding = json!({
+            "entity_name": "Maharashtra Police",
+            "jurisdiction": "State:Maharashtra",
+            "fiscal_year": "वर्ष 2024-25",
+            "rule_triggered": "P1-RE-VS-BE>10%",
+            "monetary_exposure_inr": 250_000_000.0,
+            "anomaly_metrics": {
+                "compare": "re_vs_be",
+                "re": 125.0,
+                "be": 100.0,
+                "unit": "crore",
+                "pct_difference": 25.0
+            }
+        });
+        let (headline, brief) = render(&finding);
+        assert!(!headline.is_empty());
+        assert!(!brief.is_empty());
+    }
 }
