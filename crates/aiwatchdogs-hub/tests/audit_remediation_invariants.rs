@@ -6,8 +6,44 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
+use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
 use tower::ServiceExt;
+
+/// B-TEST-4: RAII guard ensuring env mutations are serialized and always restored on drop/panic.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    saved: Vec<(String, Option<String>)>,
+}
+
+impl EnvGuard {
+    fn lock() -> Self {
+        Self {
+            _lock: ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+            saved: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, key: &str, val: &str) {
+        if !self.saved.iter().any(|(k, _)| k == key) {
+            self.saved.push((key.to_string(), std::env::var(key).ok()));
+        }
+        std::env::set_var(key, val);
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.drain(..).rev() {
+            match prev {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
+    }
+}
 
 async fn send_req(app: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
     let resp = app.clone().oneshot(req).await.expect("oneshot");
@@ -52,7 +88,8 @@ async fn post_json(
 
 #[tokio::test]
 async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
-    std::env::set_var("AIWATCHDOGS_ADMIN_SECRET", "test-admin-secret-0123456789abcdef");
+    let mut _env = EnvGuard::lock();
+    _env.set("AIWATCHDOGS_ADMIN_SECRET", "test-admin-secret-0123456789abcdef");
 
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
@@ -560,7 +597,26 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
     assert_eq!(
         st_r1_empty,
         StatusCode::UNPROCESSABLE_ENTITY,
-        "C2: empty R1 extraction must be rejected: {r1_empty}"
+        "D-21: wrong outcome on R1 task must be rejected: {r1_empty}"
+    );
+    let (st_r1_empty_canon, r1_empty_canon) = post_json(
+        &app,
+        "/api/desk/submit",
+        json!({
+            "lease_id": r1_lease,
+            "outcome": "reading_extraction",
+            "extraction": {
+                "document_sha256": sha,
+                "extracted_data": {}
+            }
+        }),
+        &[("X-Agent-Token", &tokens[0])],
+    )
+    .await;
+    assert_eq!(
+        st_r1_empty_canon,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "C2/D-22: empty R1 reading_extraction must be rejected: {r1_empty_canon}"
     );
 
     // 9. C2: Partial W1 batch (1 of 2 assigned CSV domains) MUST be rejected; full 2-of-2 succeeds!
@@ -685,5 +741,5 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
         "H3: spacing/hyphen variant of same model must be rejected: {h3_model_res:?}"
     );
 
-    std::env::remove_var("AIWATCHDOGS_ADMIN_SECRET");
+    drop(_env);
 }

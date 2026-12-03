@@ -936,4 +936,24 @@ mod tests {
             "Reproduced cleanly; verified no unknown methodology errors occurred."
         ));
     }
+
+    #[test]
+    fn b_bug_18_meets_consensus_threshold_exact_u128_no_saturation_false_positive() {
+        assert!(!meets_consensus_threshold(0, 0));
+        assert!(meets_consensus_threshold(3, 0));
+        assert!(meets_consensus_threshold(3, 1)); // 3/4 = 75%
+        assert!(!meets_consensus_threshold(2, 1)); // 2/3 = 66.7% < 75%
+        assert!(!meets_consensus_threshold(2, 2)); // 2/4 = 50%
+        assert!(meets_consensus_threshold(6, 2)); // 6/8 = 75%
+        // Previously `q.saturating_mul(4) >= (q.saturating_add(d)).saturating_mul(3)` returned true
+        // for `(usize::MAX / 2, usize::MAX / 2)` (50%) because both sides saturated to `usize::MAX`!
+        let half = usize::MAX / 2;
+        assert!(
+            !meets_consensus_threshold(half, half),
+            "50% must never satisfy 75% threshold via saturating_mul overflow"
+        );
+        let q_75 = (usize::MAX / 4) * 3;
+        let d_25 = usize::MAX / 4;
+        assert!(meets_consensus_threshold(q_75, d_25));
+    }
 }

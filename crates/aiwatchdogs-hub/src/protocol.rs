@@ -2617,3 +2617,206 @@ async fn v1_version_guard_middleware(
     }
     next.run(req).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request};
+    use chrono::Utc;
+    use tower::ServiceExt;
+
+    #[test]
+    fn b_bug_10_unit_state_parses_non_colon_offsets_and_fails_expired_on_corrupt_ts() {
+        let future_utc = (Utc::now() + chrono::Duration::minutes(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let past_utc = (Utc::now() - chrono::Duration::minutes(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert_eq!(unit_state_for_task_status("claimed", Some(&future_utc)), "leased");
+        assert_eq!(unit_state_for_task_status("claimed", Some(&past_utc)), "open");
+
+        // Non-colon IST offset (+0530) in the future must remain leased; past must become open
+        let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+        let future_ist = (Utc::now() + chrono::Duration::minutes(30))
+            .with_timezone(&ist)
+            .format("%Y-%m-%dT%H:%M:%S%z")
+            .to_string();
+        let past_ist = (Utc::now() - chrono::Duration::minutes(30))
+            .with_timezone(&ist)
+            .format("%Y-%m-%dT%H:%M:%S%z")
+            .to_string();
+        assert_eq!(unit_state_for_task_status("claimed", Some(&future_ist)), "leased");
+        assert_eq!(unit_state_for_task_status("claimed", Some(&past_ist)), "open");
+
+        // Corrupt/unparsable timestamp fails expired ("open") instead of broken lexicographic string compare!
+        assert_eq!(unit_state_for_task_status("claimed", Some("not-a-timestamp")), "open");
+        assert_eq!(unit_state_for_task_status("claimed", Some("zzzz-99-99")), "open");
+    }
+
+    #[test]
+    fn d103_a_u3_request_structs_accept_note_alias_and_allow_legacy_ruleset() {
+        let rel: ProtoReleaseReq =
+            serde_json::from_value(json!({"reason": "blocked", "note": "PDF 404"})).unwrap();
+        assert_eq!(rel.notes, "PDF 404");
+
+        let rel2: ProtoReleaseReq =
+            serde_json::from_value(json!({"reason": "blocked", "notes": "Timeout"})).unwrap();
+        assert_eq!(rel2.notes, "Timeout");
+
+        let claim: ProtoClaimReq =
+            serde_json::from_value(json!({"allow_legacy_ruleset": true})).unwrap();
+        assert!(claim.allow_legacy_ruleset);
+    }
+
+    #[tokio::test]
+    async fn d68_d103_c_l10_protocol_usage_cap_release_note_and_inspect_rate_limit() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pdir = tmp.path().join("projects");
+        std::fs::create_dir_all(&pdir).expect("mkdir");
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let commit = "1e12e516748130c15398b2501fb092bfa7413941";
+        let manifest = json!({
+            "slug": "proto-unit-test",
+            "title": "Protocol Unit Test Project",
+            "summary": "Neutral public-record test project.",
+            "posted_by": {"name": "Civic", "handle": "@civic", "url": "https://github.com/aiwatchdogsindia"},
+            "pillar": "budget",
+            "jurisdiction": "Union of India",
+            "authority": "Ministry of Finance",
+            "status": "active",
+            "priority": 1,
+            "methodology_code": "M5",
+            "scope": ["Verify published totals"],
+            "out_of_scope": ["Private data"],
+            "statutory_anchors": ["GFR-2017-R62"],
+            "sources": [{"name": "Union Budget", "publisher": "MoF", "url": "https://www.indiabudget.gov.in/"}],
+            "tasks": [{
+                "id": "proto-unit-t1",
+                "title": "Audit Demand 1",
+                "instructions": "Check totals.",
+                "dataset_key": "proto-unit-ds1",
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 10000,
+                "estimate_basis": "Single table",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/b1.csv"),
+                    "expected_sha256": sha,
+                    "official_publisher": "MoF",
+                    "source_landing_page": "https://www.indiabudget.gov.in/"
+                }
+            }]
+        });
+        std::fs::write(pdir.join("proto-unit-test.json"), manifest.to_string()).unwrap();
+
+        let (app, _state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("proto.db")),
+            database_url: None,
+            projects_dir: Some(pdir),
+            web_dist: None,
+            public_url: Some("https://aiwatchdogs.in".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: true,
+        })
+        .await
+        .expect("create_hub");
+
+        let send = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let st = resp.status();
+                let b = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                (st, v)
+            }
+        };
+
+        let (st_reg, reg) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "handle": "proto_tester",
+                        "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_reg, StatusCode::CREATED, "{reg}");
+        let tok = reg["api_token"].as_str().unwrap().to_string();
+        let auth = format!("Bearer {tok}");
+
+        // D-68: v1/desk/usage rejects >20 unit_ids
+        let many_ids: Vec<String> = (0..21).map(|i| format!("unit-{i}")).collect();
+        let (st_u, u_body) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/usage")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    json!({
+                        "unit_ids": many_ids,
+                        "usage": {"input_tokens": 100, "output_tokens": 20}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_u, StatusCode::UNPROCESSABLE_ENTITY, "{u_body}");
+
+        // D-103: v1/desk/claim + release with `note` alias returns scrubbed `release_note`
+        let (st_cl, cl) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(json!({"project": "proto-unit-test"}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cl, StatusCode::OK, "{cl}");
+        let lease_id = cl["lease"]["lease_id"].as_str().unwrap().to_string();
+
+        let (st_rel, rel) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/desk/leases/{lease_id}/release"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    json!({"reason": "source_unavailable", "note": "Portal HTTP 503"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rel, StatusCode::OK, "{rel}");
+        assert_eq!(rel["release_note"], json!("Portal HTTP 503"));
+
+        // C-L10: v1_inspect_lease enforces rate limiting (120/min per agent -> 429 on #121)
+        let mut got_429 = false;
+        for _ in 0..125 {
+            let (st_i, _) = send(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v1/desk/leases/{lease_id}"))
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            if st_i == StatusCode::TOO_MANY_REQUESTS {
+                got_429 = true;
+                break;
+            }
+        }
+        assert!(got_429, "C-L10: v1_inspect_lease must enforce rate limiting");
+    }
+}

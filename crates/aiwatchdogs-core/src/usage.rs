@@ -652,4 +652,54 @@ mod tests {
         assert_eq!(summary2.completed_tasks, 1);
         assert_eq!(summary2.reported_tasks, 0);
     }
+
+    #[test]
+    fn d72_d73_b_bug_17_cli_fields_flat_tokens_merge_and_inverted_clock() {
+        // D-72: Accept work_type, cache_read_tokens, cache_write_tokens, and source = "coding_agent"
+        let raw = json!({
+            "source": "coding_agent",
+            "work_type": "extract_data",
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "cache_read_tokens": 500,
+            "cache_write_tokens": 100,
+            "iterations": 3,
+            "tool_calls": 4,
+            "duration_seconds": 12
+        });
+        let report: UsageReport = serde_json::from_value(raw).expect("parse CLI usage payload");
+        let layered = report.to_layered_value();
+        assert!(layered.get("agent").is_some(), "coding_agent must normalize to agent layer");
+        assert_eq!(layered["agent"]["cached_input_tokens"], json!(600));
+        assert_eq!(tokens_used(&layered), Some(2100));
+
+        // D-73: tokens_used handles BOTH flat and layered usage payloads
+        let flat = json!({"input_tokens": 400, "output_tokens": 100});
+        assert_eq!(tokens_used(&flat), Some(500));
+        let engine_layer = json!({"engine": {"input_tokens": 50, "output_tokens": 25}});
+        let merged = merge_usage_layers(&engine_layer, &layered);
+        assert_eq!(tokens_used(&merged), Some(2175));
+        assert!(merged.get("agent").is_some() && merged.get("engine").is_some());
+
+        // B-BUG-17: Inverted timestamps (end < start) must return None, never 0!
+        let pub_inv = public_usage(
+            &layered,
+            Some("2026-12-03T12:00:00Z"),
+            Some("2026-12-03T11:55:00Z"),
+            1,
+        )
+        .expect("public_usage");
+        assert!(
+            pub_inv["hub_seconds"].is_null(),
+            "inverted lease_started_at > completed_at must set hub_seconds to null (not 0): {pub_inv}"
+        );
+        let pub_ok = public_usage(
+            &layered,
+            Some("2026-12-03T11:55:00Z"),
+            Some("2026-12-03T12:00:00Z"),
+            1,
+        )
+        .expect("public_usage ok");
+        assert_eq!(pub_ok["hub_seconds"], json!(300));
+    }
 }

@@ -705,6 +705,26 @@ fn extract_pg_effective_hosts(authority: &str, query_items: &[(String, String)])
 
 /// Enforce PostgreSQL TLS (`sslmode` in `require` / `verify-ca` / `verify-full`) for all non-loopback/non-socket hosts.
 pub fn enforce_pg_sslmode(url: &str) -> Result<String, DbError> {
+    let allow_insecure_raw = matches!(
+        std::env::var("AIWATCHDOGS_ALLOW_INSECURE_PG")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    enforce_pg_sslmode_with_flags(
+        url,
+        allow_insecure_raw,
+        aiwatchdogs_core::safety::is_strict_production_env(),
+    )
+}
+
+pub(crate) fn enforce_pg_sslmode_with_flags(
+    url: &str,
+    allow_insecure_raw: bool,
+    strict_prod: bool,
+) -> Result<String, DbError> {
     let validated = validate_postgres_url(url)?;
     let normalized = if validated.to_ascii_lowercase().starts_with("postgres://") {
         format!("postgresql://{}", &validated["postgres://".len()..])
@@ -730,20 +750,12 @@ pub fn enforce_pg_sslmode(url: &str) -> Result<String, DbError> {
     let effective_hosts = extract_pg_effective_hosts(authority, &query_items);
     let is_loopback =
         effective_hosts.is_empty() || effective_hosts.iter().all(|h| is_loopback_pg_host(h));
-    let allow_insecure_raw = matches!(
-        std::env::var("AIWATCHDOGS_ALLOW_INSECURE_PG")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    );
-    if !is_loopback && allow_insecure_raw && aiwatchdogs_core::safety::is_strict_production_env() {
+    if !is_loopback && allow_insecure_raw && strict_prod {
         return Err(DbError::InsecureTls(
             "Refusing AIWATCHDOGS_ALLOW_INSECURE_PG in production environment; PostgreSQL TLS (sslmode=require/verify-full) is mandatory.".to_string(),
         ));
     }
-    let allow_insecure = allow_insecure_raw && !aiwatchdogs_core::safety::is_strict_production_env();
+    let allow_insecure = allow_insecure_raw && !strict_prod;
     if is_loopback || allow_insecure {
         return Ok(normalized);
     }
@@ -3094,5 +3106,74 @@ mod tests {
             .expect("open read_only");
         assert!(ro.health_check().await);
         assert!(ro.tx().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn d1_d29_d101_b_sec_4_db_null_types_pg_fail_closed_and_tx_no_bump() {
+        // D-1: Typed Option<T> conversions preserve SQL parameter types for PostgreSQL
+        assert_eq!(DbValue::from(None::<i64>), DbValue::NullInt);
+        assert_eq!(DbValue::from(None::<i32>), DbValue::NullInt);
+        assert_eq!(DbValue::from(None::<usize>), DbValue::NullInt);
+        assert_eq!(DbValue::from(None::<u64>), DbValue::NullInt);
+        assert_eq!(DbValue::from(None::<bool>), DbValue::NullInt);
+        assert_eq!(DbValue::from(None::<f64>), DbValue::NullFloat);
+        assert_eq!(DbValue::from(None::<String>), DbValue::Null);
+        assert_eq!(DbValue::from(None::<&str>), DbValue::Null);
+
+        // D-29: require_postgres=true MUST fail closed even when db_path is Some(...)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_file = dir.path().join("must_not_fallback.db");
+        let err = Database::open(Some(&db_file), None, false, true)
+            .await
+            .expect_err("require_postgres=true without PG URL must fail closed");
+        assert!(
+            matches!(err, DbError::InvalidUrl(_)),
+            "expected InvalidUrl, got {err:?}"
+        );
+        assert!(
+            !db_file.exists(),
+            "SQLite file must not be created when require_postgres=true"
+        );
+
+        // D-101: tx_no_bump skips cache generation bump unless mark_mutated() is called
+        let db = Database::open(Some(&db_file), None, false, false)
+            .await
+            .expect("open sqlite");
+        let g0 = db.write_generation();
+        {
+            let mut tx = db.tx_no_bump().await.expect("tx_no_bump");
+            let _ = tx
+                .query_opt("SELECT COALESCE(?, 42) AS v", &[DbValue::NullInt])
+                .await
+                .expect("coalesce nullint");
+            tx.commit().await.expect("commit no bump");
+        }
+        assert_eq!(db.write_generation(), g0);
+        {
+            let mut tx = db.tx_no_bump().await.expect("tx_no_bump 2");
+            tx.mark_mutated();
+            tx.commit().await.expect("commit bumped");
+        }
+        assert_eq!(db.write_generation(), g0 + 1);
+
+        // B-SEC-4: AIWATCHDOGS_ALLOW_INSECURE_PG cannot disable TLS in strict production
+        let prod_err = enforce_pg_sslmode_with_flags(
+            "postgresql://u:p@db.neon.tech/app?sslmode=disable",
+            true,
+            true,
+        );
+        assert!(
+            matches!(prod_err, Err(DbError::InsecureTls(_))),
+            "B-SEC-4: production must refuse AIWATCHDOGS_ALLOW_INSECURE_PG=1: {prod_err:?}"
+        );
+        assert!(
+            enforce_pg_sslmode_with_flags(
+                "postgresql://u:p@db.neon.tech/app?sslmode=disable",
+                true,
+                false,
+            )
+            .is_ok(),
+            "non-production dev override remains allowed"
+        );
     }
 }

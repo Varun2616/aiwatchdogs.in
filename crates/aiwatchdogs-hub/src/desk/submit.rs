@@ -1112,7 +1112,12 @@ impl DeskService {
                         "outcome='source_discovery' is only valid for primary S1 source-discovery tasks (got task_type='{task_type_low}', methodology='{method}')."
                     )));
                 }
-                let sources = payload
+                let disc_submission = payload
+                    .get("discovery")
+                    .or_else(|| payload.get("source_discovery"))
+                    .filter(|v| v.is_object() && payload.get("discovered_sources").is_none())
+                    .unwrap_or(payload);
+                let sources = disc_submission
                     .get("discovered_sources")
                     .cloned()
                     .unwrap_or_else(|| json!([]));
@@ -1122,7 +1127,7 @@ impl DeskService {
                     .or_else(|| parent_task_payload.pointer("/context/source_discovery"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let verify_out = swarm_verifier::verify_source_discovery(payload, &disc_ctx);
+                let verify_out = swarm_verifier::verify_source_discovery(disc_submission, &disc_ctx);
                 if !verify_out.accepted {
                     return Err(HubError::unprocessable(format!(
                         "Source discovery submission invalid: {}",

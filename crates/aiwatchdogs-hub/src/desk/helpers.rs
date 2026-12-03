@@ -411,9 +411,14 @@ pub(super) fn validate_submission_neutrality_and_pii(val: &Value, label: &str) -
     walk(val, label)
 }
 
-pub(super) fn require_github_verified_quorum() -> bool {
-    if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM") {
-        let low = explicit.trim().to_ascii_lowercase();
+pub(super) fn require_github_verified_quorum_with_flags(
+    explicit: Option<&str>,
+    is_prod_env: bool,
+    require_pg_raw: &str,
+    env_name: &str,
+) -> bool {
+    if let Some(raw) = explicit {
+        let low = raw.trim().to_ascii_lowercase();
         if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
             return true;
         }
@@ -421,23 +426,28 @@ pub(super) fn require_github_verified_quorum() -> bool {
             return false;
         }
     }
+    if is_prod_env {
+        return true;
+    }
+    let env_low = env_name.trim().to_ascii_lowercase();
+    matches!(
+        require_pg_raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    ) && !matches!(env_low.as_str(), "dev" | "development" | "test" | "local")
+}
+
+pub(super) fn require_github_verified_quorum() -> bool {
+    let explicit = std::env::var("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM").ok();
+    let require_pg = std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES").unwrap_or_default();
+    let env_name = std::env::var("AIWATCHDOGS_ENV").unwrap_or_default();
     // Aligned with `safety::is_production_env()` and `quorum::is_attribution_required()`
     // so bare `VERCEL=1`, `VERCEL_ENV=production`, and `AIWATCHDOGS_ENV=production` all enforce
     // GitHub-verified quorum consistently.
-    if aiwatchdogs_core::safety::is_production_env() {
-        return true;
-    }
-    let env_name = std::env::var("AIWATCHDOGS_ENV")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    ) && !matches!(env_name.as_str(), "dev" | "development" | "test" | "local")
+    require_github_verified_quorum_with_flags(
+        explicit.as_deref(),
+        aiwatchdogs_core::safety::is_production_env(),
+        &require_pg,
+        &env_name,
+    )
 }
 

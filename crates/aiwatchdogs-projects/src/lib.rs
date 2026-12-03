@@ -627,4 +627,27 @@ mod tests {
         assert_eq!(loaded.invalid_present_mission_ids(), vec!["project-broken-manifest"]);
         assert_eq!(files_fingerprint(tmp.path()).len(), 64);
     }
+
+    #[test]
+    fn d79_b_arch_9_fallible_catalog_loaders_and_canonical_project_code() {
+        let missing = PathBuf::from("/nonexistent-aiwatchdogs-projects-dir-test");
+        assert!(try_project_paths(&missing).is_err());
+        assert!(try_files_fingerprint(&missing).is_err());
+        assert!(try_load_projects(&missing).is_err());
+
+        // B-ARCH-9: canonical_project_code maps known slugs case-insensitively
+        assert_eq!(canonical_project_code("police-finances"), Some("P1"));
+        assert_eq!(canonical_project_code("UNION-BUDGET-UNSPENT-FUNDS"), Some("P3"));
+        assert_eq!(canonical_project_code("innocent-but-locked-up"), Some("P10"));
+        assert_eq!(canonical_project_code("unknown-project-slug"), None);
+
+        // Schema validation checks invalid slug and missing tasks/planned_tasks
+        let mut bad = make_valid_project("Bad Slug!", "M5", "active");
+        let errs = validate_project(&bad, None);
+        assert!(errs.iter().any(|e| e.to_lowercase().contains("slug")), "{errs:?}");
+        bad["slug"] = json!("empty-tasks-proj");
+        bad["tasks"] = json!([]);
+        let errs_empty = validate_project(&bad, Some("empty-tasks-proj"));
+        assert!(!errs_empty.is_empty(), "empty tasks without planned_tasks must fail");
+    }
 }
