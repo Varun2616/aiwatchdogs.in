@@ -1,0 +1,631 @@
+use super::*;
+
+impl DeskService {
+    // -----------------------------------------------------------------------
+    // Project Catalog Sync (All 29 Active Manifests)
+    // -----------------------------------------------------------------------
+
+    /// Load and sync project manifests from `projects_dir` transactionally, preserving completed
+    /// UB1 stage-aware lines, never archiving files that merely failed validation, handling
+    /// cross-mission task transfer & `is_hub_spawned_task`, and safely updating active leases.
+    /// Lightweight header-only hydration of `slug_aliases` and `project_codes` without loading tasks.
+    pub fn hydrate_project_headers(&self, projects_dir: &Path) -> usize {
+        if !projects_dir.is_dir() {
+            return 0;
+        }
+        let headers = list_active_project_headers(projects_dir);
+        let mut aliases = self.slug_aliases.write();
+        let mut codes = self.project_codes.write();
+        for h in &headers {
+            if let Some(ref code) = h.project_code {
+                codes.insert(h.slug.clone(), code.clone());
+            }
+            for old in &h.formerly {
+                aliases.insert(old.clone(), h.slug.clone());
+            }
+        }
+        headers.len()
+    }
+
+    pub async fn sync_projects_from_dir(&self, projects_dir: &Path) -> Result<Value, HubError> {
+        const PROJECTS_SYNC_STATE_KEY: &str = "rust_project_files_v1";
+
+        if !projects_dir.is_dir() {
+            return Ok(json!({"synced": 0, "invalid": 0, "skipped_missing_dir": true}));
+        }
+
+        let fp_hex = files_fingerprint(projects_dir);
+        let fp_int = i64::from_str_radix(&fp_hex[..fp_hex.len().min(7)], 16).unwrap_or(0);
+
+        // Fast-path: in read-only mode OR when Neon/SQLite already synced the exact same
+        // on-disk manifest fingerprint, hydrate only lightweight headers (~18 MB RSS, ~50ms).
+        let already_synced = if self.db.is_read_only() {
+            true
+        } else {
+            let conn = self.db.read().await;
+            let state_row = conn
+                .query_opt(
+                    "SELECT version FROM seed_state WHERE key = ?",
+                    &[DbValue::from(PROJECTS_SYNC_STATE_KEY)],
+                )
+                .await
+                .ok()
+                .flatten();
+            let state_matches = state_row.as_ref().map(|r| r.get_i64("version")) == Some(fp_int);
+            if state_matches {
+                let mission_cnt = conn
+                    .query_opt(
+                        "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1",
+                        &[],
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0);
+                mission_cnt > 0
+            } else {
+                false
+            }
+        };
+
+        if already_synced {
+            let headers = list_active_project_headers(projects_dir);
+            {
+                let mut aliases = self.slug_aliases.write();
+                let mut codes = self.project_codes.write();
+                for h in &headers {
+                    if let Some(ref code) = h.project_code {
+                        codes.insert(h.slug.clone(), code.clone());
+                    }
+                    for old in &h.formerly {
+                        aliases.insert(old.clone(), h.slug.clone());
+                    }
+                }
+            }
+            return Ok(json!({
+                "synced": headers.len(),
+                "invalid": 0,
+                "cached_fingerprint": true,
+                "read_only": self.db.is_read_only(),
+            }));
+        }
+
+        let loaded = load_projects(projects_dir);
+        let invalid_mission_ids: HashSet<String> =
+            loaded.invalid_present_mission_ids().into_iter().collect();
+
+        // Update in-memory slug aliases and project codes from valid manifests
+        {
+            let mut aliases = self.slug_aliases.write();
+            let mut codes = self.project_codes.write();
+            for pf in &loaded.valid {
+                let slug = pf.slug().to_string();
+                if let Some(code) = pf.project_code() {
+                    codes.insert(slug.clone(), code);
+                }
+                for old in former_slugs(&pf.data) {
+                    aliases.insert(old, slug.clone());
+                }
+            }
+        }
+
+        let now = utc_now_iso();
+        let mut tx = self.db.tx().await?;
+        if tx.is_postgres() {
+            // Non-blocking advisory lock so concurrent Vercel cold-start instances don't stall.
+            let locked = tx
+                .query_opt(
+                    "SELECT pg_try_advisory_xact_lock(?) AS locked",
+                    &[DbValue::Int(PG_PROJECT_SYNC_ADVISORY_LOCK_KEY)],
+                )
+                .await?
+                .map(|r| r.get_bool("locked"))
+                .unwrap_or(true);
+            if !locked {
+                return Ok(json!({
+                    "synced": loaded.valid.len(),
+                    "invalid": loaded.invalid.len(),
+                    "skipped_lock_busy": true,
+                }));
+            }
+        }
+
+        let mut synced_mission_ids: HashSet<String> = HashSet::new();
+        let mut total_tasks_upserted = 0usize;
+
+        for pf in &loaded.valid {
+            let slug = pf.slug().to_string();
+            let mid = project_mission_id(&slug);
+            synced_mission_ids.insert(mid.clone());
+
+            let title = pf
+                .data
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&slug);
+            let summary = pf
+                .data
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let pillar = pf
+                .data
+                .get("pillar")
+                .and_then(Value::as_str)
+                .unwrap_or("budget");
+            let method = pf
+                .data
+                .get("methodology_code")
+                .and_then(Value::as_str)
+                .unwrap_or("M5");
+            let jurisdiction = pf
+                .data
+                .get("jurisdiction")
+                .and_then(Value::as_str)
+                .unwrap_or("Union of India");
+            let authority = pf
+                .data
+                .get("authority")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let status_val = pf
+                .data
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("active");
+            let priority = pf
+                .data
+                .get("priority")
+                .and_then(Value::as_i64)
+                .unwrap_or(5);
+            let posted_by = pf.data.get("posted_by").and_then(Value::as_object);
+            let pb_name = posted_by
+                .and_then(|o| o.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let pb_handle = posted_by
+                .and_then(|o| o.get("handle"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let pb_url = posted_by
+                .and_then(|o| o.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let statutory_anchors = pf
+                .data
+                .get("statutory_anchors")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let sources = pf
+                .data
+                .get("sources")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let scope_obj = json!({
+                "scope": pf.data.get("scope").cloned().unwrap_or_else(|| json!([])),
+                "out_of_scope": pf.data.get("out_of_scope").cloned().unwrap_or_else(|| json!([])),
+                "formerly": former_slugs(&pf.data),
+                "project_code": pf.project_code(),
+            });
+            let planned_tasks = pf
+                .data
+                .get("planned_tasks")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let enlisted_pr_url = pf
+                .data
+                .get("enlisted_pr_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let qty_type = pf
+                .data
+                .get("tasks")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|t| t.get("financial_quantity_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            // Handle slug renames cleanly (adopt former slug mission row if present)
+            for old_slug in former_slugs(&pf.data) {
+                let old_mid = project_mission_id(&old_slug);
+                if old_mid != mid {
+                    let old_exists = tx
+                        .query_opt("SELECT id FROM missions WHERE id = ?", &[DbValue::from(old_mid.as_str())])
+                        .await?;
+                    let new_exists = tx
+                        .query_opt("SELECT id FROM missions WHERE id = ?", &[DbValue::from(mid.as_str())])
+                        .await?;
+                    if old_exists.is_some() && new_exists.is_none() {
+                        // Rename slug in place before upsert, updating tasks.mission_slug and findings.mission_slug
+                        tx.execute(
+                            "UPDATE missions SET slug = ? WHERE id = ?",
+                            &[DbValue::from(slug.as_str()), DbValue::from(old_mid.as_str())],
+                        )
+                        .await?;
+                        tx.execute(
+                            "UPDATE tasks SET mission_slug = ? WHERE mission_id = ?",
+                            &[DbValue::from(slug.as_str()), DbValue::from(old_mid.as_str())],
+                        )
+                        .await?;
+                        tx.execute(
+                            "UPDATE findings SET mission_slug = ? WHERE mission_id = ?",
+                            &[DbValue::from(slug.as_str()), DbValue::from(old_mid.as_str())],
+                        )
+                        .await?;
+                    }
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO missions (\
+                    id, slug, title, description, pillar, methodology_code, jurisdiction, \
+                    ministry_or_authority, statutory_anchors_json, status, priority, \
+                    financial_quantity_type, posted_by_name, posted_by_handle, posted_by_url, \
+                    project_sources_json, project_scope_json, enlisted_pr_url, is_community_project, \
+                    planned_tasks_json, created_at\
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) \
+                 ON CONFLICT(slug) DO UPDATE SET \
+                    title = excluded.title, \
+                    description = excluded.description, \
+                    pillar = excluded.pillar, \
+                    methodology_code = excluded.methodology_code, \
+                    jurisdiction = excluded.jurisdiction, \
+                    ministry_or_authority = excluded.ministry_or_authority, \
+                    statutory_anchors_json = excluded.statutory_anchors_json, \
+                    status = excluded.status, \
+                    priority = excluded.priority, \
+                    financial_quantity_type = CASE WHEN excluded.financial_quantity_type != '' THEN excluded.financial_quantity_type ELSE missions.financial_quantity_type END, \
+                    posted_by_name = excluded.posted_by_name, \
+                    posted_by_handle = excluded.posted_by_handle, \
+                    posted_by_url = excluded.posted_by_url, \
+                    project_sources_json = excluded.project_sources_json, \
+                    project_scope_json = excluded.project_scope_json, \
+                    enlisted_pr_url = excluded.enlisted_pr_url, \
+                    is_community_project = 1, \
+                    planned_tasks_json = excluded.planned_tasks_json",
+                &[
+                    DbValue::from(mid.as_str()),
+                    DbValue::from(slug.as_str()),
+                    DbValue::from(title),
+                    DbValue::from(summary),
+                    DbValue::from(pillar),
+                    DbValue::from(method),
+                    DbValue::from(jurisdiction),
+                    DbValue::from(authority),
+                    DbValue::from(dumps_json(&statutory_anchors)),
+                    DbValue::from(status_val),
+                    DbValue::Int(priority),
+                    DbValue::from(qty_type),
+                    DbValue::from(pb_name),
+                    DbValue::from(pb_handle),
+                    DbValue::from(pb_url),
+                    DbValue::from(dumps_json(&sources)),
+                    DbValue::from(dumps_json(&scope_obj)),
+                    DbValue::from(enlisted_pr_url),
+                    DbValue::from(dumps_json(&planned_tasks)),
+                    DbValue::from(now.as_str()),
+                ],
+            )
+            .await?;
+
+            // Resolve actual mission_id (in case of adopted rename)
+            let actual_mid = tx
+                .query_opt("SELECT id FROM missions WHERE slug = ?", &[DbValue::from(slug.as_str())])
+                .await?
+                .map(|r| r.get_str("id"))
+                .unwrap_or_else(|| mid.clone());
+            synced_mission_ids.insert(actual_mid.clone());
+
+            // Collect completed UB1 stage-aware keys so priority updates preserve completed work
+            let mut completed_ub_keys: HashSet<(String, String, String, String)> = HashSet::new();
+            if method == "UB1" {
+                let comp_rows = tx
+                    .query_all(
+                        "SELECT payload_json FROM tasks WHERE mission_id = ? AND status = 'completed' AND task_type != 'peer_verify'",
+                        &[DbValue::from(actual_mid.as_str())],
+                    )
+                    .await?;
+                for cr in comp_rows {
+                    let pj = loads_json(cr.get_opt_str("payload_json").as_deref(), json!({}));
+                    for k in ub_line_keys(&pj) {
+                        completed_ub_keys.insert(k);
+                    }
+                }
+            }
+
+            // Bulk-load existing tasks for this mission in ONE query (eliminates N+1 SELECTs on Neon PG).
+            let existing_rows = tx
+                .query_all(
+                    "SELECT id, mission_id, status, title, instructions, methodology_code, task_type, \
+                            dataset_key, financial_quantity_type, work_type, estimated_tokens, \
+                            estimate_basis, payload_json \
+                     FROM tasks WHERE mission_id = ?",
+                    &[DbValue::from(actual_mid.as_str())],
+                )
+                .await?;
+            let mut existing_by_id: HashMap<String, DbRow> =
+                HashMap::with_capacity(existing_rows.len());
+            for row in existing_rows {
+                existing_by_id.insert(row.get_str("id"), row);
+            }
+
+            let manifest_tasks = pf
+                .data
+                .get("tasks")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut manifest_task_ids: HashSet<String> = HashSet::with_capacity(manifest_tasks.len());
+            let mut pending_inserts: Vec<[DbValue; 16]> = Vec::new();
+
+            for t in &manifest_tasks {
+                let Some(raw_tid) = t.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let full_tid = project_task_id(raw_tid);
+                manifest_task_ids.insert(full_tid.clone());
+                let t_title = t.get("title").and_then(Value::as_str).unwrap_or(raw_tid);
+                let t_instr = t.get("instructions").and_then(Value::as_str).unwrap_or("");
+                let t_method = t
+                    .get("methodology_code")
+                    .and_then(Value::as_str)
+                    .unwrap_or(method);
+                let t_type = t
+                    .get("task_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("anomaly_scan");
+                let dataset_key = t.get("dataset_key").and_then(Value::as_str).unwrap_or("");
+                let fq_type = t
+                    .get("financial_quantity_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or(qty_type);
+                let work_type = t.get("work_type").and_then(Value::as_str).unwrap_or("");
+                let est_tokens = t.get("estimated_tokens").and_then(Value::as_i64);
+                let est_basis = t.get("estimate_basis").and_then(Value::as_str).unwrap_or("");
+                let mut t_payload = t.get("payload").cloned().unwrap_or_else(|| json!({}));
+
+                // UB1 stage-aware filtering of completed lines
+                if t_method == "UB1" && !completed_ub_keys.is_empty() {
+                    let (filtered_payload, has_remaining) =
+                        filter_completed_ub_payload(&t_payload, &completed_ub_keys);
+                    if !has_remaining {
+                        if !existing_by_id.contains_key(&full_tid) {
+                            continue;
+                        }
+                    } else {
+                        t_payload = filtered_payload;
+                    }
+                }
+
+                let payload_str = dumps_json(&t_payload);
+
+                if let Some(ex) = existing_by_id.get(&full_tid) {
+                    let ex_status = ex.get_str("status");
+                    let ex_mid = ex.get_str("mission_id");
+                    if ex_status == "completed" {
+                        // Update mission metadata on rename/transfer without touching completed state/output
+                        if ex_mid != actual_mid {
+                            tx.execute(
+                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, updated_at = ? WHERE id = ?",
+                                &[
+                                    DbValue::from(actual_mid.as_str()),
+                                    DbValue::from(slug.as_str()),
+                                    DbValue::from(now.as_str()),
+                                    DbValue::from(full_tid.as_str()),
+                                ],
+                            )
+                            .await?;
+                        }
+                    } else if ex_status == "claimed" {
+                        let unchanged = ex_mid == actual_mid
+                            && ex.get_str("title") == t_title
+                            && ex.get_str("instructions") == t_instr
+                            && ex.get_opt_i64("estimated_tokens") == est_tokens
+                            && ex.get_str("estimate_basis") == est_basis;
+                        if !unchanged {
+                            // Safely refresh title/instructions/mission_slug without disturbing active lease or payload mid-run
+                            tx.execute(
+                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, instructions = ?, \
+                                 estimated_tokens = COALESCE(?, estimated_tokens), estimate_basis = ?, updated_at = ? \
+                                 WHERE id = ?",
+                                &[
+                                    DbValue::from(actual_mid.as_str()),
+                                    DbValue::from(slug.as_str()),
+                                    DbValue::from(t_title),
+                                    DbValue::from(t_instr),
+                                    DbValue::from(est_tokens),
+                                    DbValue::from(est_basis),
+                                    DbValue::from(now.as_str()),
+                                    DbValue::from(full_tid.as_str()),
+                                ],
+                            )
+                            .await?;
+                        }
+                    } else {
+                        // Queued / retired / parked: full update ONLY when actually changed
+                        let next_status = if ex_status == "retired" {
+                            "queued"
+                        } else {
+                            ex_status.as_str()
+                        };
+                        let unchanged = ex_mid == actual_mid
+                            && ex_status == next_status
+                            && ex.get_str("methodology_code") == t_method
+                            && ex.get_str("task_type") == t_type
+                            && ex.get_str("title") == t_title
+                            && ex.get_str("instructions") == t_instr
+                            && ex.get_str("dataset_key") == dataset_key
+                            && ex.get_str("financial_quantity_type") == fq_type
+                            && ex.get_str("work_type") == work_type
+                            && ex.get_opt_i64("estimated_tokens") == est_tokens
+                            && ex.get_str("estimate_basis") == est_basis
+                            && ex.get_str("payload_json") == payload_str;
+                        if !unchanged {
+                            tx.execute(
+                                "UPDATE tasks SET mission_id = ?, mission_slug = ?, methodology_code = ?, \
+                                 task_type = ?, title = ?, instructions = ?, payload_json = ?, status = ?, \
+                                 dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
+                                 estimated_tokens = ?, estimate_basis = ?, updated_at = ? WHERE id = ?",
+                                &[
+                                    DbValue::from(actual_mid.as_str()),
+                                    DbValue::from(slug.as_str()),
+                                    DbValue::from(t_method),
+                                    DbValue::from(t_type),
+                                    DbValue::from(t_title),
+                                    DbValue::from(t_instr),
+                                    DbValue::from(payload_str.as_str()),
+                                    DbValue::from(next_status),
+                                    DbValue::from(dataset_key),
+                                    DbValue::from(fq_type),
+                                    DbValue::from(work_type),
+                                    DbValue::from(est_tokens),
+                                    DbValue::from(est_basis),
+                                    DbValue::from(now.as_str()),
+                                    DbValue::from(full_tid.as_str()),
+                                ],
+                            )
+                            .await?;
+                        }
+                    }
+                } else {
+                    pending_inserts.push([
+                        DbValue::Text(full_tid),
+                        DbValue::Text(actual_mid.clone()),
+                        DbValue::Text(slug.clone()),
+                        DbValue::Text(t_method.to_string()),
+                        DbValue::Text(t_type.to_string()),
+                        DbValue::Text(t_title.to_string()),
+                        DbValue::Text(t_instr.to_string()),
+                        DbValue::Text(payload_str),
+                        DbValue::from(
+                            extract_direct_release_parent_id(
+                                &t.get("payload").cloned().unwrap_or_else(|| json!({})),
+                            )
+                            .as_deref(),
+                        ),
+                        DbValue::Text(dataset_key.to_string()),
+                        DbValue::Text(fq_type.to_string()),
+                        DbValue::Text(work_type.to_string()),
+                        DbValue::from(est_tokens),
+                        DbValue::Text(est_basis.to_string()),
+                        DbValue::Text(now.clone()),
+                        DbValue::Text(now.clone()),
+                    ]);
+                }
+                total_tasks_upserted += 1;
+            }
+
+            // Flush new task inserts in multi-row batches (250 rows × 16 params = 4,000 params)
+            // so cold-booting an empty PostgreSQL 16 / Neon database finishes in ~1-2s instead of N RTTs.
+            const TASK_INSERT_BATCH_SIZE: usize = 250;
+            for chunk in pending_inserts.chunks(TASK_INSERT_BATCH_SIZE) {
+                let mut sql = String::from(
+                    "INSERT INTO tasks (\
+                        id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
+                        payload_json, source_release_task_id, status, dataset_key, financial_quantity_type, work_type, \
+                        estimated_tokens, estimate_basis, created_at, updated_at\
+                     ) VALUES ",
+                );
+                let mut params: Vec<DbValue> = Vec::with_capacity(chunk.len() * 16);
+                for (idx, row_vals) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push_str("(?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)");
+                    params.extend(row_vals.iter().cloned());
+                }
+                sql.push_str(
+                    " ON CONFLICT (id) DO UPDATE SET \
+                        mission_id = excluded.mission_id, \
+                        mission_slug = excluded.mission_slug, \
+                        updated_at = excluded.updated_at",
+                );
+                tx.execute(&sql, &params).await?;
+            }
+
+            // Retire removed manifest tasks (ONLY non-hub-spawned queued primary tasks) using bulk map
+            for (qid, qrow) in &existing_by_id {
+                if qrow.get_str("status") != "queued" || qrow.get_str("task_type") == "peer_verify"
+                {
+                    continue;
+                }
+                if manifest_task_ids.contains(qid) {
+                    continue;
+                }
+                let qpayload = loads_json(qrow.get_opt_str("payload_json").as_deref(), json!({}));
+                if is_hub_spawned_task(qid, &qpayload) {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE tasks SET status = 'retired', updated_at = ? WHERE id = ?",
+                    &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
+                )
+                .await?;
+            }
+
+            // Refresh mission task counters
+            let counts = tx
+                .query_opt(
+                    "SELECT \
+                        COUNT(*) AS total_c, \
+                        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS done_c \
+                     FROM tasks WHERE mission_id = ? AND task_type != 'peer_verify' AND status != 'retired'",
+                    &[DbValue::from(actual_mid.as_str())],
+                )
+                .await?;
+            let total_c = counts.as_ref().map(|r| r.get_i64("total_c")).unwrap_or(0);
+            let done_c = counts.as_ref().map(|r| r.get_i64("done_c")).unwrap_or(0);
+            tx.execute(
+                "UPDATE missions SET total_tasks = ?, completed_tasks = ? WHERE id = ?",
+                &[
+                    DbValue::Int(total_c),
+                    DbValue::Int(done_c),
+                    DbValue::from(actual_mid.as_str()),
+                ],
+            )
+            .await?;
+        }
+
+        // Archive community projects whose files were truly removed from disk —
+        // NEVER archiving a project whose file is still present on disk but failed validation!
+        let existing_community = tx
+            .query_all(
+                "SELECT id FROM missions WHERE is_community_project = 1 AND status != 'archived'",
+                &[],
+            )
+            .await?;
+        for row in existing_community {
+            let mid = row.get_str("id");
+            if !synced_mission_ids.contains(&mid) && !invalid_mission_ids.contains(&mid) {
+                tx.execute(
+                    "UPDATE missions SET status = 'archived' WHERE id = ?",
+                    &[DbValue::from(mid.as_str())],
+                )
+                .await?;
+            }
+        }
+
+        if loaded.invalid.is_empty() {
+            tx.execute(
+                "INSERT INTO seed_state (key, version, updated_at) VALUES (?, ?, ?) \
+                 ON CONFLICT (key) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at",
+                &[
+                    DbValue::from(PROJECTS_SYNC_STATE_KEY),
+                    DbValue::Int(fp_int),
+                    DbValue::from(now.as_str()),
+                ],
+            )
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(json!({
+            "synced": loaded.valid.len(),
+            "invalid": loaded.invalid.len(),
+            "tasks_upserted": total_tasks_upserted,
+        }))
+    }
+
+}

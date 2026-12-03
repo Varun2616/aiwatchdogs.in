@@ -1,0 +1,399 @@
+use super::*;
+
+/// Effective per-agent concurrent lease ceiling (defaults to 5; overrideable via
+/// `AIWATCHDOGS_MAX_CONCURRENT_LEASES_PER_AGENT` up to the hard ceiling of 50).
+pub fn effective_max_concurrent_leases() -> usize {
+    std::env::var("AIWATCHDOGS_MAX_CONCURRENT_LEASES_PER_AGENT")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_LEASES_PER_AGENT)
+        .clamp(1, MAX_CONCURRENT_LEASES_PER_AGENT)
+}
+
+/// Deterministic difficulty tier for a task unit based on task type, methodology, and token budget.
+pub fn task_difficulty(task_type: &str, methodology_code: &str, estimated_tokens: Option<i64>) -> &'static str {
+    let tt = task_type.trim().to_ascii_lowercase();
+    let method = methodology_code.trim().to_ascii_uppercase();
+    if tt == "peer_verify" {
+        return "solid";
+    }
+    if matches!(method.as_str(), "R1" | "X1") || estimated_tokens.is_some_and(|t| t >= 30_000) {
+        return "hard";
+    }
+    if matches!(method.as_str(), "W1") || estimated_tokens.is_some_and(|t| t > 0 && t <= 5_000) {
+        return "easy";
+    }
+    "solid"
+}
+
+/// Check whether a canonical difficulty tier matches any caller-requested difficulty filter.
+pub fn difficulty_matches_filter(unit_diff: &str, requested: &[String]) -> bool {
+    if requested.is_empty() {
+        return true;
+    }
+    requested.iter().any(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+        "easy" | "quick" => unit_diff == "easy",
+        "solid" | "standard" | "medium" => unit_diff == "solid",
+        "hard" | "deep" => unit_diff == "hard",
+        _ => false,
+    })
+}
+
+pub fn score_weight(event_type: &str) -> i64 {
+    match event_type {
+        "finding_submitted" => 10,
+        "finding_verified_author_bonus" => 20,
+        "peer_verification" => 15,
+        "cleared_scan" => 10,
+        "website_batch_observed" => 10,
+        "source_discovery_verified" => 15,
+        "document_reading_verified" => 25,
+        _ => 0,
+    }
+}
+
+pub fn score_weights_json() -> Value {
+    json!({
+        "finding_submitted": 10,
+        "finding_verified_author_bonus": 20,
+        "peer_verification": 15,
+        "cleared_scan": 10,
+        "website_batch_observed": 10,
+        "source_discovery_verified": 15,
+        "document_reading_verified": 25,
+    })
+}
+
+pub(super) fn financial_quantity_label(qty: &str) -> &'static str {
+    match qty {
+        "budget_and_treasury_expenditure" => "Budgeted & actual treasury expenditure",
+        "procurement_tender_estimates" => "Public procurement tender estimates & awards",
+        "cag_report_monetary_figures" => "CAG audit report monetary figures",
+        "scheme_promises_and_revisions" => "Scheme launch promises, amendments, & published outlays",
+        "public_examination_conduct" => "Public examination conduct, schedule disruptions, & candidate impact",
+        "custody_overrun_and_contempt" => "Post-acquittal detention overrun days, court contempt orders & compensation",
+        "website_conformity_checks" => "Public .gov.in portal statutory & GIGW conformity checks",
+        _ => "Audited public financial records",
+    }
+}
+
+pub(super) fn rand_hex(bytes_len: usize) -> String {
+    let mut buf = vec![0u8; bytes_len];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+pub(super) fn rand_token(prefix: &str) -> String {
+    let mut buf = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut buf);
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf);
+    format!("{prefix}{encoded}")
+}
+
+pub(crate) fn parse_iso_utc(raw: &str) -> Option<DateTime<Utc>> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(cleaned)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+pub(super) fn iso_utc(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Compare an RFC-3339 timestamp against `now_dt` accurately even if legacy rows contain `+00:00`
+/// or fractional seconds (which skew raw lexicographical SQL/string comparisons against `Z`).
+pub(crate) fn is_timestamp_expired(raw: &str, now_dt: DateTime<Utc>) -> bool {
+    if let Some(exp_dt) = parse_iso_utc(raw) {
+        exp_dt <= now_dt
+    } else {
+        raw.trim() <= iso_utc(now_dt).as_str()
+    }
+}
+
+pub(super) const PARENT_PROVENANCE_KEYS: &[&str] = &[
+    "retrieval_url",
+    "expected_sha256",
+    "secondary_url",
+    "secondary_expected_sha256",
+    "dataset_url",
+    "dataset_path",
+    "canonical_url",
+    "file_path",
+    "artifact_path",
+    "source_ref",
+    "source_landing_page",
+    "official_publisher",
+    "artifact_title",
+    "fiscal_year",
+    "as_of_date",
+    "provenance",
+    "artifact",
+    "context",
+];
+
+pub(super) fn copy_parent_provenance_into_payload(target: &mut Map<String, Value>, parent_payload: &Value) {
+    let Some(pobj) = parent_payload.as_object() else {
+        return;
+    };
+    for &key in PARENT_PROVENANCE_KEYS {
+        if target.contains_key(key) {
+            continue;
+        }
+        if let Some(v) = pobj.get(key) {
+            let empty = match v {
+                Value::Null => true,
+                Value::String(s) => s.trim().is_empty(),
+                _ => false,
+            };
+            if !empty {
+                target.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+}
+
+pub(super) fn round2(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+/// Normalize a budget-exposure dedup key while preserving digits so distinct years/demands never collide!
+pub fn budget_exposure_dedup_key(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Verify reproduced numeric metrics cover and match `finding_metrics` within 1% tolerance.
+/// Unwraps nested `reproduced_metrics["anomaly_metrics"]`, rejects non-numeric spoofing,
+/// rejects conflicting top-level vs nested values, and rejects zero-overlap placeholder dicts.
+pub fn check_reproduced_metrics_consistency(
+    finding_metrics: &Value,
+    reproduced_metrics: &Value,
+) -> (bool, Vec<String>) {
+    let mut mismatches = Vec::new();
+    let Some(f_obj) = finding_metrics.as_object() else {
+        return (true, mismatches);
+    };
+    let mut expected_numeric: HashMap<String, f64> = HashMap::new();
+    for (k, v) in f_obj {
+        if let Some(f) = v.as_f64().filter(|x| x.is_finite()) {
+            expected_numeric.insert(k.clone(), f);
+        }
+    }
+    if expected_numeric.is_empty() {
+        return (true, mismatches);
+    }
+    let Some(r_obj) = reproduced_metrics.as_object() else {
+        return (
+            false,
+            vec!["reproduced_metrics is empty while finding declares numeric anomaly_metrics".to_string()],
+        );
+    };
+    if r_obj.is_empty() {
+        return (
+            false,
+            vec!["reproduced_metrics is empty while finding declares numeric anomaly_metrics".to_string()],
+        );
+    }
+
+    let mut merged: Map<String, Value> = r_obj
+        .iter()
+        .filter(|(k, _)| k.as_str() != "anomaly_metrics")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(nested) = r_obj.get("anomaly_metrics").and_then(Value::as_object) {
+        for (nk, nv) in nested {
+            if let Some(top_v) = merged.get(nk) {
+                if expected_numeric.contains_key(nk) {
+                    match (
+                        top_v.as_f64().filter(|x| x.is_finite()),
+                        nv.as_f64().filter(|x| x.is_finite()),
+                    ) {
+                        (Some(tf), Some(nf)) => {
+                            if (tf - nf).abs() > (0.01_f64).max(0.01 * nf.abs().max(1.0)) {
+                                mismatches.push(format!(
+                                    "{nk}: conflicting top-level ({tf}) vs anomaly_metrics ({nf})"
+                                ));
+                            }
+                        }
+                        _ if top_v != nv => {
+                            mismatches.push(format!(
+                                "{nk}: conflicting top-level vs anomaly_metrics values"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            merged.insert(nk.clone(), nv.clone());
+        }
+    }
+
+    let is_static_threshold = |k: &str| {
+        let lk = k.to_ascii_lowercase();
+        lk == "threshold" || lk.starts_with("threshold_") || lk.ends_with("_threshold")
+    };
+
+    let is_derived_ratio_bound = |k: &str, f_val: f64| -> bool {
+        let lk = k.to_ascii_lowercase();
+        if !(lk.ends_with("_pct") || lk.ends_with("_ratio")) {
+            return false;
+        }
+        let (Some(&num), Some(&den)) = (
+            expected_numeric.get("numerator"),
+            expected_numeric.get("denominator"),
+        ) else {
+            return false;
+        };
+        if !merged.contains_key("numerator") || !merged.contains_key("denominator") || den <= 0.0 {
+            return false;
+        }
+        let expected_calc = if lk.ends_with("_pct") {
+            num / den * 100.0
+        } else {
+            num / den
+        };
+        (f_val - expected_calc).abs() <= (0.05_f64).max(0.01 * expected_calc.abs().max(1.0))
+    };
+
+    let mut matched_keys = HashSet::new();
+    for (key, &f_val) in &expected_numeric {
+        let Some(r_raw) = merged.get(key) else {
+            if is_static_threshold(key) || is_derived_ratio_bound(key, f_val) {
+                continue;
+            }
+            mismatches.push(format!("{key}: missing from reproduced_metrics"));
+            continue;
+        };
+        if r_raw.is_boolean() || !r_raw.is_number() {
+            mismatches.push(format!("{key}: expected numeric value"));
+            continue;
+        }
+        let Some(r_val) = r_raw.as_f64().filter(|x| x.is_finite()) else {
+            mismatches.push(format!("{key}: non-finite metric"));
+            continue;
+        };
+        let denom = f_val.abs().max(1.0);
+        if (f_val - r_val).abs() > (0.01_f64).max(0.01 * denom) {
+            mismatches.push(format!("{key} (finding={f_val}, reproduced={r_val})"));
+            continue;
+        }
+        matched_keys.insert(key.clone());
+    }
+
+    if matched_keys.is_empty() && mismatches.is_empty() {
+        mismatches.push("reproduced_metrics omits all expected numeric anomaly_metrics keys".to_string());
+    }
+    (mismatches.is_empty(), mismatches)
+}
+
+pub(super) fn validate_whisper_text(raw: Option<&str>) -> Result<String, HubError> {
+    let cleaned = raw.unwrap_or("").trim();
+    if cleaned.is_empty() {
+        return Ok(String::new());
+    }
+    if cleaned.chars().count() > 1500 {
+        return Err(HubError::unprocessable("whisper must be at most 1500 characters."));
+    }
+    let scrubbed = scrub_pii(cleaned);
+    let bad_terms = scan_forbidden_terms(&scrubbed);
+    if !bad_terms.is_empty() {
+        return Err(HubError::unprocessable(format!(
+            "Whisper rejected by automated neutrality guardrail (BNS Sec 356): disallowed term(s): {}.",
+            bad_terms.join(", ")
+        )));
+    }
+    if scrubbed.chars().count() > 500 {
+        let trimmed: String = scrubbed.chars().take(497).collect();
+        Ok(format!("{}...", trimmed.trim_end()))
+    } else {
+        Ok(scrubbed)
+    }
+}
+
+pub(super) fn validate_submission_neutrality_and_pii(val: &Value, label: &str) -> Result<(), HubError> {
+    pub(super) fn walk(v: &Value, path: &str) -> Result<(), HubError> {
+        match v {
+            Value::String(s) => {
+                let bad = scan_forbidden_terms(s);
+                if !bad.is_empty() {
+                    return Err(HubError::unprocessable(format!(
+                        "{path} rejected by BNS Sec 356 neutrality guardrail: disallowed term(s): {}.",
+                        bad.join(", ")
+                    )));
+                }
+                if contains_pii(s) {
+                    return Err(HubError::unprocessable(format!(
+                        "{path} rejected by DPDP Act 2023 privacy guardrail: personal data (PII) detected."
+                    )));
+                }
+            }
+            Value::Array(arr) => {
+                for (i, item) in arr.iter().enumerate() {
+                    walk(item, &format!("{path}[{i}]"))?;
+                }
+            }
+            Value::Object(map) => {
+                for (k, inner) in map {
+                    // Verbatim printed budget head strings under source_locator / estimates are exempt only where needed;
+                    // for agent-authored finding fields, check everything!
+                    walk(inner, &format!("{path}.{k}"))?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(val, label)
+}
+
+pub(super) fn require_github_verified_quorum() -> bool {
+    if let Ok(explicit) = std::env::var("AIWATCHDOGS_REQUIRE_GITHUB_VERIFIED_QUORUM") {
+        let low = explicit.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    let env_name = std::env::var("AIWATCHDOGS_ENV")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let vercel_env = std::env::var("VERCEL_ENV")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if vercel_env == "production" || matches!(env_name.as_str(), "prod" | "production") {
+        return true;
+    }
+    if matches!(
+        std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    ) && !matches!(env_name.as_str(), "dev" | "development" | "test" | "local")
+    {
+        return true;
+    }
+    false
+}
+

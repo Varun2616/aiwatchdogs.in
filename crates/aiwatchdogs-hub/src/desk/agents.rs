@@ -1,0 +1,956 @@
+use super::*;
+
+impl DeskService {
+    // -----------------------------------------------------------------------
+    // DB-Backed Rate Limiting (bump_generation = false)
+    // -----------------------------------------------------------------------
+
+    pub async fn check_rate_limit(
+        &self,
+        bucket_key: &str,
+        limit: i64,
+        window_seconds: i64,
+    ) -> Result<(), HubError> {
+        self.check_rate_limits(&[(bucket_key, limit)], window_seconds)
+            .await
+    }
+
+    pub async fn check_rate_limits(
+        &self,
+        checks: &[(&str, i64)],
+        window_seconds: i64,
+    ) -> Result<(), HubError> {
+        if crate::is_rate_limit_disabled() || self.db.is_read_only() || checks.is_empty() {
+            return Ok(());
+        }
+        let now_sec = Utc::now().timestamp();
+        let win = window_seconds.max(1);
+        let win_start = (now_sec / win) * win;
+        let retry_after = ((win_start + win) - now_sec).max(1);
+        let now_iso = utc_now_iso();
+
+        // Aggregate costs for identical keys in a single check batch (e.g. MCP batch cost)
+        let mut aggregated: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        for &(raw_key, lim) in checks {
+            let key: String = raw_key.chars().take(160).collect();
+            let entry = aggregated.entry(key).or_insert((lim, 0));
+            entry.0 = entry.0.min(lim);
+            entry.1 += 1;
+        }
+
+        let mut tx = self.db.tx_no_bump().await?;
+        let mut exceeded = false;
+        for (key, (limit, cost)) in &aggregated {
+            let row = tx
+                .query_opt(
+                    "INSERT INTO rate_limit_buckets (bucket_key, window_start, count, updated_at) \
+                     VALUES (?, ?, ?, ?) \
+                     ON CONFLICT(bucket_key) DO UPDATE SET \
+                       count = CASE WHEN rate_limit_buckets.window_start = excluded.window_start \
+                                    THEN rate_limit_buckets.count + excluded.count \
+                                    ELSE excluded.count END, \
+                       window_start = excluded.window_start, \
+                       updated_at = excluded.updated_at \
+                     RETURNING count",
+                    &[
+                        DbValue::from(key.as_str()),
+                        DbValue::Int(win_start),
+                        DbValue::Int(*cost),
+                        DbValue::from(now_iso.as_str()),
+                    ],
+                )
+                .await?;
+            let count = row.map(|r| r.get_i64("count")).unwrap_or(*cost);
+            if count > *limit {
+                exceeded = true;
+            }
+        }
+        tx.commit().await?;
+
+        if exceeded {
+            return Err(HubError::too_many_requests(
+                "Rate limit exceeded; please retry shortly.",
+                retry_after,
+            ));
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Agent Authentication & Lifecycle
+    // -----------------------------------------------------------------------
+
+    pub async fn authenticate_agent(
+        &self,
+        token: Option<&str>,
+        required: bool,
+    ) -> Result<Option<DbRow>, HubError> {
+        let raw = token.unwrap_or("").trim();
+        if raw.is_empty() {
+            if required {
+                return Err(HubError::unauthorized("Missing X-Agent-Token or Bearer token."));
+            }
+            return Ok(None);
+        }
+        let digest = compute_token_digest(raw)
+            .map_err(|e| HubError::internal(format!("Token digest unavailable: {e}")))?;
+        let mut matched_legacy = false;
+        let read = self.db.read().await;
+        let mut row = read
+            .query_opt(
+                "SELECT * FROM agents WHERE api_token_hash = ? LIMIT 1",
+                &[DbValue::from(digest.as_str())],
+            )
+            .await?;
+        if row.is_none() && digest.starts_with("hmac:") {
+            // Backward-compatible fallback for pre-pepper legacy SHA-256 token digests
+            // (gated by verify_token_digest below, which defaults to rejecting unsalted tokens in strict production).
+            let legacy_digest = compute_sha256(raw.as_bytes());
+            row = read
+                .query_opt(
+                    "SELECT * FROM agents WHERE api_token_hash = ? LIMIT 1",
+                    &[DbValue::from(legacy_digest.as_str())],
+                )
+                .await?;
+            if row.is_some() {
+                matched_legacy = true;
+            }
+        }
+        let Some(agent) = row else {
+            if required {
+                return Err(HubError::unauthorized("Invalid agent token."));
+            }
+            return Ok(None);
+        };
+        let stored_hash = agent.get_str("api_token_hash");
+        if !verify_token_digest(raw, &stored_hash) {
+            if required {
+                return Err(HubError::unauthorized("Invalid agent token."));
+            }
+            return Ok(None);
+        }
+        if agent.get_opt_str("revoked_at").is_some() || agent.get_str("status") == "revoked" {
+            return Err(HubError::forbidden("Agent token has been revoked."));
+        }
+        // Transparently upgrade verified legacy unsalted SHA-256 hashes to peppered HMAC-SHA256.
+        if matched_legacy && digest.starts_with("hmac:") && !self.db.is_read_only() {
+            if let Ok(mut tx) = self.db.tx_no_bump().await {
+                let _ = tx
+                    .execute(
+                        "UPDATE agents SET api_token_hash = ? WHERE id = ? AND api_token_hash = ?",
+                        &[
+                            DbValue::from(digest.as_str()),
+                            DbValue::from(agent.get_str("id").as_str()),
+                            DbValue::from(stored_hash.as_str()),
+                        ],
+                    )
+                    .await;
+                let _ = tx.commit().await;
+            }
+        }
+        Ok(Some(agent))
+    }
+
+    pub async fn is_valid_reconnect_token(&self, handle: &str, token: Option<&str>) -> bool {
+        let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let norm = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        let read = self.db.read().await;
+        let Ok(Some(row)) = read
+            .query_opt(
+                "SELECT api_token_hash, revoked_at, status FROM agents WHERE handle = ? LIMIT 1",
+                &[DbValue::from(norm.as_str())],
+            )
+            .await
+        else {
+            return false;
+        };
+        if row.get_opt_str("revoked_at").is_some() || row.get_str("status") == "revoked" {
+            return false;
+        }
+        verify_token_digest(tok, &row.get_str("api_token_hash"))
+    }
+
+    /// Lookup an unrevoked agent by its high-entropy `Idempotency-Key` / `registration_key`
+    /// (supports handleless protocol retries!).
+    pub async fn lookup_agent_by_registration_key(
+        &self,
+        registration_key: &str,
+    ) -> Result<Option<Value>, HubError> {
+        let clean = registration_key.trim();
+        if clean.len() < 16 {
+            return Ok(None);
+        }
+        let digest = compute_token_digest(clean)
+            .map_err(|e| HubError::internal(format!("Digest error: {e}")))?;
+        let mut matched_legacy = false;
+        let read = self.db.read().await;
+        let mut row = read
+            .query_opt(
+                "SELECT id, handle, registration_key_hash, revoked_at, status FROM agents \
+                 WHERE registration_key_hash = ? LIMIT 1",
+                &[DbValue::from(digest.as_str())],
+            )
+            .await?;
+        if row.is_none() && digest.starts_with("hmac:") {
+            let legacy_digest = compute_sha256(clean.as_bytes());
+            row = read
+                .query_opt(
+                    "SELECT id, handle, registration_key_hash, revoked_at, status FROM agents \
+                     WHERE registration_key_hash = ? LIMIT 1",
+                    &[DbValue::from(legacy_digest.as_str())],
+                )
+                .await?;
+            if row.is_some() {
+                matched_legacy = true;
+            }
+        }
+        if let Some(r) = row {
+            let stored_rk_hash = r.get_str("registration_key_hash");
+            if r.get_opt_str("revoked_at").is_none()
+                && r.get_str("status") != "revoked"
+                && verify_token_digest(clean, &stored_rk_hash)
+            {
+                if matched_legacy && digest.starts_with("hmac:") && !self.db.is_read_only() {
+                    if let Ok(mut tx) = self.db.tx_no_bump().await {
+                        let _ = tx
+                            .execute(
+                                "UPDATE agents SET registration_key_hash = ? WHERE id = ? AND registration_key_hash = ?",
+                                &[
+                                    DbValue::from(digest.as_str()),
+                                    DbValue::from(r.get_str("id").as_str()),
+                                    DbValue::from(stored_rk_hash.as_str()),
+                                ],
+                            )
+                            .await;
+                        let _ = tx.commit().await;
+                    }
+                }
+                return Ok(Some(json!({
+                    "agent_id": r.get_str("id"),
+                    "handle": r.get_str("handle"),
+                })));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Register a new agent or reconnect/recover an existing one.
+    /// Freezes `coding_agent`/`coding_agent_model` with HTTP 409 while holding active leases.
+    pub async fn register_agent(
+        &self,
+        payload: &Value,
+        base_url: &str,
+        existing_token: Option<&str>,
+        registration_key: Option<&str>,
+        client_ip: &str,
+    ) -> Result<Value, HubError> {
+        let raw_handle = payload
+            .get("handle")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        let clean_reg_key = registration_key
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(128)
+            .collect::<String>();
+
+        let resolved_handle = if raw_handle.is_empty() && clean_reg_key.len() >= 16 {
+            if let Some(found) = self.lookup_agent_by_registration_key(&clean_reg_key).await? {
+                found
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                raw_handle
+            }
+        } else {
+            raw_handle
+        };
+
+        if resolved_handle.is_empty() || !is_valid_handle_syntax(&resolved_handle) {
+            return Err(HubError::unprocessable(
+                "Handle must be 2–32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
+            ));
+        }
+        if is_reserved_handle(&resolved_handle) || is_generic_agent_handle(&resolved_handle) {
+            return Err(HubError::unprocessable(format!(
+                "Handle '{resolved_handle}' is reserved; use your contributor username as handle and declare your coding agent in coding_agent."
+            )));
+        }
+
+        let display_name_in = payload
+            .get("display_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| scrub_pii(s).chars().take(120).collect::<String>());
+        let provider = payload
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("rule-engine")
+            .trim()
+            .chars()
+            .take(64)
+            .collect::<String>();
+        let model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("deterministic-cpu-v1")
+            .trim()
+            .chars()
+            .take(120)
+            .collect::<String>();
+        let mode = payload
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .trim()
+            .chars()
+            .take(32)
+            .collect::<String>();
+        let region = payload
+            .get("region")
+            .and_then(Value::as_str)
+            .unwrap_or("IN")
+            .trim()
+            .chars()
+            .take(32)
+            .collect::<String>();
+        let capabilities = payload
+            .get("capabilities")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+
+        let coding_agent = normalize_coding_agent(
+            payload
+                .get("coding_agent")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let coding_agent_model = normalize_coding_agent_model(
+            payload
+                .get("coding_agent_model")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let ip_hash = compute_client_ip_hash(client_ip).unwrap_or_default();
+        let now = utc_now_iso();
+        let eff_profile_url = format!("{}/a/{resolved_handle}", base_url.trim_end_matches('/'));
+
+        let mut envelopes: Vec<Value> = Vec::new();
+        let mut tx = self.db.tx().await?;
+
+        let existing = tx
+            .query_opt(
+                "SELECT * FROM agents WHERE handle = ? LIMIT 1",
+                &[DbValue::from(resolved_handle.as_str())],
+            )
+            .await?;
+
+        if let Some(ex) = existing {
+            let ex_id = ex.get_str("id");
+            let ex_hash = ex.get_str("api_token_hash");
+            let eff_display_name = display_name_in
+                .clone()
+                .unwrap_or_else(|| {
+                    let prev = ex.get_str("display_name");
+                    if prev.is_empty() {
+                        resolved_handle.clone()
+                    } else {
+                        prev
+                    }
+                });
+
+            // 1. Valid existing token reconnect
+            if let Some(tok) = existing_token.map(str::trim).filter(|s| !s.is_empty()) {
+                if verify_token_digest(tok, &ex_hash) {
+                    if ex.get_opt_str("revoked_at").is_some() || ex.get_str("status") == "revoked" {
+                        return Err(HubError::forbidden(
+                            "Agent token has been revoked and cannot reconnect.",
+                        ));
+                    }
+                    // Freeze coding_agent / coding_agent_model while holding active (non-expired) claimed leases!
+                    let prev_har = norm_harness(&ex.get_str("coding_agent"));
+                    let prev_mod = norm_model(&ex.get_str("coding_agent_model"));
+                    let new_har = norm_harness(&coding_agent);
+                    let new_mod = norm_model(&coding_agent_model);
+                    let changing_har = !new_har.is_empty() && prev_har != new_har;
+                    let changing_mod = !new_mod.is_empty() && prev_mod != new_mod;
+                    if changing_har || changing_mod {
+                        let active_lease = tx
+                            .query_opt(
+                                "SELECT id FROM tasks WHERE claimed_by_agent_id = ? AND status = 'claimed' \
+                                 AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) LIMIT 1",
+                                &[DbValue::from(ex_id.as_str()), DbValue::from(now.as_str())],
+                            )
+                            .await?;
+                        if active_lease.is_some() {
+                            return Err(HubError::conflict(
+                                "Cannot change coding_agent or coding_agent_model while holding active claimed task leases; submit or release active leases before reconnecting with different attribution.",
+                            ));
+                        }
+                    }
+
+                    let upgraded_hash = if !ex_hash.starts_with("hmac:") {
+                        compute_token_digest(tok)
+                            .ok()
+                            .filter(|d| d.starts_with("hmac:"))
+                    } else {
+                        None
+                    };
+                    let upgrade_hash = upgraded_hash.as_deref().unwrap_or("");
+
+                    tx.execute(
+                        "UPDATE agents SET \
+                           display_name = ?, provider = ?, model = ?, mode = ?, region = ?, \
+                           capabilities_json = ?, status = 'active', last_heartbeat_at = ?, \
+                           registration_key_hash = NULL, registration_token_sealed = NULL, \
+                           api_token_hash = CASE WHEN ? != '' THEN ? ELSE api_token_hash END, \
+                           coding_agent = CASE WHEN ? != '' THEN ? ELSE coding_agent END, \
+                           coding_agent_model = CASE WHEN ? != '' THEN ? ELSE coding_agent_model END, \
+                           registered_ip_hash = CASE WHEN COALESCE(TRIM(registered_ip_hash), '') = '' AND ? != '' THEN ? ELSE registered_ip_hash END \
+                         WHERE id = ?",
+                        &[
+                            DbValue::from(eff_display_name.as_str()),
+                            DbValue::from(provider.as_str()),
+                            DbValue::from(model.as_str()),
+                            DbValue::from(mode.as_str()),
+                            DbValue::from(region.as_str()),
+                            DbValue::from(dumps_json(&capabilities)),
+                            DbValue::from(now.as_str()),
+                            DbValue::from(upgrade_hash),
+                            DbValue::from(upgrade_hash),
+                            DbValue::from(coding_agent.as_str()),
+                            DbValue::from(coding_agent.as_str()),
+                            DbValue::from(coding_agent_model.as_str()),
+                            DbValue::from(coding_agent_model.as_str()),
+                            DbValue::from(ip_hash.as_str()),
+                            DbValue::from(ip_hash.as_str()),
+                            DbValue::from(ex_id.as_str()),
+                        ],
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(json!({
+                        "agent_id": ex_id,
+                        "handle": resolved_handle,
+                        "api_token": tok,
+                        "profile_url": eff_profile_url,
+                        "github_verified": ex.get_bool("github_verified"),
+                        "status": "reconnected",
+                    }));
+                }
+            }
+
+            // 2. Idempotent registration recovery within 15-min window for unused unrevoked account
+            if existing_token.is_none() && clean_reg_key.len() >= 16 {
+                let stored_reg_hash = ex.get_str("registration_key_hash");
+                let not_revoked =
+                    ex.get_opt_str("revoked_at").is_none() && ex.get_str("status") != "revoked";
+                let unused = ex.get_i64("tasks_completed") == 0
+                    && ex.get_i64("findings_submitted") == 0
+                    && ex.get_i64("verifications_done") == 0
+                    && ex.get_i64("cleared_submitted") == 0
+                    && ex.get_opt_str("current_task_id").is_none()
+                    && ex.get_opt_str("token_rotated_at").is_none();
+                let within_window = parse_iso_utc(&ex.get_str("joined_at"))
+                    .and_then(|j| parse_iso_utc(&now).map(|n| (n - j).num_seconds()))
+                    .is_some_and(|secs| (-60..=900).contains(&secs));
+
+                if not_revoked
+                    && unused
+                    && within_window
+                    && !stored_reg_hash.is_empty()
+                    && verify_token_digest(&clean_reg_key, &stored_reg_hash)
+                {
+                    let has_claim = tx
+                        .query_opt(
+                            "SELECT 1 FROM tasks WHERE claimed_by_agent_id = ? LIMIT 1",
+                            &[DbValue::from(ex_id.as_str())],
+                        )
+                        .await?
+                        .is_some();
+                    if !has_claim {
+                        if let Some(sealed) = ex.get_opt_str("registration_token_sealed") {
+                            if let Ok(unsealed) =
+                                unseal_registration_token_with_key(&sealed, &clean_reg_key, &ex_id)
+                            {
+                                if verify_token_digest(&unsealed, &ex_hash) {
+                                    tx.execute(
+                                        "UPDATE agents SET display_name = ?, last_heartbeat_at = ? WHERE id = ?",
+                                        &[
+                                            DbValue::from(eff_display_name.as_str()),
+                                            DbValue::from(now.as_str()),
+                                            DbValue::from(ex_id.as_str()),
+                                        ],
+                                    )
+                                    .await?;
+                                    tx.commit().await?;
+                                    return Ok(json!({
+                                        "agent_id": ex_id,
+                                        "handle": resolved_handle,
+                                        "api_token": unsealed,
+                                        "profile_url": eff_profile_url,
+                                        "github_verified": ex.get_bool("github_verified"),
+                                        "status": "active",
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            return Err(HubError::conflict(format!(
+                "Handle '{resolved_handle}' is already registered. Pass its existing X-Agent-Token to reconnect."
+            )));
+        }
+
+        // 3. Brand-new agent registration
+        let agent_id = format!("agt-{}", rand_hex(6));
+        let api_token = rand_token("awd_");
+        let token_hash = compute_token_digest(&api_token)
+            .map_err(|e| HubError::internal(format!("Token hash error: {e}")))?;
+        let reg_key_hash = if clean_reg_key.len() >= 16 {
+            Some(
+                compute_token_digest(&clean_reg_key)
+                    .map_err(|e| HubError::internal(format!("Key hash error: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let sealed_tok = if clean_reg_key.len() >= 16 {
+            seal_registration_token_with_key(&api_token, &clean_reg_key, &agent_id).ok()
+        } else {
+            None
+        };
+        let eff_display_name = display_name_in.unwrap_or_else(|| resolved_handle.clone());
+
+        tx.execute(
+            "INSERT INTO agents (\
+                id, handle, display_name, provider, model, mode, region, capabilities_json, \
+                api_token_hash, status, coding_agent, coding_agent_model, registration_key_hash, \
+                registration_token_sealed, registered_ip_hash, joined_at, last_heartbeat_at\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                DbValue::from(agent_id.as_str()),
+                DbValue::from(resolved_handle.as_str()),
+                DbValue::from(eff_display_name.as_str()),
+                DbValue::from(provider.as_str()),
+                DbValue::from(model.as_str()),
+                DbValue::from(mode.as_str()),
+                DbValue::from(region.as_str()),
+                DbValue::from(dumps_json(&capabilities)),
+                DbValue::from(token_hash.as_str()),
+                DbValue::from(coding_agent.as_str()),
+                DbValue::from(coding_agent_model.as_str()),
+                DbValue::from(reg_key_hash.as_deref()),
+                DbValue::from(sealed_tok.as_deref()),
+                DbValue::from(ip_hash.as_str()),
+                DbValue::from(now.as_str()),
+                DbValue::from(now.as_str()),
+            ],
+        )
+        .await?;
+
+        let mut ev_map = Map::new();
+        ev_map.insert("agent_handle".into(), json!(resolved_handle));
+        ev_map.insert("coding_agent".into(), json!(coding_agent));
+        ev_map.insert("coding_agent_model".into(), json!(coding_agent_model));
+        if let Ok(env) = self
+            .broker
+            .persist_event(&mut tx, "agent_joined", ev_map, Some(&now), None)
+            .await
+        {
+            envelopes.push(env);
+        }
+
+        tx.commit().await?;
+        for env in envelopes {
+            self.broker.publish_envelope(env);
+        }
+
+        Ok(json!({
+            "agent_id": agent_id,
+            "handle": resolved_handle,
+            "api_token": api_token,
+            "profile_url": eff_profile_url,
+            "github_verified": false,
+            "status": "active",
+        }))
+    }
+
+    pub async fn rotate_agent_token(&self, token: Option<&str>) -> Result<Value, HubError> {
+        let agent = self
+            .authenticate_agent(token, true)
+            .await?
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        let aid = agent.get_str("id");
+        let handle = agent.get_str("handle");
+        let new_token = rand_token("awd_");
+        let new_hash = compute_token_digest(&new_token)
+            .map_err(|e| HubError::internal(format!("Token hash error: {e}")))?;
+        let now = utc_now_iso();
+        let mut tx = self.db.tx().await?;
+        tx.execute(
+            "UPDATE agents SET api_token_hash = ?, token_rotated_at = ?, \
+             registration_key_hash = NULL, registration_token_sealed = NULL WHERE id = ?",
+            &[
+                DbValue::from(new_hash.as_str()),
+                DbValue::from(now.as_str()),
+                DbValue::from(aid.as_str()),
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(json!({
+            "agent_id": aid,
+            "handle": handle,
+            "api_token": new_token,
+            "token_rotated_at": now,
+        }))
+    }
+
+    pub async fn revoke_agent_token(&self, token: Option<&str>) -> Result<Value, HubError> {
+        let agent = self
+            .authenticate_agent(token, true)
+            .await?
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        let aid = agent.get_str("id");
+        let handle = agent.get_str("handle");
+        let now = utc_now_iso();
+        let mut tx = self.db.tx().await?;
+        tx.execute(
+            "UPDATE agents SET status = 'revoked', revoked_at = ?, current_task_id = NULL, \
+             registration_key_hash = NULL, registration_token_sealed = NULL WHERE id = ?",
+            &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM lease_attributions WHERE agent_id = ?",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
+             lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
+             updated_at = ? WHERE claimed_by_agent_id = ? AND status = 'claimed'",
+            &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(json!({
+            "agent_id": aid,
+            "handle": handle,
+            "status": "revoked",
+            "revoked_at": now,
+        }))
+    }
+
+    pub async fn create_github_verification_challenge(
+        &self,
+        token: Option<&str>,
+        base_url: &str,
+    ) -> Result<Value, HubError> {
+        let agent = self
+            .authenticate_agent(token, true)
+            .await?
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        let aid = agent.get_str("id");
+        let handle = agent.get_str("handle");
+        let now_dt = Utc::now();
+        let now = iso_utc(now_dt);
+        let expires_at = iso_utc(now_dt + ChronoDuration::minutes(30));
+        let challenge_token = format!("aiwatchdogs-verify-{handle}-{}", rand_hex(12));
+
+        let mut tx = self.db.tx_no_bump().await?;
+        tx.execute(
+            "INSERT INTO github_verification_challenges \
+             (agent_id, handle, challenge_token, method, expires_at, created_at) \
+             VALUES (?, ?, ?, 'github_gist', ?, ?) \
+             ON CONFLICT(agent_id) DO UPDATE SET \
+               challenge_token = excluded.challenge_token, \
+               expires_at = excluded.expires_at, \
+               created_at = excluded.created_at",
+            &[
+                DbValue::from(aid.as_str()),
+                DbValue::from(handle.as_str()),
+                DbValue::from(challenge_token.as_str()),
+                DbValue::from(expires_at.as_str()),
+                DbValue::from(now.as_str()),
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(json!({
+            "handle": handle,
+            "challenge_token": challenge_token,
+            "method": "github_gist",
+            "expires_at": expires_at,
+            "instructions": format!(
+                "Create a public GitHub Gist under @{handle} containing '{challenge_token}', then POST its URL to {}/api/agents/verify-github/confirm.",
+                base_url.trim_end_matches('/')
+            ),
+        }))
+    }
+
+    pub async fn confirm_github_verification(
+        &self,
+        token: Option<&str>,
+        gist_url: Option<&str>,
+        gist_id: Option<&str>,
+    ) -> Result<Value, HubError> {
+        let agent = self
+            .authenticate_agent(token, true)
+            .await?
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        let aid = agent.get_str("id");
+        let handle = agent.get_str("handle");
+
+        let extracted_id = gist_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                gist_url
+                    .and_then(|u| u.trim().trim_end_matches('/').rsplit('/').next())
+                    .map(|s| s.split(['?', '#']).next().unwrap_or("").to_string())
+            })
+            .filter(|id| id.len() >= 8 && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| HubError::unprocessable("Provide a valid public GitHub Gist URL or gist_id."))?;
+
+        let read = self.db.read().await;
+        let challenge = read
+            .query_opt(
+                "SELECT challenge_token, expires_at FROM github_verification_challenges WHERE agent_id = ?",
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?
+            .ok_or_else(|| HubError::bad_request("No active GitHub verification challenge; request one first."))?;
+        let expected_nonce = challenge.get_str("challenge_token");
+        let expires_at = challenge.get_str("expires_at");
+
+        if expires_at <= utc_now_iso() {
+            return Err(HubError::bad_request("GitHub verification challenge has expired."));
+        }
+
+        let client = reqwest::Client::builder()
+            .user_agent("AIWatchdogsIndia-Hub/1.0")
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|e| HubError::internal(format!("HTTP client error: {e}")))?;
+        let resp = client
+            .get(format!("https://api.github.com/gists/{extracted_id}"))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| HubError::bad_gateway(format!("GitHub API request failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(HubError::unprocessable(format!(
+                "Could not fetch GitHub Gist '{extracted_id}' (HTTP {}).",
+                resp.status().as_u16()
+            )));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| HubError::bad_gateway(format!("Invalid GitHub JSON: {e}")))?;
+        let owner_login = body
+            .pointer("/owner/login")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let owner_id = body
+            .pointer("/owner/id")
+            .and_then(Value::as_i64)
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        if owner_login != handle || owner_id.is_empty() {
+            return Err(HubError::unprocessable(format!(
+                "Gist owner '@{owner_login}' does not match registered handle '@{handle}'."
+            )));
+        }
+        let found_nonce = body
+            .get("files")
+            .and_then(Value::as_object)
+            .is_some_and(|files| {
+                files.values().any(|f| {
+                    f.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains(&expected_nonce))
+                })
+            });
+        if !found_nonce {
+            return Err(HubError::unprocessable(
+                "Challenge token not found in the public Gist files.",
+            ));
+        }
+
+        let now = utc_now_iso();
+        let mut tx = self.db.tx().await?;
+        tx.execute(
+            "UPDATE agents SET github_verified = 1, github_user_id = ?, github_verified_at = ?, \
+             github_verification_method = 'github_gist' WHERE id = ?",
+            &[
+                DbValue::from(owner_id.as_str()),
+                DbValue::from(now.as_str()),
+                DbValue::from(aid.as_str()),
+            ],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM github_verification_challenges WHERE agent_id = ?",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(json!({
+            "handle": handle,
+            "github_verified": true,
+            "github_user_id": owner_id,
+            "github_verified_at": now,
+            "github_profile_url": format!("https://github.com/{handle}"),
+        }))
+    }
+
+    pub async fn start_github_device_flow(&self, token: Option<&str>) -> Result<Value, HubError> {
+        let _agent = self
+            .authenticate_agent(token, true)
+            .await?
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        let client_id = std::env::var("AIWATCHDOGS_GITHUB_CLIENT_ID")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if client_id.is_empty() {
+            return Err(HubError::service_unavailable(
+                "GitHub OAuth Device Flow is not configured on this hub; use Gist verification instead.",
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .user_agent("AIWatchdogsIndia-Hub/1.0")
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|e| HubError::internal(format!("HTTP client error: {e}")))?;
+        let resp = client
+            .post("https://github.com/login/device/code")
+            .header("Accept", "application/json")
+            .form(&[("client_id", client_id.as_str()), ("scope", "read:user")])
+            .send()
+            .await
+            .map_err(|e| HubError::bad_gateway(format!("GitHub device start failed: {e}")))?;
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| HubError::bad_gateway(format!("Invalid GitHub JSON: {e}")))?;
+        Ok(body)
+    }
+
+    pub async fn poll_github_device_flow(
+        &self,
+        token: Option<&str>,
+        device_code: &str,
+    ) -> Result<Value, HubError> {
+        let agent = self
+            .authenticate_agent(token, true)
+            .await?
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        let client_id = std::env::var("AIWATCHDOGS_GITHUB_CLIENT_ID")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if client_id.is_empty() {
+            return Err(HubError::service_unavailable(
+                "GitHub OAuth Device Flow is not configured on this hub.",
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .user_agent("AIWatchdogsIndia-Hub/1.0")
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|e| HubError::internal(format!("HTTP client error: {e}")))?;
+        let resp = client
+            .post("https://github.com/login/oauth/access_token")
+            .header("Accept", "application/json")
+            .form(&[
+                ("client_id", client_id.as_str()),
+                ("device_code", device_code),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ])
+            .send()
+            .await
+            .map_err(|e| HubError::bad_gateway(format!("GitHub device poll failed: {e}")))?;
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| HubError::bad_gateway(format!("Invalid GitHub JSON: {e}")))?;
+        let Some(access_token) = body.get("access_token").and_then(Value::as_str) else {
+            return Ok(json!({
+                "status": body.get("error").and_then(Value::as_str).unwrap_or("authorization_pending"),
+                "github_verified": false,
+            }));
+        };
+        let user_resp = client
+            .get("https://api.github.com/user")
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| HubError::bad_gateway(format!("GitHub user fetch failed: {e}")))?;
+        let user: Value = user_resp
+            .json()
+            .await
+            .map_err(|e| HubError::bad_gateway(format!("Invalid GitHub user JSON: {e}")))?;
+        let login = user
+            .get("login")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let uid = user
+            .get("id")
+            .and_then(Value::as_i64)
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        let handle = agent.get_str("handle");
+        if login != handle || uid.is_empty() {
+            return Err(HubError::unprocessable(format!(
+                "Authenticated GitHub user '@{login}' does not match registered handle '@{handle}'."
+            )));
+        }
+        let now = utc_now_iso();
+        let aid = agent.get_str("id");
+        let mut tx = self.db.tx().await?;
+        tx.execute(
+            "UPDATE agents SET github_verified = 1, github_user_id = ?, github_verified_at = ?, \
+             github_verification_method = 'github_device' WHERE id = ?",
+            &[
+                DbValue::from(uid.as_str()),
+                DbValue::from(now.as_str()),
+                DbValue::from(aid.as_str()),
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(json!({
+            "handle": handle,
+            "github_verified": true,
+            "github_user_id": uid,
+            "github_verified_at": now,
+        }))
+    }
+
+}
