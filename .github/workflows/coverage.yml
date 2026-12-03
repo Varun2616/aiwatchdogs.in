@@ -1,0 +1,97 @@
+name: Coverage Report
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    # Weekly full Rust + Web test coverage snapshot
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  rust-coverage:
+    name: Rust Workspace Line Coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1 toolchain (llvm-tools-preview)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.100.1
+        with:
+          toolchain: "1.100.1"
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run Rust workspace tests with LLVM coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo llvm-cov --locked --workspace --lcov --output-path lcov.info
+          cargo llvm-cov report --summary-only | tee rust-coverage-summary.txt
+          test -s lcov.info
+          {
+            echo "### Rust Workspace Coverage"
+            echo '```text'
+            tail -n 30 rust-coverage-summary.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Rust LCOV report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-lcov
+          path: |
+            lcov.info
+            rust-coverage-summary.txt
+          retention-days: 30
+
+  web-coverage:
+    name: Web Dashboard Test Coverage (Node 22)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Run Node test runner with coverage report
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          node --test --experimental-test-coverage tests/*.test.mjs | tee web-coverage-summary.txt
+          {
+            echo "### Web Test Coverage"
+            echo '```text'
+            tail -n 40 web-coverage-summary.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"

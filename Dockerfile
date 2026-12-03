@@ -1,5 +1,5 @@
 # Stage 1: Build the React + TypeScript + Vite dashboard
-FROM node:22-bookworm-slim AS web-builder
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS web-builder
 
 WORKDIR /app/web
 
@@ -12,7 +12,7 @@ COPY web/public/ ./public/
 RUN npm run build
 
 # Stage 2: Build native Rust release binaries (aiwatchdogs-hub & aiwatchdogs) with cached dependencies
-FROM rust:1.100-bookworm AS rust-builder
+FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS rust-builder
 
 WORKDIR /app
 
@@ -57,7 +57,7 @@ RUN find crates -name '*.rs' -exec touch {} + \
     && /app/target/release/aiwatchdogs --version | grep -q "aiwatchdogs"
 
 # Stage 3: Minimal non-root, zero-Python runtime serving native Hub + built web/dist on port 8000
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 ARG INSTALL_POPPLER=1
 
@@ -82,6 +82,7 @@ COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs-hub /
 COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs /usr/local/bin/aiwatchdogs
 COPY --chown=root:root projects/ /app/projects/
 COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
+COPY --chown=root:root LICENSE THIRD_PARTY_NOTICES.md /app/
 
 RUN useradd --create-home --shell /usr/sbin/nologin aiwatchdogs \
     && mkdir -p /app/data \

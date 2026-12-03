@@ -1,10 +1,22 @@
 [advisories]
 ignore = [
     # Uncompiled optional feature dependency (`sqlx-mysql` -> `rsa 0.9`) in `sqlx 0.8`.
-    # We only compile `sqlx` with `postgres` (verified via `cargo tree -i rsa` returning empty).
+    # Workspace `Cargo.toml` disables `sqlx` default features and enables only `postgres`
+    # (verified via `cargo tree --locked --target all -i rsa` returning empty).
     "RUSTSEC-2023-0071",
-    # Local-only SQLite WAL page-size advisory in `libsqlite3-sys 0.30` (pinned transitively
-    # by `crowdsourcecompute 1.2.1` -> `rusqlite 0.32`). Production runs on Neon PostgreSQL,
-    # and local SQLite files live strictly in owner-only 0700/0600 directories.
+    # Local-only SQLite WAL page-size memory-disclosure advisory (CVE-2026-119375) in
+    # `libsqlite3-sys 0.30.1` (bundled SQLite < 3.54.0; patched in `libsqlite3-sys >= 0.39.0`).
+    # Pulled both directly by `crates/aiwatchdogs-hub/Cargo.toml` (workspace `rusqlite = "0.32"`)
+    # AND transitively by `crowdsourcecompute 1.2.1` (`rusqlite = "0.32"`, `features = ["bundled"]`).
+    # Because `libsqlite3-sys` declares `links = "sqlite3"`, Cargo forbids compiling two major
+    # versions in one graph until upstream `aiwatchdogsindia/crowdsourcecompute` upgrades `rusqlite >= 0.41`.
+    # Mitigations: production runs on Neon PostgreSQL (SQLite unused), and local SQLite files
+    # are restricted to owner-only 0700 directories and 0600 database/WAL files (`db.rs`).
     "RUSTSEC-2026-0459",
+    # Informational `unmaintained` advisory (no disclosed vulnerability) for `chrono 0.4`.
+    # Required directly across workspace crates and transitively by `sqlx 0.8`,
+    # `crowdsourcecompute 1.2.1`, and `lopdf`. Tracked for future migration to `jiff` or `time`
+    # once upstream ecosystem dependencies (`sqlx`, `crowdsourcecompute`) support dropping `chrono`.
+    # Note: `RUSTSEC-2026-0192` (`ttf-parser`) was resolved by upgrading `lopdf` to `0.47`.
+    "RUSTSEC-2026-0543",
 ]

@@ -6,6 +6,7 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "projects/**"
       - ".github/workflows/deterministic-verify.yml"
   push:
@@ -14,6 +15,7 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "projects/**"
       - ".github/workflows/deterministic-verify.yml"
   workflow_dispatch:
@@ -21,17 +23,20 @@ on:
       project:
         description: "Optional project slug (blank = all active projects)"
         required: false
+        type: string
         default: ""
       execute_live:
-        description: "Download & execute live pinned official datasets (true/false)"
+        description: "Download & execute live pinned official datasets"
         required: false
-        default: "false"
+        type: boolean
+        default: false
       live_limit:
-        description: "Max live tasks per project when execute_live=true"
+        description: "Max live tasks per project when execute_live is enabled"
         required: false
+        type: string
         default: "2"
   schedule:
-    # Weekly reproducible verification of all pinned project manifests & deterministic engine outputs
+    # Weekly reproducible verification of all pinned project manifests + live pinned-dataset check
     - cron: "30 2 * * 0"
 
 permissions:
@@ -51,8 +56,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.100.1
+        with:
+          toolchain: "1.100.1"
 
       - name: Cache Cargo registry and target directory
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -67,16 +74,15 @@ jobs:
         shell: bash
         env:
           INPUT_PROJECT: ${{ inputs.project }}
-          INPUT_EXECUTE_LIVE: ${{ inputs.execute_live }}
-          INPUT_LIVE_LIMIT: ${{ inputs.live_limit }}
         run: |
           set -euo pipefail
           ARGS=()
-          if [ -n "$INPUT_PROJECT" ]; then
-            ARGS+=(--project "$INPUT_PROJECT")
-          fi
-          if [ "$INPUT_EXECUTE_LIVE" = "true" ]; then
-            ARGS+=(--execute-live --live-limit "${INPUT_LIVE_LIMIT:-2}")
+          if [ -n "${INPUT_PROJECT}" ]; then
+            if ! [[ "${INPUT_PROJECT}" =~ ^[a-z0-9][a-z0-9-]{0,80}$ ]]; then
+              echo "ERROR: invalid project slug '${INPUT_PROJECT}'" >&2
+              exit 1
+            fi
+            ARGS+=(--project "${INPUT_PROJECT}")
           fi
           cargo run --release --locked --bin aiwatchdogs -- reproduce "${ARGS[@]}" --json-out release-verification-hash-1.json | tee reproduce-1.log
           cargo run --release --locked --bin aiwatchdogs -- reproduce "${ARGS[@]}" --json-out release-verification-hash-2.json | tee reproduce-2.log
@@ -91,9 +97,34 @@ jobs:
           rm -f release-verification-hash-2.json reproduce-1.log reproduce-2.log
           cat release-verification-hash.json
 
+      - name: Execute live pinned-dataset verification (weekly schedule or workflow_dispatch execute_live=true)
+        if: github.event_name == 'schedule' || inputs.execute_live == true
+        shell: bash
+        env:
+          INPUT_PROJECT: ${{ inputs.project }}
+          INPUT_LIVE_LIMIT: ${{ inputs.live_limit }}
+        run: |
+          set -euo pipefail
+          LIVE_LIMIT="${INPUT_LIVE_LIMIT:-2}"
+          if ! [[ "${LIVE_LIMIT}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+            echo "ERROR: invalid live_limit '${LIVE_LIMIT}' (must be positive integer 1..999)" >&2
+            exit 1
+          fi
+          ARGS=(--execute-live --live-limit "${LIVE_LIMIT}")
+          if [ -n "${INPUT_PROJECT}" ]; then
+            ARGS+=(--project "${INPUT_PROJECT}")
+          fi
+          cargo run --release --locked --bin aiwatchdogs -- reproduce "${ARGS[@]}" --json-out release-verification-live.json | tee reproduce-live.log
+          test -s release-verification-live.json
+          rm -f reproduce-live.log
+          cat release-verification-live.json
+
       - name: Upload release verification fingerprint
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-verification-hash
-          path: release-verification-hash.json
+          path: |
+            release-verification-hash.json
+            release-verification-live.json
+          if-no-files-found: ignore
           retention-days: 90
