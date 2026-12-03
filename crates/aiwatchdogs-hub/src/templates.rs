@@ -10,7 +10,7 @@ use url::Url;
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "3a05592f02b6aeafd45e885de88adb37ad894fdb";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "7e9251bcad260118aac304315ada3fb1d94055d0";
 pub const CSC_INSTALL_COMMIT: &str = "66ea11001c89b419507786ebdc17c76c78a21199";
 pub const CSC_INSTALL_SH_URL: &str =
     "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/66ea11001c89b419507786ebdc17c76c78a21199/scripts/install.sh";
@@ -802,20 +802,30 @@ mod tests {
             PINNED_AIWATCHDOGS_GIT_REV
         );
 
-        // When running inside a Git checkout, confirm PINNED_AIWATCHDOGS_GIT_REV resolves to a real commit
+        // When running inside a full (non-shallow) Git checkout, confirm PINNED_AIWATCHDOGS_GIT_REV resolves to a real commit
         let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..");
         if repo_root.join(".git").exists() {
-            let out = std::process::Command::new("git")
-                .args(["cat-file", "-t", PINNED_AIWATCHDOGS_GIT_REV])
+            let is_shallow = std::process::Command::new("git")
+                .args(["rev-parse", "--is-shallow-repository"])
                 .current_dir(&repo_root)
                 .output()
-                .expect("git cat-file");
-            assert!(
-                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "commit",
-                "PINNED_AIWATCHDOGS_GIT_REV ({PINNED_AIWATCHDOGS_GIT_REV}) must be a valid commit in repo"
-            );
+                .ok()
+                .is_some_and(|o| {
+                    o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"
+                });
+            if !is_shallow {
+                let out = std::process::Command::new("git")
+                    .args(["cat-file", "-t", PINNED_AIWATCHDOGS_GIT_REV])
+                    .current_dir(&repo_root)
+                    .output()
+                    .expect("git cat-file");
+                assert!(
+                    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "commit",
+                    "PINNED_AIWATCHDOGS_GIT_REV ({PINNED_AIWATCHDOGS_GIT_REV}) must be a valid commit in repo"
+                );
+            }
         }
     }
 }

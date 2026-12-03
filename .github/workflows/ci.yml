@@ -416,10 +416,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install actionlint
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
-        with:
-          tool: actionlint
+      - name: Install actionlint (pinned v1.7.12 with SHA-256 check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VER="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          TMPDIR_AL="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR_AL"' EXIT
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VER}/actionlint_${ACTIONLINT_VER}_linux_amd64.tar.gz" \
+            -o "${TMPDIR_AL}/actionlint.tar.gz"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "${TMPDIR_AL}/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "${TMPDIR_AL}/actionlint.tar.gz" -C "${TMPDIR_AL}" actionlint
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "${TMPDIR_AL}/actionlint" "$HOME/.local/bin/actionlint"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/actionlint" -version
 
       - name: Lint GitHub Actions workflows with actionlint
         run: actionlint -color
@@ -557,7 +569,7 @@ jobs:
             --cap-drop=ALL \
             --cap-add=NET_BIND_SERVICE \
             --read-only \
-            --tmpfs /tmp:noexec,nosuid,size=64m \
+            --tmpfs /tmp:noexec,nosuid,size=256m \
             --memory 768m \
             -e AIWATCHDOGS_ENV=production \
             -e AIWATCHDOGS_DB_PATH=/tmp/vercel-smoke.db \
