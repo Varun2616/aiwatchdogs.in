@@ -34,9 +34,12 @@ fn iso_utc_re() -> &'static Regex {
     })
 }
 
-/// Validate `web/src/lib/changelog.json` (schemaVersion, PR uniqueness, excludedPrs,
-/// newest-first UTC timestamps, non-empty titles/items) and optional exact byte parity
-/// with `src/aiwatchdogs/hub/changelog.json`.
+/// Validate canonical `web/src/lib/changelog.json` (schemaVersion, PR uniqueness, excludedPrs,
+/// newest-first UTC timestamps, non-empty titles/items) and optional exact byte parity with an
+/// explicitly supplied secondary file (`--backend-path`).
+///
+/// The Rust Hub embeds `web/src/lib/changelog.json` directly at compile time via `include_str!`,
+/// so no legacy Python backend copy is probed automatically.
 pub fn validate_changelog_files(web_path: &Path, backend_path: Option<&Path>) -> Vec<String> {
     let mut errors = Vec::new();
 

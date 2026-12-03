@@ -24,8 +24,9 @@ use url::Url;
 
 use aiwatchdogs_cli::config::{
     clean_handle, find_saved_config_and_path, list_saved_handles, mask_token,
-    resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts, AgentConfig,
-    DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL, DEFAULT_PAID_MAX_TASKS, ENV_HANDLE, ENV_HUB_URL,
+    normalize_hub_origin, resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts,
+    AgentConfig, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL, DEFAULT_PAID_MAX_TASKS, ENV_HANDLE,
+    ENV_HUB_URL,
 };
 use aiwatchdogs_cli::identity::{detect_github_handle, fallback_handle, sanitize_handle};
 use aiwatchdogs_cli::protocol_exec::{
@@ -48,11 +49,11 @@ use aiwatchdogs_cli::runner::{
 use aiwatchdogs_cli::{apportion_usage_batches, validate_changelog_files};
 
 use aiwatchdogs_connectors::formats::{extract_pdf_pages_with_fallback, parse_pdf_bytes};
-use aiwatchdogs_connectors::http::{fetch_url_with_validator, FetchOptions};
+use aiwatchdogs_connectors::http::{fetch_url, fetch_url_with_validator, FetchOptions};
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
 use aiwatchdogs_core::coding_agents::{
-    detect_coding_agent, detect_coding_agent_model, normalize_coding_agent,
+    detect_coding_agent, detect_coding_agent_model_for, normalize_coding_agent,
     normalize_coding_agent_model,
 };
 use aiwatchdogs_core::rti::{format_inr, generate_rti_draft};
@@ -176,6 +177,9 @@ struct JoinArgs {
     allow_local_files: bool,
     #[arg(long, default_value_t = false)]
     enable_document_reading: bool,
+    /// Opt in to peer-verifying legacy findings produced under an older engine/ruleset version.
+    #[arg(long, default_value_t = false)]
+    allow_legacy_ruleset: bool,
 }
 
 #[derive(Debug, Args)]
@@ -248,6 +252,9 @@ struct RunArgs {
     allow_local_files: bool,
     #[arg(long, default_value_t = false)]
     enable_document_reading: bool,
+    /// Opt in to peer-verifying legacy findings produced under an older engine/ruleset version.
+    #[arg(long, default_value_t = false)]
+    allow_legacy_ruleset: bool,
 }
 
 #[derive(Debug, Args)]
@@ -287,6 +294,15 @@ struct ReproduceArgs {
     /// Path to the projects/ directory containing manifest JSON files.
     #[arg(long)]
     projects_dir: Option<PathBuf>,
+    /// Optional project slug filter (repeatable; default runs all active projects).
+    #[arg(long)]
+    project: Vec<String>,
+    /// Download and execute live SHA-256-pinned deterministic tasks from official sources.
+    #[arg(long, default_value_t = false)]
+    execute_live: bool,
+    /// Maximum live tasks to execute per project when `--execute-live` is set.
+    #[arg(long, default_value_t = 2)]
+    live_limit: usize,
     /// Optional path to write the canonical verification JSON report.
     #[arg(long)]
     json_out: Option<PathBuf>,
@@ -474,6 +490,8 @@ struct ReportUsageArgs {
     #[arg(long, default_value_t = 0)]
     output_tokens: u64,
     #[arg(long, default_value_t = 0)]
+    cached_tokens: u64,
+    #[arg(long, default_value_t = 0)]
     cache_read_tokens: u64,
     #[arg(long, default_value_t = 0)]
     cache_write_tokens: u64,
@@ -485,7 +503,7 @@ struct ReportUsageArgs {
     iterations: u64,
     #[arg(long, default_value = "audit")]
     work_type: String,
-    #[arg(long, default_value = "coding_agent")]
+    #[arg(long, default_value = "agent")]
     source: String,
     #[arg(long, env = ENV_HUB_URL)]
     hub: Option<String>,
@@ -517,14 +535,18 @@ struct ReconcileVotesArgs {
     /// Explicitly allow --apply against a known production/default SQLite DB path.
     #[arg(long, default_value_t = false)]
     allow_production_path: bool,
+    /// Also identify (and in --apply mode, withdraw + re-queue parent tasks for) peer_review
+    /// findings stranded by an engine/ruleset version bump.
+    #[arg(long, default_value_t = false)]
+    requeue_legacy_versions: bool,
 }
 
 #[derive(Debug, Args)]
 struct ChangelogCheckArgs {
-    /// Path to web/src/lib/changelog.json.
+    /// Path to canonical web/src/lib/changelog.json (embedded by the Rust Hub at compile time).
     #[arg(long, default_value = "web/src/lib/changelog.json")]
     web_path: PathBuf,
-    /// Optional path to backend changelog JSON (auto-checked if src/aiwatchdogs/hub/changelog.json exists).
+    /// Optional secondary changelog JSON path to check exact byte parity against.
     #[arg(long)]
     backend_path: Option<PathBuf>,
 }
@@ -718,7 +740,25 @@ fn load_authenticated_config(
     if let Some((mut cfg, path_opt)) = found {
         if let Some(h) = hub_hint {
             let validated = validate_hub_url_opts(h, allow_insecure_http)?;
-            cfg.hub_url = validated;
+            let saved_origin = normalize_hub_origin(&cfg.hub_url);
+            let target_origin = normalize_hub_origin(&validated);
+            if !saved_origin.is_empty() && saved_origin != target_origin {
+                // D-5: Never send a saved API token bound to one hub origin to a different hub!
+                let prev_hub = cfg.hub_url.clone();
+                cfg.api_token.clear();
+                cfg.hub_url = validated.clone();
+                let env_tok = resolve_env_api_token(&cfg.hub_url, &cfg.handle, Some(&cfg));
+                if !env_tok.is_empty() {
+                    cfg.api_token = env_tok;
+                } else {
+                    return Err(format!(
+                        "Refusing cross-hub token reuse: saved credentials for handle '{}' are bound to '{}', not '{}'. Run `aiwatchdogs join --hub {}` or set AIWATCHDOGS_HUB_URL and AIWATCHDOGS_API_TOKEN for the target hub.",
+                        cfg.handle, prev_hub, validated, validated
+                    ));
+                }
+            } else {
+                cfg.hub_url = validated;
+            }
         } else {
             validate_hub_url_opts(&cfg.hub_url, allow_insecure_http)?;
         }
@@ -759,11 +799,13 @@ fn load_authenticated_config(
         let mut cfg = AgentConfig::new(handle, eff_hub);
         cfg.api_token = env_tok;
         cfg.coding_agent = detect_coding_agent();
-        cfg.coding_agent_model = detect_coding_agent_model();
+        cfg.coding_agent_model = detect_coding_agent_model_for(
+            (!cfg.coding_agent.is_empty()).then_some(cfg.coding_agent.as_str()),
+        );
         return Ok((cfg, None));
     }
 
-    Err("No saved agent configuration found and AIWATCHDOGS_API_TOKEN is not set. Run `aiwatchdogs join` first.".to_string())
+    Err("No saved agent configuration found for the requested hub and AIWATCHDOGS_API_TOKEN is not set. Run `aiwatchdogs join` first.".to_string())
 }
 
 fn resolve_coding_agent_pair(
@@ -787,7 +829,9 @@ fn resolve_coding_agent_pair(
             let n = normalize_coding_agent_model(fallback_cm);
             (!n.is_empty()).then_some(n)
         })
-        .unwrap_or_else(detect_coding_agent_model);
+        .unwrap_or_else(|| {
+            detect_coding_agent_model_for((!ca.is_empty()).then_some(ca.as_str()))
+        });
     (ca, cm)
 }
 
@@ -899,6 +943,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
             allow_insecure_http: args.allow_insecure_http,
             enable_document_reading: args.enable_document_reading,
             record_lease_note: !args.no_save,
+            allow_legacy_ruleset: args.allow_legacy_ruleset,
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -952,8 +997,23 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
     {
         Ok(summary) => {
             print_run_summary(&summary);
+            let targeted = args
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if !summary.unreleased_leases.is_empty() {
                 ExitCode::from(1)
+            } else if let Some(tid) = targeted {
+                if summary.tasks_completed == 0 {
+                    eprintln!(
+                        "ERROR: Targeted task '{tid}' did not complete (stopped_reason={}, errors={}, aborted_410={}).",
+                        summary.stopped_reason, summary.errors, summary.aborted_410
+                    );
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
             } else {
                 ExitCode::SUCCESS
             }
@@ -1186,12 +1246,25 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
         }
     };
 
-    if let Some(ref p) = args.provider {
+    let prev_provider = cfg.provider.trim().to_ascii_lowercase();
+    let provider_switched = if let Some(ref p) = args.provider {
+        let next_p = p.trim().to_ascii_lowercase();
         cfg.provider = p.clone();
-    }
-    if let Some(ref m) = args.model {
+        !next_p.is_empty() && next_p != prev_provider
+    } else {
+        false
+    };
+    let explicit_model_opt: Option<&str> = if let Some(ref m) = args.model {
         cfg.model = m.clone();
-    }
+        Some(cfg.model.as_str())
+    } else if provider_switched {
+        // D-54: Switching --provider without --model must clear stale saved model so the new
+        // provider picks its own env/default model cleanly.
+        cfg.model.clear();
+        None
+    } else {
+        Some(cfg.model.as_str())
+    };
     if let Some(ref mode) = args.mode {
         cfg.mode = mode.clone();
     }
@@ -1215,7 +1288,7 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
 
     let provider_cfg = resolve_provider_config(
         Some(&cfg.provider),
-        Some(&cfg.model),
+        explicit_model_opt,
         None,
         cfg.allow_paid_provider,
     );
@@ -1247,6 +1320,7 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
             allow_insecure_http: args.allow_insecure_http,
             enable_document_reading: args.enable_document_reading,
             record_lease_note: config_path.is_some(),
+            allow_legacy_ruleset: args.allow_legacy_ruleset,
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -1273,8 +1347,23 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
     {
         Ok(summary) => {
             print_run_summary(&summary);
+            let targeted = args
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if !summary.unreleased_leases.is_empty() {
                 ExitCode::from(1)
+            } else if let Some(tid) = targeted {
+                if summary.tasks_completed == 0 {
+                    eprintln!(
+                        "ERROR: Targeted task '{tid}' did not complete (stopped_reason={}, errors={}, aborted_410={}).",
+                        summary.stopped_reason, summary.errors, summary.aborted_410
+                    );
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
             } else {
                 ExitCode::SUCCESS
             }
@@ -1476,7 +1565,104 @@ async fn cmd_audit(args: AuditArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_referenced_relative_files(
+    projects_dir: &Path,
+    staged_dir: &Path,
+    project_data: &Value,
+) -> std::io::Result<()> {
+    let base_canon = fs::canonicalize(projects_dir)?;
+    let Some(tasks) = project_data.get("tasks").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for task in tasks {
+        let rel = task
+            .get("payload")
+            .and_then(|p| p.get("context"))
+            .and_then(|c| c.get("reading"))
+            .and_then(|r| r.get("page_texts_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(rel_path) = rel else {
+            continue;
+        };
+        let src = projects_dir.join(rel_path);
+        let Ok(canon) = fs::canonicalize(&src) else {
+            continue;
+        };
+        if !canon.starts_with(&base_canon) || !canon.is_file() {
+            continue;
+        }
+        let Ok(clean_rel) = canon.strip_prefix(&base_canon) else {
+            continue;
+        };
+        let dst = staged_dir.join(clean_rel);
+        if let Some(par) = dst.parent() {
+            fs::create_dir_all(par)?;
+        }
+        if !dst.exists() {
+            fs::copy(&canon, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn load_single_active_project_manifest(
+    projects_dir: &Path,
+    slug: &str,
+) -> Result<Option<(PathBuf, String, Value)>, String> {
+    if slug.is_empty()
+        || slug.contains('/')
+        || slug.contains('\\')
+        || slug.contains("..")
+        || slug.starts_with('_')
+    {
+        return Ok(None);
+    }
+    let candidate = projects_dir.join(format!("{slug}.json"));
+    if !candidate.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&candidate)
+        .map_err(|e| format!("Could not read {}: {e}", candidate.display()))?;
+    let doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid JSON in {}: {e}", candidate.display()))?;
+    let errs = validate_project(&doc, Some(slug));
+    if !errs.is_empty() {
+        return Err(format!(
+            "Invalid project manifest {slug}.json: {}",
+            errs.join("; ")
+        ));
+    }
+    let status = doc
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("active");
+    if status != "active" {
+        return Ok(None);
+    }
+    Ok(Some((candidate, format!("{slug}.json"), doc)))
+}
+
+async fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
     let projects_dir = args.projects_dir.unwrap_or_else(default_projects_dir);
     if !projects_dir.is_dir() {
         eprintln!(
@@ -1486,42 +1672,201 @@ fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let catalog = load_projects(&projects_dir);
-    if !catalog.invalid.is_empty() {
-        for inv in &catalog.invalid {
-            eprintln!("ERROR: Invalid project manifest {}:", inv.filename);
-            for err in &inv.errors {
-                eprintln!("  - {err}");
+    let requested_slugs: Vec<String> = args
+        .project
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let _staged_guard: Option<tempfile::TempDir>;
+    let mut selected_for_live: Vec<(String, Value)> = Vec::new();
+    let suite_dir: PathBuf = if requested_slugs.is_empty() {
+        _staged_guard = None;
+        projects_dir.clone()
+    } else {
+        let mut matched: Vec<(PathBuf, String, String, Value)> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        for slug in &requested_slugs {
+            if matched.iter().any(|(_, _, s, _)| s == slug) {
+                continue;
+            }
+            match load_single_active_project_manifest(&projects_dir, slug) {
+                Ok(Some((path, fname, doc))) => {
+                    matched.push((path, fname, slug.clone(), doc));
+                }
+                Ok(None) => missing.push(slug.clone()),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return ExitCode::from(1);
+                }
             }
         }
-        return ExitCode::from(1);
-    }
-    let active_count = catalog
-        .valid
-        .iter()
-        .filter(|pf| {
-            pf.data
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("active")
-                == "active"
-        })
-        .count();
-    if active_count == 0 {
-        eprintln!(
-            "ERROR: No valid active project manifests found in {}.",
-            projects_dir.display()
-        );
-        return ExitCode::from(1);
-    }
+        if !missing.is_empty() {
+            eprintln!(
+                "ERROR: Unknown or inactive --project slug(s): {} in {}.",
+                missing.join(", "),
+                projects_dir.display()
+            );
+            return ExitCode::from(2);
+        }
+        let staged = match tempfile::TempDir::new() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("ERROR: Could not create temporary directory for --project replay: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        for (src_path, fname, slug, doc) in matched {
+            let dst_manifest = staged.path().join(&fname);
+            if let Err(e) = fs::copy(&src_path, &dst_manifest) {
+                eprintln!("ERROR: Could not stage manifest {}: {e}", src_path.display());
+                return ExitCode::from(1);
+            }
+            let sibling_dir = projects_dir.join(&slug);
+            if sibling_dir.is_dir() {
+                if let Err(e) = copy_dir_recursive(&sibling_dir, &staged.path().join(&slug)) {
+                    eprintln!(
+                        "ERROR: Could not stage project support files for '{slug}': {e}"
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+            if let Err(e) = copy_referenced_relative_files(&projects_dir, staged.path(), &doc) {
+                eprintln!(
+                    "ERROR: Could not stage pinned reading files for '{slug}': {e}"
+                );
+                return ExitCode::from(1);
+            }
+            selected_for_live.push((slug, doc));
+        }
+        let dir_path = staged.path().to_path_buf();
+        _staged_guard = Some(staged);
+        dir_path
+    };
 
-    let report = match run_reproduce_suite(&projects_dir) {
+    let mut report = match run_reproduce_suite(&suite_dir) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("ERROR: Reproduce suite failed: {e}");
             return ExitCode::from(1);
         }
     };
+
+    if args.execute_live && args.live_limit > 0 {
+        if selected_for_live.is_empty() {
+            let catalog = load_projects(&projects_dir);
+            let mut active: Vec<_> = catalog
+                .valid
+                .into_iter()
+                .filter(|pf| pf.status() == "active")
+                .collect();
+            active.sort_by_key(|pf| pf.filename());
+            for pf in active {
+                selected_for_live.push((pf.slug().to_string(), pf.data));
+            }
+        }
+        let mut executed_live = 0usize;
+        for (slug, data) in &selected_for_live {
+            let proj_method = data
+                .get("methodology_code")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase();
+            let tasks = data
+                .get("tasks")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut ran_for_project = 0usize;
+            for t in tasks {
+                if ran_for_project >= args.live_limit {
+                    break;
+                }
+                let Some(tobj) = t.as_object() else {
+                    continue;
+                };
+                let method = tobj
+                    .get("methodology_code")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| proj_method.clone());
+                if !is_supported_methodology(&method) {
+                    continue;
+                }
+                let Some(payload) = tobj.get("payload").and_then(Value::as_object) else {
+                    continue;
+                };
+                let Some(target_url) = extract_target_ref(payload, false, false) else {
+                    continue;
+                };
+                if !target_url.to_ascii_lowercase().starts_with("https://") {
+                    continue;
+                }
+                let expected_sha = extract_expected_sha256(payload, None);
+                if expected_sha.len() != 64 {
+                    continue;
+                }
+                let sec_url = payload
+                    .get("secondary_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.to_ascii_lowercase().starts_with("https://"))
+                    .map(ToString::to_string);
+                let sec_sha = payload
+                    .get("secondary_sha256")
+                    .or_else(|| payload.get("secondary_expected_sha256"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s.len() == 64);
+
+                let mut ctx = payload
+                    .get("context")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                ctx.insert("expected_sha256".to_string(), json!(expected_sha));
+                if let Some(d) = payload.get("as_of_date").and_then(Value::as_str) {
+                    ctx.entry("as_of_date".to_string())
+                        .or_insert_with(|| json!(d.trim()));
+                }
+
+                let tid = tobj.get("id").and_then(Value::as_str).unwrap_or("?");
+                let load_opts = LoadDatasetOptions {
+                    expected_sha256: Some(expected_sha.clone()),
+                    secondary_url: sec_url,
+                    secondary_expected_sha256: sec_sha,
+                    allow_local_files: false,
+                    allow_private_urls: false,
+                    require_https: true,
+                    use_cache: true,
+                    context: ctx.clone(),
+                    ..LoadDatasetOptions::default()
+                };
+                let ds = match load_dataset(&target_url, &load_opts).await {
+                    Ok(ds) => ds,
+                    Err(e) => {
+                        eprintln!(
+                            "ERROR: Live replay failed loading '{slug}/{tid}' ({target_url}): {e}"
+                        );
+                        return ExitCode::from(1);
+                    }
+                };
+                ctx.insert("observed_sha256".to_string(), json!(ds.sha256));
+                if let Err(e) = run_engine(&method, &ds.records, &ctx) {
+                    eprintln!(
+                        "ERROR: Live replay engine '{method}' failed on '{slug}/{tid}': {e}"
+                    );
+                    return ExitCode::from(1);
+                }
+                ran_for_project += 1;
+                executed_live += 1;
+            }
+        }
+        report.executed_live_tasks = executed_live;
+    }
 
     if let Some(ref json_out) = args.json_out {
         let val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
@@ -1764,6 +2109,69 @@ async fn cmd_release(args: ReleaseArgs) -> ExitCode {
     }
 }
 
+async fn load_pdf_bytes_for_scan_render(
+    target_ref: &str,
+    expected_sha256: &str,
+    allow_local_files: bool,
+) -> Result<Vec<u8>, String> {
+    let bytes = if is_http_url(target_ref) {
+        let opts = FetchOptions {
+            allow_private: allow_local_files,
+            require_https: !allow_local_files,
+            ..FetchOptions::default()
+        };
+        let fetched = fetch_url(target_ref, &opts)
+            .await
+            .map_err(|e| format!("Could not fetch remote PDF for scan rendering: {e}"))?;
+        fetched.bytes
+    } else {
+        fs::read(Path::new(target_ref))
+            .map_err(|e| format!("Could not read local PDF '{target_ref}' for scan rendering: {e}"))?
+    };
+
+    if bytes.is_empty() {
+        return Err("Fetched PDF for scan rendering is empty.".to_string());
+    }
+    let exp = expected_sha256.trim().to_ascii_lowercase();
+    if exp.len() == 64 {
+        let actual = compute_sha256(&bytes);
+        if actual != exp {
+            return Err(format!(
+                "PDF SHA-256 mismatch during scan rendering (expected {exp}, got {actual})."
+            ));
+        }
+    }
+    Ok(bytes)
+}
+
+fn select_pages_to_render_scans(
+    page_texts: &BTreeMap<usize, String>,
+    table_pages: Option<&[usize]>,
+    target_pages: Option<&[usize]>,
+) -> Vec<usize> {
+    if !page_texts.is_empty() {
+        if page_texts.len() <= MAX_SCAN_RENDER_PAGES {
+            return page_texts.keys().copied().collect();
+        }
+        let image_only: Vec<usize> = page_texts
+            .iter()
+            .filter(|(_, txt)| txt.trim().len() < 20)
+            .map(|(&p, _)| p)
+            .collect();
+        if !image_only.is_empty() {
+            return image_only;
+        }
+        return page_texts.keys().copied().collect();
+    }
+    if let Some(tp) = table_pages.filter(|p| !p.is_empty()) {
+        return tp.to_vec();
+    }
+    if let Some(tp) = target_pages.filter(|p| !p.is_empty()) {
+        return tp.to_vec();
+    }
+    (1..=MAX_SCAN_RENDER_PAGES).collect()
+}
+
 async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     let (cfg, config_path) = match load_authenticated_config(
         args.handle.as_deref(),
@@ -1784,6 +2192,9 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
             allow_insecure_http: args.allow_insecure_http,
             allow_local_files: args.allow_local_files,
             enable_document_reading: true,
+            // D-18: Manual reading claims outlive this short-lived CLI process; never write a
+            // daemon crash-recovery lease note that `aiwatchdogs run` would auto-release!
+            record_lease_note: false,
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -1812,6 +2223,15 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     };
 
     let Some(lease) = lease_opt else {
+        if let Some(tid) = args
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            eprintln!("ERROR: Targeted R1 task '{tid}' could not be claimed (HTTP 204).");
+            return ExitCode::from(1);
+        }
         println!("No R1 document-reading tasks currently queued.");
         return ExitCode::SUCCESS;
     };
@@ -1897,22 +2317,65 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
 
     let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
-    if args.render_scans && !is_http_url(&target_ref) {
-        let local_pdf = Path::new(&target_ref);
-        if let Ok(pdf_bytes) = fs::read(local_pdf) {
-            let scan_dir = target_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!("scans-{task_id_str}"));
-            let pages: Vec<usize> = page_texts.keys().copied().collect();
-            if let Ok(pngs) = render_pdf_pages_to_pngs(
-                &pdf_bytes,
-                &pages,
-                &scan_dir,
-                200,
-                MAX_SCAN_RENDER_PAGES,
-            ) {
+    if args.render_scans {
+        let pdf_bytes = match load_pdf_bytes_for_scan_render(
+            &target_ref,
+            &dataset.sha256,
+            args.allow_local_files,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = runner
+                    .release(
+                        &lease_id,
+                        "execution_error",
+                        Some(&format!("Scan rendering failed: {e}")),
+                        None,
+                        1,
+                        1,
+                    )
+                    .await;
+                eprintln!("ERROR: --render-scans failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let scan_dir = target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("scans-{task_id_str}"));
+        let pages = select_pages_to_render_scans(
+            &page_texts,
+            table_pages.as_deref(),
+            target_pages.as_deref(),
+        );
+        match render_pdf_pages_to_pngs(&pdf_bytes, &pages, &scan_dir, 200, MAX_SCAN_RENDER_PAGES) {
+            Ok(pngs) if !pngs.is_empty() => {
                 rendered_pngs = pngs;
+            }
+            Ok(_) => {
+                let msg = "Scan rendering produced 0 page images.";
+                let _ = runner
+                    .release(&lease_id, "execution_error", Some(msg), None, 1, 1)
+                    .await;
+                eprintln!("ERROR: --render-scans failed: {msg}");
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                let _ = runner
+                    .release(
+                        &lease_id,
+                        "execution_error",
+                        Some(&format!("Scan rendering failed: {e}")),
+                        None,
+                        1,
+                        1,
+                    )
+                    .await;
+                eprintln!("ERROR: --render-scans failed: {e}");
+                return ExitCode::from(1);
             }
         }
     }
@@ -2348,6 +2811,9 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
             allow_local_files: args.allow_local_files,
             enable_document_reading: true,
             enable_swarm_tasks: true,
+            // D-18: Manual swarm claims outlive this short-lived CLI process; never write a
+            // daemon crash-recovery lease note that `aiwatchdogs run` would auto-release!
+            record_lease_note: false,
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -2381,6 +2847,15 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
     };
 
     let Some(lease) = lease_opt else {
+        if let Some(tid) = args
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            eprintln!("ERROR: Targeted swarm task '{tid}' could not be claimed (HTTP 204).");
+            return ExitCode::from(1);
+        }
         println!("No S1/R1/X1 swarm tasks currently queued.");
         return ExitCode::SUCCESS;
     };
@@ -2426,22 +2901,67 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                 Ok(ds) => {
                     doc_sha = Some(ds.sha256.clone());
                     let pages = extract_records_to_reading_pages(&ds.records, None, None, 200, 25);
-                    if args.render_scans && !is_http_url(&target_ref) {
-                        let local_pdf = Path::new(&target_ref);
-                        if let Ok(pdf_bytes) = fs::read(local_pdf) {
-                            let scan_dir = target_path
-                                .parent()
-                                .unwrap_or_else(|| Path::new("."))
-                                .join(format!("scans-{task_id_str}"));
-                            let pnums: Vec<usize> = pages.keys().copied().collect();
-                            if let Ok(pngs) = render_pdf_pages_to_pngs(
-                                &pdf_bytes,
-                                &pnums,
-                                &scan_dir,
-                                200,
-                                MAX_SCAN_RENDER_PAGES,
-                            ) {
+                    if args.render_scans {
+                        let pdf_bytes = match load_pdf_bytes_for_scan_render(
+                            &target_ref,
+                            &ds.sha256,
+                            args.allow_local_files,
+                        )
+                        .await
+                        {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = runner
+                                    .release(
+                                        &lease_id,
+                                        "execution_error",
+                                        Some(&format!("Scan rendering failed: {e}")),
+                                        None,
+                                        1,
+                                        1,
+                                    )
+                                    .await;
+                                eprintln!("ERROR: --render-scans failed: {e}");
+                                return ExitCode::from(1);
+                            }
+                        };
+                        let scan_dir = target_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(format!("scans-{task_id_str}"));
+                        let pnums = select_pages_to_render_scans(&pages, None, None);
+                        match render_pdf_pages_to_pngs(
+                            &pdf_bytes,
+                            &pnums,
+                            &scan_dir,
+                            200,
+                            MAX_SCAN_RENDER_PAGES,
+                        ) {
+                            Ok(pngs) if !pngs.is_empty() => {
                                 rendered_pngs = pngs;
+                            }
+                            Ok(_) => {
+                                let msg = "Scan rendering produced 0 page images.";
+                                let _ = runner
+                                    .release(&lease_id, "execution_error", Some(msg), None, 1, 1)
+                                    .await;
+                                eprintln!("ERROR: --render-scans failed: {msg}");
+                                return ExitCode::from(1);
+                            }
+                            Err(e) => {
+                                let _ = runner
+                                    .release(
+                                        &lease_id,
+                                        "execution_error",
+                                        Some(&format!("Scan rendering failed: {e}")),
+                                        None,
+                                        1,
+                                        1,
+                                    )
+                                    .await;
+                                eprintln!("ERROR: --render-scans failed: {e}");
+                                return ExitCode::from(1);
                             }
                         }
                     }
@@ -2458,13 +2978,54 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         }
     }
 
+    // D-20: Unwrap verified_readings and finding_detail from lease / task.payload, and fetch
+    // full finding detail from Hub if an X1 peer_verify lease lacks enriched detail.
+    let verified_readings: Vec<Value> = lease
+        .get("verified_readings")
+        .or_else(|| payload.get("verified_readings"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let task_type_low = task
+        .get("task_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let mut finding_detail: Option<Value> = lease
+        .get("finding_detail")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| payload.get("finding").filter(|v| v.is_object()).cloned());
+
+    if method == "X1" && task_type_low == "peer_verify" {
+        let needs_fetch = finding_detail.as_ref().is_none_or(|v| {
+            v.get("verifications").is_none() || v.get("title").and_then(Value::as_str).is_none()
+        });
+        if needs_fetch {
+            if let Some(fid) = task
+                .get("target_finding_id")
+                .or_else(|| payload.get("finding_id"))
+                .or_else(|| finding_detail.as_ref().and_then(|f| f.get("id")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(Some(fetched)) = runner.fetch_finding(fid).await {
+                    finding_detail = Some(Value::Object(fetched));
+                }
+            }
+        }
+    }
+
     let bundle = build_coding_agent_swarm_bundle(
         &lease,
         &page_texts,
         doc_sha.as_deref(),
         &rendered_pngs,
-        &[],
-        None,
+        &verified_readings,
+        finding_detail.as_ref(),
     );
     let bundle_text = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
 
@@ -2687,14 +3248,39 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
         }
     };
 
+    let normalized_source = match args.source.trim().to_ascii_lowercase().as_str() {
+        "" | "agent" | "coding_agent" | "coding-agent" => "agent",
+        "engine" => "engine",
+        other => {
+            eprintln!("ERROR: Invalid --source '{other}'. Expected 'agent' or 'engine'.");
+            return ExitCode::from(2);
+        }
+    };
+    let _work_type_compat = args.work_type.trim();
+    let total_cached = args
+        .cached_tokens
+        .saturating_add(args.cache_read_tokens)
+        .saturating_add(args.cache_write_tokens);
+    let any_metric = args.input_tokens > 0
+        || args.output_tokens > 0
+        || total_cached > 0
+        || args.duration_seconds > 0
+        || args.tool_calls > 0
+        || args.iterations > 0;
+    if !any_metric {
+        eprintln!(
+            "ERROR: Provide at least one positive usage figure (--input-tokens, --output-tokens, --cached-tokens, --duration-seconds, --tool-calls, or --iterations)."
+        );
+        return ExitCode::from(2);
+    }
+
     // Hub caps POST /api/desk/usage at 20 task_ids per request: chunk and apportion proportionally!
     let chunks: Vec<&[String]> = task_ids.chunks(20).collect();
     let batch_sizes: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
     let mut totals = BTreeMap::new();
     totals.insert("input_tokens".to_string(), args.input_tokens);
     totals.insert("output_tokens".to_string(), args.output_tokens);
-    totals.insert("cache_read_tokens".to_string(), args.cache_read_tokens);
-    totals.insert("cache_write_tokens".to_string(), args.cache_write_tokens);
+    totals.insert("cached_tokens".to_string(), total_cached);
     totals.insert("duration_seconds".to_string(), args.duration_seconds);
     totals.insert("tool_calls".to_string(), args.tool_calls);
     totals.insert("iterations".to_string(), args.iterations);
@@ -2703,19 +3289,26 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
     let mut responses = Vec::new();
 
     for (chunk, batch_metrics) in chunks.into_iter().zip(apportioned) {
+        let mut usage_obj = Map::new();
+        usage_obj.insert("source".to_string(), json!(normalized_source));
+        for key in [
+            "input_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "duration_seconds",
+            "tool_calls",
+            "iterations",
+        ] {
+            if totals.get(key).copied().unwrap_or(0) > 0 {
+                usage_obj.insert(
+                    key.to_string(),
+                    json!(batch_metrics.get(key).copied().unwrap_or(0)),
+                );
+            }
+        }
         let body = json!({
             "task_ids": chunk,
-            "usage": {
-                "source": args.source,
-                "work_type": args.work_type,
-                "input_tokens": batch_metrics.get("input_tokens").copied().unwrap_or(0),
-                "output_tokens": batch_metrics.get("output_tokens").copied().unwrap_or(0),
-                "cache_read_tokens": batch_metrics.get("cache_read_tokens").copied().unwrap_or(0),
-                "cache_write_tokens": batch_metrics.get("cache_write_tokens").copied().unwrap_or(0),
-                "duration_seconds": batch_metrics.get("duration_seconds").copied().unwrap_or(0),
-                "tool_calls": batch_metrics.get("tool_calls").copied().unwrap_or(0),
-                "iterations": batch_metrics.get("iterations").copied().unwrap_or(0),
-            }
+            "usage": Value::Object(usage_obj),
         });
         match hub_client
             .post_json("/api/desk/usage", true, &[], &body)
@@ -2751,6 +3344,7 @@ async fn cmd_reconcile_votes(args: ReconcileVotesArgs) -> ExitCode {
         i_understand: args.i_understand,
         allow_production_path: args.allow_production_path,
         require_github_verified: None,
+        requeue_legacy_versions: args.requeue_legacy_versions,
     };
 
     match run_reconcile_command(opts).await {
@@ -2774,12 +3368,9 @@ async fn cmd_reconcile_votes(args: ReconcileVotesArgs) -> ExitCode {
 }
 
 fn cmd_changelog_check(args: ChangelogCheckArgs) -> ExitCode {
-    let auto_backend = PathBuf::from("src/aiwatchdogs/hub/changelog.json");
-    let backend_opt = match args.backend_path {
-        Some(p) => Some(p),
-        None if auto_backend.is_file() => Some(auto_backend),
-        None => None,
-    };
+    // B-ARCH-1: web/src/lib/changelog.json is the single canonical changelog embedded by the Rust
+    // Hub at compile time via include_str!. Only check parity when --backend-path is explicitly passed.
+    let backend_opt = args.backend_path;
 
     let errors = validate_changelog_files(&args.web_path, backend_opt.as_deref());
     if !errors.is_empty() {
@@ -2943,7 +3534,7 @@ async fn main() -> ExitCode {
         Commands::VerifyGithub(args) => cmd_verify_github(args).await,
         Commands::Run(args) => cmd_run(args).await,
         Commands::Audit(args) => cmd_audit(args).await,
-        Commands::Reproduce(args) => cmd_reproduce(args),
+        Commands::Reproduce(args) => cmd_reproduce(args).await,
         Commands::Project(cmd) => cmd_project(cmd),
         Commands::ProtocolExec(args) => cmd_protocol_exec(args).await,
         Commands::Release(args) => cmd_release(args).await,

@@ -29,7 +29,7 @@ use thiserror::Error;
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
 use aiwatchdogs_core::coding_agents::{
-    detect_coding_agent, detect_coding_agent_model, normalize_coding_agent,
+    detect_coding_agent, detect_coding_agent_model_for, normalize_coding_agent,
     normalize_coding_agent_model,
 };
 
@@ -505,7 +505,9 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
         if !n.is_empty() {
             n
         } else {
-            detect_coding_agent_model()
+            detect_coding_agent_model_for(
+                (!eff_coding_agent.is_empty()).then_some(eff_coding_agent.as_str()),
+            )
         }
     };
 

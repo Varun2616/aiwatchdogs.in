@@ -283,20 +283,51 @@ pub fn detect_coding_agent() -> String {
     String::new()
 }
 
-/// Best-effort detection of the active coding agent's model from non-secret environment variables.
-pub fn detect_coding_agent_model() -> String {
-    for var_name in [
-        "AIWATCHDOGS_CODING_AGENT_MODEL",
-        "CODEX_MODEL",
-        "ANTHROPIC_MODEL",
-        "CLAUDE_MODEL",
-        "GEMINI_MODEL",
-        "OPENAI_MODEL",
-        "OPENCODE_MODEL",
-        "CURSOR_MODEL",
-        "AIDER_MODEL",
-    ] {
-        if let Ok(raw) = env::var(var_name) {
+fn model_env_vars_for_agent(canonical_agent: &str) -> &'static [&'static str] {
+    match canonical_agent {
+        "Claude Code" => &["CLAUDE_MODEL", "ANTHROPIC_MODEL"],
+        "Codex" => &["CODEX_MODEL", "OPENAI_MODEL"],
+        "Gemini CLI" => &["GEMINI_MODEL"],
+        "OpenCode" => &["OPENCODE_MODEL"],
+        "Cursor" => &["CURSOR_MODEL"],
+        "Aider" => &["AIDER_MODEL"],
+        "Antigravity" => &["ANTIGRAVITY_MODEL", "AGY_MODEL"],
+        "Cline" => &["CLINE_MODEL"],
+        "Windsurf" => &["WINDSURF_MODEL"],
+        "GitHub Copilot" => &["COPILOT_MODEL"],
+        "Amp" => &["AMP_MODEL"],
+        "Kiro" => &["KIRO_MODEL"],
+        "Hermes Agent" => &["HERMES_MODEL"],
+        "Roo Code" => &["ROO_CODE_MODEL"],
+        _ => &[],
+    }
+}
+
+fn detect_coding_agent_model_with_lookup<F>(
+    coding_agent: Option<&str>,
+    detected_agent: &str,
+    lookup: F,
+) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = lookup("AIWATCHDOGS_CODING_AGENT_MODEL") {
+        let candidate = normalize_coding_agent_model(&raw);
+        if !candidate.is_empty() {
+            return candidate;
+        }
+    }
+
+    let active_agent = coding_agent
+        .map(normalize_coding_agent)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| normalize_coding_agent(detected_agent));
+    if active_agent.is_empty() {
+        return String::new();
+    }
+
+    for var_name in model_env_vars_for_agent(&active_agent) {
+        if let Some(raw) = lookup(var_name) {
             let candidate = normalize_coding_agent_model(&raw);
             if !candidate.is_empty() {
                 return candidate;
@@ -304,6 +335,30 @@ pub fn detect_coding_agent_model() -> String {
         }
     }
     String::new()
+}
+
+/// Best-effort detection of a specific coding agent's model from non-secret environment variables.
+///
+/// Always honors `AIWATCHDOGS_CODING_AGENT_MODEL` first, then restricts automatic fallback
+/// detection strictly to env vars belonging to the active coding agent so unrelated cloud
+/// provider env vars (e.g., `ANTHROPIC_MODEL`, `OPENAI_MODEL`, `GEMINI_MODEL`) are never
+/// misattributed across providers or harnesses.
+pub fn detect_coding_agent_model_for(coding_agent: Option<&str>) -> String {
+    let fallback_agent = if coding_agent
+        .map(normalize_coding_agent)
+        .is_some_and(|s| !s.is_empty())
+    {
+        String::new()
+    } else {
+        detect_coding_agent()
+    };
+    detect_coding_agent_model_with_lookup(coding_agent, &fallback_agent, |k| env::var(k).ok())
+}
+
+/// Best-effort detection of the active coding agent's model from non-secret environment variables,
+/// scoped to [`detect_coding_agent`].
+pub fn detect_coding_agent_model() -> String {
+    detect_coding_agent_model_for(None)
 }
 
 #[cfg(test)]
@@ -366,5 +421,80 @@ mod tests {
                 "model not idempotent for {s:?}"
             );
         }
+    }
+
+    #[test]
+    fn d106_model_detection_is_scoped_to_active_coding_agent() {
+        let env_map = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |key: &str| -> Option<String> {
+                owned
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+
+        // No active coding agent -> must NOT pick up cloud provider env vars
+        let cloud_only = env_map(&[
+            ("OPENAI_MODEL", "gpt-4o-mini"),
+            ("ANTHROPIC_MODEL", "claude-sonnet-4"),
+            ("GEMINI_MODEL", "gemini-2.5-flash"),
+            ("CODEX_MODEL", "gpt-5.3-codex"),
+        ]);
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(None, "", &cloud_only),
+            "",
+            "must not misattribute unrelated provider model when no coding agent is active"
+        );
+
+        // Active Claude Code -> ignores CODEX_MODEL and GEMINI_MODEL, uses CLAUDE_MODEL / ANTHROPIC_MODEL
+        let claude_env = env_map(&[
+            ("CODEX_MODEL", "gpt-5.3-codex"),
+            ("GEMINI_MODEL", "gemini-2.5-pro"),
+            ("ANTHROPIC_MODEL", "claude-sonnet-4-20250514"),
+        ]);
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(Some("claude-code"), "", &claude_env),
+            "claude-sonnet-4-20250514"
+        );
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(None, "Claude Code", &claude_env),
+            "claude-sonnet-4-20250514"
+        );
+
+        // Active Codex -> ignores ANTHROPIC_MODEL and GEMINI_MODEL, picks CODEX_MODEL
+        let codex_env = env_map(&[
+            ("ANTHROPIC_MODEL", "claude-opus-4-6"),
+            ("GEMINI_MODEL", "gemini-2.5-pro"),
+            ("CODEX_MODEL", "gpt-5.3-codex"),
+        ]);
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(Some("Codex"), "", &codex_env),
+            "gpt-5.3-codex"
+        );
+
+        // Active Gemini CLI -> ignores CODEX_MODEL and ANTHROPIC_MODEL
+        let gemini_env = env_map(&[
+            ("CODEX_MODEL", "gpt-5.3-codex"),
+            ("ANTHROPIC_MODEL", "claude-opus-4-6"),
+        ]);
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(Some("Gemini CLI"), "", &gemini_env),
+            ""
+        );
+
+        // Explicit AIWATCHDOGS_CODING_AGENT_MODEL always wins regardless of active agent
+        let explicit_env = env_map(&[
+            ("AIWATCHDOGS_CODING_AGENT_MODEL", "custom-model-v2"),
+            ("CODEX_MODEL", "gpt-5.3-codex"),
+        ]);
+        assert_eq!(
+            detect_coding_agent_model_with_lookup(None, "", &explicit_env),
+            "custom-model-v2"
+        );
     }
 }

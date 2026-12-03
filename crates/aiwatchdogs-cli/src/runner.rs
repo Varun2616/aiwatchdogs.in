@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use futures_util::{stream, StreamExt};
 use parking_lot::Mutex;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -32,6 +32,7 @@ use url::Url;
 use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
 use aiwatchdogs_connectors::ConnectorError;
 use aiwatchdogs_core::models::{AuditLead, LoadedDataset, AUDIT_CONTEXT_FIELDS};
+use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
     compute_sha256, lint_lead_neutrality, scan_forbidden_terms, scrub_pii,
     scrub_pii_in_value_with_tags,
@@ -42,13 +43,13 @@ use aiwatchdogs_engines::registry::{
 };
 
 use crate::config::{
-    atomic_write_text_0600, ensure_private_dir, get_spend_ledger_path, load_daily_spend,
+    atomic_write_text_0600, ensure_private_dir, get_env_spend_ledger_path, get_spend_ledger_path,
     mask_token, normalize_hub_origin, save_config_with_fallback, validate_hub_url_opts,
     AgentConfig, DEFAULT_PAID_MAX_TASKS,
 };
 use crate::providers::{
-    enrich_finding_summary, is_paid_provider, parse_nonneg_int_strict, resolve_provider_config,
-    BudgetTracker, ProviderInfo,
+    enrich_finding_summary, is_paid_provider, parse_nonneg_int_strict,
+    parse_retry_after_header_with_cap, resolve_provider_config, BudgetTracker, ProviderInfo,
 };
 use crate::reading::{
     extract_pdf_pages_for_reading, extract_records_to_reading_pages, run_llm_budget_extraction,
@@ -609,20 +610,35 @@ pub fn pid_start_time(pid: u32) -> Option<u64> {
     read_proc_stat(pid).and_then(|(_, st)| st)
 }
 
+/// Return `true` when `expires_at` is missing, unparsable, or in the past (fail-safe).
+///
+/// Accepts RFC 3339 timestamps as well as ISO/SQLite UTC timestamps without timezone suffix.
+/// Any missing, empty, or malformed timestamp is treated as expired so stale/corrupt lease
+/// notes never block recovery indefinitely.
 pub fn is_expired_iso(expires_at: Option<&str>) -> bool {
     let raw = match expires_at {
         Some(s) if !s.trim().is_empty() => s.trim(),
-        _ => return false,
+        _ => return true,
     };
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         return dt.with_timezone(&Utc) <= Utc::now();
     }
-    false
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(raw, fmt) {
+            return ndt.and_utc() <= Utc::now();
+        }
+    }
+    true
 }
 
 /// Pure-Rust `#![forbid(unsafe_code)]` local process liveness check guarding against
 /// zombies (`/proc/<pid>/stat` state `Z`/`X`/`x`), PID reuse (`starttime` mismatch),
-/// and cross-UID PID reuse after expiry.
+/// missing `start_time` / expiry on Linux and non-Linux hosts, and cross-UID PID reuse.
 pub fn pid_is_alive(
     pid: u32,
     expected_start_time: Option<u64>,
@@ -676,15 +692,28 @@ pub fn pid_is_alive(
         if matches!(state, 'Z' | 'X' | 'x') {
             return false;
         }
-        if let (Some(exp), Some(act)) = (expected_start_time, actual_start) {
-            if act != exp {
-                return false;
-            }
+        match (expected_start_time, actual_start) {
+            (Some(exp), Some(act)) => act == exp,
+            // Without a verified start_time match, we cannot rule out PID reuse:
+            // require a valid unexpired lease timestamp (fail-safe).
+            _ => !is_expired_iso(expires_at),
         }
-        true
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = expected_start_time;
+        if is_expired_iso(expires_at) {
+            return false;
+        }
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(unix))]
     {
         let _ = expected_start_time;
         !is_expired_iso(expires_at)
@@ -2014,12 +2043,7 @@ impl<'a> Default for HubSendOptions<'a> {
 }
 
 fn parse_retry_after_header(headers: &HeaderMap) -> Option<f64> {
-    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
-    let parsed = raw.parse::<f64>().ok()?;
-    if !parsed.is_finite() {
-        return None;
-    }
-    Some(parsed.clamp(1.0, MAX_RATE_LIMIT_WAIT_SECONDS))
+    parse_retry_after_header_with_cap(headers, MAX_RATE_LIMIT_WAIT_SECONDS)
 }
 
 fn format_validation_detail(body: &[u8]) -> String {
@@ -2488,6 +2512,7 @@ pub struct AgentRunnerOptions {
     pub enable_document_reading: bool,
     pub enable_swarm_tasks: bool,
     pub record_lease_note: bool,
+    pub allow_legacy_ruleset: bool,
     pub custom_dataset_loader: Option<CustomDatasetLoader>,
     pub protocol_capture: Option<Arc<Mutex<Option<ProtocolCapture>>>>,
 }
@@ -2507,6 +2532,7 @@ impl Default for AgentRunnerOptions {
             enable_document_reading: false,
             enable_swarm_tasks: false,
             record_lease_note: true,
+            allow_legacy_ruleset: false,
             custom_dataset_loader: None,
             protocol_capture: None,
         }
@@ -2522,6 +2548,7 @@ pub struct AgentRunner {
     pub allow_local_files: bool,
     pub enable_document_reading: bool,
     pub enable_swarm_tasks: bool,
+    pub allow_legacy_ruleset: bool,
     pub poll_interval: f64,
     pub request_timeout: f64,
     pub keepalive_interval: f64,
@@ -2561,10 +2588,15 @@ impl AgentRunner {
             )
         });
 
-        let ledger_path = opts
-            .config_path
-            .as_deref()
-            .map(|p| get_spend_ledger_path(Some(p)));
+        let ledger_path = match opts.config_path.as_deref() {
+            Some(p) => Some(get_spend_ledger_path(Some(p))),
+            None if opts.protocol_capture.is_none() => Some(get_env_spend_ledger_path(
+                &config.hub_url,
+                &config.handle,
+                &config.api_token,
+            )),
+            None => None,
+        };
         let budget_tracker = match opts.budget_tracker {
             Some(t) => t,
             None => Arc::new(
@@ -2588,6 +2620,7 @@ impl AgentRunner {
             allow_local_files: opts.allow_local_files,
             enable_document_reading: opts.enable_document_reading,
             enable_swarm_tasks: opts.enable_swarm_tasks,
+            allow_legacy_ruleset: opts.allow_legacy_ruleset,
             poll_interval: opts.poll_interval.max(0.1),
             request_timeout: opts.request_timeout.clamp(1.0, 300.0),
             keepalive_interval: opts.keepalive_interval,
@@ -2915,6 +2948,13 @@ impl AgentRunner {
         for (path, is_legacy) in candidates {
             let note = Self::read_lease_note(&path);
             if let Some(ref n) = note {
+                if n.get("manual").and_then(Value::as_bool) == Some(true) {
+                    let exp = n.get("expires_at").and_then(Value::as_str);
+                    if is_expired_iso(exp) {
+                        Self::unlink_note_if_safe(&path, None);
+                    }
+                    continue;
+                }
                 if let Some(owner_pid) = n.get("pid").and_then(Value::as_u64) {
                     if owner_pid != u64::from(std::process::id()) && lease_owner_is_alive(n) {
                         let same_handle = n.get("hub").and_then(Value::as_str).unwrap_or("")
@@ -3008,28 +3048,7 @@ impl AgentRunner {
             return false;
         }
         if is_paid_provider(&self.provider_cfg) {
-            if !self.budget_tracker.allow_paid_provider {
-                return false;
-            }
-            let snap = self.budget_tracker.snapshot();
-            if snap.hard_stopped {
-                return false;
-            }
-            if snap.session_max_usd <= 0.0 || snap.daily_max_usd <= 0.0 {
-                return false;
-            }
-            if snap.session_spent_usd >= snap.session_max_usd - 1e-12 {
-                return false;
-            }
-            let daily_spent = if let Some(ref lp) = self.budget_tracker.ledger_path {
-                load_daily_spend(lp, self.budget_tracker.date_utc.as_deref())
-            } else {
-                snap.daily_spent_usd
-            };
-            if daily_spent >= snap.daily_max_usd - 1e-12 {
-                return false;
-            }
-            return true;
+            return self.budget_tracker.has_remaining_budget();
         }
         if self.enable_document_reading {
             return true;
@@ -3211,10 +3230,14 @@ impl AgentRunner {
         body.insert("mode".to_string(), json!(self.config.mode));
         body.insert("request_id".to_string(), json!(claim_request_id));
         body.insert("supported_methodologies".to_string(), json!(eff_methods));
-        body.insert(
-            "methodology_rulesets".to_string(),
-            json!(methodology_rulesets()),
-        );
+        if self.allow_legacy_ruleset {
+            body.insert("allow_legacy_ruleset".to_string(), json!(true));
+        } else {
+            body.insert(
+                "methodology_rulesets".to_string(),
+                json!(methodology_rulesets()),
+            );
+        }
         body.insert("website_observations".to_string(), json!(true));
         body.insert("document_reading".to_string(), json!(eff_reading));
         body.insert("swarm_tasks".to_string(), json!(eff_swarm));
@@ -3512,8 +3535,11 @@ impl AgentRunner {
         let mut body = Map::new();
         body.insert("lease_id".to_string(), json!(lease_id));
         body.insert("reason".to_string(), json!(reason));
-        if let Some(n) = notes {
-            let trimmed: String = n.chars().take(500).collect();
+        let clean_note = notes.map(|n| {
+            let scrubbed = scrub_pii(n.trim());
+            scrubbed.chars().take(500).collect::<String>()
+        });
+        if let Some(ref trimmed) = clean_note {
             if !trimmed.is_empty() {
                 body.insert("notes".to_string(), json!(trimmed));
             }
@@ -3565,7 +3591,11 @@ impl AgentRunner {
         self.forget_unreleased(lease_id);
         self.emit(
             "task_released",
-            &json!({"lease_id": lease_id, "reason": reason}),
+            &json!({
+                "lease_id": lease_id,
+                "reason": reason,
+                "notes": clean_note.as_deref().filter(|s| !s.is_empty()),
+            }),
         );
         Some(data)
     }
@@ -3743,7 +3773,7 @@ impl AgentRunner {
         Ok(data)
     }
 
-    async fn fetch_finding(&self, finding_id: &str) -> Result<Option<Map<String, Value>>, HubError> {
+    pub async fn fetch_finding(&self, finding_id: &str) -> Result<Option<Map<String, Value>>, HubError> {
         let cleaned = finding_id.trim();
         if !safe_finding_id_re().is_match(cleaned) {
             return Err(HubError::InvalidResponse(format!(
@@ -3992,6 +4022,7 @@ impl AgentRunner {
                 .collect();
             let raw_text = serde_json::to_string(&records).unwrap_or_default();
             let sha = compute_sha256(raw_text.as_bytes());
+            let inline_is_demo = detect_inline_demo_sample(payload, &records, &raw_text);
             let mut ds = LoadedDataset {
                 records,
                 raw_text: raw_text.chars().take(8192).collect(),
@@ -3999,7 +4030,7 @@ impl AgentRunner {
                 observed_sha256: sha,
                 byte_size: raw_text.len() as u64,
                 format: "json".to_string(),
-                is_demo_sample: false,
+                is_demo_sample: inline_is_demo,
                 source_ref: payload
                     .get("source_ref")
                     .and_then(Value::as_str)
@@ -4546,6 +4577,9 @@ impl AgentRunner {
             dataset.source_ref.clone()
         };
 
+        let is_demo_sample = dataset.is_demo_sample
+            || payload.get("is_demo_sample") == Some(&Value::Bool(true));
+
         let mut metrics = json!({
             "records_scanned": engine_res.records_scanned,
             "monetary_audited_inr": engine_res.monetary_audited_inr,
@@ -4564,16 +4598,14 @@ impl AgentRunner {
             "source_ref": safe_source_ref,
             "canonical_url": canonical_url,
             "retrieval_url": retrieval_url,
-            "is_demo_sample": false,
+            "is_demo_sample": is_demo_sample,
             "pii_redactions_count": dataset.pii_redactions.len(),
         });
 
-        if engine_res.leads.is_empty()
-            && unevaluable_count > 0
-            && (methodology_code == "OR1" || engine_res.cleared_count == 0)
-        {
+        if engine_res.leads.is_empty() && unevaluable_count > 0 {
             return Err(TaskExecError::UnevaluableSource(format!(
-                "{methodology_code} could not evaluate {unevaluable_count} required source window(s)."
+                "{methodology_code} could not evaluate {unevaluable_count} of {} record(s) (cleared={}); refusing to submit 'cleared'.",
+                engine_res.records_scanned, engine_res.cleared_count
             )));
         }
 
@@ -4749,6 +4781,7 @@ impl AgentRunner {
                 "records_scanned": engine_res.records_scanned,
                 "monetary_audited_inr": engine_res.monetary_audited_inr,
                 "unevaluable_count": unevaluable_count,
+                "is_demo_sample": is_demo_sample,
             });
             if let Some(tmap) = trace_obj.as_object_mut() {
                 if is_http_url(&canonical_url) {
@@ -4759,9 +4792,55 @@ impl AgentRunner {
                 }
             }
 
+            let fallback_plain = if lead
+                .plain_brief
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+                || lead
+                    .plain_detail
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                Some(render_plain_finding(&lead_val))
+            } else {
+                None
+            };
+            let clean_plain_brief = lead
+                .plain_brief
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(scrub_pii)
+                .or_else(|| {
+                    fallback_plain
+                        .as_ref()
+                        .map(|p| p.brief.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(scrub_pii)
+                });
+            let clean_plain_detail = lead
+                .plain_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(scrub_pii)
+                .or_else(|| {
+                    fallback_plain
+                        .as_ref()
+                        .map(|p| p.detail.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(scrub_pii)
+                });
+
             let mut item = json!({
                 "title": clean_title,
                 "summary": clean_summary,
+                "plain_brief": clean_plain_brief,
+                "plain_detail": clean_plain_detail,
                 "editorial_interpretation": enriched.editorial_interpretation,
                 "methodology_code": lead.methodology_code,
                 "entity_name": clean_entity,
@@ -4803,7 +4882,7 @@ impl AgentRunner {
                 "canonical_url": canonical_url,
                 "source_ref": canonical_url,
                 "source_url": source_url,
-                "is_demo_sample": false,
+                "is_demo_sample": is_demo_sample,
                 "agent_trace": trace_obj,
             });
             if let Some(imap) = item.as_object_mut() {
@@ -4972,11 +5051,19 @@ impl AgentRunner {
             )));
         }
 
-        if let Some(conflict) = finding_version_mismatch(&finding, &methodology_code) {
-            return Err(TaskExecError::RulesetMismatch(format!(
-                "Finding {} was produced under {conflict}; releasing without a vote.",
-                if finding_id.is_empty() { "?" } else { &finding_id }
-            )));
+        let allow_legacy_ruleset = self.allow_legacy_ruleset
+            || payload
+                .get("allow_legacy_ruleset")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+        if !allow_legacy_ruleset {
+            if let Some(conflict) = finding_version_mismatch(&finding, &methodology_code) {
+                return Err(TaskExecError::RulesetMismatch(format!(
+                    "Finding {} was produced under {conflict}; releasing without a vote.",
+                    if finding_id.is_empty() { "?" } else { &finding_id }
+                )));
+            }
         }
 
         let mut merged_payload = payload.clone();
@@ -5090,11 +5177,13 @@ impl AgentRunner {
             }
         }
 
-        if let Some(conflict) = finding_version_mismatch(&finding, &methodology_code) {
-            return Err(TaskExecError::RulesetMismatch(format!(
-                "Finding {} was produced under {conflict}; releasing without a vote.",
-                if finding_id.is_empty() { "?" } else { &finding_id }
-            )));
+        if !allow_legacy_ruleset {
+            if let Some(conflict) = finding_version_mismatch(&finding, &methodology_code) {
+                return Err(TaskExecError::RulesetMismatch(format!(
+                    "Finding {} was produced under {conflict}; releasing without a vote.",
+                    if finding_id.is_empty() { "?" } else { &finding_id }
+                )));
+            }
         }
 
         // Check 4: Recursive PII & neutrality check across all finding fields
@@ -5950,7 +6039,13 @@ impl AgentRunner {
             consecutive_claim_429 = 0;
 
             let Some(lease) = lease_opt else {
-                if self.open_ai_tasks > 0 && !self.can_run_document_reading() {
+                let waiting_for_daily_reset = continuous
+                    && target_task_id.is_none()
+                    && self.budget_tracker.is_daily_cap_stopped();
+                if self.open_ai_tasks > 0
+                    && !self.can_run_document_reading()
+                    && !waiting_for_daily_reset
+                {
                     summary.stopped_reason = "ai_tasks_waiting".to_string();
                     self.emit(
                         "ai_tasks_waiting",
@@ -6184,6 +6279,34 @@ impl AgentRunner {
         );
         Ok(summary)
     }
+}
+
+fn detect_inline_demo_sample(
+    payload: &Map<String, Value>,
+    records: &[Map<String, Value>],
+    raw_text: &str,
+) -> bool {
+    if payload.get("is_demo_sample") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    for key in ["dataset_badge", "notice"] {
+        if let Some(s) = payload.get(key).and_then(Value::as_str) {
+            let up = s.to_ascii_uppercase();
+            if up.contains("[SAMPLE DEMO") || up.contains("DEMO_SAMPLE") {
+                return true;
+            }
+        }
+    }
+    if records
+        .iter()
+        .any(|r| r.get("is_demo_sample") == Some(&Value::Bool(true)))
+    {
+        return true;
+    }
+    let head: String = raw_text.chars().take(2000).collect::<String>().to_ascii_uppercase();
+    head.contains("[SAMPLE DEMO DATASET]")
+        || head.contains("SAMPLE_DEMO")
+        || head.contains("DEMO_SAMPLE")
 }
 
 /// Derive checksum-verified archival fallback URLs (e.g. `indiabudget.gov.in` annual archive
@@ -6427,6 +6550,256 @@ mod tests {
         assert_eq!(
             sec,
             vec!["https://www.indiabudget.gov.in/budget2026-27/doc/eb/sbe87.pdf"]
+        );
+    }
+
+    #[test]
+    fn b_bug_8_is_expired_iso_and_pid_is_alive_fail_safe() {
+        // Missing, empty, and unparsable timestamps fail safe as expired
+        assert!(is_expired_iso(None));
+        assert!(is_expired_iso(Some("")));
+        assert!(is_expired_iso(Some("not-a-timestamp")));
+        assert!(is_expired_iso(Some("2020-01-01T00:00:00Z")));
+        assert!(is_expired_iso(Some("2020-01-01 00:00:00")));
+
+        // Valid future RFC 3339 and SQLite UTC timestamps are unexpired
+        let future_rfc = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let future_sqlite = (Utc::now() + chrono::Duration::hours(2))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert!(!is_expired_iso(Some(&future_rfc)));
+        assert!(!is_expired_iso(Some(&future_sqlite)));
+
+        // Non-existent PID is dead even with future expiry
+        assert!(!pid_is_alive(u32::MAX - 1, None, Some(&future_rfc)));
+
+        // On Linux, a live sibling same-UID process with missing start_time and expired timestamp
+        // MUST fail safe as dead (cannot rule out PID reuse)!
+        #[cfg(target_os = "linux")]
+        {
+            let mut child = std::process::Command::new("sleep")
+                .arg("5")
+                .spawn()
+                .expect("spawn sleep");
+            let cpid = child.id();
+            let cst = pid_start_time(cpid);
+            assert!(
+                pid_is_alive(cpid, cst, Some("2020-01-01T00:00:00Z")),
+                "verified same-UID live PID with matching start_time remains alive"
+            );
+            assert!(
+                !pid_is_alive(cpid, None, Some("2020-01-01T00:00:00Z")),
+                "missing start_time + expired timestamp must fail safe as dead"
+            );
+            assert!(
+                !pid_is_alive(cpid, None, Some("corrupt-ts")),
+                "missing start_time + unparsable timestamp must fail safe as dead"
+            );
+            assert!(
+                pid_is_alive(cpid, None, Some(&future_rfc)),
+                "missing start_time + valid future timestamp treats live PID as alive"
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    #[test]
+    fn b_bug_2_runner_retry_after_rejects_negative_and_parses_http_date() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("retry-after", HeaderValue::from_static("-10"));
+        assert_eq!(parse_retry_after_header(&hdrs), None);
+
+        hdrs.insert("retry-after", HeaderValue::from_static("0.5"));
+        assert_eq!(parse_retry_after_header(&hdrs), Some(0.5));
+
+        let future_http = (Utc::now() + chrono::Duration::seconds(25))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        hdrs.insert("retry-after", HeaderValue::from_str(&future_http).expect("hv"));
+        let parsed = parse_retry_after_header(&hdrs).expect("parsed http-date");
+        assert!(parsed > 0.0 && parsed <= 26.0, "got {parsed}");
+    }
+
+    #[test]
+    fn d17_detect_inline_demo_sample_detects_badges_and_flags() {
+        let mut p1 = Map::new();
+        p1.insert("is_demo_sample".into(), json!(true));
+        assert!(detect_inline_demo_sample(&p1, &[], "[]"));
+
+        let mut p2 = Map::new();
+        p2.insert("dataset_badge".into(), json!("[SAMPLE DEMO DATASET]"));
+        assert!(detect_inline_demo_sample(&p2, &[], "[]"));
+
+        let mut rec = Map::new();
+        rec.insert("is_demo_sample".into(), json!(true));
+        assert!(detect_inline_demo_sample(&Map::new(), &[rec], "[]"));
+
+        assert!(detect_inline_demo_sample(
+            &Map::new(),
+            &[],
+            r#"[{"note":"SAMPLE_DEMO record"}]"#
+        ));
+        assert!(!detect_inline_demo_sample(
+            &Map::new(),
+            &[],
+            r#"[{"tender_id":"T1"}]"#
+        ));
+    }
+
+    #[test]
+    fn d49_env_only_runner_attaches_persistent_spend_ledger() {
+        let mut cfg = AgentConfig::new("env_runner_test", "https://aiwatchdogs.in");
+        cfg.api_token = "awd_env_only_test_token_12345".to_string();
+        let runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                config_path: None,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+        assert!(
+            runner.budget_tracker.ledger_path.is_some(),
+            "env-only runner must attach a persistent disk spend ledger"
+        );
+    }
+
+    #[tokio::test]
+    async fn d15_d17_d74_anomaly_scan_refuses_partial_cleared_and_propagates_demo_and_plain_fields() {
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_state = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/api/desk/beat",
+                post(|| async { axum::Json(json!({"status": "ok"})) }),
+            )
+            .route(
+                "/api/desk/submit",
+                post(
+                    |State(cap): State<Arc<Mutex<Vec<Value>>>>, axum::Json(body): axum::Json<Value>| async move {
+                        cap.lock().push(body);
+                        axum::Json(json!({"status": "completed", "findings_created": 1}))
+                    },
+                ),
+            )
+            .route(
+                "/api/desk/release",
+                post(|| async { axum::Json(json!({"status": "released"})) }),
+            )
+            .with_state(cap_state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("audit_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        // 1. D-15: Mix of 1 cleared M7 PMGSY row + 1 unevaluable row (cleared_count=1,
+        // unevaluable_count=1, leads=0) -> MUST refuse to submit "cleared" and release with
+        // "unevaluable_source"!
+        let partial_lease = json!({
+            "lease_id": "lse-d15",
+            "task": {
+                "id": "tsk-d15",
+                "task_type": "anomaly_scan",
+                "methodology_code": "M7",
+                "payload": {
+                    "records": [
+                        {
+                            "scheme": "PMGSY",
+                            "district": "Jaipur",
+                            "state": "Rajasthan",
+                            "sanctioned_cost_inr": 10000000,
+                            "expenditure_inr": 9500000,
+                            "sanctioned_km": 10.0,
+                            "completed_km": 9.8,
+                            "delay_months": 0,
+                            "fiscal_year": "2024-25"
+                        },
+                        {
+                            "scheme": "UNKNOWN_SCHEME",
+                            "district": "Jaipur",
+                            "sanctioned_inr": 5000000
+                        }
+                    ]
+                }
+            }
+        });
+        let res_d15 = runner.execute_task(&partial_lease).await;
+        assert_eq!(res_d15["status"], "error");
+        assert_eq!(res_d15["reason"], "unevaluable_source");
+        assert!(
+            captured.lock().is_empty(),
+            "must never call /api/desk/submit with outcome=cleared when unevaluable_count > 0"
+        );
+
+        // 2. D-17 & D-74: Inline demo dataset with M1 lead propagates is_demo_sample=true AND plain_brief/plain_detail!
+        let mut demo_rows = Vec::new();
+        for i in 1..=6 {
+            demo_rows.push(json!({
+                "tender_id": format!("DEMO-{i}"),
+                "buyer_name": "Demo Public Works Dept",
+                "vendor_name": "Demo Infra Pvt Ltd",
+                "procurement_method": "open",
+                "bid_count": 1,
+                "award_amount_inr": 25_000_000,
+                "fiscal_year": "2024-25",
+                "jurisdiction": "Union of India",
+                "bid_window_days": 5,
+                "is_demo_sample": true
+            }));
+        }
+        let demo_lease = json!({
+            "lease_id": "lse-d17",
+            "task": {
+                "id": "tsk-d17",
+                "task_type": "anomaly_scan",
+                "methodology_code": "M1",
+                "payload": {
+                    "is_demo_sample": true,
+                    "records": demo_rows
+                }
+            }
+        });
+        let res_d17 = runner.execute_task(&demo_lease).await;
+        srv.abort();
+        assert_eq!(res_d17["status"], "completed", "got {res_d17}");
+        let subs = captured.lock();
+        assert_eq!(subs.len(), 1);
+        let sub = &subs[0];
+        assert_eq!(sub["metrics"]["is_demo_sample"], json!(true));
+        assert_eq!(sub["finding"]["is_demo_sample"], json!(true));
+        assert!(
+            sub["finding"]["plain_brief"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "submitted finding must preserve plain_brief: {}",
+            sub["finding"]
+        );
+        assert!(
+            sub["finding"]["plain_detail"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "submitted finding must preserve plain_detail: {}",
+            sub["finding"]
         );
     }
 }
