@@ -5,7 +5,7 @@ interface RouterContextValue {
   pathname: string;
   search: string;
   hash: string;
-  navigate: (to: string, opts?: { replace?: boolean }) => void;
+  navigate: (to: string, opts?: { replace?: boolean; preserveScroll?: boolean }) => void;
 }
 
 const RouterContext = createContext<RouterContextValue>({
@@ -129,7 +129,7 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
   }, [cancelPendingHashScroll, scrollToHashWhenMounted]);
 
   const navigate = useCallback(
-    (to: string, opts?: { replace?: boolean }) => {
+    (to: string, opts?: { replace?: boolean; preserveScroll?: boolean }) => {
       const resolved = resolveLinkTarget(to, window.location.href);
       if (!resolved.href || resolved.isExternal) {
         return;
@@ -154,7 +154,7 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
       setLoc({ pathname: nextPathname, search: url.search || '', hash: url.hash || '' });
       if (url.hash) {
         scrollToHashWhenMounted(url.hash);
-      } else if (!(opts?.replace && nextPathname === prevPathname)) {
+      } else if (!(opts?.preserveScroll || (opts?.replace && nextPathname === prevPathname))) {
         cancelPendingHashScroll();
         window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
       }

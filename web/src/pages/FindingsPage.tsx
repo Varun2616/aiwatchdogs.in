@@ -1,5 +1,5 @@
 import { CalendarDays, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { FindingsCalendar, formatDay, isValidCalendarDate } from '../components/FindingsCalendar';
 import { VoteButtons } from '../components/VoteButtons';
@@ -9,6 +9,7 @@ import type { FindingItem, MissionItem } from '../types';
 import {
   SLUG_PROJECT_CODES,
   formatRelativeTime,
+  isOfficialGovUrl,
   isProposalMission,
   projectCodeFor,
   safeExternalUrl,
@@ -134,9 +135,35 @@ const ACTIVE_REVIEW_STATUSES = new Set([
   'under_review',
 ]);
 
+const VALID_SORT_KEYS = new Set<SortKey>(['latest', 'oldest', 'most_read', 'largest', 'top']);
+
 function parseValidDateParam(qs: string): string {
   const d = new URLSearchParams(qs).get('date') || '';
   return isValidCalendarDate(d) ? d : '';
+}
+
+function parseStatusParam(qs: string): string {
+  const raw = (new URLSearchParams(qs).get('status') || '').trim().toLowerCase();
+  return raw === 'peer_review' ? 'in_review' : raw;
+}
+
+function parseMissionParam(qs: string): string {
+  return (new URLSearchParams(qs).get('mission') || '').trim();
+}
+
+function parseSortParam(qs: string): SortKey {
+  const raw = (new URLSearchParams(qs).get('sort') || '').trim().toLowerCase() as SortKey;
+  return VALID_SORT_KEYS.has(raw) ? raw : 'latest';
+}
+
+function parseSearchParam(qs: string): string {
+  const sp = new URLSearchParams(qs);
+  return (sp.get('search') ?? sp.get('q') ?? '').slice(0, MAX_SEARCH_LENGTH);
+}
+
+function parsePageParam(qs: string): number {
+  const raw = Number(new URLSearchParams(qs).get('page'));
+  return Number.isInteger(raw) && raw >= 1 ? raw - 1 : 0;
 }
 
 function PulseItem({
@@ -154,6 +181,14 @@ function PulseItem({
   const verified = finding.status === 'verified';
   const entity = withheld ? '' : shortEntity(finding.entity_name || '');
   const source = withheld ? undefined : safeExternalUrl(finding.source_url || '');
+  const sourceIsOfficial = Boolean(
+    source && isOfficialGovUrl(source) && !finding.provenance?.mirror_name,
+  );
+  const sourceLabel = sourceIsOfficial
+    ? 'Official record'
+    : finding.provenance?.mirror_name
+      ? `Mirror (${finding.provenance.mirror_name})`
+      : 'Source mirror';
   const showQuorum =
     ACTIVE_REVIEW_STATUSES.has((finding.status || '').toLowerCase()) &&
     Boolean(finding.required_quorum);
@@ -184,7 +219,7 @@ function PulseItem({
         </span>
         {source && (
           <a href={source} target="_blank" rel="noopener noreferrer" className="pulse-source">
-            Official record
+            {sourceLabel}
           </a>
         )}
       </div>
@@ -202,28 +237,78 @@ function PulseItem({
 
 export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps) {
   const { pathname, search: urlSearch, hash, navigate } = useRouter();
-  const [status, setStatus] = useState(() => {
-    const raw = (new URLSearchParams(urlSearch).get('status') || '').trim().toLowerCase();
-    return raw === 'peer_review' ? 'in_review' : raw;
-  });
-  const [topic, setTopic] = useState(
-    () => (new URLSearchParams(urlSearch).get('mission') || '').trim(),
-  );
-  const [sort, setSort] = useState<SortKey>('latest');
-  const [search, setSearch] = useState('');
-  const [page, setPage] = useState(0);
+  const [status, setStatus] = useState(() => parseStatusParam(urlSearch));
+  const [topic, setTopic] = useState(() => parseMissionParam(urlSearch));
+  const [sort, setSort] = useState<SortKey>(() => parseSortParam(urlSearch));
+  const [search, setSearch] = useState(() => parseSearchParam(urlSearch));
+  const [page, setPage] = useState(() => parsePageParam(urlSearch));
   const [findings, setFindings] = useState<FindingItem[]>([]);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const [projects, setProjects] = useState<ProjectTrend[]>([]);
   const [featured, setFeatured] = useState<FindingItem[]>([]);
   // A chosen day (YYYY-MM-DD, India Standard Time) lives in the URL (?date=) so a day can be shared.
   const [day, setDay] = useState<string>(() => parseValidDateParam(urlSearch));
   const [calendarOpen, setCalendarOpen] = useState(() => Boolean(day));
+  const urlSearchRef = useRef(urlSearch);
+  urlSearchRef.current = urlSearch;
+  const prevUrlSearchRef = useRef<string | null>(null);
 
+  const syncUrlParams = useCallback(
+    (updates: {
+      status?: string;
+      mission?: string;
+      sort?: SortKey;
+      search?: string;
+      date?: string;
+      page?: number;
+    }) => {
+      const sp = new URLSearchParams(urlSearchRef.current);
+      if (updates.status !== undefined) {
+        if (updates.status) sp.set('status', updates.status);
+        else sp.delete('status');
+      }
+      if (updates.mission !== undefined) {
+        if (updates.mission) sp.set('mission', updates.mission);
+        else sp.delete('mission');
+      }
+      if (updates.sort !== undefined) {
+        if (updates.sort && updates.sort !== 'latest') sp.set('sort', updates.sort);
+        else sp.delete('sort');
+      }
+      if (updates.search !== undefined) {
+        sp.delete('q');
+        const trimmed = updates.search.trim().slice(0, MAX_SEARCH_LENGTH);
+        if (trimmed) sp.set('search', trimmed);
+        else sp.delete('search');
+      }
+      if (updates.date !== undefined) {
+        if (updates.date && isValidCalendarDate(updates.date)) sp.set('date', updates.date);
+        else sp.delete('date');
+      }
+      if (updates.page !== undefined) {
+        if (updates.page > 0) sp.set('page', String(updates.page + 1));
+        else sp.delete('page');
+      }
+      const nextQs = sp.toString();
+      const nextUrl = `${pathname}${nextQs ? `?${nextQs}` : ''}${hash || ''}`;
+      const currentUrl = `${pathname}${urlSearchRef.current}${hash || ''}`;
+      if (nextUrl !== currentUrl) {
+        navigate(nextUrl, { replace: true });
+      }
+    },
+    [pathname, hash, navigate],
+  );
+
+  // Keep filter state synchronized when URL query params change (e.g. Back/Forward or incoming links),
+  // without clobbering in-progress search typing when unrelated params like ?finding= change.
   useEffect(() => {
+    const prevQs = prevUrlSearchRef.current;
+    prevUrlSearchRef.current = urlSearch;
+
     const sp = new URLSearchParams(urlSearch);
     const rawDate = sp.get('date');
     if (rawDate !== null && !isValidCalendarDate(rawDate)) {
@@ -234,25 +319,45 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
       return;
     }
     const urlDay = rawDate && isValidCalendarDate(rawDate) ? rawDate : '';
-    setDay((prev) => (prev === urlDay ? prev : urlDay));
-    if (urlDay) setCalendarOpen(true);
+    if (prevQs === null || urlDay !== parseValidDateParam(prevQs)) {
+      setDay((prev) => (prev === urlDay ? prev : urlDay));
+      if (urlDay) setCalendarOpen(true);
+    }
+
+    const urlStatus = parseStatusParam(urlSearch);
+    if (prevQs === null || urlStatus !== parseStatusParam(prevQs)) {
+      setStatus((prev) => (prev === urlStatus ? prev : urlStatus));
+    }
+
+    const urlMission = parseMissionParam(urlSearch);
+    if (prevQs === null || urlMission !== parseMissionParam(prevQs)) {
+      setTopic((prev) => (prev === urlMission ? prev : urlMission));
+    }
+
+    const urlSort = parseSortParam(urlSearch);
+    if (prevQs === null || urlSort !== parseSortParam(prevQs)) {
+      setSort((prev) => (prev === urlSort ? prev : urlSort));
+    }
+
+    const urlQuery = parseSearchParam(urlSearch);
+    if (prevQs !== null && urlQuery !== parseSearchParam(prevQs)) {
+      setSearch((prev) => (prev.trim() === urlQuery.trim() ? prev : urlQuery));
+    }
+
+    const urlPage = parsePageParam(urlSearch);
+    if (prevQs === null || urlPage !== parsePageParam(prevQs)) {
+      setPage((prev) => (prev === urlPage ? prev : urlPage));
+    }
   }, [pathname, urlSearch, hash, navigate]);
 
   const selectDay = useCallback(
     (nextDay: string) => {
       const valid = isValidCalendarDate(nextDay) ? nextDay : '';
       setDay(valid);
-      const sp = new URLSearchParams(urlSearch);
-      if (valid) sp.set('date', valid);
-      else sp.delete('date');
-      const nextQs = sp.toString();
-      const nextUrl = `${pathname}${nextQs ? `?${nextQs}` : ''}${hash || ''}`;
-      const currentUrl = `${pathname}${urlSearch}${hash || ''}`;
-      if (nextUrl !== currentUrl) {
-        navigate(nextUrl, { replace: true });
-      }
+      setPage(0);
+      syncUrlParams({ date: valid, page: 0 });
     },
-    [pathname, urlSearch, hash, navigate],
+    [syncUrlParams],
   );
 
   // The default view (no filter, search, day or chosen order) leads with the most upvoted findings.
@@ -290,9 +395,16 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
     };
   }, [refreshTick]);
 
+  // Debounce syncing typed search query into the shareable URL.
   useEffect(() => {
-    setPage(0);
-  }, [status, topic, search, sort, day]);
+    const currentUrlSearch = parseSearchParam(urlSearchRef.current).trim();
+    const nextTrimmed = search.trim();
+    if (nextTrimmed === currentUrlSearch) return;
+    const timer = window.setTimeout(() => {
+      syncUrlParams({ search: nextTrimmed, page: 0 });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [search, syncUrlParams]);
 
   useEffect(() => {
     let cancelled = false;
@@ -327,12 +439,13 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [status, topic, search, sort, day, page, refreshTick]);
+  }, [status, topic, search, sort, day, page, refreshTick, retryTick]);
 
   const filtered = Boolean(status || topic || search || day);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const goToPage = (next: number) => {
     setPage(next);
+    syncUrlParams({ page: next });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -353,7 +466,12 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
               aria-label="Search findings"
               maxLength={MAX_SEARCH_LENGTH}
               value={search}
-              onChange={(e) => setSearch(e.target.value.slice(0, MAX_SEARCH_LENGTH))}
+              onChange={(e) => {
+                const next = e.target.value.slice(0, MAX_SEARCH_LENGTH);
+                setSearch(next);
+                setPage(0);
+                if (!next.trim()) syncUrlParams({ search: '', page: 0 });
+              }}
             />
             {search.length >= MAX_SEARCH_LENGTH - 25 && (
               <span
@@ -372,7 +490,12 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
           <select
             className="select-field pulse-status-filter"
             value={topic}
-            onChange={(e) => setTopic(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setTopic(next);
+              setPage(0);
+              syncUrlParams({ mission: next, page: 0 });
+            }}
             aria-label="Filter by project"
           >
             <option value="">All projects</option>
@@ -386,7 +509,12 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
           <select
             className="select-field pulse-status-filter"
             value={status}
-            onChange={(e) => setStatus(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setStatus(next);
+              setPage(0);
+              syncUrlParams({ status: next, page: 0 });
+            }}
             aria-label="Filter by status"
           >
             {FINDING_FILTER_OPTIONS.map((opt) => (
@@ -398,7 +526,12 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
           <select
             className="select-field pulse-status-filter"
             value={sort}
-            onChange={(e) => setSort(e.target.value as SortKey)}
+            onChange={(e) => {
+              const next = e.target.value as SortKey;
+              setSort(next);
+              setPage(0);
+              syncUrlParams({ sort: next, page: 0 });
+            }}
             aria-label="Sort findings"
           >
             {SORT_OPTIONS.map((opt) => (
@@ -456,7 +589,23 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
             }${filtered && !(day && !status && !topic && !search) ? ' match' : ''}`}
       </p>
 
-      {error && <div className="state-banner">Failed to load findings: {error}</div>}
+      {error && (
+        <div className="state-banner" role="alert">
+          <div
+            className="state-banner-row"
+            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
+          >
+            <span>Failed to load findings: {error}</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              onClick={() => setRetryTick((n) => n + 1)}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
 
       {!loading && !error && findings.length === 0 && (
         <div className="state-banner">

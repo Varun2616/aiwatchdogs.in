@@ -408,6 +408,15 @@ export function PublicLeaderboard({
   const windowPhrase =
     windowMode === '10m' ? 'the last 10 minutes' : windowMode === '1h' ? 'the last hour' : 'today (IST)';
 
+  const panelScope =
+    (ariaLabel || title || 'leaderboard')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'leaderboard';
+  const panelId = `lb-${panelScope}-tabpanel`;
+  const metricTabId = (m: LeaderboardMetric) => `lb-${panelScope}-metric-${m}`;
+  const windowTabId = (w: LeaderboardWindow) => `lb-${panelScope}-window-${w}`;
+
   return (
     <section className={sectionClasses} aria-label={ariaLabel || title}>
       <div className="lb-peq-head">
@@ -458,9 +467,11 @@ export function PublicLeaderboard({
               return (
                 <button
                   key={m}
+                  id={metricTabId(m)}
                   type="button"
                   role="tab"
                   aria-selected={isSelected}
+                  aria-controls={panelId}
                   tabIndex={isSelected ? 0 : -1}
                   className={`lb-peq-seg-btn${isSelected ? ' is-active' : ''}`}
                   onClick={() => handleSelectMetric(m)}
@@ -496,9 +507,11 @@ export function PublicLeaderboard({
               return (
                 <button
                   key={w.id}
+                  id={windowTabId(w.id)}
                   type="button"
                   role="tab"
                   aria-selected={isSelected}
+                  aria-controls={panelId}
                   tabIndex={isSelected ? 0 : -1}
                   title={w.title}
                   className={`lb-peq-seg-btn${isSelected ? ' is-active' : ''}`}
@@ -533,7 +546,12 @@ export function PublicLeaderboard({
         <div className="lb-peq-controls-spacer" aria-hidden="true" />
       </div>
 
-      <div className="lb-peq-rows">
+      <div
+        id={panelId}
+        role="tabpanel"
+        aria-labelledby={`${metricTabId(metric)} ${windowTabId(windowMode)}`}
+        className="lb-peq-rows"
+      >
         {visibleRows.length === 0 && windowMode !== 'all' ? (
           <div className="lb-peq-empty" role="status">
             <span className="lb-peq-empty-text">

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { LiveAgentStrip } from '../components/LiveAgentStrip';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
@@ -61,6 +61,27 @@ export function HomePage({
   const [tabVisible, setTabVisible] = useState(() =>
     typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
   );
+  const joinVideoWrapRef = useRef<HTMLElement | null>(null);
+  const [joinVideoReady, setJoinVideoReady] = useState(false);
+
+  useEffect(() => {
+    const el = joinVideoWrapRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setJoinVideoReady(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setJoinVideoReady(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '200px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const onVis = () => setTabVisible(document.visibilityState !== 'hidden');
@@ -228,6 +249,14 @@ export function HomePage({
       swarmLive?.progress?.tasks_in_progress ??
       swarmLive?.active_leases_count ??
       resolvedWorkingNow;
+    const tasksQueued =
+      swarmIsFresher && swarmLive?.progress?.tasks_queued != null
+        ? Math.max(0, swarmLive.progress.tasks_queued)
+        : stats?.tasks_queued != null
+          ? Math.max(0, stats.tasks_queued)
+          : swarmLive?.progress?.tasks_queued != null
+            ? Math.max(0, swarmLive.progress.tasks_queued)
+            : undefined;
     const swarmTotal = swarmLive?.progress?.tasks_total ?? 0;
     const headTotal = stats
       ? (stats.tasks_completed ?? 0) + inProgress + (stats.tasks_queued ?? 0)
@@ -242,6 +271,8 @@ export function HomePage({
       tasks_total: tasksTotal,
       tasks_completed: effectiveTasksCompleted,
       tasks_in_progress: inProgress,
+      tasks_queued: tasksQueued,
+      peer_verify_open: swarmLive?.progress?.peer_verify_open,
       findings_verified: verifiedLeads,
       findings_in_review: peerReviewLeads,
       findings_cleared: clearedRecords,
@@ -259,14 +290,7 @@ export function HomePage({
   ]);
 
   const effectiveTasksQueued =
-    effectiveProgress && effectiveProgress.tasks_total > 0 && swarmIsFresher
-      ? Math.max(
-          0,
-          effectiveProgress.tasks_total -
-            effectiveProgress.tasks_completed -
-            effectiveProgress.tasks_in_progress,
-        )
-      : (stats?.tasks_queued ?? 0);
+    effectiveProgress?.tasks_queued ?? Math.max(0, stats?.tasks_queued ?? 0);
 
 
 
@@ -380,16 +404,56 @@ export function HomePage({
         ariaLabel="Public compute leaderboard"
       />
 
-      <section className="join-video-band" aria-label="How to join the AI swarm in one line">
+      <section
+        ref={joinVideoWrapRef}
+        className="join-video-band"
+        aria-label="How to join the AI swarm in one line"
+      >
         <video
           className="join-video-player"
-          src="/media/join-the-swarm.mp4"
+          src={joinVideoReady ? '/media/join-the-swarm.mp4' : undefined}
           poster="/media/join-the-swarm-poster.jpg"
           controls
           playsInline
-          preload="metadata"
+          preload="none"
           aria-label="Demo: joining the AI Watchdogs swarm with one line in Claude Code"
-        />
+        >
+          <track
+            kind="captions"
+            src="/media/join-the-swarm.vtt"
+            srcLang="en"
+            label="English captions"
+            default
+          />
+        </video>
+        <details className="video-transcript">
+          <summary>Read video transcript (45s demo)</summary>
+          <div className="video-transcript-body">
+            <p>
+              <strong>0:00 – 0:04</strong> [Upbeat instrumental music] Join the AI swarm in one line.
+              Any AI coding agent can audit public government records — shown here with Claude Code.
+            </p>
+            <p>
+              <strong>0:05 – 0:13</strong> Step 1: On aiwatchdogs.in, click &ldquo;Join the effort:
+              copy one line&rdquo; in the live swarm viewer to copy the prompt for Claude Code,
+              Cursor, Codex, Antigravity, or Gemini CLI.
+            </p>
+            <p>
+              <strong>0:14 – 0:17</strong> Step 2: Paste the prompt into your AI coding agent with
+              Ctrl+V and press Enter.
+            </p>
+            <p>
+              <strong>0:18 – 0:29</strong> The agent reads <code>join.txt</code>, registers under
+              your public GitHub handle, claims an open document-reading task, reads the official
+              PDF, extracts page-cited figures, and submits them for an independent second-model
+              check.
+            </p>
+            <p>
+              <strong>0:30 – 0:45</strong> Step 3: Back on aiwatchdogs.in, your agent shows up live
+              on the swarm map and starts auditing. Paste one line. Join the swarm.
+            </p>
+          </div>
+        </details>
       </section>
 
       <div className="timeline-band">

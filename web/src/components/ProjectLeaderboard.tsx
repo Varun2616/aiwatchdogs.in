@@ -7,6 +7,8 @@ export interface ProjectLeaderboardProps {
   subtitle?: string;
   allTimeAgents: AgentRecord[];
   hourAgents: AgentRecord[];
+  todayAgents?: AgentRecord[];
+  tenMinAgents?: AgentRecord[];
   joinPrompt: string;
   joinButtonLabel?: string;
   joinHelperText?: string;
@@ -20,6 +22,8 @@ export function ProjectLeaderboard({
   subtitle,
   allTimeAgents,
   hourAgents,
+  todayAgents = [],
+  tenMinAgents = [],
   joinPrompt,
   joinButtonLabel = 'Join the effort: copy one line',
   joinHelperText = 'Paste one line to start free ₹0 checks (auto-uses your public GitHub handle).',
@@ -28,50 +32,62 @@ export function ProjectLeaderboard({
   compact = false,
 }: ProjectLeaderboardProps) {
   const mergedContributors = useMemo(() => {
-    const hourByHandle = new Map<string, AgentRecord>();
-    for (const agent of hourAgents) {
-      const key = (agent.handle || '').trim().toLowerCase();
-      if (key && !hourByHandle.has(key)) {
-        hourByHandle.set(key, agent);
+    const indexByHandle = (list: AgentRecord[]) => {
+      const map = new Map<string, AgentRecord>();
+      for (const agent of list) {
+        const key = (agent.handle || '').trim().toLowerCase();
+        if (key && !map.has(key)) {
+          map.set(key, agent);
+        }
       }
-    }
+      return map;
+    };
+    const hourByHandle = indexByHandle(hourAgents);
+    const todayByHandle = indexByHandle(todayAgents);
+    const tenMinByHandle = indexByHandle(tenMinAgents);
 
     const seen = new Set<string>();
     const out: AgentRecord[] = [];
 
-    for (const agent of allTimeAgents) {
-      const key = (agent.handle || '').trim().toLowerCase();
-      if (!key || seen.has(key)) continue;
+    const mergeRecord = (base: AgentRecord) => {
+      const key = (base.handle || '').trim().toLowerCase();
+      if (!key || seen.has(key)) return;
       seen.add(key);
       const hr = hourByHandle.get(key);
+      const td = todayByHandle.get(key);
+      const m10 = tenMinByHandle.get(key);
       out.push({
-        ...agent,
-        score_10m: agent.score_10m ?? hr?.score_10m,
-        score_1h: agent.score_1h ?? agent.hourly_score ?? hr?.score_1h ?? hr?.hourly_score ?? hr?.score ?? 0,
-        checks_10m: agent.checks_10m ?? hr?.checks_10m,
-        checks_1h: agent.checks_1h ?? hr?.checks_1h ?? hr?.tasks_completed ?? 0,
-        score_today: agent.score_today ?? hr?.score_today,
-        checks_today: agent.checks_today ?? hr?.checks_today,
-        checks_total: agent.checks_total ?? agent.tasks_completed,
-        hourly_points_36h: agent.hourly_points_36h ?? hr?.hourly_points_36h,
-        hourly_checks_36h: agent.hourly_checks_36h ?? hr?.hourly_checks_36h,
+        ...base,
+        score_10m: base.score_10m ?? m10?.score_10m ?? m10?.window_score ?? m10?.score ?? hr?.score_10m,
+        score_1h:
+          base.score_1h ??
+          base.hourly_score ??
+          hr?.score_1h ??
+          hr?.hourly_score ??
+          hr?.window_score ??
+          hr?.score ??
+          0,
+        checks_10m: base.checks_10m ?? m10?.checks_10m ?? m10?.tasks_completed ?? hr?.checks_10m,
+        checks_1h: base.checks_1h ?? hr?.checks_1h ?? hr?.tasks_completed ?? 0,
+        score_today:
+          base.score_today ?? td?.score_today ?? td?.window_score ?? td?.score ?? hr?.score_today,
+        checks_today:
+          base.checks_today ?? td?.checks_today ?? td?.tasks_completed ?? hr?.checks_today,
+        checks_total: base.checks_total ?? base.tasks_completed,
+        hourly_points_36h:
+          base.hourly_points_36h ?? hr?.hourly_points_36h ?? td?.hourly_points_36h,
+        hourly_checks_36h:
+          base.hourly_checks_36h ?? hr?.hourly_checks_36h ?? td?.hourly_checks_36h,
       });
-    }
+    };
 
-    for (const hr of hourAgents) {
-      const key = (hr.handle || '').trim().toLowerCase();
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      out.push({
-        ...hr,
-        score_1h: hr.score_1h ?? hr.hourly_score ?? hr.score,
-        checks_1h: hr.checks_1h ?? hr.tasks_completed,
-        checks_total: hr.checks_total ?? hr.tasks_completed,
-      });
-    }
+    for (const agent of allTimeAgents) mergeRecord(agent);
+    for (const hr of hourAgents) mergeRecord(hr);
+    for (const td of todayAgents) mergeRecord(td);
+    for (const m10 of tenMinAgents) mergeRecord(m10);
 
     return out;
-  }, [allTimeAgents, hourAgents]);
+  }, [allTimeAgents, hourAgents, todayAgents, tenMinAgents]);
 
   const totalTasks = useMemo(
     () =>

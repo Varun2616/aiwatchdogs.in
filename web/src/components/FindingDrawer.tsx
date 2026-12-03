@@ -137,7 +137,7 @@ const UNION_JURISDICTIONS = new Set([
 
 function isUnionJurisdiction(raw?: string | null): boolean {
   const normalized = (raw || '').trim().toLowerCase();
-  return !normalized || UNION_JURISDICTIONS.has(normalized);
+  return UNION_JURISDICTIONS.has(normalized);
 }
 
 function isCentralRtiPortalUrl(rawUrl?: string | null): boolean {
@@ -150,19 +150,34 @@ function isCentralRtiPortalUrl(rawUrl?: string | null): boolean {
   }
 }
 
+export function resolveRtiJurisdictionKind(
+  rtiDraft: RtiDraft | null | undefined,
+  finding: Pick<FindingItem, 'jurisdiction'> | null | undefined,
+): 'central' | 'state' | 'unresolved' {
+  const level = (rtiDraft?.jurisdiction_level || '').trim().toLowerCase();
+  if (level === 'unresolved') return 'unresolved';
+  if (level === 'state') return 'state';
+  if (level === 'central' || level === 'union') return 'central';
+  if (rtiDraft?.state_name || rtiDraft?.central_portal_warning) return 'state';
+  const safePortal = safeExternalUrl(rtiDraft?.rti_portal_url);
+  if (safePortal && isCentralRtiPortalUrl(safePortal)) return 'central';
+  if (safePortal) return 'state';
+  const effectiveJurisdiction = (rtiDraft?.jurisdiction || finding?.jurisdiction || '').trim();
+  if (
+    !effectiveJurisdiction ||
+    effectiveJurisdiction.toLowerCase() === 'unresolved' ||
+    effectiveJurisdiction.toLowerCase() === 'unknown'
+  ) {
+    return 'unresolved';
+  }
+  return isUnionJurisdiction(effectiveJurisdiction) ? 'central' : 'state';
+}
+
 export function resolveIsStateRti(
   rtiDraft: RtiDraft | null | undefined,
   finding: Pick<FindingItem, 'jurisdiction'> | null | undefined,
 ): boolean {
-  const level = (rtiDraft?.jurisdiction_level || '').trim().toLowerCase();
-  if (level === 'state') return true;
-  if (level === 'central' || level === 'union') return false;
-  if (rtiDraft?.state_name || rtiDraft?.central_portal_warning) return true;
-  const safePortal = safeExternalUrl(rtiDraft?.rti_portal_url);
-  if (safePortal && isCentralRtiPortalUrl(safePortal)) return false;
-  if (safePortal) return true;
-  const effectiveJurisdiction = rtiDraft?.jurisdiction || finding?.jurisdiction;
-  return !isUnionJurisdiction(effectiveJurisdiction);
+  return resolveRtiJurisdictionKind(rtiDraft, finding) === 'state';
 }
 
 export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: FindingDrawerProps) {
@@ -329,20 +344,49 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     }
   };
 
+  const isRtiOnEditorialHold = Boolean(
+    rtiDraft &&
+      (rtiDraft.status === 'editorial_hold' || rtiDraft.editorial_hold || rtiDraft.filing_blocked),
+  );
+
+  const handleCopyRti = () => {
+    if (!rtiDraft) return;
+    if (isRtiOnEditorialHold) {
+      toast('RTI copy is disabled while this draft is under editorial hold.');
+      return;
+    }
+    const notice = rtiDraft.editorial_warning?.trim();
+    const copyBody =
+      notice && !rtiDraft.body_text.includes(notice)
+        ? `EDITORIAL NOTICE: ${notice}\n\n${rtiDraft.body_text}`
+        : rtiDraft.body_text;
+    void handleCopy('rti', copyBody, 'Copied RTI Act 2005 Sec 6(1) text');
+  };
+
   const handleDownloadRti = () => {
     if (!rtiDraft || !finding) return;
-    const isState = resolveIsStateRti(rtiDraft, finding);
+    if (isRtiOnEditorialHold) {
+      toast('RTI download is disabled while this draft is under editorial hold.');
+      return;
+    }
+    const kind = resolveRtiJurisdictionKind(rtiDraft, finding);
+    const isState = kind === 'state';
+    const isUnresolved = kind === 'unresolved';
     const stateLabel = rtiDraft.state_name || rtiDraft.jurisdiction || finding.jurisdiction;
     const portalLine = rtiDraft.rti_portal_url
       ? `Filing Portal: ${rtiDraft.rti_portal_url}`
-      : isState
-        ? `Filing Channel: ${rtiDraft.filing_channel || `${stateLabel} State RTI Portal or direct post to State PIO`}`
-        : 'Filing Portal: https://rtionline.gov.in/';
+      : isUnresolved
+        ? `Filing Channel: ${rtiDraft.filing_channel || 'Jurisdiction unresolved — verify whether this authority is Union, State, or local/municipal before filing (do not default to rtionline.gov.in).'}`
+        : isState
+          ? `Filing Channel: ${rtiDraft.filing_channel || `${stateLabel} State RTI Portal or direct post to State PIO`}`
+          : 'Filing Portal: https://rtionline.gov.in/';
     const feeLine =
       rtiDraft.fee_note ||
-      (isState
-        ? 'Check applicable State RTI Rules for prescribed application fee & postal/online payment mode (BPL exempt under Sec 7(5)).'
-        : 'Review carefully and file personally via https://rtionline.gov.in/ (₹10 fee; BPL exempt under Sec 7(5)).');
+      (isUnresolved
+        ? 'Confirm the appropriate Central, State, or local Public Information Officer and applicable RTI Rules before paying the filing fee (BPL exempt under Sec 7(5)).'
+        : isState
+          ? 'Check applicable State RTI Rules for prescribed application fee & postal/online payment mode (BPL exempt under Sec 7(5)).'
+          : 'Review carefully and file personally via https://rtionline.gov.in/ (₹10 fee; BPL exempt under Sec 7(5)).');
 
     const content = [
       `APPLICATION UNDER SECTION 6(1) OF THE RIGHT TO INFORMATION ACT, 2005`,
@@ -592,7 +636,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       )
     : [];
 
-  const isStateRti = resolveIsStateRti(rtiDraft, finding);
+  const rtiJurisdictionKind = resolveRtiJurisdictionKind(rtiDraft, finding);
+  const isStateRti = rtiJurisdictionKind === 'state';
+  const isUnresolvedRti = rtiJurisdictionKind === 'unresolved';
   const stateRtiLabel = rtiDraft?.state_name || rtiDraft?.jurisdiction || finding?.jurisdiction || 'State';
 
   return (
@@ -2772,8 +2818,9 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       </div>
                     </div>
 
-                    {(hasEditorialNotice || rtiDraft?.editorial_warning || rtiDraft?.status === 'editorial_hold') && (
+                    {(hasEditorialNotice || rtiDraft?.editorial_warning || rtiDraft?.status === 'editorial_hold' || isRtiOnEditorialHold) && (
                       <div
+                        role="alert"
                         style={{
                           marginBottom: 12,
                           padding: '10px 12px',
@@ -2785,11 +2832,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         }}
                       >
                         <strong>
-                          {rtiDraft?.status === 'editorial_hold' ? 'Editorial Hold:' : 'Editorial Caution:'}
+                          {rtiDraft?.status === 'editorial_hold' || isRtiOnEditorialHold
+                            ? 'Editorial Hold:'
+                            : 'Editorial Caution:'}
                         </strong>{' '}
                         {rtiDraft?.editorial_warning ||
-                          (rtiDraft?.status === 'editorial_hold'
-                            ? 'This RTI draft is currently on editorial hold pending revised verified figures. Do not file until the updated dossier is finalized.'
+                          (rtiDraft?.status === 'editorial_hold' || isRtiOnEditorialHold
+                            ? 'This RTI draft is currently on editorial hold pending revised verified figures. Copy and download are disabled — do not file until the updated dossier is finalized.'
                             : 'This dossier carries an active editorial review or correction notice. Read the Correction History above before filing any RTI based on this record.')}
                       </div>
                     )}
@@ -2844,24 +2893,40 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             <strong>Authority:</strong> {rtiDraft.public_authority},{' '}
                             <strong>PIO/CPIO:</strong> {rtiDraft.cpio_designation}
                           </div>
-                          <div style={{ display: 'flex', gap: 7 }}>
+                          <div style={{ display: 'flex', gap: 7, alignItems: 'center', flexWrap: 'wrap' }}>
                             <button
                               type="button"
                               className="btn btn-secondary btn-xs"
-                              onClick={() =>
-                                handleCopy('rti', rtiDraft.body_text, 'Copied RTI Act 2005 Sec 6(1) text')
+                              disabled={isRtiOnEditorialHold}
+                              title={
+                                isRtiOnEditorialHold
+                                  ? 'Copy is disabled while this RTI draft is under editorial hold'
+                                  : undefined
                               }
+                              onClick={handleCopyRti}
                             >
                               {copiedKey === 'rti' ? <Check size={12} /> : <Copy size={12} />}
-                              <span>{copiedKey === 'rti' ? 'Copied' : 'Copy Text'}</span>
+                              <span>
+                                {isRtiOnEditorialHold
+                                  ? 'Copy Blocked (Hold)'
+                                  : copiedKey === 'rti'
+                                    ? 'Copied'
+                                    : 'Copy Text'}
+                              </span>
                             </button>
                             <button
                               type="button"
                               className="btn btn-secondary btn-xs"
+                              disabled={isRtiOnEditorialHold}
+                              title={
+                                isRtiOnEditorialHold
+                                  ? 'Download is disabled while this RTI draft is under editorial hold'
+                                  : undefined
+                              }
                               onClick={handleDownloadRti}
                             >
                               <Download size={12} />
-                              <span>Download .txt</span>
+                              <span>{isRtiOnEditorialHold ? 'Download Blocked (Hold)' : 'Download .txt'}</span>
                             </button>
                           </div>
                         </div>
@@ -2880,7 +2945,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           }}
                         >
                           <div style={{ fontWeight: 600, color: 'var(--ep-rti-fg)', marginBottom: 4 }}>
-                            Human-in-the-Loop Filing Guide ({isStateRti ? `${stateRtiLabel} State Jurisdiction` : 'Central / Union Jurisdiction'})
+                            Human-in-the-Loop Filing Guide (
+                            {isUnresolvedRti
+                              ? 'Jurisdiction Unresolved — Verify Appropriate PIO'
+                              : isStateRti
+                                ? `${stateRtiLabel} State Jurisdiction`
+                                : 'Central / Union Jurisdiction'}
+                            )
                           </div>
                           {rtiDraft.central_portal_warning && (
                             <p style={{ margin: '0 0 8px', fontSize: 12.5, color: 'var(--ink-2)', fontWeight: 500 }}>
@@ -2893,7 +2964,23 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               it seeks existing official records under Section 2(f).
                             </li>
                             <li>
-                              {isStateRti ? (
+                              {isUnresolvedRti ? (
+                                <>
+                                  <strong>Jurisdiction Unresolved:</strong> Confirm whether the public
+                                  authority is a Central Ministry, State department, or local/municipal
+                                  body before filing. Do <em>not</em> assume{' '}
+                                  <code className="font-mono">rtionline.gov.in</code> applies to local
+                                  or state bodies.{' '}
+                                  {rtiDraft.filing_channel ? (
+                                    <span>{rtiDraft.filing_channel}</span>
+                                  ) : (
+                                    <span>
+                                      File through the relevant State/local RTI portal or by
+                                      Registered/Speed Post to the designated Public Information Officer.
+                                    </span>
+                                  )}
+                                </>
+                              ) : isStateRti ? (
                                 <>
                                   <strong>State Public Authority:</strong> Do <em>not</em> submit State
                                   authority RTIs on Central <code className="font-mono">rtionline.gov.in</code>{' '}
@@ -2936,9 +3023,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             </li>
                             <li>
                               {rtiDraft.fee_note ||
-                                (isStateRti
-                                  ? 'Pay the fee prescribed under the respective State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory SPIO response deadline is 30 days.'
-                                  : 'Pay the statutory ₹10 fee (exempt for BPL applicants under Section 7(5)). Statutory CPIO response deadline is 30 days (First Appeal under Section 19(1) if unanswered).')}
+                                (isUnresolvedRti
+                                  ? 'Confirm the fee prescribed under the applicable Central or State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory PIO response deadline is 30 days.'
+                                  : isStateRti
+                                    ? 'Pay the fee prescribed under the respective State RTI Rules (BPL applicants exempt under Section 7(5)). Statutory SPIO response deadline is 30 days.'
+                                    : 'Pay the statutory ₹10 fee (exempt for BPL applicants under Section 7(5)). Statutory CPIO response deadline is 30 days (First Appeal under Section 19(1) if unanswered).')}
                             </li>
                           </ol>
                         </div>
