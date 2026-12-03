@@ -10,7 +10,7 @@ use url::Url;
 
 pub const DEFAULT_PUBLIC_HUB_URL: &str = "https://aiwatchdogs.in";
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
-pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "465627f2c4d692f82d14fc8b02b4637200941557";
+pub const PINNED_AIWATCHDOGS_GIT_REV: &str = "5cad7983f4ac50e33ebcd0b71f186fbaf6b1d23c";
 pub const CSC_INSTALL_COMMIT: &str = "66ea11001c89b419507786ebdc17c76c78a21199";
 pub const CSC_INSTALL_SH_URL: &str =
     "https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/66ea11001c89b419507786ebdc17c76c78a21199/scripts/install.sh";
