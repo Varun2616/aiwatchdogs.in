@@ -187,6 +187,607 @@ static EXPLICIT_ANY_DISRUPTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid static regex")
 });
 
+static LIST_ITEM_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\d{1,3}[.)]|\([a-z0-9]{1,3}\)|[a-z]\)|(?:sl\.?\s*no\.?|item\s+no\.?|item)\s*\d{1,3}\b|[•▪●\-]\s)")
+        .expect("valid static regex")
+});
+
+static PAREN_CONTENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\(\[]([^\(\)\[\]]{2,60})[\)\]]").expect("valid static regex"));
+
+static EXAM_SUBJECT_ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:examination|exam|exams|recruitment|notification|advertisement|test|selection\s+process|vacanc(?:y|ies)|stands?\s+(?:withdrawn|cancelled|canceled|postponed|deferred|rescheduled)|(?:is|was|has\s+been|be|hereby)\s+(?:hereby\s+)?(?:withdrawn|cancelled|canceled|postponed|deferred|rescheduled))\b",
+    )
+    .expect("valid static regex")
+});
+
+static PURE_DATE_OR_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[\d\s.,/\-:]+$").expect("valid static regex")
+});
+
+const GENERIC_EXAM_STOPWORDS: &[&str] = &[
+    "the", "this", "that", "these", "those", "such", "said", "above", "aforesaid", "aforementioned",
+    "following", "below", "mentioned", "herein", "thereof", "same", "it", "its", "their", "our",
+    "all", "any", "each", "other", "another", "separately", "meanwhile", "further", "furthermore",
+    "however", "accordingly", "therefore", "consequently", "hereby", "notified", "informed",
+    "clarified", "ordered", "decided", "announced", "declared", "published", "issued", "dated",
+    "date", "dates", "notice", "public", "official", "press", "release", "corrigendum", "addendum",
+    "circular", "order", "memo", "memorandum", "letter", "office", "subject", "regarding", "ref",
+    "reference", "advt", "advertisement", "notification", "no", "number", "sl", "sr", "item",
+    "exam", "exams", "examination", "examinations", "test", "tests", "testing", "recruitment",
+    "selection", "process", "post", "posts", "vacancy", "vacancies", "schedule", "scheduled",
+    "reschedule", "rescheduled", "postpone", "postponed", "cancel", "cancelled", "canceled",
+    "withdraw", "withdrawn", "delay", "delayed", "conduct", "conducted", "conducting", "fresh",
+    "afresh", "revised", "original", "proposed", "upcoming", "present", "current", "new", "old",
+    "written", "online", "offline", "computer", "based", "cbt", "omr", "hybrid", "mode", "shift",
+    "shifts", "paper", "cycle", "stage", "phase", "session", "batch", "year", "annual", "direct",
+    "open", "common", "combined", "competitive", "limited", "departmental", "entrance", "grade",
+    "level", "group", "category", "class", "cadre", "service", "services", "board", "commission",
+    "authority", "agency", "department", "ministry", "government", "govt", "administration",
+    "national", "union", "central", "state", "ut", "india", "indian", "and", "for", "with",
+    "from", "under", "into", "onto", "over", "after", "before", "prior", "during", "through",
+    "across", "about", "against", "between", "within", "without", "among", "upon", "per", "via",
+    "has", "have", "had", "been", "was", "were", "are", "is", "be", "will", "shall", "may", "can",
+    "would", "should", "could", "not", "never", "now", "also", "only", "very", "more", "most",
+    "some", "many", "both", "either", "neither", "while", "whereas", "although", "though", "since",
+    "because", "until", "till", "unless", "when", "where", "which", "who", "whom", "whose",
+    "january", "february", "march", "april", "june", "july", "august", "september", "october",
+    "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct",
+    "nov", "dec", "result", "results", "merit", "list", "answer", "key", "keys", "admit", "card",
+    "centre", "centres", "center", "centers", "city", "cities", "candidates", "candidate",
+    "students", "student", "administrative", "reasons", "reason", "immediate", "effect", "forthwith",
+    "smoothly", "successfully", "flawlessly", "regular", "basis", "of", "in", "to", "on", "at",
+    "by", "as", "or", "an", "a",
+];
+
+fn is_generic_exam_word(w: &str) -> bool {
+    let trimmed = w.trim_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.is_empty()
+        || !trimmed.chars().any(|c| c.is_alphabetic())
+        || trimmed.chars().count() < 2
+    {
+        return true;
+    }
+    GENERIC_EXAM_STOPWORDS.contains(&trimmed)
+}
+
+fn tokenize_norm_words(norm: &str) -> Vec<String> {
+    norm.split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .map(|s| s.trim_matches('-').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn split_into_clauses(raw_text: &str) -> Vec<String> {
+    const NO_SPLIT_ABBREVS: &[&str] = &[
+        "no", "sr", "sl", "dr", "mr", "mrs", "ms", "dt", "ref", "advt", "govt", "dept", "sec",
+        "para", "art", "ltd", "pvt", "rs", "etc", "viz", "vs", "st", "mt", "s.o", "o.a", "w.e.f",
+    ];
+    let mut clauses = Vec::new();
+    for raw_line in raw_text.lines() {
+        let line = MULTI_SPACE_RE.replace_all(raw_line.trim(), " ").into_owned();
+        if line.is_empty() {
+            continue;
+        }
+        // First split flattened mid-line numbered items like "... cancelled 2. UPSC ESE ..."
+        let bytes = line.as_bytes();
+        let mut line_parts: Vec<&str> = Vec::new();
+        let mut start = 0usize;
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit()
+                && bytes[i - 1] == b' '
+                && i > start + 8
+            {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_digit() && j - i < 2 {
+                    j += 1;
+                }
+                if j + 2 < bytes.len()
+                    && (bytes[j] == b'.' || bytes[j] == b')')
+                    && bytes[j + 1] == b' '
+                    && (bytes[j + 2].is_ascii_uppercase() || bytes[j + 2] == b'(')
+                {
+                    let seg = line[start..i].trim();
+                    if !seg.is_empty() {
+                        line_parts.push(seg);
+                    }
+                    start = i;
+                    i = j + 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        let tail = line[start..].trim();
+        if !tail.is_empty() {
+            line_parts.push(tail);
+        }
+
+        // Next split each part into sentences and major clause separators.
+        for part in line_parts {
+            let pbytes = part.as_bytes();
+            let mut s_start = 0usize;
+            let mut idx = 0usize;
+            while idx < pbytes.len() {
+                let ch = pbytes[idx];
+                if (ch == b'.' || ch == b'!' || ch == b'?')
+                    && idx + 1 < pbytes.len()
+                    && pbytes[idx + 1] == b' '
+                {
+                    let before = &part[s_start..idx];
+                    let last_tok = before
+                        .split_whitespace()
+                        .next_back()
+                        .unwrap_or("")
+                        .trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
+                    let last_low = last_tok.to_ascii_lowercase();
+                    let is_abbrev = last_tok.len() <= 1
+                        || last_tok.chars().all(|c| c.is_ascii_digit())
+                        || NO_SPLIT_ABBREVS.contains(&last_low.as_str())
+                        || (last_tok.len() <= 3 && last_tok.contains('.'));
+                    if !is_abbrev && before.trim().len() >= 10 {
+                        let sent = part[s_start..=idx].trim();
+                        if !sent.is_empty() {
+                            clauses.push(sent.to_string());
+                        }
+                        s_start = idx + 2;
+                        idx += 2;
+                        continue;
+                    }
+                } else if ch == b';' && idx + 1 < pbytes.len() && pbytes[idx + 1] == b' ' {
+                    let left = part[s_start..idx].trim();
+                    let right = part[idx + 2..].trim();
+                    if left.len() >= 12 && right.len() >= 12 {
+                        clauses.push(left.to_string());
+                        s_start = idx + 2;
+                        idx += 2;
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+            let rem = part[s_start..].trim();
+            if !rem.is_empty() {
+                clauses.push(rem.to_string());
+            }
+        }
+    }
+
+    // Split contrast clauses ("While X is cancelled, Y was conducted..." / "..., whereas ...")
+    let mut final_clauses = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        let lower = clause.to_ascii_lowercase();
+        let mut split_done = false;
+        for sep in [", whereas ", ", while ", ", however, "] {
+            if let Some(pos) = lower.find(sep) {
+                let left = clause[..pos].trim();
+                let right = clause[pos + sep.len()..].trim();
+                if left.len() >= 12 && right.len() >= 12 {
+                    final_clauses.push(left.to_string());
+                    final_clauses.push(right.to_string());
+                    split_done = true;
+                    break;
+                }
+            }
+        }
+        if !split_done && (lower.starts_with("while ") || lower.starts_with("whereas ")) {
+            if let Some(pos) = clause.find(", ") {
+                let left = clause[..pos].trim();
+                let right = clause[pos + 2..].trim();
+                if left.len() >= 15 && right.len() >= 12 {
+                    final_clauses.push(left.to_string());
+                    final_clauses.push(right.to_string());
+                    split_done = true;
+                }
+            }
+        }
+        if !split_done {
+            final_clauses.push(clause);
+        }
+    }
+    final_clauses
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExamStage {
+    Prelim,
+    Main,
+    Tier1,
+    Tier2,
+    Paper1,
+    Paper2,
+}
+
+fn detect_exam_stages(norm: &str) -> Vec<ExamStage> {
+    let mut out = Vec::new();
+    let has = |tok: &str| match_token_in_norm(tok, norm).is_some();
+    if has("preliminary") || has("prelims") || has("prelim") {
+        out.push(ExamStage::Prelim);
+    }
+    if has("main examination") || has("mains") || has("(main)") || has("main exam") {
+        out.push(ExamStage::Main);
+    }
+    if has("tier-i") || has("tier i") || has("tier-1") || has("tier 1") {
+        out.push(ExamStage::Tier1);
+    }
+    if has("tier-ii") || has("tier ii") || has("tier-2") || has("tier 2") {
+        out.push(ExamStage::Tier2);
+    }
+    if has("paper-i") || has("paper i") || has("paper-1") || has("paper 1") {
+        out.push(ExamStage::Paper1);
+    }
+    if has("paper-ii") || has("paper ii") || has("paper-2") || has("paper 2") {
+        out.push(ExamStage::Paper2);
+    }
+    out
+}
+
+fn stages_conflict(target_stages: &[ExamStage], clause_stages: &[ExamStage]) -> bool {
+    if target_stages.is_empty() || clause_stages.is_empty() {
+        return false;
+    }
+    let pairs = [
+        (ExamStage::Prelim, ExamStage::Main),
+        (ExamStage::Tier1, ExamStage::Tier2),
+        (ExamStage::Paper1, ExamStage::Paper2),
+    ];
+    for &(a, b) in &pairs {
+        if target_stages.contains(&a) && !target_stages.contains(&b) && clause_stages.contains(&b) && !clause_stages.contains(&a) {
+            return true;
+        }
+        if target_stages.contains(&b) && !target_stages.contains(&a) && clause_stages.contains(&a) && !clause_stages.contains(&b) {
+            return true;
+        }
+    }
+    false
+}
+
+struct ExamScopeAnchors {
+    primary_phrases: Vec<String>,
+    distinctive_words: Vec<String>,
+    all_target_words: Vec<String>,
+    authority_words: Vec<String>,
+    distinctive_outcome_tokens: Vec<String>,
+    target_stages: Vec<ExamStage>,
+}
+
+impl ExamScopeAnchors {
+    fn build(
+        exam_name: &str,
+        exam_slug: &str,
+        cycle_or_stage: &str,
+        authority: &str,
+        outcome_tokens: &[String],
+    ) -> Self {
+        let norm_exam = norm_search(exam_name);
+        let norm_cycle = norm_search(cycle_or_stage);
+        let norm_auth = norm_search(authority);
+
+        let mut authority_words: Vec<String> = tokenize_norm_words(&norm_auth)
+            .into_iter()
+            .filter(|w| !is_generic_exam_word(w))
+            .collect();
+        authority_words.sort();
+        authority_words.dedup();
+
+        let mut primary_phrases: Vec<String> = Vec::new();
+        let mut push_phrase = |raw: &str| {
+            let p = norm_search(raw);
+            if p.len() < 3 || PURE_DATE_OR_NUM_RE.is_match(&p) {
+                return;
+            }
+            let p_words: Vec<String> = tokenize_norm_words(&p)
+                .into_iter()
+                .filter(|w| !is_generic_exam_word(w))
+                .collect();
+            if p_words.is_empty() {
+                return;
+            }
+            // Never allow a bare authority acronym/word alone (e.g., "upsc", "ssc", "ibps") as
+            // a primary exam phrase — shared authority notices print it on every exam's line.
+            if p_words.len() == 1 && authority_words.contains(&p_words[0]) {
+                return;
+            }
+            if !primary_phrases.contains(&p) {
+                primary_phrases.push(p);
+            }
+        };
+
+        if norm_exam != "public examination" {
+            push_phrase(exam_name);
+            // Core title before em-dash / en-dash / colon / parenthetical
+            for sep in ["—", "–", " - ", ":"] {
+                if let Some((head, _)) = exam_name.split_once(sep) {
+                    push_phrase(head);
+                }
+            }
+            // Parenthetical/bracketed acronyms or short exam names inside exam_name
+            for caps in PAREN_CONTENT_RE.captures_iter(exam_name) {
+                if let Some(m) = caps.get(1) {
+                    let inner = m.as_str().trim();
+                    if inner.chars().count() >= 3 && !PURE_DATE_OR_NUM_RE.is_match(inner) {
+                        push_phrase(inner);
+                    }
+                }
+            }
+            // Hyphenated compound exam identifiers like UGC-NET, NEET-UG, JEE-Main, CSIR-NET
+            for tok in tokenize_norm_words(&norm_exam) {
+                if tok.contains('-')
+                    && tok.chars().count() >= 4
+                    && tok.chars().any(|c| c.is_alphabetic())
+                    && !is_generic_exam_word(&tok)
+                {
+                    push_phrase(&tok);
+                    push_phrase(&tok.replace('-', " "));
+                }
+            }
+        }
+        let slug_phrase = exam_slug.replace('-', " ");
+        if slug_phrase.split_whitespace().count() >= 2 {
+            push_phrase(&slug_phrase);
+        }
+
+        let mut all_exam_words: Vec<String> = Vec::new();
+        for tok in tokenize_norm_words(&norm_exam) {
+            if !is_generic_exam_word(&tok) {
+                all_exam_words.push(tok.clone());
+                if tok.contains('-') {
+                    for sub in tok.split('-') {
+                        if !is_generic_exam_word(sub) {
+                            all_exam_words.push(sub.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        all_exam_words.sort();
+        all_exam_words.dedup();
+
+        // Remove words that belong solely to the conducting authority if other exam words remain.
+        let non_auth_words: Vec<String> = all_exam_words
+            .iter()
+            .filter(|w| !authority_words.contains(w))
+            .cloned()
+            .collect();
+        let distinctive_words = if non_auth_words.is_empty() {
+            all_exam_words.clone()
+        } else {
+            non_auth_words
+        };
+
+        let mut all_target_words = all_exam_words;
+        for tok in tokenize_norm_words(&norm_cycle) {
+            if !is_generic_exam_word(&tok) && !all_target_words.contains(&tok) {
+                all_target_words.push(tok);
+            }
+        }
+
+        let mut distinctive_outcome_tokens = Vec::new();
+        for tok in outcome_tokens {
+            let nt = norm_search(tok);
+            if nt.len() < 3 || PURE_DATE_OR_NUM_RE.is_match(&nt) {
+                continue;
+            }
+            let non_gen: Vec<String> = tokenize_norm_words(&nt)
+                .into_iter()
+                .filter(|w| !is_generic_exam_word(w) && !authority_words.contains(w))
+                .collect();
+            if !non_gen.is_empty() && !distinctive_outcome_tokens.contains(&nt) {
+                distinctive_outcome_tokens.push(nt);
+            }
+        }
+
+        let combined_stage_src = format!("{norm_exam} {norm_cycle}");
+        let target_stages = detect_exam_stages(&combined_stage_src);
+
+        Self {
+            primary_phrases,
+            distinctive_words,
+            all_target_words,
+            authority_words,
+            distinctive_outcome_tokens,
+            target_stages,
+        }
+    }
+
+    fn unit_mentions_target(&self, norm_u: &str) -> bool {
+        let clause_stages = detect_exam_stages(norm_u);
+        if stages_conflict(&self.target_stages, &clause_stages) {
+            return false;
+        }
+        if self
+            .primary_phrases
+            .iter()
+            .any(|p| match_token_in_norm(p, norm_u).is_some())
+        {
+            return true;
+        }
+        if !self.distinctive_words.is_empty() {
+            let hits = self
+                .distinctive_words
+                .iter()
+                .filter(|w| match_token_in_norm(w, norm_u).is_some())
+                .count();
+            let needed = if self.distinctive_words.len() == 1 { 1 } else { 2 };
+            if hits >= needed {
+                return true;
+            }
+        }
+        self.distinctive_outcome_tokens
+            .iter()
+            .any(|t| match_token_in_norm(t, norm_u).is_some())
+            && !self.unit_names_other_exam(norm_u)
+    }
+
+    fn unit_names_other_exam(&self, norm_u: &str) -> bool {
+        let clause_stages = detect_exam_stages(norm_u);
+        if stages_conflict(&self.target_stages, &clause_stages) {
+            return true;
+        }
+        for m in EXAM_SUBJECT_ANCHOR_RE.find_iter(norm_u) {
+            let before = &norm_u[..m.start()];
+            let window: Vec<&str> = before
+                .rsplit([':', ';', ',', '(', ')', '.'])
+                .next()
+                .unwrap_or(before)
+                .split_whitespace()
+                .rev()
+                .take(6)
+                .collect();
+            for raw_tok in window {
+                let tok = raw_tok.trim_matches(|c: char| !(c.is_alphanumeric() || c == '-'));
+                if is_generic_exam_word(tok) {
+                    continue;
+                }
+                if self.all_target_words.iter().any(|w| w == tok)
+                    || self.authority_words.iter().any(|w| w == tok)
+                {
+                    continue;
+                }
+                // Check hyphen subparts against target/authority words
+                if tok.contains('-')
+                    && tok.split('-').all(|sub| {
+                        is_generic_exam_word(sub)
+                            || self.all_target_words.iter().any(|w| w == sub)
+                            || self.authority_words.iter().any(|w| w == sub)
+                    })
+                {
+                    continue;
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn scope_outcome_text_for_exam(
+    outcome_segments: &[TextSegment],
+    outcome_page_hint: Option<u32>,
+    outcome_tokens: &[String],
+    exam_name: &str,
+    exam_slug: &str,
+    cycle_or_stage: &str,
+    authority: &str,
+) -> String {
+    if outcome_segments.is_empty() {
+        return String::new();
+    }
+
+    let norm_outcome_tokens: Vec<String> = outcome_tokens
+        .iter()
+        .map(|t| norm_search(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    // Step 1: Segment/page-level scoping.
+    let selected_segments: Vec<&TextSegment> = if outcome_segments.len() > 1 {
+        let page_only: Vec<&TextSegment> = outcome_page_hint
+            .map(|pg| {
+                outcome_segments
+                    .iter()
+                    .filter(|s| s.page == Some(pg))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let page_covers_all_tokens = !page_only.is_empty() && {
+            let page_combined = page_only
+                .iter()
+                .map(|s| s.norm_text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            norm_outcome_tokens
+                .iter()
+                .all(|t| match_token_in_norm(t, &page_combined).is_some())
+        };
+        if page_covers_all_tokens {
+            page_only
+        } else {
+            let hit_segs: Vec<&TextSegment> = outcome_segments
+                .iter()
+                .filter(|s| {
+                    norm_outcome_tokens
+                        .iter()
+                        .any(|t| match_token_in_norm(t, &s.norm_text).is_some())
+                })
+                .collect();
+            if hit_segs.is_empty() {
+                outcome_segments.iter().collect()
+            } else {
+                hit_segs
+            }
+        }
+    } else {
+        outcome_segments.iter().collect()
+    };
+
+    // Step 2: Within-segment clause/unit scoping so another exam's cancellation in a shared
+    // notice never leaks into the target exam's cross-check.
+    let anchors = ExamScopeAnchors::build(
+        exam_name,
+        exam_slug,
+        cycle_or_stage,
+        authority,
+        outcome_tokens,
+    );
+
+    let mut all_units: Vec<String> = Vec::new();
+    for seg in &selected_segments {
+        all_units.extend(split_into_clauses(&seg.raw_text));
+    }
+    if all_units.len() <= 1 {
+        return selected_segments
+            .iter()
+            .map(|s| s.raw_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let norms: Vec<String> = all_units.iter().map(|u| norm_search(u)).collect();
+    let target_flags: Vec<bool> = norms
+        .iter()
+        .map(|n| anchors.unit_mentions_target(n))
+        .collect();
+
+    if !target_flags.iter().any(|&f| f) {
+        // Notice does not print the exam's distinctive name in any clause; keep the
+        // Step-1 page-scoped text so generic single-exam notices are still cross-checked.
+        return selected_segments
+            .iter()
+            .map(|s| s.raw_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let mut scoped: Vec<&str> = Vec::new();
+    let mut in_target_scope = false;
+    for (i, unit) in all_units.iter().enumerate() {
+        if target_flags[i] {
+            in_target_scope = true;
+            scoped.push(unit.as_str());
+        } else {
+            let starts_list = LIST_ITEM_PREFIX_RE.is_match(norms[i].trim_start());
+            if starts_list || anchors.unit_names_other_exam(&norms[i]) {
+                in_target_scope = false;
+            } else if in_target_scope {
+                scoped.push(unit.as_str());
+            }
+        }
+    }
+
+    if scoped.is_empty() {
+        selected_segments
+            .iter()
+            .map(|s| s.raw_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        scoped.join("\n")
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TextSegment {
     doc_role: &'static str,
@@ -1717,11 +2318,32 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let scheduled_date_iso = sched_dt.format("%Y-%m-%d").to_string();
     let actual_or_event_date_iso = event_dt.format("%Y-%m-%d").to_string();
     let delay_days = parse_optional_nonneg_int(spec.get("delay_days"), MAX_DELAY_DAYS);
-    let explicit_conduct_dt = parse_iso_date(spec.get("conduct_date"));
-    let explicit_notice_dt = parse_iso_date(
-        spec.get("notice_date")
-            .or_else(|| spec.get("outcome_publication_date")),
-    );
+    let conduct_date_raw = spec.get("conduct_date");
+    let explicit_conduct_dt = parse_iso_date(conduct_date_raw);
+    if conduct_date_raw.is_some_and(|v| !v.is_null() && v.as_str().map(str::trim) != Some(""))
+        && explicit_conduct_dt.is_none()
+    {
+        return Ok(make_unevaluable(
+            meta,
+            "invalid_exam_dates",
+            format!("P9 unevaluable ({case_key}): conduct_date must be a valid YYYY-MM-DD date when provided."),
+            &case_key,
+        ));
+    }
+    let notice_date_raw = spec
+        .get("notice_date")
+        .or_else(|| spec.get("outcome_publication_date"));
+    let explicit_notice_dt = parse_iso_date(notice_date_raw);
+    if notice_date_raw.is_some_and(|v| !v.is_null() && v.as_str().map(str::trim) != Some(""))
+        && explicit_notice_dt.is_none()
+    {
+        return Ok(make_unevaluable(
+            meta,
+            "invalid_exam_dates",
+            format!("P9 unevaluable ({case_key}): notice_date / outcome_publication_date must be a valid YYYY-MM-DD date when provided."),
+            &case_key,
+        ));
+    }
     let conduct_dt = explicit_conduct_dt.unwrap_or_else(|| {
         if disruption_type == "flawless_conduct"
             && event_dt != sched_dt
@@ -1742,6 +2364,82 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let conduct_date_iso = conduct_dt.format("%Y-%m-%d").to_string();
     let outcome_publication_date_iso =
         outcome_publication_dt.map(|d| d.format("%Y-%m-%d").to_string());
+
+    // D-10 temporal guard: reject notices dated after as_of_date (and never clear a
+    // flawless_conduct exam whose conduct date or confirming notice date exceeds as_of_date).
+    let effective_as_of = as_of_dt.unwrap_or(win_end);
+    if let Some(nd) = explicit_notice_dt {
+        if nd > effective_as_of {
+            meta.insert("notice_date".into(), json!(nd.format("%Y-%m-%d").to_string()));
+            return Ok(make_unevaluable(
+                meta,
+                "notice_date_after_as_of_date",
+                format!(
+                    "P9 unevaluable ({case_key}): notice_date ({}) is after audit as_of_date ({}).",
+                    nd.format("%Y-%m-%d"),
+                    effective_as_of.format("%Y-%m-%d"),
+                ),
+                &case_key,
+            ));
+        }
+    }
+    if disruption_type == "flawless_conduct" {
+        if let Some(nd) = outcome_publication_dt {
+            if nd > effective_as_of {
+                meta.insert(
+                    "outcome_publication_date".into(),
+                    json!(nd.format("%Y-%m-%d").to_string()),
+                );
+                return Ok(make_unevaluable(
+                    meta,
+                    "notice_date_after_as_of_date",
+                    format!(
+                        "P9 unevaluable ({case_key}): flawless_conduct cannot clear using post-conduct notice dated {} after audit as_of_date ({}).",
+                        nd.format("%Y-%m-%d"),
+                        effective_as_of.format("%Y-%m-%d"),
+                    ),
+                    &case_key,
+                ));
+            }
+        }
+        if event_dt > effective_as_of {
+            return Ok(make_unevaluable(
+                meta,
+                "notice_date_after_as_of_date",
+                format!(
+                    "P9 unevaluable ({case_key}): flawless_conduct actual_or_event_date ({}) is after audit as_of_date ({}).",
+                    event_dt.format("%Y-%m-%d"),
+                    effective_as_of.format("%Y-%m-%d"),
+                ),
+                &case_key,
+            ));
+        }
+        if conduct_dt > effective_as_of || sched_dt > effective_as_of {
+            return Ok(make_unevaluable(
+                meta,
+                "conduct_date_after_as_of_date",
+                format!(
+                    "P9 unevaluable ({case_key}): flawless_conduct scheduled/conduct date ({}) is after audit as_of_date ({}).",
+                    conduct_dt.max(sched_dt).format("%Y-%m-%d"),
+                    effective_as_of.format("%Y-%m-%d"),
+                ),
+                &case_key,
+            ));
+        }
+    } else if disruption_type == "cancelled_after_conduct"
+        && explicit_conduct_dt.is_some_and(|cd| cd > effective_as_of)
+    {
+        return Ok(make_unevaluable(
+            meta,
+            "conduct_date_after_as_of_date",
+            format!(
+                "P9 unevaluable ({case_key}): conduct_date ({}) is after audit as_of_date ({}).",
+                conduct_date_iso,
+                effective_as_of.format("%Y-%m-%d"),
+            ),
+            &case_key,
+        ));
+    }
     let affected_candidates_count =
         parse_optional_nonneg_int(spec.get("affected_candidates_count"), MAX_CANDIDATES_COUNT);
     let affected_candidates_basis = {
@@ -1766,12 +2464,17 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
     let is_anchor_case = spec.get("is_anchor_case") == Some(&Value::Bool(true));
 
-    // Cross-check declared disruption_type against verified outcome evidence text.
-    let verified_outcome_text = outcome_segments
-        .iter()
-        .map(|s| s.raw_text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Cross-check declared disruption_type against exam-scoped verified outcome evidence text
+    // so cancellation/disruption language about a different exam in a shared notice never leaks.
+    let verified_outcome_text = scope_outcome_text_for_exam(
+        outcome_segments,
+        outcome_page_hint,
+        &outcome_tokens,
+        &exam_name,
+        &exam_slug,
+        &cycle_or_stage,
+        &authority,
+    );
     let declared_disruption_type = disruption_type.clone();
     let (resolved_disruption_type, label_conflict, label_conflict_reason) =
         crosscheck_disruption_against_evidence(
@@ -2488,5 +3191,369 @@ mod tests {
             "clearance summary must not report notice date as conduct date: {summary}"
         );
         assert!(!summary.contains("conducted as scheduled on 2025-05-15"));
+    }
+
+    #[test]
+    fn rejects_clearance_and_notices_dated_after_as_of_date() {
+        // D-10: Flawless conduct clearance citing a notice dated after as_of_date (like task 0283)
+        // must fail closed as unevaluable rather than clearing.
+        let mut spec = base_spec("flawless_conduct", "none_flawless", false);
+        spec.insert("scheduled_date".into(), json!("2026-11-14"));
+        spec.insert("conduct_date".into(), json!("2026-11-14"));
+        spec.insert("actual_or_event_date".into(), json!("2026-12-31"));
+        spec.insert("notice_date".into(), json!("2026-12-31"));
+        spec.insert("delay_days".into(), json!(0));
+        spec.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["14th November 2026", "Notification"]),
+        );
+        spec.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["31st December 2026", "merit"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("as_of_date".into(), json!("2026-11-28"));
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec.clone()));
+        let recs = vec![page_rec(
+            "primary",
+            "Official Notification dated 14th November 2026 regarding merit list valid up to 31st December 2026.",
+            None,
+        )];
+        let out = run_p9(&recs, &ctx).expect("run_p9");
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(
+            out.engine_meta.get("reason"),
+            Some(&json!("notice_date_after_as_of_date"))
+        );
+
+        // Even without explicit notice_date, flawless_conduct with event_date > as_of_date fails closed.
+        let mut spec_implicit = spec.clone();
+        spec_implicit.remove("notice_date");
+        let mut ctx_implicit = Map::new();
+        ctx_implicit.insert("as_of_date".into(), json!("2026-11-28"));
+        ctx_implicit.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_implicit),
+        );
+        let out_implicit = run_p9(&recs, &ctx_implicit).expect("run_p9 implicit");
+        assert_eq!(out_implicit.cleared_count, 0);
+        assert_eq!(out_implicit.unevaluable_count, 1);
+        assert_eq!(
+            out_implicit.engine_meta.get("reason"),
+            Some(&json!("notice_date_after_as_of_date"))
+        );
+
+        // Flawless conduct with conduct_date > as_of_date fails closed as conduct_date_after_as_of_date.
+        let mut spec_future_conduct = base_spec("flawless_conduct", "none_flawless", false);
+        spec_future_conduct.insert("scheduled_date".into(), json!("2025-05-20"));
+        spec_future_conduct.insert("actual_or_event_date".into(), json!("2025-05-20"));
+        spec_future_conduct.insert("delay_days".into(), json!(0));
+        spec_future_conduct.insert("schedule_evidence_tokens".into(), json!(["UGC-NET", "20.05.2025"]));
+        spec_future_conduct.insert("outcome_evidence_tokens".into(), json!(["UGC-NET", "20.05.2025"]));
+        let mut ctx_future = Map::new();
+        ctx_future.insert("as_of_date".into(), json!("2025-05-10"));
+        ctx_future.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_future_conduct),
+        );
+        let recs_future = vec![page_rec(
+            "primary",
+            "Official notice for UGC-NET scheduled on 20.05.2025 conducted smoothly.",
+            None,
+        )];
+        let out_future = run_p9(&recs_future, &ctx_future).expect("run_p9 future conduct");
+        assert_eq!(out_future.cleared_count, 0);
+        assert_eq!(out_future.unevaluable_count, 1);
+        assert_eq!(
+            out_future.engine_meta.get("reason"),
+            Some(&json!("notice_date_after_as_of_date"))
+        );
+
+        // Disrupted exam postponed to a future date (actual_or_event_date > as_of_date) via a
+        // notice published BEFORE as_of_date still evaluates normally!
+        let mut spec_postponed = base_spec("postponed", "administrative_or_logistical", false);
+        spec_postponed.insert("scheduled_date".into(), json!("2026-11-02"));
+        spec_postponed.insert("actual_or_event_date".into(), json!("2026-12-15"));
+        spec_postponed.insert("notice_date".into(), json!("2026-10-15"));
+        spec_postponed.insert("schedule_evidence_tokens".into(), json!(["UGC-NET", "02.11.2026"]));
+        spec_postponed.insert("outcome_evidence_tokens".into(), json!(["UGC-NET", "15.12.2026"]));
+        let mut ctx_postponed = Map::new();
+        ctx_postponed.insert("as_of_date".into(), json!("2026-11-28"));
+        ctx_postponed.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_postponed),
+        );
+        let recs_postponed = vec![page_rec(
+            "primary",
+            "Public Notice dated 15.10.2026: UGC-NET scheduled on 02.11.2026 is postponed to 15.12.2026.",
+            None,
+        )];
+        let out_postponed = run_p9(&recs_postponed, &ctx_postponed).expect("run_p9 postponed");
+        assert_eq!(out_postponed.leads.len(), 1);
+        assert_eq!(out_postponed.unevaluable_count, 0);
+    }
+
+    #[test]
+    fn shared_notice_cancellation_of_other_exam_does_not_leak_into_target_exam() {
+        // D-34 Case 1: Single-page numbered shared notice where Exam A is cancelled and Exam B
+        // (target) was conducted flawlessly -> Exam B MUST clear!
+        let mut spec_flawless = base_spec("flawless_conduct", "none_flawless", false);
+        spec_flawless.insert("exam_name".into(), json!("UGC-NET June 2024"));
+        spec_flawless.insert("exam_slug".into(), json!("ugc-net"));
+        spec_flawless.insert("secondary_role".into(), json!("outcome_document"));
+        spec_flawless.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "19.06.2024"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_flawless.clone()),
+        );
+        let shared_numbered = vec![
+            page_rec(
+                "primary",
+                "National Testing Agency Public Notice: UGC-NET examination scheduled on 18.06.2024 across India.",
+                None,
+            ),
+            page_rec(
+                "secondary",
+                "NTA Consolidated Press Release dated 19.06.2024:\n1. CSIR-NET 2024 examination is hereby cancelled with immediate effect.\n2. UGC-NET June 2024 examination was conducted smoothly across all centres and results are declared.",
+                None,
+            ),
+        ];
+        let out1 = run_p9(&shared_numbered, &ctx).expect("run_p9 shared numbered");
+        assert_eq!(out1.cleared_count, 1, "CSIR-NET cancellation must not flip UGC-NET to conflict: {:?}", out1.engine_meta);
+        assert_eq!(out1.unevaluable_count, 0);
+
+        // D-34 Case 2: Reversed order prose on same page (Target flawless first, Other exam cancelled second).
+        let shared_prose_rev = vec![
+            page_rec(
+                "primary",
+                "National Testing Agency Public Notice: UGC-NET examination scheduled on 18.06.2024 across India.",
+                None,
+            ),
+            page_rec(
+                "secondary",
+                "NTA Press Release dated 19.06.2024: The UGC-NET June 2024 examination was conducted smoothly across all centres. Separately, the CSIR-NET 2024 examination stands cancelled with immediate effect.",
+                None,
+            ),
+        ];
+        let out2 = run_p9(&shared_prose_rev, &ctx).expect("run_p9 shared prose rev");
+        assert_eq!(out2.cleared_count, 1, "Trailing CSIR-NET cancellation must not leak into UGC-NET: {:?}", out2.engine_meta);
+        assert_eq!(out2.unevaluable_count, 0);
+
+        // D-34 Case 3: Multi-page shared notice where Page 1 cancels Exam A and Page 2 clears Exam B.
+        let mut spec_multipage = spec_flawless;
+        spec_multipage.insert(
+            "record_selector".into(),
+            json!({"schedule_page": 1, "outcome_page": 2}),
+        );
+        let mut ctx_mp = Map::new();
+        ctx_mp.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_multipage),
+        );
+        let mut page2 = page_rec(
+            "secondary",
+            "Press Release dated 19.06.2024: UGC-NET June 2024 was conducted smoothly across 317 cities.",
+            None,
+        );
+        page2.insert("page".into(), json!(2));
+        let multipage_recs = vec![
+            page_rec(
+                "primary",
+                "National Testing Agency Public Notice: UGC-NET examination scheduled on 18.06.2024 across India.",
+                None,
+            ),
+            page_rec(
+                "secondary",
+                "Notice: CSIR-NET 2024 examination is hereby cancelled with immediate effect due to administrative reasons.",
+                None,
+            ),
+            page2,
+        ];
+        let out3 = run_p9(&multipage_recs, &ctx_mp).expect("run_p9 multipage");
+        assert_eq!(out3.cleared_count, 1, "Page 1 cancellation must not leak onto Page 2 exam");
+        assert_eq!(out3.unevaluable_count, 0);
+
+        // D-34 Case 4: Shared UPSC notice where CBI DSP LDCE stands withdrawn while UPSC ESE
+        // Prelims 2025 is delayed/revised without an explicit 'postponed' keyword -> ESE Prelims
+        // must NOT be wrongly reclassified to cancelled_before_conduct!
+        let mut spec_ese = base_spec("delayed", "administrative_or_logistical", false);
+        spec_ese.insert(
+            "exam_name".into(),
+            json!("UPSC Engineering Services (Preliminary) Examination, 2025"),
+        );
+        spec_ese.insert("exam_slug".into(), json!("upsc-ese-prelims"));
+        spec_ese.insert(
+            "authority".into(),
+            json!("Union Public Service Commission (UPSC)"),
+        );
+        spec_ese.insert("secondary_role".into(), json!("outcome_document"));
+        spec_ese.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["Engineering Services", "18.06.2024"]),
+        );
+        spec_ese.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["inclusion of IRMS in ESE, 2025", "08.06.2025"]),
+        );
+        let mut ctx_ese = Map::new();
+        ctx_ese.insert("auditing_government_exams".into(), Value::Object(spec_ese));
+        let shared_upsc = vec![
+            page_rec(
+                "primary",
+                "UPSC Calendar: Engineering Services (Preliminary) Examination scheduled on 18.06.2024.",
+                None,
+            ),
+            page_rec(
+                "secondary",
+                "UPSC Programme Update:\n1. CBI (DSP) LDCE, 2024 recruitment notification stands withdrawn with immediate effect.\n2. Engineering Services (Preliminary) Examination, 2025: inclusion of IRMS in ESE, 2025 shifted conduct to 08.06.2025.",
+                None,
+            ),
+        ];
+        let out4 = run_p9(&shared_upsc, &ctx_ese).expect("run_p9 shared upsc");
+        assert_eq!(out4.leads.len(), 1);
+        assert_eq!(
+            out4.leads[0].anomaly_metrics.get("disruption_type"),
+            Some(&json!("delayed")),
+            "CBI LDCE withdrawal must not reclassify ESE Prelims to cancelled_before_conduct"
+        );
+        assert_eq!(
+            out4.leads[0].anomaly_metrics.get("label_conflict_detected"),
+            Some(&json!(false))
+        );
+
+        // D-34 Case 5 (Negative control): Genuine single-exam multi-sentence cancellation STILL
+        // fails closed as disruption_label_evidence_conflict via anaphoric continuation!
+        let mut spec_genuine = base_spec("flawless_conduct", "none_flawless", false);
+        spec_genuine.insert("secondary_role".into(), json!("outcome_document"));
+        spec_genuine.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "19.06.2024"]),
+        );
+        let mut ctx_gen = Map::new();
+        ctx_gen.insert("auditing_government_exams".into(), Value::Object(spec_genuine));
+        let genuine_cancel = vec![
+            page_rec(
+                "primary",
+                "National Testing Agency Public Notice: UGC-NET examination scheduled on 18.06.2024 across India.",
+                None,
+            ),
+            page_rec(
+                "secondary",
+                "PUBLIC NOTICE — UGC-NET JUNE 2024 (Dated 19.06.2024).\nThe examination is hereby cancelled with immediate effect and will be conducted afresh.",
+                None,
+            ),
+        ];
+        let out5 = run_p9(&genuine_cancel, &ctx_gen).expect("run_p9 genuine cancel");
+        assert_eq!(out5.cleared_count, 0);
+        assert_eq!(out5.unevaluable_count, 1);
+        assert_eq!(
+            out5.engine_meta.get("reason"),
+            Some(&json!("disruption_label_evidence_conflict"))
+        );
+    }
+
+    #[test]
+    fn checked_in_p9_manifest_and_csv_satisfy_d10_and_d80_invariants() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest_path = root.join("projects/auditing-government-exams.json");
+        let csv_path = root.join("projects/auditing-government-exams/documents.csv");
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(&manifest_path).expect("read auditing-government-exams.json"),
+        )
+        .expect("parse auditing-government-exams.json");
+        let tasks = manifest
+            .get("tasks")
+            .and_then(Value::as_array)
+            .expect("tasks array");
+
+        // D-10: No flawless_conduct task in manifest may cite a conduct/notice/event date after as_of_date.
+        // D-80: No two tasks may duplicate identical (sha256, dates, schedule_tokens, outcome_tokens),
+        //       and duplicate IBPS Corrigendum-CRP-RRB-XIV-1.pdf must be absent from manifest & CSV.
+        let mut seen_sigs = std::collections::HashSet::new();
+        let mut seen_ibps_rrb_xiv = 0usize;
+        for task in tasks {
+            let tid = task.get("id").and_then(Value::as_str).unwrap_or("");
+            assert_ne!(
+                tid, "p9-union-ibps-common-recruitment-process-corrig-0459",
+                "duplicate IBPS task 0459 must be removed"
+            );
+            let payload = task.get("payload").and_then(Value::as_object).expect("payload");
+            let ctx = payload.get("context").and_then(Value::as_object).expect("ctx");
+            let spec = ctx
+                .get("auditing_government_exams")
+                .and_then(Value::as_object)
+                .expect("spec");
+
+            if payload.get("expected_sha256").and_then(Value::as_str)
+                == Some("ebbbffb1b0b04e74ecf2e57b1b8e92e1b3d3f1ba65d1f57d87c84c9a4a08ef92")
+            {
+                seen_ibps_rrb_xiv += 1;
+            }
+
+            let as_of = parse_iso_date(ctx.get("as_of_date")).expect("as_of_date");
+            if let Some(nd) = parse_iso_date(spec.get("notice_date")) {
+                assert!(
+                    nd <= as_of,
+                    "task {tid} has notice_date {nd} after as_of_date {as_of}"
+                );
+            }
+            if spec.get("disruption_type").and_then(Value::as_str) == Some("flawless_conduct") {
+                let ev = parse_iso_date(spec.get("actual_or_event_date")).expect("event_date");
+                let sd = parse_iso_date(spec.get("scheduled_date")).expect("sched_date");
+                assert!(
+                    ev <= as_of && sd <= as_of,
+                    "flawless_conduct task {tid} has date after as_of_date {as_of}"
+                );
+            }
+
+            let sig = (
+                payload
+                    .get("expected_sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                payload
+                    .get("secondary_expected_sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                spec.get("scheduled_date")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                spec.get("actual_or_event_date")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                spec.get("schedule_evidence_tokens").cloned(),
+                spec.get("outcome_evidence_tokens").cloned(),
+            );
+            assert!(
+                seen_sigs.insert(sig),
+                "duplicate P9 task signature detected at {tid}"
+            );
+        }
+        assert_eq!(
+            seen_ibps_rrb_xiv, 1,
+            "IBPS Corrigendum-CRP-RRB-XIV PDF must appear exactly once in manifest"
+        );
+
+        let csv_text = std::fs::read_to_string(&csv_path).expect("read documents.csv");
+        let sha_hits = csv_text
+            .lines()
+            .filter(|ln| {
+                ln.contains("ebbbffb1b0b04e74ecf2e57b1b8e92e1b3d3f1ba65d1f57d87c84c9a4a08ef92")
+            })
+            .count();
+        assert_eq!(
+            sha_hits, 1,
+            "IBPS Corrigendum-CRP-RRB-XIV SHA must appear exactly once in documents.csv"
+        );
+        assert!(!csv_text.contains("p9-doc-220c3200405f"));
     }
 }

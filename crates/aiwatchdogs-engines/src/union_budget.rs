@@ -1087,28 +1087,61 @@ fn read_rows<'a>(
     }
 }
 
-fn unmatched_allocations(estimates: &[&LineReading], actuals: &[&LineReading]) -> Vec<String> {
+fn pair_allocations<'a>(
+    estimates: &[&'a LineReading],
+    actuals: &[&'a LineReading],
+) -> (Vec<(&'a LineReading, &'a LineReading)>, Vec<String>) {
     if estimates.len() == 1 && actuals.len() == 1 {
-        return Vec::new();
+        let pairs = if estimates[0].values[COL_BUDGET_PREV].unwrap_or(0.0) > 0.0 {
+            vec![(estimates[0], actuals[0])]
+        } else {
+            Vec::new()
+        };
+        return (pairs, Vec::new());
     }
-    let mut unmatched_actuals: Vec<&LineReading> = actuals.to_vec();
-    let mut still_missing: Vec<&LineReading> = Vec::new();
 
-    for &row in estimates {
-        if row.values[COL_BUDGET_PREV].unwrap_or(0.0) <= 0.0 {
-            continue;
+    let funded_estimates: Vec<&'a LineReading> = estimates
+        .iter()
+        .copied()
+        .filter(|row| row.values[COL_BUDGET_PREV].unwrap_or(0.0) > 0.0)
+        .collect();
+    let mut unmatched_actuals: Vec<&'a LineReading> = actuals.to_vec();
+    let mut pairs: Vec<(&'a LineReading, &'a LineReading)> = Vec::new();
+    let mut after_pass1: Vec<&'a LineReading> = Vec::new();
+
+    // Pass 1: exact normalized name AND matching next-year common BE.
+    for row in funded_estimates {
+        let name = normalise_name(&row.name);
+        let est_common = row.values[COL_BUDGET].filter(|&v| v > 0.0);
+        if let Some(ec) = est_common {
+            if let Some(idx) = unmatched_actuals.iter().position(|act| {
+                normalise_name(&act.name) == name
+                    && act.values[COL_BUDGET_PREV].is_some_and(|v| (v - ec).abs() <= 0.01)
+            }) {
+                let act = unmatched_actuals.remove(idx);
+                pairs.push((row, act));
+                continue;
+            }
         }
+        after_pass1.push(row);
+    }
+
+    // Pass 2: exact normalized name.
+    let mut still_missing: Vec<&'a LineReading> = Vec::new();
+    for row in after_pass1 {
         let name = normalise_name(&row.name);
         if let Some(idx) = unmatched_actuals
             .iter()
             .position(|act| normalise_name(&act.name) == name)
         {
-            unmatched_actuals.remove(idx);
+            let act = unmatched_actuals.remove(idx);
+            pairs.push((row, act));
         } else {
             still_missing.push(row);
         }
     }
 
+    // Pass 3: matching next-year common BE (renamed component).
     let mut missing = Vec::new();
     for row in still_missing {
         if let Some(est_common) = row.values[COL_BUDGET] {
@@ -1117,14 +1150,42 @@ fn unmatched_allocations(estimates: &[&LineReading], actuals: &[&LineReading]) -
                     act.values[COL_BUDGET_PREV]
                         .is_some_and(|v| (v - est_common).abs() <= 0.01)
                 }) {
-                    unmatched_actuals.remove(idx);
+                    let act = unmatched_actuals.remove(idx);
+                    pairs.push((row, act));
                     continue;
                 }
             }
         }
         missing.push(row.number.clone());
     }
-    missing
+    (pairs, missing)
+}
+
+/// Funded estimate components whose actuals counterpart prints `'...'` (`None`) without
+/// meeting the METHODOLOGY.md nil-actual criteria (carried into next year in both statements
+/// with matching common figure, and revised estimate already cut to <= 25% of BE).
+fn unevaluable_nil_actual_components(
+    pairs: &[(&LineReading, &LineReading)],
+) -> Vec<String> {
+    let mut bad = Vec::new();
+    for &(est_row, act_row) in pairs {
+        if act_row.values[COL_ACTUAL].is_some() {
+            continue;
+        }
+        let comp_be = est_row.values[COL_BUDGET_PREV].unwrap_or(0.0);
+        if comp_be <= 0.0 {
+            continue;
+        }
+        let comp_re = est_row.values[COL_REVISED_PREV].unwrap_or(0.0);
+        let comp_carried = match (est_row.values[COL_BUDGET], act_row.values[COL_BUDGET_PREV]) {
+            (Some(ce), Some(ca)) => (ce - ca).abs() <= FIGURE_TOLERANCE,
+            _ => false,
+        };
+        if !comp_carried || comp_re > NIL_ACTUAL_MAX_REVISED_SHARE * comp_be {
+            bad.push(act_row.number.clone());
+        }
+    }
+    bad
 }
 
 fn column_sum(rows: &[&LineReading], column: usize) -> Option<f64> {
@@ -1476,7 +1537,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                     continue;
                 }
             }
-            let missing = unmatched_allocations(&est_rows, &act_rows);
+            let (matched_pairs, missing) = pair_allocations(&est_rows, &act_rows);
             if !missing.is_empty() {
                 unevaluable += 1;
                 reading_obj.insert("status".into(), Value::String("unevaluable".into()));
@@ -1527,17 +1588,24 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             let link_used = if both_printed { "name+figure" } else { "name" };
             reading_obj.insert("link".into(), Value::String(link_used.into()));
 
-            if column_sum(&act_rows, COL_ACTUAL).is_none()
-                && (!both_printed || revised > NIL_ACTUAL_MAX_REVISED_SHARE * budget_estimate)
-            {
+            let nil_actual_components = unevaluable_nil_actual_components(&matched_pairs);
+            let aggregate_nil_unevaluable = (column_sum(&act_rows, COL_ACTUAL).is_none()
+                || (est_rows.len() == 1
+                    && act_rows.len() > 1
+                    && act_rows.iter().any(|r| r.values[COL_ACTUAL].is_none())))
+                && (!both_printed || revised > NIL_ACTUAL_MAX_REVISED_SHARE * budget_estimate);
+            if !nil_actual_components.is_empty() || aggregate_nil_unevaluable {
                 unevaluable += 1;
                 reading_obj.insert("status".into(), Value::String("unevaluable".into()));
-                reading_obj.insert(
-                    "reason".into(),
-                    Value::String(
-                        "no actual is printed on this line although its revised estimate stood, so it may be printed under another line".into(),
-                    ),
-                );
+                let reason = if !nil_actual_components.is_empty() && act_rows.len() > 1 {
+                    format!(
+                        "no actual is printed on component line(s) {} although its revised estimate stood or it was not carried into the next year, so it may be printed under another line",
+                        nil_actual_components.join(", ")
+                    )
+                } else {
+                    "no actual is printed on this line although its revised estimate stood, so it may be printed under another line".to_string()
+                };
+                reading_obj.insert("reason".into(), Value::String(reason));
                 readings.push(Value::Object(reading_obj));
                 continue;
             }
@@ -1557,7 +1625,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 continue;
             }
             let unspent = round2(budget_estimate - actual);
-            let pct = unspent / budget_estimate * 100.0;
+            let pct = unspent * 100.0 / budget_estimate;
             let link_val = reading_obj
                 .get("link")
                 .and_then(Value::as_str)
@@ -1569,7 +1637,8 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             readings.push(Value::Object(reading_obj));
             audited_crore += budget_estimate;
 
-            if unspent < threshold_crore || pct <= threshold_pct {
+            // Inclusive thresholds per METHODOLOGY.md: at least threshold_pct (10%) and at least threshold_crore (1 Cr).
+            if unspent + 1e-9 < threshold_crore || pct + 1e-9 < threshold_pct {
                 cleared += 1;
                 continue;
             }
@@ -1650,7 +1719,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 fiscal_year: format!("FY{year}"),
                 monetary_exposure_inr: unspent * CRORE,
                 severity: severity_for(pct, unspent),
-                rule_triggered: format!("UB1-ACTUAL-BELOW-BE>{threshold_pct:.0}%"),
+                rule_triggered: format!("UB1-ACTUAL-BELOW-BE>={threshold_pct:.0}%"),
                 anomaly_metrics: metrics,
                 citations: cites,
                 benign_explanations: BENIGN_ACTUAL.iter().map(|s| (*s).to_string()).collect(),
@@ -1665,7 +1734,14 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }
 
         // Estimates stage only (BE vs RE)
-        if revised_printed.is_none() && column_sum(&est_rows, COL_BUDGET).is_none() {
+        let missing_re_uncarried = est_rows.iter().any(|row| {
+            row.values[COL_BUDGET_PREV].unwrap_or(0.0) > 0.0
+                && row.values[COL_REVISED_PREV].is_none()
+                && row.values[COL_BUDGET].is_none()
+        });
+        if (revised_printed.is_none() && column_sum(&est_rows, COL_BUDGET).is_none())
+            || missing_re_uncarried
+        {
             unevaluable += 1;
             reading_obj.insert("status".into(), Value::String("unevaluable".into()));
             reading_obj.insert(
@@ -1678,13 +1754,14 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             continue;
         }
         let cut = round2(budget_estimate - revised);
-        let pct = cut / budget_estimate * 100.0;
+        let pct = cut * 100.0 / budget_estimate;
         reading_obj.insert("revised_cut".into(), json!(cut));
         reading_obj.insert("revised_cut_pct".into(), json!(round2(pct)));
         readings.push(Value::Object(reading_obj));
         audited_crore += budget_estimate;
 
-        if cut < threshold_crore || pct <= threshold_pct {
+        // Inclusive thresholds per METHODOLOGY.md: at least threshold_pct (10%) and at least threshold_crore (1 Cr).
+        if cut + 1e-9 < threshold_crore || pct + 1e-9 < threshold_pct {
             cleared += 1;
             continue;
         }
@@ -1735,7 +1812,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             fiscal_year: format!("FY{year}"),
             monetary_exposure_inr: cut * CRORE,
             severity: severity_for(pct, cut),
-            rule_triggered: format!("UB1-RE-BELOW-BE>{threshold_pct:.0}%"),
+            rule_triggered: format!("UB1-RE-BELOW-BE>={threshold_pct:.0}%"),
             anomaly_metrics: metrics,
             citations: cites,
             benign_explanations: BENIGN_REVISED.iter().map(|s| (*s).to_string()).collect(),
@@ -1759,7 +1836,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         .filter(|r| r.get("status").and_then(Value::as_str) == Some("read"))
         .count();
     let summary = format!(
-        "UB1 read {read_count} of {} budget lines for {year} ({where_str}): {} below the budget estimate by more than {threshold_pct:.0}%, {cleared} within it, {unevaluable} unevaluable.",
+        "UB1 read {read_count} of {} budget lines for {year} ({where_str}): {} below the budget estimate by at least {threshold_pct:.0}%, {cleared} within it, {unevaluable} unevaluable.",
         line_specs.len(),
         leads.len()
     );
@@ -1884,7 +1961,7 @@ mod tests {
     }
 
     #[test]
-    fn document_matches_normalizes_int_str_and_rejects_bool_and_re_only_strict_gt() {
+    fn document_matches_normalizes_int_str_and_rejects_bool_and_re_only_inclusive_ge() {
         let doc = SbeDocument {
             budget: "2020-21".into(),
             demand_no: Some(62),
@@ -1896,7 +1973,7 @@ mod tests {
         assert!(!document_matches(&doc, Some(&json!({"budget": "2020-21", "demand_no": true}))));
         assert!(!document_matches(&doc, Some(&json!({"budget": "2020-21", "demand_no": "bad"}))));
 
-        // RE-only stage: exact 10.0% clears, >10% flags UB1-RE-BELOW-BE>10%
+        // D-40 RE-only stage: exact 10.0% flags UB1-RE-BELOW-BE>=10% per METHODOLOGY.md; <10% clears.
         let est = [
             "Notes on Demands for Grants, 2020-2021 1",
             "MINISTRY OF HEALTH",
@@ -1906,8 +1983,8 @@ mod tests {
             "Actual 2018-2019 Budget 2019-2020 Revised 2019-2020 Budget 2020-2021",
             "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
             "1. Exact Boundary 80.00 ... 80.00 100.00 ... 100.00 90.00 ... 90.00 100.00 ... 100.00",
-            "2. Above Boundary 80.00 ... 80.00 100.00 ... 100.00 89.90 ... 89.90 100.00 ... 100.00",
-            "Grand Total 160.00 ... 160.00 200.00 ... 200.00 179.90 ... 179.90 200.00 ... 200.00",
+            "2. Below Boundary 80.00 ... 80.00 100.00 ... 100.00 90.01 ... 90.01 100.00 ... 100.00",
+            "Grand Total 160.00 ... 160.00 200.00 ... 200.00 180.01 ... 180.01 200.00 ... 200.00",
         ]
         .join("\n");
         let rec: Record = serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"})).expect("rec");
@@ -1918,7 +1995,7 @@ mod tests {
                 "estimates_document": {"budget": "2020-21", "demand_no": "62"},
                 "lines": [
                     {"key": "1", "estimates": [{"number": "1", "name": "Exact Boundary"}]},
-                    {"key": "2", "estimates": [{"number": "2", "name": "Above Boundary"}]}
+                    {"key": "2", "estimates": [{"number": "2", "name": "Below Boundary"}]}
                 ]
             }
         }))
@@ -1926,12 +2003,12 @@ mod tests {
         let out = run_ub1(&[rec], &ctx).expect("run_ub1 re");
         assert_eq!(out.cleared_count, 1);
         assert_eq!(out.leads.len(), 1);
-        assert_eq!(out.leads[0].rule_triggered, "UB1-RE-BELOW-BE>10%");
-        assert_eq!(out.leads[0].anomaly_metrics["line_key"], json!("2"));
+        assert_eq!(out.leads[0].rule_triggered, "UB1-RE-BELOW-BE>=10%");
+        assert_eq!(out.leads[0].anomaly_metrics["line_key"], json!("1"));
     }
 
     #[test]
-    fn run_ub1_detects_actual_shortfall_and_respects_strict_threshold() {
+    fn run_ub1_detects_actual_shortfall_and_respects_inclusive_threshold() {
         let r1: Record = serde_json::from_value(json!({
             "page": 1, "raw_text": sample_est_page(), "document": "primary"
         }))
@@ -1971,15 +2048,23 @@ mod tests {
         assert_eq!(out.cleared_count, 1);
         assert_eq!(out.unevaluable_count, 0);
         assert_eq!(out.leads.len(), 1);
-        assert_eq!(out.leads[0].rule_triggered, "UB1-ACTUAL-BELOW-BE>10%");
+        assert_eq!(out.leads[0].rule_triggered, "UB1-ACTUAL-BELOW-BE>=10%");
         assert!((out.leads[0].monetary_exposure_inr - 45.0 * CRORE).abs() < 1.0);
 
-        // Strict `>` threshold check: 45% unspent with threshold_pct == 45.0 must CLEAR!
-        let mut ctx_exact = ctx;
+        // D-40 inclusive `>=` threshold check: exact 45.0% unspent at threshold_pct == 45.0 MUST FLAG!
+        let mut ctx_exact = ctx.clone();
         ctx_exact["union_budget"]["thresholds"] = json!({"unspent_pct": 45.0, "unspent_crore": 1.0});
-        let out_exact = run_ub1(&[r1, r2], &ctx_exact).expect("run_ub1 exact");
-        assert_eq!(out_exact.leads.len(), 0);
-        assert_eq!(out_exact.cleared_count, 2);
+        let out_exact = run_ub1(&[r1.clone(), r2.clone()], &ctx_exact).expect("run_ub1 exact");
+        assert_eq!(out_exact.leads.len(), 1);
+        assert_eq!(out_exact.cleared_count, 1);
+        assert_eq!(out_exact.leads[0].rule_triggered, "UB1-ACTUAL-BELOW-BE>=45%");
+
+        // Just above 45.0% threshold (45.01%) -> must CLEAR!
+        let mut ctx_above = ctx;
+        ctx_above["union_budget"]["thresholds"] = json!({"unspent_pct": 45.01, "unspent_crore": 1.0});
+        let out_above = run_ub1(&[r1, r2], &ctx_above).expect("run_ub1 above");
+        assert_eq!(out_above.leads.len(), 0);
+        assert_eq!(out_above.cleared_count, 2);
     }
 
     #[test]
@@ -2153,5 +2238,158 @@ mod tests {
         assert!((out.leads[0].monetary_exposure_inr - 1603.90 * CRORE).abs() < 10.0);
         // Audited total includes ONLY National Ganga Plan (4000 cr), excluding unevaluable Coastal Mission (195 cr)
         assert!((out.monetary_audited_inr - 4000.0 * CRORE).abs() < 10.0);
+    }
+
+    #[test]
+    fn multi_component_nil_actual_component_is_unevaluable_not_zero() {
+        // D-11: In a 2-component scheme where Component 1 prints a numeric actual (95) and
+        // Component 2 prints '...' (None) while its revised estimate stood (80 > 25% of 100),
+        // the engine must mark the scheme unevaluable rather than treating '...' as 0.0.
+        let est = [
+            "Notes on Demands for Grants, 2024-2025 1",
+            "MINISTRY OF JAL SHAKTI",
+            "DEMAND NO. 62",
+            "Department of Water Resources",
+            "(In ` crores)",
+            "Actual 2022-2023 Budget 2023-2024 Revised 2023-2024 Budget 2024-2025",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "10. Composite Scheme",
+            "10.01 Core Component 80.00 ... 80.00 100.00 ... 100.00 95.00 ... 95.00 110.00 ... 110.00",
+            "10.02 EAP Component 50.00 ... 50.00 100.00 ... 100.00 80.00 ... 80.00 110.00 ... 110.00",
+            "11. Legitimate Nil Subcomponent",
+            "11.01 Core Part 80.00 ... 80.00 100.00 ... 100.00 95.00 ... 95.00 110.00 ... 110.00",
+            "11.02 Cut Part 10.00 ... 10.00 100.00 ... 100.00 10.00 ... 10.00 50.00 ... 50.00",
+            "Grand Total 220.00 ... 220.00 400.00 ... 400.00 280.00 ... 280.00 380.00 ... 380.00",
+        ]
+        .join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2025-2026 1",
+            "MINISTRY OF JAL SHAKTI",
+            "DEMAND NO. 62",
+            "Department of Water Resources",
+            "(In ` crores)",
+            "Actual 2023-2024 Budget 2024-2025 Revised 2024-2025 Budget 2025-2026",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "10. Composite Scheme",
+            "10.01 Core Component 95.00 ... 95.00 110.00 ... 110.00 100.00 ... 100.00 120.00 ... 120.00",
+            "10.02 EAP Component ... ... ... 110.00 ... 110.00 100.00 ... 100.00 120.00 ... 120.00",
+            "11. Legitimate Nil Subcomponent",
+            "11.01 Core Part 95.00 ... 95.00 110.00 ... 110.00 100.00 ... 100.00 120.00 ... 120.00",
+            "11.02 Cut Part ... ... ... 50.00 ... 50.00 40.00 ... 40.00 60.00 ... 60.00",
+            "Grand Total 190.00 ... 190.00 380.00 ... 380.00 340.00 ... 340.00 420.00 ... 420.00",
+        ]
+        .join("\n");
+        let r1: Record = serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"})).expect("r1");
+        let r2: Record = serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"})).expect("r2");
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://www.indiabudget.gov.in/budget2024-25/doc/eb/sbe62.pdf",
+            "expected_sha256": "a".repeat(64),
+            "secondary_url": "https://www.indiabudget.gov.in/budget2025-26/doc/eb/sbe62.pdf",
+            "secondary_expected_sha256": "b".repeat(64),
+            "union_budget": {
+                "financial_year": "2023-24",
+                "estimates_document": {"budget": "2024-25", "demand_no": 62},
+                "actuals_document": {"budget": "2025-26", "demand_no": 62},
+                "lines": [
+                    {
+                        "key": "10",
+                        "name": "Composite Scheme",
+                        "estimates": [
+                            {"number": "10.01", "name": "Composite Scheme > Core Component"},
+                            {"number": "10.02", "name": "Composite Scheme > EAP Component"}
+                        ],
+                        "actuals": [
+                            {"number": "10.01", "name": "Composite Scheme > Core Component"},
+                            {"number": "10.02", "name": "Composite Scheme > EAP Component"}
+                        ],
+                        "link": "name+figure"
+                    },
+                    {
+                        "key": "11",
+                        "name": "Legitimate Nil Subcomponent",
+                        "estimates": [
+                            {"number": "11.01", "name": "Legitimate Nil Subcomponent > Core Part"},
+                            {"number": "11.02", "name": "Legitimate Nil Subcomponent > Cut Part"}
+                        ],
+                        "actuals": [
+                            {"number": "11.01", "name": "Legitimate Nil Subcomponent > Core Part"},
+                            {"number": "11.02", "name": "Legitimate Nil Subcomponent > Cut Part"}
+                        ],
+                        "link": "name+figure"
+                    }
+                ]
+            }
+        }))
+        .expect("ctx");
+
+        let out = run_ub1(&[r1, r2], &ctx).expect("run_ub1");
+        assert_eq!(out.unevaluable_count, 1, "Composite Scheme must be unevaluable");
+        assert_eq!(out.leads.len(), 1, "Only Legitimate Nil Subcomponent (RE cut <= 25% & carried) should evaluate");
+        assert_eq!(out.leads[0].anomaly_metrics["line_key"], json!("11"));
+        assert!((out.monetary_audited_inr - 200.0 * CRORE).abs() < 10.0);
+    }
+
+    #[test]
+    fn exact_ten_percent_and_exact_one_crore_boundaries_flag_per_methodology() {
+        // D-40: Exact 10.0% shortfall AND exact 1.00 Cr unspent (including 2.9 / 29.0 floating edge)
+        // must FLAG; 9.99% or 0.99 Cr must CLEAR.
+        let est = [
+            "Notes on Demands for Grants, 2020-2021 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 42",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2018-2019 Budget 2019-2020 Revised 2019-2020 Budget 2020-2021",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1. Exact 10pct 1Cr 9.00 ... 9.00 10.00 ... 10.00 9.00 ... 9.00 10.00 ... 10.00",
+            "2. Exact 10pct 2.9Cr 25.00 ... 25.00 29.00 ... 29.00 26.10 ... 26.10 29.00 ... 29.00",
+            "3. Just Under 10pct 90.00 ... 90.00 100.00 ... 100.00 90.01 ... 90.01 100.00 ... 100.00",
+            "4. Just Under 1Cr 8.00 ... 8.00 9.90 ... 9.90 8.91 ... 8.91 9.90 ... 9.90",
+            "Grand Total 132.00 ... 132.00 148.90 ... 148.90 134.02 ... 134.02 148.90 ... 148.90",
+        ]
+        .join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2021-2022 1",
+            "MINISTRY OF HEALTH",
+            "DEMAND NO. 44",
+            "Department of Health",
+            "(In ` crores)",
+            "Actual 2019-2020 Budget 2020-2021 Revised 2020-2021 Budget 2021-2022",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "1. Exact 10pct 1Cr 9.00 ... 9.00 10.00 ... 10.00 10.00 ... 10.00 10.00 ... 10.00",
+            "2. Exact 10pct 2.9Cr 26.10 ... 26.10 29.00 ... 29.00 29.00 ... 29.00 29.00 ... 29.00",
+            "3. Just Under 10pct 90.01 ... 90.01 100.00 ... 100.00 100.00 ... 100.00 100.00 ... 100.00",
+            "4. Just Under 1Cr 8.91 ... 8.91 9.90 ... 9.90 9.90 ... 9.90 9.90 ... 9.90",
+            "Grand Total 134.02 ... 134.02 148.90 ... 148.90 148.90 ... 148.90 148.90 ... 148.90",
+        ]
+        .join("\n");
+        let r1: Record = serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"})).expect("r1");
+        let r2: Record = serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"})).expect("r2");
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://www.indiabudget.gov.in/budget2020-21/doc/eb/sbe42.pdf",
+            "secondary_url": "https://www.indiabudget.gov.in/budget2021-22/doc/eb/sbe44.pdf",
+            "union_budget": {
+                "financial_year": "2019-20",
+                "estimates_document": {"budget": "2020-21", "demand_no": 42},
+                "actuals_document": {"budget": "2021-22", "demand_no": 44},
+                "lines": [
+                    {"key": "1", "estimates": [{"number": "1", "name": "Exact 10pct 1Cr"}], "actuals": [{"number": "1", "name": "Exact 10pct 1Cr"}]},
+                    {"key": "2", "estimates": [{"number": "2", "name": "Exact 10pct 2.9Cr"}], "actuals": [{"number": "2", "name": "Exact 10pct 2.9Cr"}]},
+                    {"key": "3", "estimates": [{"number": "3", "name": "Just Under 10pct"}], "actuals": [{"number": "3", "name": "Just Under 10pct"}]},
+                    {"key": "4", "estimates": [{"number": "4", "name": "Just Under 1Cr"}], "actuals": [{"number": "4", "name": "Just Under 1Cr"}]}
+                ]
+            }
+        }))
+        .expect("ctx");
+        let out = run_ub1(&[r1, r2], &ctx).expect("run_ub1 boundaries");
+        assert_eq!(out.leads.len(), 2, "Exact 10%/1Cr and 2.9/29Cr must flag");
+        assert_eq!(out.cleared_count, 2, "9.99% and 0.99Cr must clear");
+        let flagged_keys: Vec<&str> = out
+            .leads
+            .iter()
+            .filter_map(|l| l.anomaly_metrics.get("line_key").and_then(Value::as_str))
+            .collect();
+        assert!(flagged_keys.contains(&"1"));
+        assert!(flagged_keys.contains(&"2"));
     }
 }

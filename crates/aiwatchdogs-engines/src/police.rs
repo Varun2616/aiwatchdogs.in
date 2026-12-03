@@ -524,8 +524,16 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     .and_then(Value::as_str)
                     .unwrap_or(&default_comp_lbl),
             );
-            let a_year = years.get(a_name).and_then(Value::as_str).unwrap_or("");
-            let b_year = years.get(b_name).and_then(Value::as_str).unwrap_or("");
+            let a_year = years
+                .get(a_name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let b_year = years
+                .get(b_name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
             let fy = if !a_year.is_empty() {
                 a_year.to_string()
             } else if !b_year.is_empty() {
@@ -533,6 +541,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             } else {
                 ctx.get("fiscal_year")
                     .and_then(Value::as_str)
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Unspecified")
                     .to_string()
@@ -587,7 +596,11 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if flag_equal {
             if let (Some(&re_val), Some(&be_val)) = (values.get("re"), values.get("be")) {
                 if be_val > 0.0 && (re_val - be_val).abs() == 0.0 {
-                    let re_yr = years.get("re").and_then(Value::as_str).unwrap_or("");
+                    let re_yr = years
+                        .get("re")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
                     let re_years = if re_yr.is_empty() {
                         String::new()
                     } else {
@@ -598,6 +611,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     } else {
                         ctx.get("fiscal_year")
                             .and_then(Value::as_str)
+                            .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .unwrap_or("Unspecified")
                             .to_string()
@@ -786,5 +800,36 @@ mod tests {
         assert_eq!(out_flag.leads.len(), 1);
         assert_eq!(out_flag.leads[0].rule_triggered, "P1-RE-VS-BE>10%");
         assert!((out_flag.leads[0].monetary_exposure_inr - 20.0 * 1e7).abs() < 1.0);
+    }
+
+    #[test]
+    fn run_engine_p1_handles_devanagari_and_multibyte_fiscal_year_without_panic() {
+        // D-35: Devanagari fiscal year labels begin with a 3-byte UTF-8 char; full run_engine
+        // pipeline (including plain::p1::render) must never panic on char boundaries.
+        let rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": "MH 2055 Police 100.00 130.00"
+        }))
+        .expect("rec");
+        for fy_label in ["वर्ष 2024-25", "२०२४-२५", "अ", "é2024-25"] {
+            let ctx: Context = serde_json::from_value(json!({
+                "jurisdiction": "State:Maharashtra",
+                "fiscal_year": fy_label,
+                "budget_lines": [{
+                    "key": "mh_police",
+                    "entity": "Maharashtra Police",
+                    "label": "MH 2055",
+                    "unit": "crore",
+                    "years": {"re": fy_label, "be": fy_label},
+                    "parts": [{"page": 1, "pattern": r"MH 2055 Police", "values": {"be": 1, "re": 2}}]
+                }],
+                "comparisons": [{"a": "re", "b": "be", "threshold_pct": 10.0}]
+            }))
+            .expect("ctx");
+            let out = crate::run_engine("P1", std::slice::from_ref(&rec), &ctx)
+                .expect("run_engine P1 with Devanagari fiscal_year must succeed");
+            assert_eq!(out.leads.len(), 1);
+            assert_eq!(out.leads[0].fiscal_year, fy_label);
+        }
     }
 }
