@@ -636,9 +636,16 @@ impl DeskService {
             &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
         )
         .await?;
+        let claimed_rows = tx
+            .query_all(
+                "SELECT id, lease_id FROM tasks WHERE claimed_by_agent_id = ? AND status = 'claimed'",
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?;
         tx.execute(
-            "DELETE FROM lease_attributions WHERE agent_id = ?",
-            &[DbValue::from(aid.as_str())],
+            "DELETE FROM lease_attributions WHERE agent_id = ? \
+             AND lease_id IN (SELECT lease_id FROM tasks WHERE claimed_by_agent_id = ? AND status = 'claimed' AND lease_id IS NOT NULL)",
+            &[DbValue::from(aid.as_str()), DbValue::from(aid.as_str())],
         )
         .await?;
         tx.execute(
@@ -648,6 +655,10 @@ impl DeskService {
             &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
         )
         .await?;
+        for r in claimed_rows {
+            let tid = r.get_str("id");
+            Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;
+        }
         tx.commit().await?;
         Ok(json!({
             "agent_id": aid,
@@ -741,31 +752,27 @@ impl DeskService {
         let expected_nonce = challenge.get_str("challenge_token");
         let expires_at = challenge.get_str("expires_at");
 
-        if expires_at <= utc_now_iso() {
+        if is_timestamp_expired(&expires_at, Utc::now()) {
             return Err(HubError::bad_request("GitHub verification challenge has expired."));
         }
 
-        let client = reqwest::Client::builder()
-            .user_agent("AIWatchdogsIndia-Hub/1.0")
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| HubError::internal(format!("HTTP client error: {e}")))?;
+        let gist_api_url = format!("https://api.github.com/gists/{extracted_id}");
+        let client = Self::build_hardened_github_client(&gist_api_url).await?;
         let resp = client
-            .get(format!("https://api.github.com/gists/{extracted_id}"))
+            .get(&gist_api_url)
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
-            .map_err(|e| HubError::bad_gateway(format!("GitHub API request failed: {e}")))?;
+            .map_err(|e| {
+                HubError::bad_gateway(format!("GitHub API request failed: {}", e.without_url()))
+            })?;
         if !resp.status().is_success() {
             return Err(HubError::unprocessable(format!(
                 "Could not fetch GitHub Gist '{extracted_id}' (HTTP {}).",
                 resp.status().as_u16()
             )));
         }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| HubError::bad_gateway(format!("Invalid GitHub JSON: {e}")))?;
+        let body = Self::read_bounded_github_json(resp, 512 * 1024).await?;
         let owner_login = body
             .pointer("/owner/login")
             .and_then(Value::as_str)
@@ -840,22 +847,18 @@ impl DeskService {
                 "GitHub OAuth Device Flow is not configured on this hub; use Gist verification instead.",
             ));
         }
-        let client = reqwest::Client::builder()
-            .user_agent("AIWatchdogsIndia-Hub/1.0")
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| HubError::internal(format!("HTTP client error: {e}")))?;
+        let device_url = "https://github.com/login/device/code";
+        let client = Self::build_hardened_github_client(device_url).await?;
         let resp = client
-            .post("https://github.com/login/device/code")
+            .post(device_url)
             .header("Accept", "application/json")
             .form(&[("client_id", client_id.as_str()), ("scope", "read:user")])
             .send()
             .await
-            .map_err(|e| HubError::bad_gateway(format!("GitHub device start failed: {e}")))?;
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| HubError::bad_gateway(format!("Invalid GitHub JSON: {e}")))?;
+            .map_err(|e| {
+                HubError::bad_gateway(format!("GitHub device start failed: {}", e.without_url()))
+            })?;
+        let body = Self::read_bounded_github_json(resp, 128 * 1024).await?;
         Ok(body)
     }
 
@@ -877,13 +880,10 @@ impl DeskService {
                 "GitHub OAuth Device Flow is not configured on this hub.",
             ));
         }
-        let client = reqwest::Client::builder()
-            .user_agent("AIWatchdogsIndia-Hub/1.0")
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| HubError::internal(format!("HTTP client error: {e}")))?;
-        let resp = client
-            .post("https://github.com/login/oauth/access_token")
+        let token_url = "https://github.com/login/oauth/access_token";
+        let token_client = Self::build_hardened_github_client(token_url).await?;
+        let resp = token_client
+            .post(token_url)
             .header("Accept", "application/json")
             .form(&[
                 ("client_id", client_id.as_str()),
@@ -892,28 +892,28 @@ impl DeskService {
             ])
             .send()
             .await
-            .map_err(|e| HubError::bad_gateway(format!("GitHub device poll failed: {e}")))?;
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| HubError::bad_gateway(format!("Invalid GitHub JSON: {e}")))?;
+            .map_err(|e| {
+                HubError::bad_gateway(format!("GitHub device poll failed: {}", e.without_url()))
+            })?;
+        let body = Self::read_bounded_github_json(resp, 128 * 1024).await?;
         let Some(access_token) = body.get("access_token").and_then(Value::as_str) else {
             return Ok(json!({
                 "status": body.get("error").and_then(Value::as_str).unwrap_or("authorization_pending"),
                 "github_verified": false,
             }));
         };
-        let user_resp = client
-            .get("https://api.github.com/user")
+        let user_url = "https://api.github.com/user";
+        let user_client = Self::build_hardened_github_client(user_url).await?;
+        let user_resp = user_client
+            .get(user_url)
             .header("Authorization", format!("Bearer {access_token}"))
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
-            .map_err(|e| HubError::bad_gateway(format!("GitHub user fetch failed: {e}")))?;
-        let user: Value = user_resp
-            .json()
-            .await
-            .map_err(|e| HubError::bad_gateway(format!("Invalid GitHub user JSON: {e}")))?;
+            .map_err(|e| {
+                HubError::bad_gateway(format!("GitHub user fetch failed: {}", e.without_url()))
+            })?;
+        let user = Self::read_bounded_github_json(user_resp, 256 * 1024).await?;
         let login = user
             .get("login")
             .and_then(Value::as_str)
@@ -953,4 +953,69 @@ impl DeskService {
         }))
     }
 
+    /// Build an SSRF-hardened `reqwest::Client` pinned to verified public DNS addresses,
+    /// with redirects disabled (`Policy::none()`) and ambient proxy disabled (`.no_proxy()`).
+    pub(super) async fn build_hardened_github_client(
+        target_url: &str,
+    ) -> Result<reqwest::Client, HubError> {
+        let parsed = url::Url::parse(target_url)
+            .map_err(|e| HubError::internal(format!("Invalid GitHub URL: {e}")))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| HubError::internal("GitHub URL missing host"))?;
+        if !matches!(host, "api.github.com" | "github.com") {
+            return Err(HubError::internal("Unexpected GitHub endpoint host"));
+        }
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| HubError::bad_gateway(format!("DNS lookup failed for {host}: {e}")))?
+            .collect();
+        if resolved.is_empty()
+            || resolved
+                .iter()
+                .any(|addr| !aiwatchdogs_core::safety::is_public_ip(addr.ip()))
+        {
+            return Err(HubError::bad_gateway(format!(
+                "Refusing non-public or empty DNS resolution for {host}"
+            )));
+        }
+        reqwest::Client::builder()
+            .user_agent("AIWatchdogsIndia-Hub/1.0")
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve_to_addrs(host, &resolved)
+            .build()
+            .map_err(|e| HubError::internal(format!("HTTP client error: {e}")))
+    }
+
+    /// Stream a GitHub HTTP response body up to `max_bytes` before parsing JSON.
+    pub(super) async fn read_bounded_github_json(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<Value, HubError> {
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return Err(HubError::bad_gateway(format!(
+                    "GitHub response exceeded maximum size ({max_bytes} bytes)."
+                )));
+            }
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| HubError::bad_gateway(format!("GitHub read failed: {}", e.without_url())))?
+        {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(HubError::bad_gateway(format!(
+                    "GitHub response exceeded maximum size ({max_bytes} bytes)."
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&buf)
+            .map_err(|e| HubError::bad_gateway(format!("Invalid GitHub JSON: {e}")))
+    }
 }

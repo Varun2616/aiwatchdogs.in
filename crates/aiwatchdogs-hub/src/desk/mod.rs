@@ -20,6 +20,7 @@ use aiwatchdogs_core::constants::{
     is_generic_agent_handle, is_reserved_handle, is_skip_reason_excluding_releaser,
     is_valid_handle_syntax,
 };
+use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::rti::generate_rti_draft;
 use aiwatchdogs_core::safety::{
     compute_client_ip_hash, compute_sha256, compute_token_digest, contains_pii, escape_like,
@@ -27,11 +28,11 @@ use aiwatchdogs_core::safety::{
     scrub_pii, seal_registration_token_with_key, unseal_registration_token_with_key,
     validate_safe_http_url_opts, validate_strict_single_line_text, verify_token_digest,
 };
-use aiwatchdogs_core::usage::{tokens_used, UsageReport};
-use aiwatchdogs_engines::{gigw_matrix, reading_verifier};
+use aiwatchdogs_core::usage::{merge_usage_layers, public_usage, tokens_used, UsageReport};
+use aiwatchdogs_engines::{gigw_matrix, reading_verifier, swarm_verifier};
 use aiwatchdogs_projects::{
-    files_fingerprint, filter_completed_ub_payload, former_slugs, is_hub_spawned_task,
-    list_active_project_headers, load_projects, project_mission_id, project_task_id, ub_line_keys,
+    filter_completed_ub_payload, former_slugs, is_hub_spawned_task, list_active_project_headers,
+    project_mission_id, project_task_id, try_files_fingerprint, try_load_projects, ub_line_keys,
     CANONICAL_PROJECT_CODES,
 };
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDate, SecondsFormat, Utc};
@@ -55,7 +56,7 @@ pub const INDEPENDENCE_PLEDGE: &str = "Sponsors fund compute & infrastructure; d
 
 pub const QUARANTINE_NOTICE: &str = "This record has been quarantined pending human privacy and legal review. Raw narrative, metrics, citations, and traces are withheld.";
 
-pub const TASK_NOT_QUARANTINED_SQL: &str = "NOT EXISTS (SELECT 1 FROM findings fq WHERE fq.task_id = t.id AND (COALESCE(fq.quarantined, 0) = 1 OR fq.status = 'quarantined'))";
+pub const TASK_NOT_QUARANTINED_SQL: &str = "NOT EXISTS (SELECT 1 FROM findings fq WHERE (fq.task_id = t.id OR (t.target_finding_id IS NOT NULL AND fq.id = t.target_finding_id)) AND (COALESCE(fq.quarantined, 0) = 1 OR fq.status = 'quarantined'))";
 
 pub const HIDDEN_RELEASE_TASK_SQL: &str = "NOT EXISTS (SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND (ri.task_id = t.id OR (t.source_release_task_id IS NOT NULL AND ri.task_id = t.source_release_task_id)))";
 
@@ -100,6 +101,22 @@ pub struct ClaimParams {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct ClaimFilterOptions {
+    pub primary_methodologies: Option<HashSet<String>>,
+    pub review_methodologies: Option<HashSet<String>>,
+    pub allow_legacy_ruleset: bool,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct CatalogHealth {
+    pub attempted: bool,
+    pub ok: bool,
+    pub synced: usize,
+    pub invalid: usize,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct FindingListParams {
     pub status: Option<String>,
     pub pillar: Option<String>,
@@ -138,6 +155,7 @@ pub struct DeskService {
     pub projects_dir: PathBuf,
     slug_aliases: Arc<RwLock<HashMap<String, String>>>,
     project_codes: Arc<RwLock<HashMap<String, String>>>,
+    catalog_health: Arc<RwLock<CatalogHealth>>,
 }
 
 impl DeskService {
@@ -152,7 +170,19 @@ impl DeskService {
             projects_dir,
             slug_aliases: Arc::new(RwLock::new(HashMap::new())),
             project_codes: Arc::new(RwLock::new(codes)),
+            catalog_health: Arc::new(RwLock::new(CatalogHealth::default())),
         }
+    }
+
+    pub fn catalog_health(&self) -> CatalogHealth {
+        self.catalog_health.read().clone()
+    }
+
+    pub fn record_catalog_sync_error(&self, err: &str) {
+        let mut guard = self.catalog_health.write();
+        guard.attempted = true;
+        guard.ok = false;
+        guard.last_error = Some(err.to_string());
     }
 
     pub fn resolve_slug(&self, slug: &str) -> String {

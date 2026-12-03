@@ -31,10 +31,22 @@ impl DeskService {
         const PROJECTS_SYNC_STATE_KEY: &str = "rust_project_files_v1";
 
         if !projects_dir.is_dir() {
-            return Ok(json!({"synced": 0, "invalid": 0, "skipped_missing_dir": true}));
+            let msg = format!(
+                "Projects directory missing or not a directory: {}",
+                projects_dir.display()
+            );
+            self.record_catalog_sync_error(&msg);
+            return Err(HubError::internal(msg));
         }
 
-        let fp_hex = files_fingerprint(projects_dir);
+        // D-79: Fail closed if projects_dir is unreadable instead of treating it as an empty catalog!
+        let fp_hex = match try_files_fingerprint(projects_dir) {
+            Ok(fp) => fp,
+            Err(err) => {
+                self.record_catalog_sync_error(&err);
+                return Err(HubError::internal(err));
+            }
+        };
         let fp_int = i64::from_str_radix(&fp_hex[..fp_hex.len().min(7)], 16).unwrap_or(0);
 
         // Fast-path: in read-only mode OR when Neon/SQLite already synced the exact same
@@ -63,7 +75,15 @@ impl DeskService {
                     .flatten()
                     .map(|r| r.get_i64("c"))
                     .unwrap_or(0);
-                mission_cnt > 0
+                // Also ensure public_sources is populated (D-59) before skipping full sync!
+                let source_cnt = conn
+                    .query_opt("SELECT COUNT(*) AS c FROM public_sources", &[])
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0);
+                mission_cnt > 0 && source_cnt > 0
             } else {
                 false
             }
@@ -83,6 +103,18 @@ impl DeskService {
                     }
                 }
             }
+            {
+                let mut ch = self.catalog_health.write();
+                ch.attempted = true;
+                ch.synced = headers.len();
+                ch.invalid = 0;
+                ch.ok = !headers.is_empty();
+                ch.last_error = if headers.is_empty() {
+                    Some("No active projects found during fast-path hydration.".to_string())
+                } else {
+                    None
+                };
+            }
             return Ok(json!({
                 "synced": headers.len(),
                 "invalid": 0,
@@ -91,7 +123,31 @@ impl DeskService {
             }));
         }
 
-        let loaded = load_projects(projects_dir);
+        let loaded = match try_load_projects(projects_dir) {
+            Ok(l) => l,
+            Err(err) => {
+                self.record_catalog_sync_error(&err);
+                return Err(HubError::internal(err));
+            }
+        };
+        // D-77 / D-79: If manifest files exist on disk and ZERO are valid, fail loudly rather
+        // than reporting synced=0 OK or archiving active projects!
+        if loaded.valid.is_empty() && !loaded.all_present_stems.is_empty() {
+            let msg = format!(
+                "Project catalog failed validation: 0 valid, {} invalid manifest(s) in '{}'.",
+                loaded.invalid.len(),
+                projects_dir.display()
+            );
+            {
+                let mut ch = self.catalog_health.write();
+                ch.attempted = true;
+                ch.ok = false;
+                ch.synced = 0;
+                ch.invalid = loaded.invalid.len();
+                ch.last_error = Some(msg.clone());
+            }
+            return Err(HubError::internal(msg));
+        }
         let invalid_mission_ids: HashSet<String> =
             loaded.invalid_present_mission_ids().into_iter().collect();
 
@@ -318,6 +374,64 @@ impl DeskService {
                 .unwrap_or_else(|| mid.clone());
             synced_mission_ids.insert(actual_mid.clone());
 
+            // D-59: Upsert manifest official sources into `public_sources` so fresh installs
+            // immediately populate GET /api/sources with all project manifest sources!
+            if let Some(src_arr) = sources.as_array() {
+                for (sidx, src_item) in src_arr.iter().enumerate() {
+                    let s_name = src_item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let s_url = src_item
+                        .get("url")
+                        .or_else(|| src_item.get("base_url"))
+                        .or_else(|| src_item.get("retrieval_url"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if s_name.is_empty() || s_url.is_empty() {
+                        continue;
+                    }
+                    let s_pub = src_item
+                        .get("publisher")
+                        .or_else(|| src_item.get("authority"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(authority);
+                    let src_hash = compute_sha256(format!("{slug}|{s_url}|{s_name}").as_bytes());
+                    let src_slug = format!("{slug}-src-{}-{}", sidx + 1, &src_hash[..8]);
+                    let src_id = format!("src-{}", &src_hash[..12]);
+                    let s_notes = format!("Official source declared in project '{title}' ({slug}).");
+                    tx.execute(
+                        "INSERT INTO public_sources (\
+                            id, slug, name, pillar, authority, base_url, ingestion_tier, \
+                            connector_type, robots_policy, notes, last_synced_at, created_at\
+                         ) VALUES (?, ?, ?, ?, ?, ?, 1, 'http', 'strict-polite', ?, ?, ?) \
+                         ON CONFLICT(slug) DO UPDATE SET \
+                            name = excluded.name, \
+                            pillar = excluded.pillar, \
+                            authority = excluded.authority, \
+                            base_url = excluded.base_url, \
+                            notes = excluded.notes, \
+                            last_synced_at = excluded.last_synced_at",
+                        &[
+                            DbValue::from(src_id.as_str()),
+                            DbValue::from(src_slug.as_str()),
+                            DbValue::from(s_name),
+                            DbValue::from(pillar),
+                            DbValue::from(s_pub),
+                            DbValue::from(s_url),
+                            DbValue::from(s_notes.as_str()),
+                            DbValue::from(now.as_str()),
+                            DbValue::from(now.as_str()),
+                        ],
+                    )
+                    .await?;
+                }
+            }
+
             // Collect completed UB1 stage-aware keys so priority updates preserve completed work
             let mut completed_ub_keys: HashSet<(String, String, String, String)> = HashSet::new();
             if method == "UB1" {
@@ -381,7 +495,13 @@ impl DeskService {
                     .get("financial_quantity_type")
                     .and_then(Value::as_str)
                     .unwrap_or(qty_type);
-                let work_type = t.get("work_type").and_then(Value::as_str).unwrap_or("");
+                // D-81: Manifests declare work type under `"type"` (validated against WORK_TYPES);
+                // accept `"work_type"` first and fall back to `"type"` so all 35,433+ tasks persist it!
+                let work_type = t
+                    .get("work_type")
+                    .or_else(|| t.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let est_tokens = t.get("estimated_tokens").and_then(Value::as_i64);
                 let est_basis = t.get("estimate_basis").and_then(Value::as_str).unwrap_or("");
                 let mut t_payload = t.get("payload").cloned().unwrap_or_else(|| json!({}));
@@ -419,16 +539,39 @@ impl DeskService {
                             .await?;
                         }
                     } else if ex_status == "claimed" {
-                        let unchanged = ex_mid == actual_mid
+                        let full_unchanged = ex_mid == actual_mid
+                            && ex.get_str("methodology_code") == t_method
+                            && ex.get_str("task_type") == t_type
                             && ex.get_str("title") == t_title
                             && ex.get_str("instructions") == t_instr
+                            && ex.get_str("dataset_key") == dataset_key
+                            && ex.get_str("financial_quantity_type") == fq_type
+                            && ex.get_str("work_type") == work_type
                             && ex.get_opt_i64("estimated_tokens") == est_tokens
-                            && ex.get_str("estimate_basis") == est_basis;
-                        if !unchanged {
-                            // Safely refresh title/instructions/mission_slug without disturbing active lease or payload mid-run
+                            && ex.get_str("estimate_basis") == est_basis
+                            && ex.get_str("payload_json") == payload_str;
+                        if !full_unchanged {
+                            // D-78: Safely refresh title/instructions/mission_slug while recording the
+                            // full revised definition in pending_sync_json so if the active lease is
+                            // later released, expired, or revoked, the task re-queues with the new
+                            // payload/metadata instead of obsolete instructions/sources!
+                            let pending_sync = json!({
+                                "action": "update",
+                                "title": t_title,
+                                "instructions": t_instr,
+                                "payload_json": payload_str,
+                                "methodology_code": t_method,
+                                "task_type": t_type,
+                                "dataset_key": dataset_key,
+                                "financial_quantity_type": fq_type,
+                                "work_type": work_type,
+                                "estimated_tokens": est_tokens,
+                                "estimate_basis": est_basis,
+                            });
                             tx.execute(
                                 "UPDATE tasks SET mission_id = ?, mission_slug = ?, title = ?, instructions = ?, \
-                                 estimated_tokens = COALESCE(?, estimated_tokens), estimate_basis = ?, updated_at = ? \
+                                 estimated_tokens = COALESCE(?, estimated_tokens), estimate_basis = ?, \
+                                 pending_sync_json = ?, updated_at = ? \
                                  WHERE id = ?",
                                 &[
                                     DbValue::from(actual_mid.as_str()),
@@ -437,6 +580,7 @@ impl DeskService {
                                     DbValue::from(t_instr),
                                     DbValue::from(est_tokens),
                                     DbValue::from(est_basis),
+                                    DbValue::from(dumps_json(&pending_sync)),
                                     DbValue::from(now.as_str()),
                                     DbValue::from(full_tid.as_str()),
                                 ],
@@ -545,9 +689,13 @@ impl DeskService {
                 tx.execute(&sql, &params).await?;
             }
 
-            // Retire removed manifest tasks (ONLY non-hub-spawned queued primary tasks) using bulk map
+            // Retire removed manifest tasks (ONLY non-hub-spawned primary tasks).
+            // D-78: If a removed task is currently 'claimed', schedule pending retirement in
+            // pending_sync_json so lease release/expiry/revoke retires it instead of re-queueing!
             for (qid, qrow) in &existing_by_id {
-                if qrow.get_str("status") != "queued" || qrow.get_str("task_type") == "peer_verify"
+                let qstatus = qrow.get_str("status");
+                if !matches!(qstatus.as_str(), "queued" | "claimed")
+                    || qrow.get_str("task_type") == "peer_verify"
                 {
                     continue;
                 }
@@ -558,11 +706,24 @@ impl DeskService {
                 if is_hub_spawned_task(qid, &qpayload) {
                     continue;
                 }
-                tx.execute(
-                    "UPDATE tasks SET status = 'retired', updated_at = ? WHERE id = ?",
-                    &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
-                )
-                .await?;
+                if qstatus == "claimed" {
+                    let pending_retire = dumps_json(&json!({"action": "retire"}));
+                    tx.execute(
+                        "UPDATE tasks SET pending_sync_json = ?, updated_at = ? WHERE id = ?",
+                        &[
+                            DbValue::from(pending_retire.as_str()),
+                            DbValue::from(now.as_str()),
+                            DbValue::from(qid.as_str()),
+                        ],
+                    )
+                    .await?;
+                } else {
+                    tx.execute(
+                        "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? WHERE id = ?",
+                        &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
+                    )
+                    .await?;
+                }
             }
 
             // Refresh mission task counters
@@ -621,6 +782,18 @@ impl DeskService {
         }
 
         tx.commit().await?;
+        {
+            let mut ch = self.catalog_health.write();
+            ch.attempted = true;
+            ch.synced = loaded.valid.len();
+            ch.invalid = loaded.invalid.len();
+            ch.ok = !loaded.valid.is_empty();
+            ch.last_error = if loaded.valid.is_empty() {
+                Some("No project manifests loaded.".to_string())
+            } else {
+                None
+            };
+        }
         Ok(json!({
             "synced": loaded.valid.len(),
             "invalid": loaded.invalid.len(),

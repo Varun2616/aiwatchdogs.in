@@ -63,7 +63,8 @@ pub struct NeutralityResult {
     pub violations: Vec<String>,
 }
 
-/// Compatibility alias matching Python's `LegalLintResult`.
+/// Legacy Python-port compatibility alias for [`NeutralityResult`] (retained only for crate re-export compatibility).
+#[doc(hidden)]
 pub type LegalLintResult = NeutralityResult;
 
 /// Severity level for an audit lead.
@@ -237,7 +238,8 @@ impl AuditLead {
     }
 }
 
-/// Compatibility alias matching Python's `AuditLeadCandidate`.
+/// Legacy Python-port compatibility alias for [`AuditLead`] (retained only for crate re-export compatibility).
+#[doc(hidden)]
 pub type AuditLeadCandidate = AuditLead;
 
 /// Provenance metadata for a downloaded public evidence artifact.

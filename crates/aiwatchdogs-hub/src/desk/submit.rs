@@ -275,9 +275,11 @@ impl DeskService {
             )
             .await?;
             if let Some(ref l) = lid {
-                let _ = tx
-                    .execute("DELETE FROM lease_attributions WHERE lease_id = ?", &[DbValue::from(l.as_str())])
-                    .await;
+                tx.execute(
+                    "DELETE FROM lease_attributions WHERE lease_id = ?",
+                    &[DbValue::from(l.as_str())],
+                )
+                .await?;
             }
             if let Some(ref a) = aid {
                 Self::repoint_agent_current_task(tx, a, &tid).await?;
@@ -415,7 +417,8 @@ impl DeskService {
         let now = iso_utc(now_dt);
 
         let mut envelopes: Vec<Value> = Vec::new();
-        let mut tx = self.db.tx().await?;
+        // Open with bump_generation=false so idempotent replays do not invalidate ReadCache (D-101).
+        let mut tx = self.db.tx_no_bump().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
 
         let Some(task) = tx
@@ -493,6 +496,7 @@ impl DeskService {
         let mid = task.get_str("mission_id");
         let mslug = task.get_str("mission_slug");
         let method = task.get_str("methodology_code");
+        let method_up = method.trim().to_ascii_uppercase();
         let task_type_low = task.get_str("task_type").to_ascii_lowercase();
         let parent_task_payload = loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
         let parent_dataset_key = task.get_str("dataset_key");
@@ -510,11 +514,23 @@ impl DeskService {
         let mission_jurisdiction = mission_row
             .as_ref()
             .map(|r| r.get_str("jurisdiction"))
-            .unwrap_or_else(|| "Union of India".to_string());
+            .unwrap_or_default();
 
-        let usage_val = payload.get("usage");
-        let usage_json_str = usage_val.map(dumps_json).unwrap_or_default();
-        let spent_tokens = usage_val.and_then(tokens_used);
+        // Merge incoming usage with any prior task usage_json instead of overwriting (D-73),
+        // and compute reported_tokens across both layered and flat usage shapes (D-1, D-73).
+        let existing_task_usage = loads_json(task.get_opt_str("usage_json").as_deref(), json!({}));
+        let merged_usage_opt = payload
+            .get("usage")
+            .filter(|v| v.is_object())
+            .map(|inc| merge_usage_layers(&existing_task_usage, inc));
+        let usage_json_str = merged_usage_opt
+            .as_ref()
+            .map(dumps_json)
+            .unwrap_or_default();
+        let spent_tokens = merged_usage_opt.as_ref().and_then(tokens_used);
+
+        // From here on we are mutating state, so mark tx dirty for ReadCache invalidation (D-101).
+        tx.mark_mutated();
 
         let response: Value = match outcome.as_str() {
             "finding" => {
@@ -522,6 +538,17 @@ impl DeskService {
                     return Err(HubError::unprocessable(
                         "Cannot submit outcome='finding' on a peer_verify task; submit outcome='verification'.",
                     ));
+                }
+                // Specialist W1/R1/S1 tasks MUST submit their dedicated structured evidence outcomes (D-21).
+                if matches!(method_up.as_str(), "W1" | "R1" | "S1") {
+                    let expected_outcome = match method_up.as_str() {
+                        "W1" => "observations",
+                        "R1" => "reading_extraction",
+                        _ => "source_discovery",
+                    };
+                    return Err(HubError::unprocessable(format!(
+                        "Cannot submit outcome='finding' on a {method_up} task; submit outcome='{expected_outcome}'."
+                    )));
                 }
                 let mut raw_findings: Vec<Value> = Vec::new();
                 if let Some(arr) = payload.get("findings").and_then(Value::as_array) {
@@ -617,6 +644,35 @@ impl DeskService {
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| !s.is_empty());
+                    let secondary_sha = rf
+                        .get("secondary_sha256")
+                        .or_else(|| rf.pointer("/provenance/secondary_sha256"))
+                        .or_else(|| parent_task_payload.get("secondary_expected_sha256"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    let is_demo = rf
+                        .get("is_demo_sample")
+                        .and_then(Value::as_bool)
+                        .or_else(|| payload.pointer("/metrics/is_demo_sample").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    let plain_brief_str = rf
+                        .get("plain_brief")
+                        .or_else(|| rf.get("headline"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let plain_detail_str = rf
+                        .get("plain_detail")
+                        .or_else(|| rf.get("brief"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let editorial_interp = rf
+                        .get("editorial_interpretation")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
                     let citations = rf
                         .get("citations")
                         .cloned()
@@ -637,14 +693,16 @@ impl DeskService {
                     tx.execute(
                         "INSERT INTO findings (\
                             id, mission_id, mission_slug, pillar, task_id, title, summary, \
+                            plain_brief, plain_detail, editorial_interpretation, \
                             methodology_code, entity_name, jurisdiction, fiscal_year, \
                             monetary_exposure_inr, severity, anomaly_metrics_json, rule_triggered, \
                             engine_version, ruleset_version, source_locator_json, provenance_json, \
-                            source_url, artifact_sha256, citations_json, benign_explanations_json, \
+                            source_url, artifact_sha256, secondary_sha256, is_demo_sample, \
+                            citations_json, benign_explanations_json, \
                             suggested_authority, submitted_by, submitted_by_agent_id, \
                             submitted_coding_agent, submitted_coding_agent_model, status, \
                             required_quorum, created_at\
-                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'peer_review', ?, ?)",
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'peer_review', ?, ?)",
                         &[
                             DbValue::from(fid.as_str()),
                             DbValue::from(mid.as_str()),
@@ -653,6 +711,9 @@ impl DeskService {
                             DbValue::from(tid.as_str()),
                             DbValue::from(title),
                             DbValue::from(summary),
+                            DbValue::from(plain_brief_str),
+                            DbValue::from(plain_detail_str),
+                            DbValue::from(editorial_interp),
                             DbValue::from(method.as_str()),
                             DbValue::from(entity_name),
                             DbValue::from(jurisdiction),
@@ -667,6 +728,8 @@ impl DeskService {
                             DbValue::from(dumps_json(&provenance)),
                             DbValue::from(source_url),
                             DbValue::from(artifact_sha.as_deref()),
+                            DbValue::from(secondary_sha.as_deref()),
+                            DbValue::Int(i64::from(is_demo)),
                             DbValue::from(dumps_json(&citations)),
                             DbValue::from(dumps_json(&Value::Array(benign))),
                             DbValue::from(suggested_auth),
@@ -759,7 +822,29 @@ impl DeskService {
                         "Cannot submit outcome='cleared' on a peer_verify task; submit outcome='verification'.",
                     ));
                 }
+                // Specialist W1/R1/S1 tasks cannot be cleared without submitting their required evidence (D-21).
+                if matches!(method_up.as_str(), "W1" | "R1" | "S1") {
+                    let expected_outcome = match method_up.as_str() {
+                        "W1" => "observations",
+                        "R1" => "reading_extraction",
+                        _ => "source_discovery",
+                    };
+                    return Err(HubError::unprocessable(format!(
+                        "Cannot submit outcome='cleared' on a {method_up} task; submit outcome='{expected_outcome}' with required evidence."
+                    )));
+                }
                 let metrics = payload.get("metrics").cloned().unwrap_or_else(|| json!({}));
+                // Reject cleared submissions when unevaluable records remain (D-15 defense-in-depth).
+                let uneval_cnt = metrics
+                    .get("unevaluable_count")
+                    .or_else(|| payload.get("unevaluable_count"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if uneval_cnt > 0 {
+                    return Err(HubError::unprocessable(format!(
+                        "Cannot mark audit cleared when unevaluable_count ({uneval_cnt}) > 0; release as unevaluable_source instead."
+                    )));
+                }
                 let audited_inr = metrics
                     .get("monetary_audited_inr")
                     .and_then(Value::as_f64)
@@ -770,6 +855,104 @@ impl DeskService {
                     .and_then(Value::as_i64)
                     .unwrap_or(1)
                     .max(1);
+
+                // Persist a public cleared finding record so readers can inspect clearance evidence (D-23).
+                let cleared_fid = format!("fnd-clr-{}", rand_hex(6));
+                let task_title = task.get_str("title");
+                let cleared_title = format!("Cleared audit: {task_title}");
+                let raw_cleared_summary = payload
+                    .get("summary")
+                    .or_else(|| payload.pointer("/artifact/summary"))
+                    .or_else(|| metrics.get("summary"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| (!clean_whisper.is_empty()).then(|| clean_whisper.clone()))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Deterministic check completed for '{task_title}' with {cleared_cnt} cleared record(s) and zero leads exceeding threshold."
+                        )
+                    });
+                let cleared_summary = scrub_pii(&raw_cleared_summary);
+                let cleared_entity = payload
+                    .get("entity_name")
+                    .or_else(|| parent_task_payload.get("official_publisher"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Public Authority");
+                let cleared_fy = payload
+                    .get("fiscal_year")
+                    .or_else(|| parent_task_payload.get("fiscal_year"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let cleared_source_url = payload
+                    .get("source_url")
+                    .or_else(|| parent_task_payload.get("retrieval_url"))
+                    .or_else(|| parent_task_payload.get("dataset_url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let cleared_sha = payload
+                    .get("artifact_sha256")
+                    .or_else(|| metrics.get("artifact_sha256"))
+                    .or_else(|| parent_task_payload.get("expected_sha256"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let cleared_is_demo = payload
+                    .get("is_demo_sample")
+                    .or_else(|| metrics.get("is_demo_sample"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut cleared_prov = payload
+                    .get("provenance")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                copy_parent_provenance_into_payload(&mut cleared_prov, &parent_task_payload);
+
+                tx.execute(
+                    "INSERT INTO findings (\
+                        id, mission_id, mission_slug, pillar, task_id, title, summary, \
+                        methodology_code, entity_name, jurisdiction, fiscal_year, \
+                        monetary_exposure_inr, severity, anomaly_metrics_json, rule_triggered, \
+                        engine_version, ruleset_version, source_locator_json, provenance_json, \
+                        source_url, artifact_sha256, is_demo_sample, citations_json, \
+                        benign_explanations_json, suggested_authority, submitted_by, \
+                        submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, \
+                        status, ever_published, created_at, verified_at\
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'low', ?, 'cleared_within_threshold', \
+                               '', '', '{}', ?, ?, ?, ?, '[]', '[]', '', ?, ?, ?, ?, 'cleared', 1, ?, ?)",
+                    &[
+                        DbValue::from(cleared_fid.as_str()),
+                        DbValue::from(mid.as_str()),
+                        DbValue::from(mslug.as_str()),
+                        DbValue::from(pillar.as_str()),
+                        DbValue::from(tid.as_str()),
+                        DbValue::from(cleared_title.as_str()),
+                        DbValue::from(cleared_summary.as_str()),
+                        DbValue::from(method.as_str()),
+                        DbValue::from(cleared_entity),
+                        DbValue::from(mission_jurisdiction.as_str()),
+                        DbValue::from(cleared_fy),
+                        DbValue::from(dumps_json(&metrics)),
+                        DbValue::from(dumps_json(&Value::Object(cleared_prov))),
+                        DbValue::from(cleared_source_url),
+                        DbValue::from(cleared_sha.as_deref()),
+                        DbValue::Int(i64::from(cleared_is_demo)),
+                        DbValue::from(handle.as_str()),
+                        DbValue::from(aid.as_str()),
+                        DbValue::from(snap_ca.as_str()),
+                        DbValue::from(snap_cam.as_str()),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await?;
+
                 let pts = Self::record_score_event(
                     &mut tx,
                     Some(&aid),
@@ -787,7 +970,8 @@ impl DeskService {
                 .await?;
                 tx.execute(
                     "UPDATE missions SET completed_tasks = completed_tasks + 1, \
-                     cleared_count = cleared_count + ?, monetary_audited_inr = monetary_audited_inr + ? WHERE id = ?",
+                     cleared_count = cleared_count + ?, cleared_findings_count = cleared_findings_count + 1, \
+                     monetary_audited_inr = monetary_audited_inr + ? WHERE id = ?",
                     &[
                         DbValue::Int(cleared_cnt),
                         DbValue::Float(audited_inr),
@@ -801,9 +985,24 @@ impl DeskService {
                 )
                 .await?;
 
+                let mut ev_map = Map::new();
+                ev_map.insert("finding_id".into(), json!(cleared_fid));
+                ev_map.insert("task_id".into(), json!(tid));
+                ev_map.insert("mission_slug".into(), json!(mslug));
+                ev_map.insert("agent_handle".into(), json!(handle));
+                ev_map.insert("title".into(), json!(cleared_title));
+                if let Ok(env) = self
+                    .broker
+                    .persist_event(&mut tx, "audit_cleared", ev_map, Some(&now), Some(&cleared_fid))
+                    .await
+                {
+                    envelopes.push(env);
+                }
+
                 json!({
                     "status": "cleared",
                     "task_id": tid,
+                    "finding_id": cleared_fid,
                     "points_awarded": pts,
                 })
             }
@@ -879,24 +1078,79 @@ impl DeskService {
                     &[DbValue::from(mid.as_str())],
                 )
                 .await?;
+
+                // D-7: Dual-reading progression — if this R1 reading belongs to a paired release/swarm
+                // pipeline, spawn a 2nd independent R1 if missing, or spawn the Stage 3 X1 cross-check
+                // task once both independent R1 readings are completed!
+                let (spawned_second_r1, spawned_x1) = Self::advance_reading_pipeline_on_tx(
+                    &mut tx,
+                    &tid,
+                    &mid,
+                    &mslug,
+                    &task.get_str("title"),
+                    &parent_task_payload,
+                    &parent_dataset_key,
+                    &parent_fq_type,
+                    parent_source_rel.as_deref(),
+                    &now,
+                )
+                .await?;
+
                 json!({
                     "status": "completed",
                     "task_id": tid,
                     "points_awarded": pts,
+                    "spawned_second_reading_task_id": spawned_second_r1,
+                    "spawned_cross_check_task_id": spawned_x1,
                 })
             }
 
             "source_discovery" => {
-                if task_type_low == "peer_verify" {
-                    return Err(HubError::unprocessable(
-                        "Cannot submit outcome='source_discovery' on a peer_verify task.",
-                    ));
+                // D-21: Strictly restrict source_discovery to primary S1 tasks and verify via swarm_verifier!
+                if task_type_low == "peer_verify" || method_up != "S1" {
+                    return Err(HubError::unprocessable(format!(
+                        "outcome='source_discovery' is only valid for primary S1 source-discovery tasks (got task_type='{task_type_low}', methodology='{method}')."
+                    )));
                 }
                 let sources = payload
                     .get("discovered_sources")
                     .cloned()
                     .unwrap_or_else(|| json!([]));
                 validate_submission_neutrality_and_pii(&sources, "discovered_sources")?;
+                let disc_ctx = parent_task_payload
+                    .pointer("/context/discovery")
+                    .or_else(|| parent_task_payload.pointer("/context/source_discovery"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let verify_out = swarm_verifier::verify_source_discovery(payload, &disc_ctx);
+                if !verify_out.accepted {
+                    return Err(HubError::unprocessable(format!(
+                        "Source discovery submission invalid: {}",
+                        verify_out.errors.join("; ")
+                    )));
+                }
+                let verified_sources = verify_out
+                    .sanitized
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+
+                // D-7: Schedule two independent Stage 2 R1 reading tasks per verified discovered source!
+                let spawned_r1_ids = Self::spawn_dual_readings_for_discovery_on_tx(
+                    &mut tx,
+                    &tid,
+                    &mid,
+                    &mslug,
+                    &task.get_str("title"),
+                    &parent_task_payload,
+                    &verified_sources,
+                    &parent_dataset_key,
+                    &parent_fq_type,
+                    parent_source_rel.as_deref(),
+                    &now,
+                )
+                .await?;
+
                 let pts = Self::record_score_event(
                     &mut tx,
                     Some(&aid),
@@ -920,6 +1174,8 @@ impl DeskService {
                     "status": "completed",
                     "task_id": tid,
                     "points_awarded": pts,
+                    "verified_sources_count": verified_sources.len(),
+                    "spawned_reading_task_ids": spawned_r1_ids,
                 })
             }
 
@@ -1035,8 +1291,9 @@ impl DeskService {
                     }
                 }
 
-                // Confirm checks, reproduced_metrics consistency, and mandatory observed artifact digest
+                // Confirm checks, reproduced_metrics consistency, and mandatory observed artifact digest(s)
                 let mut source_changed = false;
+                let finding_prov = loads_json(finding_row.get_opt_str("provenance_json").as_deref(), json!({}));
                 let finding_sha = finding_row
                     .get_opt_str("artifact_sha256")
                     .map(|s| s.trim().to_ascii_lowercase())
@@ -1048,11 +1305,34 @@ impl DeskService {
                             .map(|s| s.trim().to_ascii_lowercase())
                             .filter(|s| !s.is_empty())
                     });
+                let finding_secondary_sha = finding_row
+                    .get_opt_str("secondary_sha256")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        parent_task_payload
+                            .get("secondary_expected_sha256")
+                            .or_else(|| parent_task_payload.get("secondary_sha256"))
+                            .or_else(|| finding_prov.get("secondary_sha256"))
+                            .or_else(|| finding_prov.get("secondary_expected_sha256"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                    });
                 let ver_sha = ver
                     .get("observed_artifact_sha256")
                     .or_else(|| ver.get("artifact_sha256"))
                     .or_else(|| repro_metrics.get("observed_artifact_sha256"))
                     .or_else(|| repro_metrics.get("artifact_sha256"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let ver_secondary_sha = ver
+                    .get("observed_secondary_artifact_sha256")
+                    .or_else(|| ver.get("secondary_sha256"))
+                    .or_else(|| ver.get("secondary_artifact_sha256"))
+                    .or_else(|| repro_metrics.get("observed_secondary_artifact_sha256"))
+                    .or_else(|| repro_metrics.get("secondary_sha256"))
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty());
@@ -1095,9 +1375,34 @@ impl DeskService {
                             _ => {}
                         }
                     }
-                } else if let (Some(ref fsha), Some(ref vsha)) = (&finding_sha, &ver_sha) {
-                    if fsha != vsha {
-                        source_changed = true;
+                    // A-U6: For two-PDF tasks (e.g. UB1), also verify secondary_expected_sha256!
+                    if let Some(ref fsec) = finding_secondary_sha {
+                        match ver_secondary_sha.as_deref() {
+                            None => {
+                                return Err(HubError::unprocessable(
+                                    "verdict='confirm' on a two-document finding requires submitting secondary_sha256 / observed_secondary_artifact_sha256 matching the pinned secondary digest.",
+                                ));
+                            }
+                            Some(vsec) if vsec != fsec => {
+                                return Err(HubError::unprocessable(
+                                    "secondary_sha256 mismatch on confirm verdict.",
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    if let (Some(ref fsha), Some(ref vsha)) = (&finding_sha, &ver_sha) {
+                        if fsha != vsha {
+                            source_changed = true;
+                        }
+                    }
+                    if let (Some(ref fsec), Some(ref vsec)) =
+                        (&finding_secondary_sha, &ver_secondary_sha)
+                    {
+                        if fsec != vsec {
+                            source_changed = true;
+                        }
                     }
                 }
 
@@ -1239,6 +1544,13 @@ impl DeskService {
                         .await?;
                         Self::cancel_remaining_peer_verify_tasks(&mut tx, &finding_id, &tid, &now)
                             .await?;
+                        // D-8: Scrub quarantined finding titles from peer_verify task rows as defense-in-depth.
+                        tx.execute(
+                            "UPDATE tasks SET title = 'Verify lead: [Quarantined finding]' \
+                             WHERE target_finding_id = ? AND task_type = 'peer_verify'",
+                            &[DbValue::from(finding_id.as_str())],
+                        )
+                        .await?;
                         let _ = Self::clawback_retracted_finding_points(
                             &mut tx,
                             &finding_id,
@@ -1328,44 +1640,163 @@ impl DeskService {
                             &[DbValue::from(now.as_str()), DbValue::from(finding_id.as_str())],
                         )
                         .await?;
-                    } else if eval.dispute_count > 0 && eval.effective_votes >= req_quorum {
-                        new_status = "disputed".to_string();
-                        tx.execute(
-                            "UPDATE findings SET status = 'disputed', confirm_count = ?, \
-                             dispute_count = ?, verification_score = ? WHERE id = ?",
-                            &[
-                                DbValue::Int(eval.qualified_confirms as i64),
-                                DbValue::Int(eval.dispute_count as i64),
-                                DbValue::Float(eval.consensus),
-                                DbValue::from(finding_id.as_str()),
-                            ],
-                        )
-                        .await?;
-                        Self::cancel_remaining_peer_verify_tasks(&mut tx, &finding_id, &tid, &now)
-                            .await?;
-                        tx.execute(
-                            "UPDATE rti_drafts SET status = 'editorial_hold', \
-                             editorial_notice = 'Disputed during independent peer review.', \
-                             version = version + 1, updated_at = ? WHERE finding_id = ?",
-                            &[DbValue::from(now.as_str()), DbValue::from(finding_id.as_str())],
-                        )
-                        .await?;
                     } else {
-                        if eval.dispute_count > 0 && eval.qualified_confirms > 0 {
+                        // D-25: Check if split peer votes qualify for an independent adjudication tie-breaker
+                        // instead of immediately marking 'disputed' with no adjudication task!
+                        let adj_row = tx
+                            .query_opt(
+                                "SELECT COUNT(*) AS total, \
+                                 SUM(CASE WHEN status IN ('queued', 'claimed') AND id != ? THEN 1 ELSE 0 END) AS open_cnt, \
+                                 SUM(CASE WHEN status = 'completed' OR id = ? THEN 1 ELSE 0 END) AS done_cnt \
+                                 FROM tasks \
+                                 WHERE target_finding_id = ? AND task_type = 'peer_verify' \
+                                 AND LOWER(payload_json) LIKE '%\"adjudication\"%'",
+                                &[
+                                    DbValue::from(tid.as_str()),
+                                    DbValue::from(tid.as_str()),
+                                    DbValue::from(finding_id.as_str()),
+                                ],
+                            )
+                            .await?;
+                        let adj_total = adj_row.as_ref().map(|r| r.get_i64("total")).unwrap_or(0);
+                        let adj_open = adj_row.as_ref().map(|r| r.get_i64("open_cnt")).unwrap_or(0);
+                        let adj_done = adj_row.as_ref().map(|r| r.get_i64("done_cnt")).unwrap_or(0);
+
+                        // Consensus (3-of-4 = 75%) is still reachable with 1 dispute when a tie-breaker
+                        // adjudication vote can push confirms to >= req_quorum (3).
+                        let is_split = eval.dispute_count > 0 && eval.qualified_confirms > 0;
+                        let tiebreak_reachable = is_split
+                            && crate::quorum::meets_consensus_threshold(
+                                eval.qualified_confirms.max(req_quorum.saturating_sub(1)) + 1,
+                                eval.dispute_count,
+                            )
+                            && adj_done == 0;
+
+                        if tiebreak_reachable {
                             new_status = "needs_adjudication".to_string();
+                            tx.execute(
+                                "UPDATE findings SET status = 'needs_adjudication', confirm_count = ?, \
+                                 dispute_count = ?, verification_score = ? WHERE id = ?",
+                                &[
+                                    DbValue::Int(eval.qualified_confirms as i64),
+                                    DbValue::Int(eval.dispute_count as i64),
+                                    DbValue::Float(eval.consensus),
+                                    DbValue::from(finding_id.as_str()),
+                                ],
+                            )
+                            .await?;
+                            if adj_total == 0 {
+                                Self::spawn_peer_verify_tasks(
+                                    &mut tx,
+                                    &finding_id,
+                                    &mid,
+                                    &mslug,
+                                    &method,
+                                    &finding_row.get_str("title"),
+                                    1,
+                                    "adjudication",
+                                    Some(&parent_task_payload),
+                                    &parent_dataset_key,
+                                    &parent_fq_type,
+                                    parent_source_rel.as_deref(),
+                                    &now,
+                                )
+                                .await?;
+                                let mut adj_ev = Map::new();
+                                adj_ev.insert("finding_id".into(), json!(finding_id));
+                                adj_ev.insert("mission_slug".into(), json!(mslug));
+                                adj_ev.insert("confirm_count".into(), json!(eval.qualified_confirms));
+                                adj_ev.insert("dispute_count".into(), json!(eval.dispute_count));
+                                if let Ok(env) = self
+                                    .broker
+                                    .persist_event(
+                                        &mut tx,
+                                        "adjudication_queued",
+                                        adj_ev,
+                                        Some(&now),
+                                        Some(&finding_id),
+                                    )
+                                    .await
+                                {
+                                    envelopes.push(env);
+                                }
+                            }
+                        } else if eval.dispute_count > 0
+                            && (eval.effective_votes >= req_quorum && adj_open == 0)
+                        {
+                            new_status = "disputed".to_string();
+                            tx.execute(
+                                "UPDATE findings SET status = 'disputed', confirm_count = ?, \
+                                 dispute_count = ?, verification_score = ? WHERE id = ?",
+                                &[
+                                    DbValue::Int(eval.qualified_confirms as i64),
+                                    DbValue::Int(eval.dispute_count as i64),
+                                    DbValue::Float(eval.consensus),
+                                    DbValue::from(finding_id.as_str()),
+                                ],
+                            )
+                            .await?;
+                            Self::cancel_remaining_peer_verify_tasks(&mut tx, &finding_id, &tid, &now)
+                                .await?;
+                            tx.execute(
+                                "UPDATE rti_drafts SET status = 'editorial_hold', \
+                                 editorial_notice = 'Disputed during independent peer review.', \
+                                 version = version + 1, updated_at = ? WHERE finding_id = ?",
+                                &[DbValue::from(now.as_str()), DbValue::from(finding_id.as_str())],
+                            )
+                            .await?;
+                        } else {
+                            if is_split {
+                                new_status = "needs_adjudication".to_string();
+                            }
+                            tx.execute(
+                                "UPDATE findings SET status = ?, confirm_count = ?, \
+                                 dispute_count = ?, verification_score = ? WHERE id = ?",
+                                &[
+                                    DbValue::from(new_status.as_str()),
+                                    DbValue::Int(eval.qualified_confirms as i64),
+                                    DbValue::Int(eval.dispute_count as i64),
+                                    DbValue::Float(eval.consensus),
+                                    DbValue::from(finding_id.as_str()),
+                                ],
+                            )
+                            .await?;
                         }
-                        tx.execute(
-                            "UPDATE findings SET status = ?, confirm_count = ?, \
-                             dispute_count = ?, verification_score = ? WHERE id = ?",
-                            &[
-                                DbValue::from(new_status.as_str()),
-                                DbValue::Int(eval.qualified_confirms as i64),
-                                DbValue::Int(eval.dispute_count as i64),
-                                DbValue::Float(eval.consensus),
-                                DbValue::from(finding_id.as_str()),
-                            ],
-                        )
-                        .await?;
+
+                        // D-61: Ensure quorum-excluded votes (e.g., unsupported engine or unverified GitHub)
+                        // never strand an unresolved finding with fewer open review slots than needed!
+                        if matches!(new_status.as_str(), "peer_review" | "needs_adjudication") {
+                            let open_slots = tx
+                                .query_opt(
+                                    "SELECT COUNT(*) AS c FROM tasks \
+                                     WHERE target_finding_id = ? AND task_type = 'peer_verify' \
+                                     AND id != ? AND status IN ('queued', 'claimed')",
+                                    &[DbValue::from(finding_id.as_str()), DbValue::from(tid.as_str())],
+                                )
+                                .await?
+                                .map(|r| r.get_i64("c").max(0) as usize)
+                                .unwrap_or(0);
+                            let remaining_needed = req_quorum.saturating_sub(eval.effective_votes);
+                            if open_slots < remaining_needed {
+                                let deficit = remaining_needed - open_slots;
+                                Self::spawn_peer_verify_tasks(
+                                    &mut tx,
+                                    &finding_id,
+                                    &mid,
+                                    &mslug,
+                                    &method,
+                                    &finding_row.get_str("title"),
+                                    deficit,
+                                    "computational_reproduction",
+                                    Some(&parent_task_payload),
+                                    &parent_dataset_key,
+                                    &parent_fq_type,
+                                    parent_source_rel.as_deref(),
+                                    &now,
+                                )
+                                .await?;
+                            }
+                        }
                     }
                 }
 
@@ -1426,13 +1857,16 @@ impl DeskService {
             }
         };
 
-        // Mark task completed & persist settlement_response_json (guarded against concurrent settlement)
+        // Mark task completed, preserve immutable completion attribution (C-M1), and persist
+        // settlement_response_json (guarded against concurrent settlement).
         let settle_affected = tx
             .execute(
                 "UPDATE tasks SET status = 'completed', progress_pct = 100, output_json = ?, \
                  settlement_idempotency_key = ?, settlement_response_json = ?, \
                  usage_json = CASE WHEN ? != '' THEN ? ELSE usage_json END, \
                  reported_tokens = COALESCE(?, reported_tokens), \
+                 completed_coding_agent = ?, completed_coding_agent_model = ?, \
+                 pending_sync_json = NULL, \
                  completed_at = ?, updated_at = ? \
                  WHERE id = ? AND status = 'claimed' AND lease_id = ?",
                 &[
@@ -1442,6 +1876,8 @@ impl DeskService {
                     DbValue::from(usage_json_str.as_str()),
                     DbValue::from(usage_json_str.as_str()),
                     DbValue::from(spent_tokens.map(|v| v as i64)),
+                    DbValue::from(snap_ca.as_str()),
+                    DbValue::from(snap_cam.as_str()),
                     DbValue::from(now.as_str()),
                     DbValue::from(now.as_str()),
                     DbValue::from(tid.as_str()),
@@ -1454,9 +1890,11 @@ impl DeskService {
                 "Lease '{lease_id}' was already settled or released concurrently."
             )));
         }
-        let _ = tx
-            .execute("DELETE FROM lease_attributions WHERE lease_id = ?", &[DbValue::from(lease_id)])
-            .await;
+        tx.execute(
+            "DELETE FROM lease_attributions WHERE lease_id = ?",
+            &[DbValue::from(lease_id)],
+        )
+        .await?;
         Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;
 
         if !clean_whisper.is_empty() {
@@ -1528,110 +1966,134 @@ impl DeskService {
                 }
             }
         }
+        // C-M4: Fail closed if expected_domains could not be resolved from task payload or local CSV!
         if expected_domains.is_empty() {
-            if let Some(retrieval_url) = task_payload
+            let retrieval_url = task_payload
                 .get("retrieval_url")
                 .or_else(|| task_payload.get("dataset_url"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HubError::internal(
+                        "W1 task payload has neither explicit expected_domains nor a pinned batch CSV retrieval_url; refusing to approve unchecked coverage.",
+                    )
+                })?;
+            let file_name = retrieval_url
+                .split('?')
+                .next()
+                .unwrap_or(retrieval_url)
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let safe_name = !file_name.is_empty()
+                && file_name.ends_with(".csv")
+                && !file_name.contains("..")
+                && !file_name.contains('/')
+                && !file_name.contains('\\');
+            if !safe_name {
+                return Err(HubError::internal(format!(
+                    "W1 batch retrieval_url does not reference a valid .csv filename ('{file_name}'); refusing fail-open approval."
+                )));
+            }
+            let candidate = self.projects_dir.join(mission_slug).join(file_name);
+            let base_canon = self.projects_dir.canonicalize().map_err(|e| {
+                HubError::internal(format!(
+                    "Unable to resolve hub projects_dir for W1 coverage verification: {e}"
+                ))
+            })?;
+            let file_canon = candidate.canonicalize().map_err(|e| {
+                HubError::internal(format!(
+                    "Assigned W1 batch CSV '{mission_slug}/{file_name}' is unavailable on hub ({e}); refusing fail-open approval."
+                ))
+            })?;
+            if !file_canon.starts_with(&base_canon) || !file_canon.is_file() {
+                return Err(HubError::internal(format!(
+                    "Assigned W1 batch CSV '{mission_slug}/{file_name}' failed containment/file check on hub."
+                )));
+            }
+            let raw_bytes = std::fs::read(&file_canon).map_err(|e| {
+                HubError::internal(format!(
+                    "Failed reading assigned W1 batch CSV '{mission_slug}/{file_name}': {e}"
+                ))
+            })?;
+            if let Some(exp_sha) = task_payload
+                .get("expected_sha256")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
             {
-                let file_name = retrieval_url
-                    .split('?')
-                    .next()
-                    .unwrap_or(retrieval_url)
-                    .rsplit('/')
+                let got_sha = compute_sha256(&raw_bytes);
+                if got_sha != exp_sha {
+                    return Err(HubError::internal(format!(
+                        "Assigned batch CSV '{file_name}' checksum mismatch on hub."
+                    )));
+                }
+            }
+            let text = String::from_utf8_lossy(&raw_bytes);
+            for (line_idx, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let first_col = trimmed
+                    .split(',')
                     .next()
                     .unwrap_or("")
-                    .trim();
-                let safe_name = !file_name.is_empty()
-                    && file_name.ends_with(".csv")
-                    && !file_name.contains("..")
-                    && !file_name.contains('/')
-                    && !file_name.contains('\\');
-                if safe_name {
-                    let candidate = self.projects_dir.join(mission_slug).join(file_name);
-                    if let (Ok(base_canon), Ok(file_canon)) =
-                        (self.projects_dir.canonicalize(), candidate.canonicalize())
-                    {
-                        if file_canon.starts_with(&base_canon) && file_canon.is_file() {
-                            if let Ok(raw_bytes) = std::fs::read(&file_canon) {
-                                if let Some(exp_sha) = task_payload
-                                    .get("expected_sha256")
-                                    .and_then(Value::as_str)
-                                    .map(|s| s.trim().to_ascii_lowercase())
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    let got_sha = compute_sha256(&raw_bytes);
-                                    if got_sha != exp_sha {
-                                        return Err(HubError::internal(format!(
-                                            "Assigned batch CSV '{file_name}' checksum mismatch on hub."
-                                        )));
-                                    }
-                                }
-                                let text = String::from_utf8_lossy(&raw_bytes);
-                                for (line_idx, line) in text.lines().enumerate() {
-                                    let trimmed = line.trim();
-                                    if trimmed.is_empty() {
-                                        continue;
-                                    }
-                                    let first_col = trimmed
-                                        .split(',')
-                                        .next()
-                                        .unwrap_or("")
-                                        .trim()
-                                        .trim_matches('"')
-                                        .to_ascii_lowercase();
-                                    if line_idx == 0
-                                        && matches!(first_col.as_str(), "domain" | "host" | "hostname")
-                                    {
-                                        continue;
-                                    }
-                                    if !first_col.is_empty() {
-                                        expected_domains.insert(first_col);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    .trim()
+                    .trim_matches('"')
+                    .to_ascii_lowercase();
+                if line_idx == 0
+                    && matches!(first_col.as_str(), "domain" | "host" | "hostname")
+                {
+                    continue;
                 }
+                if !first_col.is_empty() {
+                    expected_domains.insert(first_col);
+                }
+            }
+            if expected_domains.is_empty() {
+                return Err(HubError::internal(format!(
+                    "Assigned W1 batch CSV '{mission_slug}/{file_name}' contained zero domains; refusing fail-open approval."
+                )));
             }
         }
 
-        if !expected_domains.is_empty() {
-            let mut missing: Vec<&str> = expected_domains
-                .difference(&submitted_domains)
-                .map(String::as_str)
-                .collect();
-            let mut unexpected: Vec<&str> = submitted_domains
-                .difference(&expected_domains)
-                .map(String::as_str)
-                .collect();
-            missing.sort_unstable();
-            unexpected.sort_unstable();
-            if !missing.is_empty() || !unexpected.is_empty() {
-                let mut parts = Vec::new();
-                if !missing.is_empty() {
-                    let preview: Vec<&str> = missing.iter().copied().take(5).collect();
-                    parts.push(format!(
-                        "missing {} assigned host(s) (e.g. {})",
-                        missing.len(),
-                        preview.join(", ")
-                    ));
-                }
-                if !unexpected.is_empty() {
-                    let preview: Vec<&str> = unexpected.iter().copied().take(5).collect();
-                    parts.push(format!(
-                        "{} unexpected host(s) not in batch (e.g. {})",
-                        unexpected.len(),
-                        preview.join(", ")
-                    ));
-                }
-                return Err(HubError::unprocessable(format!(
-                    "Incomplete website batch submission ({}/{} assigned hosts): {}.",
-                    submitted_domains.intersection(&expected_domains).count(),
-                    expected_domains.len(),
-                    parts.join("; ")
-                )));
+        let mut missing: Vec<&str> = expected_domains
+            .difference(&submitted_domains)
+            .map(String::as_str)
+            .collect();
+        let mut unexpected: Vec<&str> = submitted_domains
+            .difference(&expected_domains)
+            .map(String::as_str)
+            .collect();
+        missing.sort_unstable();
+        unexpected.sort_unstable();
+        if !missing.is_empty() || !unexpected.is_empty() {
+            let mut parts = Vec::new();
+            if !missing.is_empty() {
+                let preview: Vec<&str> = missing.iter().copied().take(5).collect();
+                parts.push(format!(
+                    "missing {} assigned host(s) (e.g. {})",
+                    missing.len(),
+                    preview.join(", ")
+                ));
             }
+            if !unexpected.is_empty() {
+                let preview: Vec<&str> = unexpected.iter().copied().take(5).collect();
+                parts.push(format!(
+                    "{} unexpected host(s) not in batch (e.g. {})",
+                    unexpected.len(),
+                    preview.join(", ")
+                ));
+            }
+            return Err(HubError::unprocessable(format!(
+                "Incomplete website batch submission ({}/{} assigned hosts): {}.",
+                submitted_domains.intersection(&expected_domains).count(),
+                expected_domains.len(),
+                parts.join("; ")
+            )));
         }
         Ok(())
     }
@@ -1691,58 +2153,79 @@ impl DeskService {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        // If the task pins a checked-in page_texts_path JSON under projects_dir, run the full
-        // deterministic reading verifier against the verified page texts!
-        if let Some(rel_path) = reading_ctx
-            .get("page_texts_path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains(".."))
-        {
-            let candidate = self.projects_dir.join(rel_path);
-            if let (Ok(base_canon), Ok(file_canon)) =
-                (self.projects_dir.canonicalize(), candidate.canonicalize())
-            {
-                if file_canon.starts_with(&base_canon) && file_canon.is_file() {
-                    if let Ok(raw_bytes) = std::fs::read(&file_canon) {
-                        if let Some(exp_pt_sha) = reading_ctx
-                            .get("page_texts_sha256")
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                        {
-                            if compute_sha256(&raw_bytes) != exp_pt_sha {
-                                return Err(HubError::internal(format!(
-                                    "Pinned reading page_texts file '{rel_path}' checksum mismatch on hub."
-                                )));
-                            }
-                        }
-                        if let Ok(doc_json) = serde_json::from_slice::<Value>(&raw_bytes) {
-                            let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
-                            if let Some(pages_obj) = doc_json.get("pages").and_then(Value::as_object) {
-                                for (k, v) in pages_obj {
-                                    if let (Ok(pno), Some(txt)) = (k.parse::<usize>(), v.as_str()) {
-                                        page_texts.insert(pno, txt.to_string());
-                                    }
-                                }
-                            }
-                            if !page_texts.is_empty() {
-                                let outcome = reading_verifier::verify_document_extraction(
-                                    ext,
-                                    &page_texts,
-                                    &reading_ctx,
-                                );
-                                if !outcome.accepted {
-                                    return Err(HubError::unprocessable(format!(
-                                        "Reading extraction failed deterministic verification: {}",
-                                        outcome.errors.join("; ")
-                                    )));
-                                }
-                                return Ok(());
-                            }
+        // D-22: If the task pins a checked-in page_texts_path JSON under projects_dir, FAIL CLOSED
+        // on any path, I/O, checksum, JSON parse, or empty-pages error instead of falling through!
+        if let Some(raw_rel_path) = reading_ctx.get("page_texts_path").and_then(Value::as_str) {
+            let rel_path = raw_rel_path.trim();
+            if !rel_path.is_empty() {
+                if rel_path.contains("..") || Path::new(rel_path).is_absolute() {
+                    return Err(HubError::internal(format!(
+                        "Invalid pinned reading page_texts_path '{rel_path}' on hub."
+                    )));
+                }
+                let candidate = self.projects_dir.join(rel_path);
+                let base_canon = self.projects_dir.canonicalize().map_err(|e| {
+                    HubError::internal(format!(
+                        "Unable to resolve hub projects_dir for pinned page_texts '{rel_path}': {e}"
+                    ))
+                })?;
+                let file_canon = candidate.canonicalize().map_err(|e| {
+                    HubError::internal(format!(
+                        "Pinned reading page_texts file '{rel_path}' is unavailable on hub ({e}); refusing structural-only approval."
+                    ))
+                })?;
+                if !file_canon.starts_with(&base_canon) || !file_canon.is_file() {
+                    return Err(HubError::internal(format!(
+                        "Pinned reading page_texts file '{rel_path}' failed containment/file check on hub."
+                    )));
+                }
+                let raw_bytes = std::fs::read(&file_canon).map_err(|e| {
+                    HubError::internal(format!(
+                        "Failed reading pinned reading page_texts file '{rel_path}': {e}"
+                    ))
+                })?;
+                if let Some(exp_pt_sha) = reading_ctx
+                    .get("page_texts_sha256")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                {
+                    if compute_sha256(&raw_bytes) != exp_pt_sha {
+                        return Err(HubError::internal(format!(
+                            "Pinned reading page_texts file '{rel_path}' checksum mismatch on hub."
+                        )));
+                    }
+                }
+                let doc_json = serde_json::from_slice::<Value>(&raw_bytes).map_err(|e| {
+                    HubError::internal(format!(
+                        "Pinned reading page_texts file '{rel_path}' contains malformed JSON: {e}"
+                    ))
+                })?;
+                let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
+                if let Some(pages_obj) = doc_json.get("pages").and_then(Value::as_object) {
+                    for (k, v) in pages_obj {
+                        if let (Ok(pno), Some(txt)) = (k.parse::<usize>(), v.as_str()) {
+                            page_texts.insert(pno, txt.to_string());
                         }
                     }
                 }
+                if page_texts.is_empty() {
+                    return Err(HubError::internal(format!(
+                        "Pinned reading page_texts file '{rel_path}' has an empty pages map; refusing structural-only approval."
+                    )));
+                }
+                let outcome = reading_verifier::verify_document_extraction(
+                    ext,
+                    &page_texts,
+                    &reading_ctx,
+                );
+                if !outcome.accepted {
+                    return Err(HubError::unprocessable(format!(
+                        "Reading extraction failed deterministic verification: {}",
+                        outcome.errors.join("; ")
+                    )));
+                }
+                return Ok(());
             }
         }
 
@@ -1786,4 +2269,323 @@ impl DeskService {
         Ok(())
     }
 
+    /// D-7: Spawn two independent Stage 2 (`R1`) reading tasks per verified source discovered in
+    /// Stage 1 (`S1`), linking both slots so `check_swarm_task_independence` enforces independent
+    /// contributors, harnesses, and models across S1 -> R1-A -> R1-B.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn spawn_dual_readings_for_discovery_on_tx(
+        tx: &mut DbTx<'_>,
+        s1_task_id: &str,
+        mission_id: &str,
+        mission_slug: &str,
+        s1_title: &str,
+        s1_payload: &Value,
+        verified_sources: &[Value],
+        dataset_key: &str,
+        financial_quantity_type: &str,
+        source_release_task_id: Option<&str>,
+        now: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let mut spawned_ids = Vec::new();
+        let publisher_fallback = s1_payload
+            .get("official_publisher")
+            .and_then(Value::as_str)
+            .unwrap_or("Official Publisher");
+
+        for (idx, src) in verified_sources.iter().enumerate() {
+            let url = src
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if url.is_empty() {
+                continue;
+            }
+            let sha = src
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let doc_title = src
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(s1_title);
+            let publisher = src
+                .get("official_publisher")
+                .or_else(|| src.get("publisher"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(publisher_fallback);
+            let landing = src
+                .get("source_landing_page")
+                .and_then(Value::as_str)
+                .unwrap_or(url);
+
+            let pair_digest = compute_sha256(format!("{s1_task_id}|{idx}|{url}|{sha}").as_bytes());
+            let short = &pair_digest[..12];
+            let r1_a_id = format!("tsk-sw-r1-{short}-a");
+            let r1_b_id = format!("tsk-sw-r1-{short}-b");
+
+            for (slot, (tid, sibling_id)) in [
+                (1usize, (&r1_a_id, &r1_b_id)),
+                (2usize, (&r1_b_id, &r1_a_id)),
+            ] {
+                let mut r_payload = json!({
+                    "hub_spawned": true,
+                    "discovered_by_task_id": s1_task_id,
+                    "retrieval_url": url,
+                    "expected_sha256": sha,
+                    "official_publisher": publisher,
+                    "source_landing_page": landing,
+                    "artifact_title": doc_title,
+                    "corroborates_task_id": sibling_id,
+                    "context": {
+                        "reading": {
+                            "dual_reading": true,
+                            "pair_key": short,
+                            "slot": slot,
+                            "discovered_by_task_id": s1_task_id,
+                            "second_model_for_task_id": sibling_id,
+                            "source_url": url,
+                            "document_title": doc_title,
+                            "min_rows": 1,
+                        }
+                    }
+                });
+                if let Some(rid) = s1_payload.get("release_id").cloned() {
+                    if let Some(obj) = r_payload.as_object_mut() {
+                        obj.insert("release_id".into(), rid);
+                    }
+                }
+                let affected = tx
+                    .execute(
+                        "INSERT INTO tasks (\
+                            id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
+                            payload_json, source_release_task_id, dataset_key, financial_quantity_type, \
+                            status, work_type, estimated_tokens, estimate_basis, created_at, updated_at\
+                         ) VALUES (?, ?, ?, 'R1', 'ingest_parse', ?, ?, ?, ?, ?, ?, 'queued', 'extract_data', \
+                                   120000, 'Stage 2 independent document reading', ?, ?) \
+                         ON CONFLICT(id) DO NOTHING",
+                        &[
+                            DbValue::from(tid.as_str()),
+                            DbValue::from(mission_id),
+                            DbValue::from(mission_slug),
+                            DbValue::from(format!("Read document (pass {slot}/2): {doc_title}")),
+                            DbValue::from(format!(
+                                "Independently read '{doc_title}' ({url}) and extract verifiable structured rows with exact page citations."
+                            )),
+                            DbValue::from(dumps_json(&r_payload)),
+                            DbValue::from(source_release_task_id),
+                            DbValue::from(dataset_key),
+                            DbValue::from(financial_quantity_type),
+                            DbValue::from(now),
+                            DbValue::from(now),
+                        ],
+                    )
+                    .await?;
+                if affected > 0 {
+                    spawned_ids.push(tid.clone());
+                }
+            }
+        }
+
+        if !spawned_ids.is_empty() {
+            tx.execute(
+                "UPDATE missions SET total_tasks = total_tasks + ? WHERE id = ?",
+                &[
+                    DbValue::Int(spawned_ids.len() as i64),
+                    DbValue::from(mission_id),
+                ],
+            )
+            .await?;
+        }
+        Ok(spawned_ids)
+    }
+
+    /// D-7: After an `R1` reading extraction completes, schedule either the second independent `R1`
+    /// reading (if not yet paired in a dual-reading pipeline) or the Stage 3 `X1` cross-check task
+    /// once both independent `R1` readings are completed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn advance_reading_pipeline_on_tx(
+        tx: &mut DbTx<'_>,
+        r1_task_id: &str,
+        mission_id: &str,
+        mission_slug: &str,
+        r1_title: &str,
+        r1_payload: &Value,
+        dataset_key: &str,
+        financial_quantity_type: &str,
+        source_release_task_id: Option<&str>,
+        now: &str,
+    ) -> Result<(Option<String>, Option<String>), DbError> {
+        let reading_ctx = r1_payload
+            .pointer("/context/reading")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let sibling_id = reading_ctx
+            .get("second_model_for_task_id")
+            .or_else(|| r1_payload.get("second_model_for_task_id"))
+            .or_else(|| r1_payload.get("corroborates_task_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != r1_task_id)
+            .map(ToString::to_string);
+
+        let is_dual_pipeline = sibling_id.is_some()
+            || mission_slug == "just-released"
+            || reading_ctx
+                .get("dual_reading")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || reading_ctx.get("discovered_by_task_id").is_some()
+            || r1_payload.get("discovered_by_task_id").is_some();
+
+        if !is_dual_pipeline {
+            return Ok((None, None));
+        }
+
+        // Case 1: Standalone R1 in a dual-reading pipeline with no sibling yet -> spawn 2nd independent R1.
+        let Some(sib_id) = sibling_id else {
+            let r2_id = format!("{r1_task_id}-r2");
+            let mut r2_payload = r1_payload.clone();
+            if let Some(obj) = r2_payload.as_object_mut() {
+                obj.insert("hub_spawned".into(), json!(true));
+                obj.insert("corroborates_task_id".into(), json!(r1_task_id));
+                let ctx = obj
+                    .entry("context")
+                    .or_insert_with(|| json!({}));
+                if let Some(cobj) = ctx.as_object_mut() {
+                    let rctx = cobj
+                        .entry("reading")
+                        .or_insert_with(|| json!({}));
+                    if let Some(robj) = rctx.as_object_mut() {
+                        robj.insert("dual_reading".into(), json!(true));
+                        robj.insert("slot".into(), json!(2));
+                        robj.insert("second_model_for_task_id".into(), json!(r1_task_id));
+                    }
+                }
+            }
+            let affected = tx
+                .execute(
+                    "INSERT INTO tasks (\
+                        id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
+                        payload_json, source_release_task_id, dataset_key, financial_quantity_type, \
+                        status, work_type, estimated_tokens, estimate_basis, created_at, updated_at\
+                     ) VALUES (?, ?, ?, 'R1', 'ingest_parse', ?, ?, ?, ?, ?, ?, 'queued', 'extract_data', \
+                               120000, 'Second independent model reading', ?, ?) \
+                     ON CONFLICT(id) DO NOTHING",
+                    &[
+                        DbValue::from(r2_id.as_str()),
+                        DbValue::from(mission_id),
+                        DbValue::from(mission_slug),
+                        DbValue::from(format!("Second independent reading: {r1_title}")),
+                        DbValue::from(format!(
+                            "Independently re-read and verify extraction for '{r1_title}' using a distinct model and harness."
+                        )),
+                        DbValue::from(dumps_json(&r2_payload)),
+                        DbValue::from(source_release_task_id),
+                        DbValue::from(dataset_key),
+                        DbValue::from(financial_quantity_type),
+                        DbValue::from(now),
+                        DbValue::from(now),
+                    ],
+                )
+                .await?;
+            if affected > 0 {
+                tx.execute(
+                    "UPDATE missions SET total_tasks = total_tasks + 1 WHERE id = ?",
+                    &[DbValue::from(mission_id)],
+                )
+                .await?;
+                return Ok((Some(r2_id), None));
+            }
+            return Ok((None, None));
+        };
+
+        // Case 2: Sibling R1 exists — check whether sibling is already completed; if so, spawn Stage 3 X1!
+        let sib_done = tx
+            .query_opt(
+                "SELECT id, status FROM tasks WHERE id = ? LIMIT 1",
+                &[DbValue::from(sib_id.as_str())],
+            )
+            .await?
+            .is_some_and(|r| r.get_str("status") == "completed");
+        if !sib_done {
+            return Ok((None, None));
+        }
+
+        let mut pair_ids = vec![r1_task_id.to_string(), sib_id];
+        pair_ids.sort();
+        let pair_hash = compute_sha256(pair_ids.join("|").as_bytes());
+        let x1_id = format!("tsk-sw-x1-{}", &pair_hash[..12]);
+        let discovered_by = reading_ctx
+            .get("discovered_by_task_id")
+            .or_else(|| r1_payload.get("discovered_by_task_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let doc_title = r1_payload
+            .get("artifact_title")
+            .or_else(|| reading_ctx.get("document_title"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(r1_title);
+
+        let mut x1_payload = json!({
+            "hub_spawned": true,
+            "reading_task_ids": pair_ids,
+            "trigger_reading_task_id": r1_task_id,
+            "discovered_by_task_id": discovered_by,
+            "context": {
+                "cross_check": {
+                    "reading_task_ids": pair_ids,
+                    "trigger_reading_task_id": r1_task_id,
+                    "discovered_by_task_id": discovered_by,
+                    "document_title": doc_title,
+                }
+            }
+        });
+        if let Some(obj) = x1_payload.as_object_mut() {
+            copy_parent_provenance_into_payload(obj, r1_payload);
+        }
+
+        let affected = tx
+            .execute(
+                "INSERT INTO tasks (\
+                    id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
+                    payload_json, source_release_task_id, dataset_key, financial_quantity_type, \
+                    status, work_type, estimated_tokens, estimate_basis, created_at, updated_at\
+                 ) VALUES (?, ?, ?, 'X1', 'anomaly_scan', ?, ?, ?, ?, ?, ?, 'queued', 'cross_check', \
+                           90000, 'Stage 3 independent cross-check of dual R1 readings', ?, ?) \
+                 ON CONFLICT(id) DO NOTHING",
+                &[
+                    DbValue::from(x1_id.as_str()),
+                    DbValue::from(mission_id),
+                    DbValue::from(mission_slug),
+                    DbValue::from(format!("Cross-check dual readings: {doc_title}")),
+                    DbValue::from(format!(
+                        "Independently cross-check the two verified Stage 2 readings ({}) for '{doc_title}' and submit findings or clearance.",
+                        pair_ids.join(", ")
+                    )),
+                    DbValue::from(dumps_json(&x1_payload)),
+                    DbValue::from(source_release_task_id),
+                    DbValue::from(dataset_key),
+                    DbValue::from(financial_quantity_type),
+                    DbValue::from(now),
+                    DbValue::from(now),
+                ],
+            )
+            .await?;
+        if affected > 0 {
+            tx.execute(
+                "UPDATE missions SET total_tasks = total_tasks + 1 WHERE id = ?",
+                &[DbValue::from(mission_id)],
+            )
+            .await?;
+            return Ok((None, Some(x1_id)));
+        }
+        Ok((None, None))
+    }
 }

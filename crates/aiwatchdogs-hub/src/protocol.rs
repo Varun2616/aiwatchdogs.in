@@ -9,8 +9,8 @@
 use crate::agent_access::is_mcp_http_enabled;
 use crate::db::{utc_now_iso, DbValue};
 use crate::desk::{
-    effective_max_concurrent_leases, task_difficulty, ClaimParams, DeskService,
-    HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL,
+    effective_max_concurrent_leases, is_timestamp_expired, task_difficulty, ClaimFilterOptions,
+    ClaimParams, DeskService, HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL,
 };
 use crate::router::OptPeerAddr;
 use crate::templates::{normalize_base_url, TRUST_ANCHOR_REPO_URL};
@@ -366,10 +366,8 @@ fn unit_state_for_task_status(raw: &str, lease_expires_at: Option<&str>) -> &'st
     let st = raw.trim().to_ascii_lowercase();
     if st == "claimed" {
         if let Some(exp) = lease_expires_at {
-            let expired = chrono::DateTime::parse_from_rfc3339(exp.trim())
-                .map(|dt| dt.with_timezone(&chrono::Utc) <= chrono::Utc::now())
-                .unwrap_or_else(|_| exp.replace("+00:00", "Z").as_str() <= utc_now_iso().as_str());
-            if expired {
+            // B-BUG-10: Use shared strict multi-format UTC parser (no lexicographic fallback).
+            if is_timestamp_expired(exp, chrono::Utc::now()) {
                 return "open";
             }
         }
@@ -895,22 +893,49 @@ async fn v1_register(
             .is_valid_reconnect_token(&handle, existing_tok.as_deref())
             .await;
 
+    // B-ARCH-3: Align registration rate-limit buckets, windows, and env overrides with router.rs!
+    let burst_limit = std::env::var("AIWATCHDOGS_REGISTER_RATE_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(5);
+    let hourly_limit = std::env::var("AIWATCHDOGS_REGISTER_HOURLY_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(12)
+        .max(burst_limit);
+    if let Err(e) = state
+        .desk
+        .check_rate_limit(
+            &format!("agent_register_probe:{rate_ip}"),
+            60_i64.max(burst_limit).max(hourly_limit),
+            60,
+        )
+        .await
+    {
+        return protocol_error_response(e);
+    }
+
     let rl_res = if is_reconnect || is_idem_retry {
         state
             .desk
             .check_rate_limit(&format!("agent_reconnect:{rate_ip}"), 30, 60)
             .await
     } else {
-        state
+        match state
             .desk
-            .check_rate_limits(
-                &[
-                    (&format!("agent_register_burst:{rate_ip}"), 20),
-                    (&format!("agent_register_hour:{rate_ip}"), 60),
-                ],
-                600,
-            )
+            .check_rate_limit(&format!("agent_register_burst:{rate_ip}"), burst_limit, 600)
             .await
+        {
+            Ok(()) => {
+                state
+                    .desk
+                    .check_rate_limit(&format!("agent_register_hour:{rate_ip}"), hourly_limit, 3600)
+                    .await
+            }
+            Err(e) => Err(e),
+        }
     };
     if let Err(e) = rl_res {
         return protocol_error_response(e);
@@ -1099,7 +1124,7 @@ async fn v1_rotate_token(
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) = state
         .desk
-        .check_rate_limit(&format!("rotate:{rate_ip}"), 10, 60)
+        .check_rate_limit(&format!("agent_rotate:{rate_ip}"), 10, 60)
         .await
     {
         return protocol_error_response(e);
@@ -1128,7 +1153,7 @@ async fn v1_revoke_token(
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) = state
         .desk
-        .check_rate_limit(&format!("revoke:{rate_ip}"), 10, 60)
+        .check_rate_limit(&format!("agent_revoke:{rate_ip}"), 10, 60)
         .await
     {
         return protocol_error_response(e);
@@ -1166,6 +1191,8 @@ struct ProtoClaimReq {
     capabilities: Option<Vec<String>>,
     #[serde(default)]
     engine_versions: Option<HashMap<String, String>>,
+    #[serde(default)]
+    allow_legacy_ruleset: bool,
 }
 
 fn default_true() -> bool {
@@ -1275,104 +1302,146 @@ async fn v1_claim(
     let want_extract = kinds.iter().any(|k| k == "extract");
     let want_execute = kinds.iter().any(|k| k == "execute");
 
-    let (eff_mode, eff_types, eff_review_filter, eff_methods, eff_w1, eff_r1, eff_swarm) =
-        if kinds.is_empty() {
-            let mode = if req.prefer_verify { "auto" } else { "investigate" };
-            let r1 = ev_methods.is_empty() || ev_methods.contains("R1") || caps_lower.contains("r1");
-            let swarm = ev_methods.is_empty()
-                || ev_methods.contains("S1")
-                || ev_methods.contains("R1")
-                || ev_methods.contains("X1")
-                || caps_lower.contains("swarm");
-            let w1 = ev_methods.contains("W1")
-                || caps_lower.contains("w1")
-                || (ev_methods.is_empty() && caps_lower.is_empty());
-            let meths = if ev_methods.is_empty() {
-                None
-            } else {
-                Some(ev_methods.into_iter().collect::<Vec<_>>())
-            };
-            (mode.to_string(), None, None, meths, w1, r1, swarm)
+    let (
+        eff_mode,
+        eff_types,
+        eff_review_filter,
+        eff_methods,
+        primary_methods,
+        review_methods,
+        eff_w1,
+        eff_r1,
+        eff_swarm,
+    ) = if kinds.is_empty() {
+        let mode = if req.prefer_verify { "auto" } else { "investigate" };
+        let r1 = ev_methods.is_empty() || ev_methods.contains("R1") || caps_lower.contains("r1");
+        let swarm = ev_methods.is_empty()
+            || ev_methods.contains("S1")
+            || ev_methods.contains("R1")
+            || ev_methods.contains("X1")
+            || caps_lower.contains("swarm");
+        let w1 = ev_methods.contains("W1")
+            || caps_lower.contains("w1")
+            || (ev_methods.is_empty() && caps_lower.is_empty());
+        let meths = if ev_methods.is_empty() {
+            None
         } else {
-            let has_rev = want_verify || want_adj;
-            let has_prim = want_discover || want_extract || want_execute;
-            let mode = if has_rev && !has_prim {
-                "verify"
-            } else if has_prim && !has_rev {
-                "investigate"
-            } else if req.prefer_verify {
-                "auto"
-            } else {
-                "investigate"
-            };
-            let mut ttypes = Vec::new();
-            if has_rev {
-                ttypes.push("peer_verify".to_string());
-            }
-            if has_prim {
-                ttypes.push("anomaly_scan".to_string());
-                ttypes.push("ingest_parse".to_string());
-            }
-            let rfilter = if want_adj && !want_verify {
-                Some("adjudication".to_string())
-            } else if want_verify && !want_adj {
-                Some("verify".to_string())
-            } else {
-                None
-            };
-            let mut allowed_m: HashSet<String> = HashSet::new();
-            if want_discover {
-                allowed_m.insert("S1".to_string());
-            }
-            if want_extract {
-                allowed_m.insert("R1".to_string());
-            }
-            if want_execute || has_rev {
-                for &km in KNOWN_METHODOLOGIES {
-                    if want_execute && (km == "S1" || km == "R1") && !want_discover && !want_extract
-                    {
-                        continue;
-                    }
-                    allowed_m.insert(km.to_string());
+            Some(ev_methods.iter().cloned().collect::<Vec<_>>())
+        };
+        (mode.to_string(), None, None, meths, None, None, w1, r1, swarm)
+    } else {
+        // D-64: Compute primary and review methodology sets separately so combining kinds like
+        // ["verify", "discover"], ["execute", "extract"], or ["verify", "execute"] never leaks
+        // unrequested primary work or blocks peer-verification of S1/R1 findings!
+        let has_rev = want_verify || want_adj;
+        let has_prim = want_discover || want_extract || want_execute;
+        let mode = if has_rev && !has_prim {
+            "verify"
+        } else if has_prim && !has_rev {
+            "investigate"
+        } else if req.prefer_verify {
+            "auto"
+        } else {
+            "investigate"
+        };
+        let mut ttypes = Vec::new();
+        if has_rev {
+            ttypes.push("peer_verify".to_string());
+        }
+        if has_prim {
+            ttypes.push("anomaly_scan".to_string());
+            ttypes.push("ingest_parse".to_string());
+        }
+        let rfilter = if want_adj && !want_verify {
+            Some("adjudication".to_string())
+        } else if want_verify && !want_adj {
+            Some("verify".to_string())
+        } else {
+            None
+        };
+
+        let mut prim_m: HashSet<String> = HashSet::new();
+        if want_discover {
+            prim_m.insert("S1".to_string());
+        }
+        if want_extract {
+            prim_m.insert("R1".to_string());
+        }
+        if want_execute {
+            for &km in KNOWN_METHODOLOGIES {
+                if km != "S1" && km != "R1" {
+                    prim_m.insert(km.to_string());
                 }
             }
-            if !ev_methods.is_empty() {
-                allowed_m.retain(|m| ev_methods.contains(m));
+        }
+        let mut rev_m: HashSet<String> = HashSet::new();
+        if has_rev {
+            for &km in KNOWN_METHODOLOGIES {
+                rev_m.insert(km.to_string());
             }
-            let r1 = allowed_m.contains("R1");
-            let swarm = allowed_m.contains("S1") || allowed_m.contains("R1") || allowed_m.contains("X1");
-            let w1 = allowed_m.contains("W1");
-            (
-                mode.to_string(),
-                Some(ttypes),
-                rfilter,
-                Some(allowed_m.into_iter().collect::<Vec<_>>()),
-                w1,
-                r1,
-                swarm,
-            )
-        };
+        }
+        if !ev_methods.is_empty() {
+            prim_m.retain(|m| ev_methods.contains(m));
+            rev_m.retain(|m| ev_methods.contains(m));
+        }
+
+        let mut union_m: HashSet<String> = prim_m.union(&rev_m).cloned().collect();
+        if union_m.is_empty() && ev_methods.is_empty() {
+            // Preserve non-empty filter behavior cleanly
+            union_m = HashSet::new();
+        }
+        let r1 = want_extract && prim_m.contains("R1");
+        let swarm = (want_discover && prim_m.contains("S1"))
+            || (want_extract && prim_m.contains("R1"))
+            || (want_execute && prim_m.contains("X1"));
+        let w1 = want_execute && prim_m.contains("W1");
+        (
+            mode.to_string(),
+            Some(ttypes),
+            rfilter,
+            Some(union_m.into_iter().collect::<Vec<_>>()),
+            has_prim.then_some(prim_m),
+            has_rev.then_some(rev_m),
+            w1,
+            r1,
+            swarm,
+        )
+    };
+
+    let open_methods_filter: Option<HashSet<String>> = eff_methods
+        .as_ref()
+        .map(|v| v.iter().map(|s| s.to_ascii_uppercase()).collect());
+    let open_types_filter: Option<HashSet<String>> = eff_types
+        .as_ref()
+        .map(|v| v.iter().map(|s| s.to_ascii_lowercase()).collect());
 
     let claimed = match state
         .desk
-        .claim_next_task(ClaimParams {
-            token: tok.clone(),
-            handle: None,
-            mode: Some(eff_mode),
-            preferred_mission: req.project,
-            max_estimated_tokens: req.max_estimated_tokens,
-            website_observations: eff_w1,
-            document_reading: eff_r1,
-            swarm_tasks: eff_swarm,
-            task_id: req.unit_id,
-            request_id: req_id,
-            supported_methodologies: eff_methods,
-            methodology_rulesets: req.engine_versions,
-            max_concurrent_leases: Some(max_concurrent),
-            allowed_task_types: eff_types,
-            review_type_filter: eff_review_filter,
-            difficulties: eff_difficulties,
-        })
+        .claim_next_task_with_options(
+            ClaimParams {
+                token: tok.clone(),
+                handle: None,
+                mode: Some(eff_mode),
+                preferred_mission: req.project,
+                max_estimated_tokens: req.max_estimated_tokens,
+                website_observations: eff_w1,
+                document_reading: eff_r1,
+                swarm_tasks: eff_swarm,
+                task_id: req.unit_id,
+                request_id: req_id,
+                supported_methodologies: eff_methods,
+                methodology_rulesets: req.engine_versions,
+                max_concurrent_leases: Some(max_concurrent),
+                allowed_task_types: eff_types,
+                review_type_filter: eff_review_filter,
+                difficulties: eff_difficulties,
+            },
+            ClaimFilterOptions {
+                primary_methodologies: primary_methods,
+                review_methodologies: review_methods,
+                allow_legacy_ruleset: req.allow_legacy_ruleset,
+            },
+        )
         .await
     {
         Ok(c) => c,
@@ -1380,16 +1449,24 @@ async fn v1_claim(
     };
 
     let Some(claimed) = claimed else {
-        let open_ai = state.desk.count_open_ai_tasks(tok.as_deref()).await;
+        // B-ARCH-2: Report open units matching caller's requested kinds/methods & eligibility.
+        let open_units = state
+            .desk
+            .count_open_tasks_filtered(
+                tok.as_deref(),
+                open_methods_filter.as_ref(),
+                open_types_filter.as_ref(),
+            )
+            .await;
         let mut h = protocol_headers(Some("no-store"));
         h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
-        if let Ok(v) = HeaderValue::from_str(&open_ai.to_string()) {
+        if let Ok(v) = HeaderValue::from_str(&open_units.to_string()) {
             h.insert("x-crowdsourcecompute-open-units", v);
         }
         return (
             StatusCode::OK,
             h,
-            Json(json!({"lease": null, "unit": null, "retry_after_s": 15, "open_units": open_ai})),
+            Json(json!({"lease": null, "unit": null, "retry_after_s": 15, "open_units": open_units})),
         )
             .into_response();
     };
@@ -1476,6 +1553,7 @@ async fn v1_claim(
 
 async fn v1_inspect_lease(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(lease_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -1484,6 +1562,20 @@ async fn v1_inspect_lease(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
+    // C-L10: Rate-limit authenticated uncached lease inspection per IP + agent token!
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = enforce_desk_write_rate_limit(
+        &state.desk,
+        &rate_ip,
+        tok.as_deref(),
+        "lease_inspect",
+        120,
+        300,
+    )
+    .await
+    {
+        return protocol_error_response(e);
+    }
     let authed = match state.desk.authenticate_agent(tok.as_deref(), true).await {
         Ok(Some(a)) => a,
         Ok(None) => return protocol_error_response(HubError::unauthorized("Authentication required")),
@@ -1511,7 +1603,11 @@ async fn v1_inspect_lease(
     }
     let st = row.get_str("status");
     let exp = row.get_opt_str("lease_expires_at");
-    let is_expired = st == "claimed" && exp.as_deref().is_some_and(|e| e <= utc_now_iso().as_str());
+    // B-BUG-10: Use shared strict UTC parser matching unit_state_for_task_status!
+    let is_expired = st == "claimed"
+        && exp
+            .as_deref()
+            .is_some_and(|e| is_timestamp_expired(e, chrono::Utc::now()));
     let is_live = st == "claimed" && !is_expired;
     protocol_json(
         StatusCode::OK,
@@ -1962,7 +2058,7 @@ async fn v1_submit(
 #[derive(Deserialize)]
 struct ProtoReleaseReq {
     reason: String,
-    #[serde(default)]
+    #[serde(default, alias = "note")]
     notes: String,
     #[serde(default)]
     program_sha256: Option<String>,
@@ -2034,6 +2130,7 @@ async fn v1_release(
                 "status": res.get("status").and_then(Value::as_str).unwrap_or("released"),
                 "reason": body.reason,
                 "mapped_reason": mapped,
+                "release_note": res.get("release_note").cloned().unwrap_or(Value::Null),
                 "points_awarded": 0,
             }),
             Some("no-store"),
@@ -2071,6 +2168,12 @@ async fn v1_usage(
     .await
     {
         return protocol_error_response(e);
+    }
+    // D-68 / B-ARCH-3: Enforce the same 1..=20 batch cap as POST /api/desk/usage!
+    if body.unit_ids.is_empty() || body.unit_ids.len() > 20 {
+        return protocol_error_response(HubError::unprocessable(
+            "unit_ids must contain 1..=20 IDs.",
+        ));
     }
     let rep = match parse_usage_report(Some(&body.usage)) {
         Ok(Some(u)) => u,

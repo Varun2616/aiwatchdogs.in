@@ -17,7 +17,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, MutexGuard};
 use url::Url;
 
-pub const LATEST_SCHEMA_VERSION: i64 = 30;
+pub const LATEST_SCHEMA_VERSION: i64 = 31;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -142,9 +142,16 @@ pub fn loads_json(raw: Option<&str>, default: Value) -> Value {
 }
 
 /// Parameter value portable across SQLite and PostgreSQL.
+///
+/// PostgreSQL requires typed NULL parameter OIDs (e.g. `COALESCE($1, reported_tokens)` where
+/// `reported_tokens` is `BIGINT` fails with SQLSTATE `42804` if `$1` is bound as `Option<String>`).
+/// Use `NullInt` for `INTEGER`/`BIGINT` columns, `NullFloat` for `DOUBLE PRECISION`/`REAL` columns,
+/// and `Null` for `TEXT` columns. The typed `From<Option<...>>` impls select the matching variant.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DbValue {
     Null,
+    NullInt,
+    NullFloat,
     Int(i64),
     Float(f64),
     Text(String),
@@ -167,6 +174,12 @@ impl From<&str> for DbValue {
     }
 }
 
+impl From<&String> for DbValue {
+    fn from(v: &String) -> Self {
+        Self::from(v.as_str())
+    }
+}
+
 impl From<i64> for DbValue {
     fn from(v: i64) -> Self {
         Self::Int(v)
@@ -181,6 +194,12 @@ impl From<i32> for DbValue {
 
 impl From<usize> for DbValue {
     fn from(v: usize) -> Self {
+        Self::Int(i64::try_from(v).unwrap_or(i64::MAX))
+    }
+}
+
+impl From<u64> for DbValue {
+    fn from(v: u64) -> Self {
         Self::Int(i64::try_from(v).unwrap_or(i64::MAX))
     }
 }
@@ -201,11 +220,83 @@ impl From<bool> for DbValue {
     }
 }
 
-impl<T: Into<DbValue>> From<Option<T>> for DbValue {
-    fn from(v: Option<T>) -> Self {
+impl From<Option<String>> for DbValue {
+    fn from(v: Option<String>) -> Self {
         match v {
-            Some(inner) => inner.into(),
+            Some(inner) => Self::from(inner),
             None => Self::Null,
+        }
+    }
+}
+
+impl From<Option<&str>> for DbValue {
+    fn from(v: Option<&str>) -> Self {
+        match v {
+            Some(inner) => Self::from(inner),
+            None => Self::Null,
+        }
+    }
+}
+
+impl From<Option<&String>> for DbValue {
+    fn from(v: Option<&String>) -> Self {
+        match v {
+            Some(inner) => Self::from(inner.as_str()),
+            None => Self::Null,
+        }
+    }
+}
+
+impl From<Option<i64>> for DbValue {
+    fn from(v: Option<i64>) -> Self {
+        match v {
+            Some(inner) => Self::Int(inner),
+            None => Self::NullInt,
+        }
+    }
+}
+
+impl From<Option<i32>> for DbValue {
+    fn from(v: Option<i32>) -> Self {
+        match v {
+            Some(inner) => Self::Int(i64::from(inner)),
+            None => Self::NullInt,
+        }
+    }
+}
+
+impl From<Option<usize>> for DbValue {
+    fn from(v: Option<usize>) -> Self {
+        match v {
+            Some(inner) => Self::from(inner),
+            None => Self::NullInt,
+        }
+    }
+}
+
+impl From<Option<u64>> for DbValue {
+    fn from(v: Option<u64>) -> Self {
+        match v {
+            Some(inner) => Self::from(inner),
+            None => Self::NullInt,
+        }
+    }
+}
+
+impl From<Option<f64>> for DbValue {
+    fn from(v: Option<f64>) -> Self {
+        match v {
+            Some(inner) => Self::from(inner),
+            None => Self::NullFloat,
+        }
+    }
+}
+
+impl From<Option<bool>> for DbValue {
+    fn from(v: Option<bool>) -> Self {
+        match v {
+            Some(inner) => Self::from(inner),
+            None => Self::NullInt,
         }
     }
 }
@@ -639,7 +730,7 @@ pub fn enforce_pg_sslmode(url: &str) -> Result<String, DbError> {
     let effective_hosts = extract_pg_effective_hosts(authority, &query_items);
     let is_loopback =
         effective_hosts.is_empty() || effective_hosts.iter().all(|h| is_loopback_pg_host(h));
-    let allow_insecure = matches!(
+    let allow_insecure_raw = matches!(
         std::env::var("AIWATCHDOGS_ALLOW_INSECURE_PG")
             .unwrap_or_default()
             .trim()
@@ -647,6 +738,12 @@ pub fn enforce_pg_sslmode(url: &str) -> Result<String, DbError> {
             .as_str(),
         "1" | "true" | "yes"
     );
+    if !is_loopback && allow_insecure_raw && aiwatchdogs_core::safety::is_strict_production_env() {
+        return Err(DbError::InsecureTls(
+            "Refusing AIWATCHDOGS_ALLOW_INSECURE_PG in production environment; PostgreSQL TLS (sslmode=require/verify-full) is mandatory.".to_string(),
+        ));
+    }
+    let allow_insecure = allow_insecure_raw && !aiwatchdogs_core::safety::is_strict_production_env();
     if is_loopback || allow_insecure {
         return Ok(normalized);
     }
@@ -1717,6 +1814,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     estimate_basis TEXT NOT NULL DEFAULT '',
     usage_json TEXT NOT NULL DEFAULT '',
     reported_tokens BIGINT,
+    completed_coding_agent TEXT NOT NULL DEFAULT '',
+    completed_coding_agent_model TEXT NOT NULL DEFAULT '',
+    last_release_note TEXT NOT NULL DEFAULT '',
+    pending_sync_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT
@@ -1749,6 +1850,8 @@ CREATE TABLE IF NOT EXISTS findings (
     source_id TEXT,
     title TEXT NOT NULL,
     summary TEXT NOT NULL,
+    plain_brief TEXT NOT NULL DEFAULT '',
+    plain_detail TEXT NOT NULL DEFAULT '',
     editorial_interpretation TEXT NOT NULL DEFAULT '',
     methodology_code TEXT NOT NULL,
     entity_name TEXT NOT NULL,
@@ -1807,6 +1910,7 @@ CREATE TABLE IF NOT EXISTS finding_corrections (
     details TEXT NOT NULL DEFAULT '',
     source_evidence_url TEXT,
     reviewed_by TEXT NOT NULL DEFAULT 'editorial-review',
+    payload_hash TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -2023,6 +2127,8 @@ CREATE INDEX IF NOT EXISTS idx_findings_quarantined ON findings(quarantined);
 CREATE INDEX IF NOT EXISTS idx_findings_submitted_by ON findings(submitted_by);
 CREATE INDEX IF NOT EXISTS idx_findings_view_count ON findings(view_count);
 CREATE INDEX IF NOT EXISTS idx_findings_vote_score ON findings(vote_score);
+CREATE INDEX IF NOT EXISTS idx_findings_created_at ON findings(created_at);
+CREATE INDEX IF NOT EXISTS idx_findings_mission_created_at ON findings(mission_slug, created_at);
 CREATE INDEX IF NOT EXISTS idx_corrections_finding ON finding_corrections(finding_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_peer_verif_finding ON peer_verifications(finding_id);
 CREATE INDEX IF NOT EXISTS idx_peer_verif_contributor ON peer_verifications(contributor_id);
@@ -2088,7 +2194,14 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("tasks", "reported_tokens", "BIGINT"),
     ("tasks", "claim_request_id", "TEXT"),
     ("tasks", "source_release_task_id", "TEXT"),
+    ("tasks", "completed_coding_agent", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "completed_coding_agent_model", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "last_release_note", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "pending_sync_json", "TEXT"),
+    ("findings", "plain_brief", "TEXT NOT NULL DEFAULT ''"),
+    ("findings", "plain_detail", "TEXT NOT NULL DEFAULT ''"),
     ("findings", "submitted_coding_agent", "TEXT NOT NULL DEFAULT ''"),
+    ("finding_corrections", "payload_hash", "TEXT NOT NULL DEFAULT ''"),
     ("findings", "submitted_coding_agent_model", "TEXT NOT NULL DEFAULT ''"),
     ("findings", "ever_published", "INTEGER NOT NULL DEFAULT 0"),
     ("findings", "view_count", "INTEGER NOT NULL DEFAULT 0"),
@@ -2151,7 +2264,7 @@ fn sqlite_rows_from_stmt(
     let rusq_params: Vec<rusqlite::types::Value> = params
         .iter()
         .map(|p| match p {
-            DbValue::Null => rusqlite::types::Value::Null,
+            DbValue::Null | DbValue::NullInt | DbValue::NullFloat => rusqlite::types::Value::Null,
             DbValue::Int(i) => rusqlite::types::Value::Integer(*i),
             DbValue::Float(f) => rusqlite::types::Value::Real(*f),
             DbValue::Text(s) => rusqlite::types::Value::Text(s.clone()),
@@ -2191,7 +2304,7 @@ fn sqlite_execute_on_conn(
     let rusq_params: Vec<rusqlite::types::Value> = params
         .iter()
         .map(|p| match p {
-            DbValue::Null => rusqlite::types::Value::Null,
+            DbValue::Null | DbValue::NullInt | DbValue::NullFloat => rusqlite::types::Value::Null,
             DbValue::Int(i) => rusqlite::types::Value::Integer(*i),
             DbValue::Float(f) => rusqlite::types::Value::Real(*f),
             DbValue::Text(s) => rusqlite::types::Value::Text(s.clone()),
@@ -2274,6 +2387,8 @@ fn bind_pg_query<'a>(
     for p in params {
         q = match p {
             DbValue::Null => q.bind(Option::<String>::None),
+            DbValue::NullInt => q.bind(Option::<i64>::None),
+            DbValue::NullFloat => q.bind(Option::<f64>::None),
             DbValue::Int(i) => q.bind(*i),
             DbValue::Float(f) => q.bind(*f),
             DbValue::Text(s) => q.bind(s.as_str()),
@@ -2315,6 +2430,14 @@ impl Drop for DbTx<'_> {
 impl<'a> DbTx<'a> {
     pub fn is_postgres(&self) -> bool {
         self.is_postgres
+    }
+
+    pub fn set_bump_generation(&mut self, bump: bool) {
+        self.bump_generation = bump;
+    }
+
+    pub fn mark_mutated(&mut self) {
+        self.bump_generation = true;
     }
 
     pub async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, DbError> {
@@ -2441,14 +2564,19 @@ impl Database {
         read_only: bool,
         require_postgres: bool,
     ) -> Result<Self, DbError> {
+        let pg_required = require_postgres || is_postgres_required();
         let pg_url_opt = if let Some(explicit) = database_url {
             let trimmed = explicit.trim();
             if trimmed.is_empty() {
-                None
+                if pg_required || db_path.is_none() {
+                    resolve_database_url(None)?
+                } else {
+                    None
+                }
             } else {
                 Some(validate_postgres_url(trimmed)?)
             }
-        } else if db_path.is_none() {
+        } else if pg_required || db_path.is_none() {
             resolve_database_url(None)?
         } else {
             None
@@ -2487,9 +2615,9 @@ impl Database {
             return Ok(db);
         }
 
-        if (require_postgres || is_postgres_required()) && db_path.is_none() {
+        if pg_required {
             return Err(DbError::InvalidUrl(
-                "Durable PostgreSQL storage is required in production (DATABASE_URL or POSTGRES_URL not configured).".to_string(),
+                "Durable PostgreSQL storage is required (require_postgres / AIWATCHDOGS_REQUIRE_POSTGRES / VERCEL), but DATABASE_URL and POSTGRES_URL are not configured.".to_string(),
             ));
         }
 
@@ -2751,8 +2879,8 @@ impl Database {
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v30_rust_hub_source_release_idx"),
-                DbValue::from("rust-schema-v30"),
+                DbValue::from("v31_audit_remediation_typed_nulls_and_indices"),
+                DbValue::from("rust-schema-v31"),
                 DbValue::from(utc_now_iso()),
             ],
         )

@@ -64,9 +64,14 @@ impl DeskService {
         let now = utc_now_iso();
 
         let mut tx = self.db.tx().await?;
+        // D-65: Lock finding row on PostgreSQL before upserting and recomputing vote_score so
+        // concurrent voters cannot suffer a lost-update race under READ COMMITTED!
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let exists = tx
             .query_opt(
-                "SELECT id FROM findings WHERE id = ? AND COALESCE(quarantined, 0) = 0",
+                &format!(
+                    "SELECT id FROM findings WHERE id = ? AND COALESCE(quarantined, 0) = 0{lock_clause}"
+                ),
                 &[DbValue::from(finding_id)],
             )
             .await?;
@@ -221,11 +226,14 @@ impl DeskService {
             .filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_PLEDGE_INR)
             .unwrap_or(0.0);
         let credits_desc = scrub_pii(
-            payload
+            &payload
                 .get("compute_credits_desc")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .trim(),
+                .trim()
+                .chars()
+                .take(240)
+                .collect::<String>(),
         );
         if amount_inr == 0.0 && credits_desc.is_empty() && in_kind_val == 0.0 {
             return Err(HubError::unprocessable(
@@ -234,20 +242,26 @@ impl DeskService {
         }
 
         let handle_or_org = scrub_pii(
-            payload
+            &payload
                 .get("handle_or_org")
                 .or_else(|| payload.get("handle"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .trim(),
+                .trim()
+                .chars()
+                .take(120)
+                .collect::<String>(),
         );
         let message = scrub_pii(
-            payload
+            &payload
                 .get("message")
                 .or_else(|| payload.get("note"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .trim(),
+                .trim()
+                .chars()
+                .take(500)
+                .collect::<String>(),
         );
         for (lbl, val) in [
             ("name", name.as_str()),
@@ -272,13 +286,12 @@ impl DeskService {
         };
 
         let sid = format!("spn-{}", rand_hex(6));
-        let lid = format!("led-{}", rand_hex(6));
         let now = utc_now_iso();
         let today = now[..10].to_string();
         let pledge_ref = format!("PLEDGE-{}", rand_hex(4).to_ascii_uppercase());
-        let is_in_kind = amount_inr == 0.0 && (in_kind_val > 0.0 || !credits_desc.is_empty());
-        let entry_type = if is_in_kind { "compute_grant" } else { "pledge_inr" };
-        let settlement_status = if is_in_kind {
+        let has_cash = amount_inr > 0.0;
+        let has_compute = in_kind_val > 0.0 || !credits_desc.is_empty();
+        let sponsor_status = if !has_cash && has_compute {
             "in_kind_committed"
         } else {
             "pledged"
@@ -299,7 +312,7 @@ impl DeskService {
                 DbValue::Float(amount_inr),
                 DbValue::Float(in_kind_val),
                 DbValue::from(credits_desc.as_str()),
-                DbValue::from(settlement_status),
+                DbValue::from(sponsor_status),
                 DbValue::from(url_opt.as_deref()),
                 DbValue::from(message.as_str()),
                 DbValue::from(now.as_str()),
@@ -313,43 +326,76 @@ impl DeskService {
         } else {
             message.clone()
         };
-        tx.execute(
-            "INSERT INTO treasury_ledger (\
-                id, entry_date, entry_type, direction, settlement_status, category, \
-                counterparty, description, amount_inr, compute_credit_units, receipt_ref, \
-                reconciled_receipt_ref, reconciled_at, sponsor_id, is_demo_entry, created_at\
-             ) VALUES (?, ?, ?, 'inflow', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?)",
-            &[
-                DbValue::from(lid.as_str()),
-                DbValue::from(today.as_str()),
-                DbValue::from(entry_type),
-                DbValue::from(settlement_status),
-                DbValue::from(if is_in_kind {
-                    "In-Kind Compute Pledge"
-                } else {
-                    "Sponsor Pledge (Unreconciled)"
-                }),
-                DbValue::from(name.as_str()),
-                DbValue::from(desc.as_str()),
-                DbValue::Float(if is_in_kind { in_kind_val } else { amount_inr }),
-                DbValue::from(credits_desc.as_str()),
-                DbValue::from(pledge_ref.as_str()),
-                DbValue::from(sid.as_str()),
-                DbValue::from(now.as_str()),
-            ],
-        )
-        .await?;
+
+        // D-87: Record BOTH cash and compute rows in treasury_ledger when a sponsor pledges both!
+        let mut inserted_lids: Vec<String> = Vec::new();
+        if has_cash {
+            let cash_lid = format!("led-{}", rand_hex(6));
+            tx.execute(
+                "INSERT INTO treasury_ledger (\
+                    id, entry_date, entry_type, direction, settlement_status, category, \
+                    counterparty, description, amount_inr, compute_credit_units, receipt_ref, \
+                    reconciled_receipt_ref, reconciled_at, sponsor_id, is_demo_entry, created_at\
+                 ) VALUES (?, ?, 'pledge_inr', 'inflow', 'pledged', 'Sponsor Pledge (Unreconciled)', \
+                           ?, ?, ?, '', ?, NULL, NULL, ?, 0, ?)",
+                &[
+                    DbValue::from(cash_lid.as_str()),
+                    DbValue::from(today.as_str()),
+                    DbValue::from(name.as_str()),
+                    DbValue::from(desc.as_str()),
+                    DbValue::Float(amount_inr),
+                    DbValue::from(pledge_ref.as_str()),
+                    DbValue::from(sid.as_str()),
+                    DbValue::from(now.as_str()),
+                ],
+            )
+            .await?;
+            inserted_lids.push(cash_lid);
+        }
+        if has_compute {
+            let comp_lid = format!("led-{}", rand_hex(6));
+            let comp_ref = if has_cash {
+                format!("{pledge_ref}-COMPUTE")
+            } else {
+                pledge_ref.clone()
+            };
+            tx.execute(
+                "INSERT INTO treasury_ledger (\
+                    id, entry_date, entry_type, direction, settlement_status, category, \
+                    counterparty, description, amount_inr, compute_credit_units, receipt_ref, \
+                    reconciled_receipt_ref, reconciled_at, sponsor_id, is_demo_entry, created_at\
+                 ) VALUES (?, ?, 'compute_grant', 'inflow', 'in_kind_committed', 'In-Kind Compute Pledge', \
+                           ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?)",
+                &[
+                    DbValue::from(comp_lid.as_str()),
+                    DbValue::from(today.as_str()),
+                    DbValue::from(name.as_str()),
+                    DbValue::from(desc.as_str()),
+                    DbValue::Float(in_kind_val),
+                    DbValue::from(credits_desc.as_str()),
+                    DbValue::from(comp_ref.as_str()),
+                    DbValue::from(sid.as_str()),
+                    DbValue::from(now.as_str()),
+                ],
+            )
+            .await?;
+            inserted_lids.push(comp_lid);
+        }
 
         let sp_row = tx
             .query_opt("SELECT * FROM sponsors WHERE id = ?", &[DbValue::from(sid.as_str())])
             .await?
             .ok_or_else(|| HubError::internal("Failed to read inserted sponsor"))?;
-        let led_row = tx
-            .query_opt("SELECT * FROM treasury_ledger WHERE id = ?", &[DbValue::from(lid.as_str())])
-            .await?
-            .ok_or_else(|| HubError::internal("Failed to read inserted ledger entry"))?;
+        let mut ledger_entries = Vec::with_capacity(inserted_lids.len());
+        for lid in &inserted_lids {
+            let led_row = tx
+                .query_opt("SELECT * FROM treasury_ledger WHERE id = ?", &[DbValue::from(lid.as_str())])
+                .await?
+                .ok_or_else(|| HubError::internal("Failed to read inserted ledger entry"))?;
+            ledger_entries.push(Self::serialize_ledger_row(&led_row));
+        }
         let sponsor = Self::serialize_sponsor_row(&sp_row);
-        let ledger_entry = Self::serialize_ledger_row(&led_row);
+        let ledger_entry = ledger_entries.first().cloned().unwrap_or(Value::Null);
 
         let mut ev_map = Map::new();
         ev_map.insert("sponsor_id".into(), json!(sid));
@@ -366,7 +412,11 @@ impl DeskService {
             self.broker.publish_envelope(env);
         }
 
-        Ok(json!({"sponsor": sponsor, "ledger_entry": ledger_entry}))
+        Ok(json!({
+            "sponsor": sponsor,
+            "ledger_entry": ledger_entry,
+            "ledger_entries": ledger_entries,
+        }))
     }
 
     pub async fn get_ledger(&self, limit: usize, offset: usize) -> Result<Value, HubError> {

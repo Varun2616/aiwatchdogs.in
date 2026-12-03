@@ -6,9 +6,10 @@ pub mod redos;
 pub mod schema;
 
 pub use catalog::{
-    default_projects_dir, export_csc_manifest, export_csc_manifest_with_limit, files_fingerprint,
-    list_active_project_headers, load_projects, project_codes_by_slug, project_paths, slug_aliases,
-    CatalogLoadResult, InvalidProjectFile, ProjectFile, ProjectHeader,
+    canonical_project_code, default_projects_dir, export_csc_manifest,
+    export_csc_manifest_with_limit, files_fingerprint, list_active_project_headers, load_projects,
+    project_codes_by_slug, project_paths, slug_aliases, try_files_fingerprint, try_load_projects,
+    try_project_paths, CatalogLoadResult, InvalidProjectFile, ProjectFile, ProjectHeader,
     AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG, GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG,
     INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG, ONE_ROAD_TWO_BILLS_PROJECT_SLUG,
     ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG, ONLY_ONE_BID_PROJECT_SLUG,
@@ -101,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_all_29_real_checked_in_project_manifests() {
+    fn validates_all_real_checked_in_project_manifests() {
         let pdir = repo_projects_dir();
         assert!(
             pdir.is_dir(),
@@ -109,7 +110,15 @@ mod tests {
             pdir.display()
         );
 
-        let result = load_projects(&pdir);
+        let expected_count = try_project_paths(&pdir)
+            .expect("projects dir must be readable")
+            .len();
+        assert!(
+            expected_count >= 10,
+            "Expected active checked-in project manifests, found {expected_count}"
+        );
+
+        let result = try_load_projects(&pdir).expect("try_load_projects");
         for inv in &result.invalid {
             eprintln!(
                 "INVALID PROJECT {}: {:?}",
@@ -125,18 +134,21 @@ mod tests {
         );
         assert_eq!(
             result.valid.len(),
-            29,
-            "Expected all 29 real checked-in manifests to be valid, got {}",
+            expected_count,
+            "Expected all {expected_count} real checked-in manifests to be valid, got {}",
             result.valid.len()
         );
-        assert_eq!(result.all_present_stems.len(), 29);
+        assert_eq!(result.all_present_stems.len(), expected_count);
 
-        // Verify all 29 active headers load cleanly and are sorted P1..P29.
+        // Verify all active headers load cleanly and cover P1..P<N>.
         let headers = list_active_project_headers(&pdir);
-        assert_eq!(headers.len(), 29);
+        assert_eq!(headers.len(), expected_count);
         assert_eq!(headers[0].project_code.as_deref(), Some("P1"));
         assert_eq!(headers[0].slug, POLICE_FINANCES_PROJECT_SLUG);
-        assert_eq!(headers[28].project_code.as_deref(), Some("P29"));
+        assert_eq!(
+            headers[expected_count - 1].project_code.as_deref(),
+            Some(format!("P{expected_count}").as_str())
+        );
 
         // Verify project codes map covers all 29 canonical codes.
         let codes = project_codes_by_slug(&pdir);

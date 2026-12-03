@@ -164,9 +164,12 @@ pub fn is_strict_sybil_identity_required() -> bool {
 }
 
 /// Exact integer check: `qualified / (qualified + disputes) >= 3/4` iff `4 * qualified >= 3 * (qualified + disputes)`.
+/// Uses `u128` arithmetic so counts near `usize::MAX` can never saturate into a false positive (B-BUG-18).
 pub fn meets_consensus_threshold(qualified: usize, disputes: usize) -> bool {
-    let total = qualified.saturating_add(disputes);
-    total > 0 && qualified.saturating_mul(4) >= total.saturating_mul(3)
+    let q = u128::from(qualified as u64);
+    let d = u128::from(disputes as u64);
+    let total = q + d;
+    total > 0 && (q * 4) >= (total * 3)
 }
 
 /// Normalize a single check state; missing values ALWAYS become `"unrecorded"`.

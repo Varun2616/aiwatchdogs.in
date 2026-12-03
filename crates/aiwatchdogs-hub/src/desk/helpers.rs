@@ -96,23 +96,72 @@ pub(crate) fn parse_iso_utc(raw: &str) -> Option<DateTime<Utc>> {
     if cleaned.is_empty() {
         return None;
     }
-    DateTime::parse_from_rfc3339(cleaned)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+    if let Ok(dt) = DateTime::parse_from_rfc3339(cleaned) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    // Support non-RFC3339 legacy/external variants such as non-colon offsets (`+0530`)
+    // and space-separated ISO-8601 timestamps.
+    const OFFSET_FORMATS: &[&str] = &[
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%z",
+        "%Y-%m-%d %H:%M:%S%.f#z",
+        "%Y-%m-%d %H:%M:%S#z",
+    ];
+    for fmt in OFFSET_FORMATS {
+        if let Ok(dt) = DateTime::parse_from_str(cleaned, fmt) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    // Space-separated or T-separated trailing 'Z' (case-insensitive) or naive UTC.
+    let without_z = cleaned
+        .strip_suffix('Z')
+        .or_else(|| cleaned.strip_suffix('z'))
+        .unwrap_or(cleaned);
+    const NAIVE_FORMATS: &[&str] = &[
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ];
+    for fmt in NAIVE_FORMATS {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(without_z, fmt) {
+            return Some(ndt.and_utc());
+        }
+    }
+    None
 }
 
 pub(super) fn iso_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// Compare an RFC-3339 timestamp against `now_dt` accurately even if legacy rows contain `+00:00`
-/// or fractional seconds (which skew raw lexicographical SQL/string comparisons against `Z`).
+/// Compare a timestamp against `now_dt` accurately across RFC-3339, non-colon offsets (`+0530`),
+/// space-separated ISO timestamps, and fractional seconds.
+///
+/// Unparsable/corrupt timestamps fail-expired (`true`) rather than falling back to broken
+/// lexicographic string comparison.
 pub(crate) fn is_timestamp_expired(raw: &str, now_dt: DateTime<Utc>) -> bool {
-    if let Some(exp_dt) = parse_iso_utc(raw) {
-        exp_dt <= now_dt
-    } else {
-        raw.trim() <= iso_utc(now_dt).as_str()
+    match parse_iso_utc(raw) {
+        Some(exp_dt) => exp_dt <= now_dt,
+        None => true,
     }
+}
+
+/// Return the UTC timestamp corresponding to the most recent midnight in India Standard Time (`+05:30`).
+pub(super) fn ist_midnight_utc(now_dt: DateTime<Utc>) -> DateTime<Utc> {
+    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("IST offset +05:30");
+    let local_date = now_dt.with_timezone(&ist).date_naive();
+    let local_midnight = local_date
+        .and_hms_opt(0, 0, 0)
+        .expect("valid midnight")
+        .and_local_timezone(ist)
+        .single()
+        .expect("unambiguous IST midnight");
+    local_midnight.with_timezone(&Utc)
 }
 
 pub(super) const PARENT_PROVENANCE_KEYS: &[&str] = &[
@@ -372,17 +421,16 @@ pub(super) fn require_github_verified_quorum() -> bool {
             return false;
         }
     }
+    // Aligned with `safety::is_production_env()` and `quorum::is_attribution_required()`
+    // so bare `VERCEL=1`, `VERCEL_ENV=production`, and `AIWATCHDOGS_ENV=production` all enforce
+    // GitHub-verified quorum consistently.
+    if aiwatchdogs_core::safety::is_production_env() {
+        return true;
+    }
     let env_name = std::env::var("AIWATCHDOGS_ENV")
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let vercel_env = std::env::var("VERCEL_ENV")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if vercel_env == "production" || matches!(env_name.as_str(), "prod" | "production") {
-        return true;
-    }
     if matches!(
         std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES")
             .unwrap_or_default()
