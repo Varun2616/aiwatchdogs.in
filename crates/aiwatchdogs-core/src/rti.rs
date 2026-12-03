@@ -884,10 +884,8 @@ pub fn resolve_rti_jurisdiction_with_authority(
     // 2. Check finding jurisdiction and authority/entity cues if not resolved by override.
     if !explicit_central && region.is_none() {
         let jur_lower = raw_jurisdiction.to_ascii_lowercase();
-        if matches!(
-            jur_lower.as_str(),
-            "union" | "union of india" | "india" | "central" | "government of india"
-        ) || jur_lower.starts_with("union of india (")
+        if EXPLICIT_UNION_JURISDICTION_VALUES.contains(&jur_lower.as_str())
+            || jur_lower.starts_with("union of india (")
         {
             explicit_central = true;
         } else if (jur_lower.starts_with("state:") || jur_lower.starts_with("ut:"))
@@ -913,9 +911,8 @@ pub fn resolve_rti_jurisdiction_with_authority(
                     .or_else(|| match_region(suggested_text))
                     .or_else(|| match_region(entity_text));
                 if region.is_none()
-                    && (EXPLICIT_UNION_JURISDICTION_VALUES.contains(&jur_lower.as_str())
-                        || (BROAD_INDIA_JURISDICTION_VALUES.contains(&jur_lower.as_str())
-                            && !is_local_or_state_authority_text(combined_auth.trim())))
+                    && BROAD_INDIA_JURISDICTION_VALUES.contains(&jur_lower.as_str())
+                    && !is_local_or_state_authority_text(combined_auth.trim())
                 {
                     explicit_central = true;
                 }
@@ -1904,13 +1901,39 @@ mod tests {
             assert!(draft.central_portal_warning.is_some());
         }
 
-        // Broad "India" / "All India" with a local municipal or judicial entity must also stay unresolved
-        let broad_local = resolve_rti_jurisdiction(&json!({
-            "jurisdiction": "All India",
-            "entity_name": "Surat Municipal Corporation",
+        // Broad "India" / "All India" with a local municipal or state entity must NOT misroute to Union
+        for jur in ["All India", "India", "National"] {
+            let broad_local = resolve_rti_jurisdiction(&json!({
+                "jurisdiction": jur,
+                "entity_name": "Surat Municipal Corporation",
+            }));
+            assert_eq!(broad_local.jurisdiction_level, "unresolved", "jur={jur}");
+            assert_eq!(broad_local.portal_url, "", "jur={jur}");
+            assert!(broad_local.central_portal_warning.is_some());
+        }
+
+        // Broad "India" with a state entity resolves to that state's portal, not Union
+        let broad_state = resolve_rti_jurisdiction(&json!({
+            "jurisdiction": "India",
+            "entity_name": "Tamil Nadu Public Works Department",
         }));
-        assert_eq!(broad_local.jurisdiction_level, "unresolved");
-        assert_eq!(broad_local.portal_url, "");
+        assert_eq!(broad_state.jurisdiction_level, "state");
+        assert_eq!(broad_state.jurisdiction, "State:Tamil Nadu");
+
+        // Broad "India" with a central or generic non-local entity still resolves to Union
+        let broad_central = resolve_rti_jurisdiction(&json!({
+            "jurisdiction": "India",
+            "entity_name": "Ministry of Finance",
+        }));
+        assert_eq!(broad_central.jurisdiction_level, "union");
+        assert_eq!(broad_central.portal_url, CENTRAL_RTI_PORTAL_URL);
+
+        let broad_generic = resolve_rti_jurisdiction(&json!({
+            "jurisdiction": "India",
+            "entity_name": "Central Statistical Office",
+        }));
+        assert_eq!(broad_generic.jurisdiction_level, "union");
+        assert_eq!(broad_generic.portal_url, CENTRAL_RTI_PORTAL_URL);
 
         // Explicit Central ministry with empty jurisdiction STILL routes to Union
         let central = resolve_rti_jurisdiction(&json!({
