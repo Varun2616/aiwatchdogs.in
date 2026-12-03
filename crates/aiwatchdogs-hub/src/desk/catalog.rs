@@ -406,15 +406,19 @@ impl DeskService {
                     let s_notes = format!("Official source declared in project '{title}' ({slug}).");
                     tx.execute(
                         "INSERT INTO public_sources (\
-                            id, slug, name, pillar, authority, base_url, ingestion_tier, \
-                            connector_type, robots_policy, notes, last_synced_at, created_at\
-                         ) VALUES (?, ?, ?, ?, ?, ?, 1, 'http', 'strict-polite', ?, ?, ?) \
+                            id, slug, name, pillar, authority, base_url, \
+                            official_publisher, source_landing_page, retrieval_url, \
+                            ingestion_tier, connector_type, data_contents, robots_policy, last_synced_at\
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'http', ?, 'strict-polite', ?) \
                          ON CONFLICT(slug) DO UPDATE SET \
                             name = excluded.name, \
                             pillar = excluded.pillar, \
                             authority = excluded.authority, \
                             base_url = excluded.base_url, \
-                            notes = excluded.notes, \
+                            official_publisher = excluded.official_publisher, \
+                            source_landing_page = excluded.source_landing_page, \
+                            retrieval_url = excluded.retrieval_url, \
+                            data_contents = excluded.data_contents, \
                             last_synced_at = excluded.last_synced_at",
                         &[
                             DbValue::from(src_id.as_str()),
@@ -423,8 +427,10 @@ impl DeskService {
                             DbValue::from(pillar),
                             DbValue::from(s_pub),
                             DbValue::from(s_url),
+                            DbValue::from(s_pub),
+                            DbValue::from(s_url),
+                            DbValue::from(s_url),
                             DbValue::from(s_notes.as_str()),
-                            DbValue::from(now.as_str()),
                             DbValue::from(now.as_str()),
                         ],
                     )

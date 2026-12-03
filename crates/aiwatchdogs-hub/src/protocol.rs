@@ -2380,12 +2380,13 @@ async fn v1_leaderboard(
     let mapped = match req_win.as_str() {
         "10m" => "10m",
         "1h" | "hour" => "hour",
-        "24h" | "today" => "today",
+        "today" => "today",
+        "24h" => "24h",
         "week" | "7d" => "week",
         "all" | "" => "all",
         _ => {
             return protocol_error_response(HubError::unprocessable(format!(
-                "window '{}' invalid; use one of: 10m, 1h, 24h, week, all",
+                "window '{}' invalid; use one of: 10m, 1h, today, 24h, week, all",
                 q.window
             )));
         }
@@ -2426,6 +2427,10 @@ async fn v1_leaderboard(
             "today" => (
                 c.get("score_today").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
                 c.get("checks_today").or_else(|| c.get("window_checks")).and_then(Value::as_i64).unwrap_or(0),
+            ),
+            "24h" => (
+                c.get("window_score").or_else(|| c.get("score_today")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("window_checks").or_else(|| c.get("checks_today")).and_then(Value::as_i64).unwrap_or(0),
             ),
             "week" => (
                 c.get("score_week").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),

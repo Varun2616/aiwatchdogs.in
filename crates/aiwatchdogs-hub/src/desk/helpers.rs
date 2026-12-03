@@ -431,7 +431,7 @@ pub(super) fn require_github_verified_quorum() -> bool {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    if matches!(
+    matches!(
         std::env::var("AIWATCHDOGS_REQUIRE_POSTGRES")
             .unwrap_or_default()
             .trim()
@@ -439,9 +439,5 @@ pub(super) fn require_github_verified_quorum() -> bool {
             .as_str(),
         "1" | "true" | "yes"
     ) && !matches!(env_name.as_str(), "dev" | "development" | "test" | "local")
-    {
-        return true;
-    }
-    false
 }
 
