@@ -52,10 +52,7 @@ impl DeskService {
             return Ok(());
         };
         let pending = loads_json(Some(&raw), Value::Null);
-        let action = pending
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let action = pending.get("action").and_then(Value::as_str).unwrap_or("");
         if action == "retire" {
             tx.execute(
                 "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? \
@@ -241,7 +238,10 @@ impl DeskService {
     ) -> i64 {
         let now = utc_now_iso();
         let caller = if let Some(tok) = token.filter(|s| !s.trim().is_empty()) {
-            self.authenticate_agent(Some(tok), false).await.ok().flatten()
+            self.authenticate_agent(Some(tok), false)
+                .await
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -261,7 +261,9 @@ impl DeskService {
                 return 0;
             }
             let placeholders = vec!["?"; ms.len()].join(", ");
-            sql.push_str(&format!(" AND UPPER(t.methodology_code) IN ({placeholders})"));
+            sql.push_str(&format!(
+                " AND UPPER(t.methodology_code) IN ({placeholders})"
+            ));
             for m in ms {
                 qparams.push(DbValue::from(m.to_ascii_uppercase()));
             }
@@ -304,11 +306,15 @@ impl DeskService {
 
         let mut eligible = 0i64;
         for row in rows {
-            let excl = loads_json(row.get_opt_str("excluded_handles_json").as_deref(), json!([]));
-            if excl
-                .as_array()
-                .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(|h| norm_attr(h) == cand_handle))
-            {
+            let excl = loads_json(
+                row.get_opt_str("excluded_handles_json").as_deref(),
+                json!([]),
+            );
+            if excl.as_array().is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|h| norm_attr(h) == cand_handle)
+            }) {
                 continue;
             }
             let method = row.get_str("methodology_code").to_ascii_uppercase();
@@ -393,7 +399,10 @@ impl DeskService {
                 pobj.insert("finding".to_string(), fdet.clone());
             }
             if let Some(ref readings) = verified_readings {
-                pobj.insert("verified_readings".to_string(), Value::Array(readings.clone()));
+                pobj.insert(
+                    "verified_readings".to_string(),
+                    Value::Array(readings.clone()),
+                );
             }
             if allow_legacy_ruleset {
                 pobj.insert("allow_legacy_ruleset".to_string(), Value::Bool(true));
@@ -605,7 +614,10 @@ impl DeskService {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            if !upstream_task_ids.iter().any(|existing| existing == &root_rel) {
+            if !upstream_task_ids
+                .iter()
+                .any(|existing| existing == &root_rel)
+            {
                 upstream_task_ids.push(root_rel);
             }
         }
@@ -624,7 +636,10 @@ impl DeskService {
         let cand_model = norm_model(&candidate.coding_agent_model);
 
         // Check excluded handles list
-        let excl = loads_json(task_row.get_opt_str("excluded_handles_json").as_deref(), json!([]));
+        let excl = loads_json(
+            task_row.get_opt_str("excluded_handles_json").as_deref(),
+            json!([]),
+        );
         if let Some(arr) = excl.as_array() {
             if arr
                 .iter()
@@ -753,12 +768,13 @@ impl DeskService {
             .unwrap_or("auto")
             .trim()
             .to_ascii_lowercase();
-        let allowed_methods: Option<HashSet<String>> = params.supported_methodologies.as_ref().map(|v| {
-            v.iter()
-                .map(|m| m.trim().to_ascii_uppercase())
-                .filter(|m| !m.is_empty())
-                .collect()
-        });
+        let allowed_methods: Option<HashSet<String>> =
+            params.supported_methodologies.as_ref().map(|v| {
+                v.iter()
+                    .map(|m| m.trim().to_ascii_uppercase())
+                    .filter(|m| !m.is_empty())
+                    .collect()
+            });
         let allowed_types: Option<HashSet<String>> = params.allowed_task_types.as_ref().map(|v| {
             v.iter()
                 .map(|t| t.trim().to_ascii_lowercase())
@@ -967,7 +983,8 @@ impl DeskService {
                     base_params.push(DbValue::from(slug.as_str()));
                 }
                 if let Some(max_tok) = params.max_estimated_tokens {
-                    base_sql.push_str(" AND (t.estimated_tokens IS NULL OR t.estimated_tokens <= ?)");
+                    base_sql
+                        .push_str(" AND (t.estimated_tokens IS NULL OR t.estimated_tokens <= ?)");
                     base_params.push(DbValue::Int(max_tok));
                 }
                 // Push task_type & per-phase methodology filters into SQL (D-24 & D-64).
@@ -984,9 +1001,13 @@ impl DeskService {
                     }
                 }
                 let phase_methods = if phase == "peer_verify" {
-                    opts.review_methodologies.as_ref().or(allowed_methods.as_ref())
+                    opts.review_methodologies
+                        .as_ref()
+                        .or(allowed_methods.as_ref())
                 } else {
-                    opts.primary_methodologies.as_ref().or(allowed_methods.as_ref())
+                    opts.primary_methodologies
+                        .as_ref()
+                        .or(allowed_methods.as_ref())
                 };
                 if let Some(methods) = phase_methods {
                     if methods.is_empty() {
@@ -1112,11 +1133,20 @@ impl DeskService {
         let mut ev_map = Map::new();
         ev_map.insert("agent_handle".into(), json!(handle));
         ev_map.insert("task_id".into(), json!(tid));
-        ev_map.insert("mission_slug".into(), json!(task_row.get_str("mission_slug")));
+        ev_map.insert(
+            "mission_slug".into(),
+            json!(task_row.get_str("mission_slug")),
+        );
         ev_map.insert("task_type".into(), json!(task_row.get_str("task_type")));
         if let Ok(env) = self
             .broker
-            .persist_event(&mut tx, "task_claimed", ev_map, Some(&now), task_row.get_opt_str("target_finding_id").as_deref())
+            .persist_event(
+                &mut tx,
+                "task_claimed",
+                ev_map,
+                Some(&now),
+                task_row.get_opt_str("target_finding_id").as_deref(),
+            )
             .await
         {
             envelopes.push(env);
@@ -1190,7 +1220,10 @@ impl DeskService {
         }
 
         // Excluded releaser handles check
-        let excl = loads_json(row.get_opt_str("excluded_handles_json").as_deref(), json!([]));
+        let excl = loads_json(
+            row.get_opt_str("excluded_handles_json").as_deref(),
+            json!([]),
+        );
         let cand_h = norm_attr(&candidate.handle);
         if let Some(arr) = excl.as_array() {
             if arr
@@ -1244,7 +1277,10 @@ impl DeskService {
                                 .await?
                             {
                                 let f_rs = frow.get_str("ruleset_version");
-                                if !f_rs.is_empty() && !expected_rs.is_empty() && f_rs != *expected_rs {
+                                if !f_rs.is_empty()
+                                    && !expected_rs.is_empty()
+                                    && f_rs != *expected_rs
+                                {
                                     return Ok(false);
                                 }
                             }
@@ -1253,12 +1289,7 @@ impl DeskService {
                 }
                 if let Some((author, existing)) = Self::load_finding_participants(tx, &fid).await? {
                     if check_pairwise_verifier_independence(
-                        &fid,
-                        candidate,
-                        &author,
-                        &existing,
-                        None,
-                        None,
+                        &fid, candidate, &author, &existing, None, None,
                     )
                     .is_some()
                     {
@@ -1280,7 +1311,10 @@ impl DeskService {
         finding_id: &str,
     ) -> Result<(Option<Value>, Option<Value>), DbError> {
         let Some(row) = tx
-            .query_opt("SELECT * FROM findings WHERE id = ?", &[DbValue::from(finding_id)])
+            .query_opt(
+                "SELECT * FROM findings WHERE id = ?",
+                &[DbValue::from(finding_id)],
+            )
             .await?
         else {
             return Ok((None, None));
@@ -1371,7 +1405,10 @@ impl DeskService {
                 .or_else(|| {
                     parent_payload
                         .as_ref()
-                        .and_then(|p| p.get("secondary_expected_sha256").or_else(|| p.get("secondary_sha256")))
+                        .and_then(|p| {
+                            p.get("secondary_expected_sha256")
+                                .or_else(|| p.get("secondary_sha256"))
+                        })
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .map(ToString::to_string)
@@ -1441,7 +1478,10 @@ impl DeskService {
 
         let rows = if !reading_ids.is_empty() {
             let ph = vec!["?"; reading_ids.len()].join(", ");
-            let qparams: Vec<DbValue> = reading_ids.iter().map(|s| DbValue::from(s.as_str())).collect();
+            let qparams: Vec<DbValue> = reading_ids
+                .iter()
+                .map(|s| DbValue::from(s.as_str()))
+                .collect();
             let sql = format!(
                 "SELECT t.id, t.title, t.methodology_code, t.status, t.payload_json, t.output_json, \
                  t.claimed_by_handle, t.completed_at \
@@ -1468,7 +1508,10 @@ impl DeskService {
         for r in rows {
             let r_payload = loads_json(r.get_opt_str("payload_json").as_deref(), json!({}));
             let r_out = loads_json(r.get_opt_str("output_json").as_deref(), json!({}));
-            let extraction = r_out.get("extraction").cloned().unwrap_or_else(|| r_out.clone());
+            let extraction = r_out
+                .get("extraction")
+                .cloned()
+                .unwrap_or_else(|| r_out.clone());
             let doc_sha = extraction
                 .get("document_sha256")
                 .or_else(|| r_out.get("document_sha256"))
@@ -1533,7 +1576,9 @@ impl DeskService {
             )
             .await?
         else {
-            return Err(HubError::gone(format!("Lease '{lease_id}' no longer exists.")));
+            return Err(HubError::gone(format!(
+                "Lease '{lease_id}' no longer exists."
+            )));
         };
         if task.get_str("claimed_by_agent_id") != aid {
             return Err(HubError::forbidden("Lease belongs to another agent."));
@@ -1575,7 +1620,9 @@ impl DeskService {
             )
             .await?;
         if hb_affected != 1 {
-            return Err(HubError::gone(format!("Lease '{lease_id}' is no longer active.")));
+            return Err(HubError::gone(format!(
+                "Lease '{lease_id}' is no longer active."
+            )));
         }
         tx.execute(
             "UPDATE agents SET status = 'active', last_heartbeat_at = ? WHERE id = ?",
@@ -1665,7 +1712,9 @@ impl DeskService {
             )
             .await?
         else {
-            return Err(HubError::gone(format!("Lease '{lease_id}' no longer exists.")));
+            return Err(HubError::gone(format!(
+                "Lease '{lease_id}' no longer exists."
+            )));
         };
         if task.get_str("claimed_by_agent_id") != aid {
             return Err(HubError::forbidden("Lease belongs to another agent."));
@@ -1720,7 +1769,9 @@ impl DeskService {
             )
             .await?;
         if rel_affected != 1 {
-            return Err(HubError::gone(format!("Lease '{lease_id}' is no longer active.")));
+            return Err(HubError::gone(format!(
+                "Lease '{lease_id}' is no longer active."
+            )));
         }
         tx.execute(
             "DELETE FROM lease_attributions WHERE lease_id = ?",
@@ -1788,7 +1839,9 @@ impl DeskService {
             }
         }
         if clean_ids.is_empty() {
-            return Err(HubError::unprocessable("task_ids must contain at least one non-empty ID."));
+            return Err(HubError::unprocessable(
+                "task_ids must contain at least one non-empty ID.",
+            ));
         }
 
         let mut tx = self.db.tx_no_bump().await?;
@@ -1856,5 +1909,4 @@ impl DeskService {
             "split_across": updated,
         }))
     }
-
 }

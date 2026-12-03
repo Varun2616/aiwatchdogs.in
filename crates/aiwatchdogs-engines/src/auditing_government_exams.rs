@@ -145,10 +145,12 @@ static NON_ALNUM_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-z0-9\s]+").expect("valid static regex"));
 static DASH_VARIANTS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\u{2010}-\u{2015}\u{2212}]").expect("valid static regex"));
-static QUOTE_SINGLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\u{2018}\u{2019}\u{201a}\u{201b}]").expect("valid static regex"));
-static QUOTE_DOUBLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\u{201c}\u{201d}\u{201e}\u{201f}]").expect("valid static regex"));
+static QUOTE_SINGLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\u{2018}\u{2019}\u{201a}\u{201b}]").expect("valid static regex")
+});
+static QUOTE_DOUBLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\u{201c}\u{201d}\u{201e}\u{201f}]").expect("valid static regex")
+});
 
 static ACB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\b").expect("valid static regex"));
@@ -202,43 +204,302 @@ static EXAM_SUBJECT_ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid static regex")
 });
 
-static PURE_DATE_OR_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[\d\s.,/\-:]+$").expect("valid static regex")
-});
+static PURE_DATE_OR_NUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[\d\s.,/\-:]+$").expect("valid static regex"));
 
 const GENERIC_EXAM_STOPWORDS: &[&str] = &[
-    "the", "this", "that", "these", "those", "such", "said", "above", "aforesaid", "aforementioned",
-    "following", "below", "mentioned", "herein", "thereof", "same", "it", "its", "their", "our",
-    "all", "any", "each", "other", "another", "separately", "meanwhile", "further", "furthermore",
-    "however", "accordingly", "therefore", "consequently", "hereby", "notified", "informed",
-    "clarified", "ordered", "decided", "announced", "declared", "published", "issued", "dated",
-    "date", "dates", "notice", "public", "official", "press", "release", "corrigendum", "addendum",
-    "circular", "order", "memo", "memorandum", "letter", "office", "subject", "regarding", "ref",
-    "reference", "advt", "advertisement", "notification", "no", "number", "sl", "sr", "item",
-    "exam", "exams", "examination", "examinations", "test", "tests", "testing", "recruitment",
-    "selection", "process", "post", "posts", "vacancy", "vacancies", "schedule", "scheduled",
-    "reschedule", "rescheduled", "postpone", "postponed", "cancel", "cancelled", "canceled",
-    "withdraw", "withdrawn", "delay", "delayed", "conduct", "conducted", "conducting", "fresh",
-    "afresh", "revised", "original", "proposed", "upcoming", "present", "current", "new", "old",
-    "written", "online", "offline", "computer", "based", "cbt", "omr", "hybrid", "mode", "shift",
-    "shifts", "paper", "cycle", "stage", "phase", "session", "batch", "year", "annual", "direct",
-    "open", "common", "combined", "competitive", "limited", "departmental", "entrance", "grade",
-    "level", "group", "category", "class", "cadre", "service", "services", "board", "commission",
-    "authority", "agency", "department", "ministry", "government", "govt", "administration",
-    "national", "union", "central", "state", "ut", "india", "indian", "and", "for", "with",
-    "from", "under", "into", "onto", "over", "after", "before", "prior", "during", "through",
-    "across", "about", "against", "between", "within", "without", "among", "upon", "per", "via",
-    "has", "have", "had", "been", "was", "were", "are", "is", "be", "will", "shall", "may", "can",
-    "would", "should", "could", "not", "never", "now", "also", "only", "very", "more", "most",
-    "some", "many", "both", "either", "neither", "while", "whereas", "although", "though", "since",
-    "because", "until", "till", "unless", "when", "where", "which", "who", "whom", "whose",
-    "january", "february", "march", "april", "june", "july", "august", "september", "october",
-    "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct",
-    "nov", "dec", "result", "results", "merit", "list", "answer", "key", "keys", "admit", "card",
-    "centre", "centres", "center", "centers", "city", "cities", "candidates", "candidate",
-    "students", "student", "administrative", "reasons", "reason", "immediate", "effect", "forthwith",
-    "smoothly", "successfully", "flawlessly", "regular", "basis", "of", "in", "to", "on", "at",
-    "by", "as", "or", "an", "a",
+    "the",
+    "this",
+    "that",
+    "these",
+    "those",
+    "such",
+    "said",
+    "above",
+    "aforesaid",
+    "aforementioned",
+    "following",
+    "below",
+    "mentioned",
+    "herein",
+    "thereof",
+    "same",
+    "it",
+    "its",
+    "their",
+    "our",
+    "all",
+    "any",
+    "each",
+    "other",
+    "another",
+    "separately",
+    "meanwhile",
+    "further",
+    "furthermore",
+    "however",
+    "accordingly",
+    "therefore",
+    "consequently",
+    "hereby",
+    "notified",
+    "informed",
+    "clarified",
+    "ordered",
+    "decided",
+    "announced",
+    "declared",
+    "published",
+    "issued",
+    "dated",
+    "date",
+    "dates",
+    "notice",
+    "public",
+    "official",
+    "press",
+    "release",
+    "corrigendum",
+    "addendum",
+    "circular",
+    "order",
+    "memo",
+    "memorandum",
+    "letter",
+    "office",
+    "subject",
+    "regarding",
+    "ref",
+    "reference",
+    "advt",
+    "advertisement",
+    "notification",
+    "no",
+    "number",
+    "sl",
+    "sr",
+    "item",
+    "exam",
+    "exams",
+    "examination",
+    "examinations",
+    "test",
+    "tests",
+    "testing",
+    "recruitment",
+    "selection",
+    "process",
+    "post",
+    "posts",
+    "vacancy",
+    "vacancies",
+    "schedule",
+    "scheduled",
+    "reschedule",
+    "rescheduled",
+    "postpone",
+    "postponed",
+    "cancel",
+    "cancelled",
+    "canceled",
+    "withdraw",
+    "withdrawn",
+    "delay",
+    "delayed",
+    "conduct",
+    "conducted",
+    "conducting",
+    "fresh",
+    "afresh",
+    "revised",
+    "original",
+    "proposed",
+    "upcoming",
+    "present",
+    "current",
+    "new",
+    "old",
+    "written",
+    "online",
+    "offline",
+    "computer",
+    "based",
+    "cbt",
+    "omr",
+    "hybrid",
+    "mode",
+    "shift",
+    "shifts",
+    "paper",
+    "cycle",
+    "stage",
+    "phase",
+    "session",
+    "batch",
+    "year",
+    "annual",
+    "direct",
+    "open",
+    "common",
+    "combined",
+    "competitive",
+    "limited",
+    "departmental",
+    "entrance",
+    "grade",
+    "level",
+    "group",
+    "category",
+    "class",
+    "cadre",
+    "service",
+    "services",
+    "board",
+    "commission",
+    "authority",
+    "agency",
+    "department",
+    "ministry",
+    "government",
+    "govt",
+    "administration",
+    "national",
+    "union",
+    "central",
+    "state",
+    "ut",
+    "india",
+    "indian",
+    "and",
+    "for",
+    "with",
+    "from",
+    "under",
+    "into",
+    "onto",
+    "over",
+    "after",
+    "before",
+    "prior",
+    "during",
+    "through",
+    "across",
+    "about",
+    "against",
+    "between",
+    "within",
+    "without",
+    "among",
+    "upon",
+    "per",
+    "via",
+    "has",
+    "have",
+    "had",
+    "been",
+    "was",
+    "were",
+    "are",
+    "is",
+    "be",
+    "will",
+    "shall",
+    "may",
+    "can",
+    "would",
+    "should",
+    "could",
+    "not",
+    "never",
+    "now",
+    "also",
+    "only",
+    "very",
+    "more",
+    "most",
+    "some",
+    "many",
+    "both",
+    "either",
+    "neither",
+    "while",
+    "whereas",
+    "although",
+    "though",
+    "since",
+    "because",
+    "until",
+    "till",
+    "unless",
+    "when",
+    "where",
+    "which",
+    "who",
+    "whom",
+    "whose",
+    "january",
+    "february",
+    "march",
+    "april",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "sept",
+    "oct",
+    "nov",
+    "dec",
+    "result",
+    "results",
+    "merit",
+    "list",
+    "answer",
+    "key",
+    "keys",
+    "admit",
+    "card",
+    "centre",
+    "centres",
+    "center",
+    "centers",
+    "city",
+    "cities",
+    "candidates",
+    "candidate",
+    "students",
+    "student",
+    "administrative",
+    "reasons",
+    "reason",
+    "immediate",
+    "effect",
+    "forthwith",
+    "smoothly",
+    "successfully",
+    "flawlessly",
+    "regular",
+    "basis",
+    "of",
+    "in",
+    "to",
+    "on",
+    "at",
+    "by",
+    "as",
+    "or",
+    "an",
+    "a",
 ];
 
 fn is_generic_exam_word(w: &str) -> bool {
@@ -266,7 +527,9 @@ fn split_into_clauses(raw_text: &str) -> Vec<String> {
     ];
     let mut clauses = Vec::new();
     for raw_line in raw_text.lines() {
-        let line = MULTI_SPACE_RE.replace_all(raw_line.trim(), " ").into_owned();
+        let line = MULTI_SPACE_RE
+            .replace_all(raw_line.trim(), " ")
+            .into_owned();
         if line.is_empty() {
             continue;
         }
@@ -276,10 +539,7 @@ fn split_into_clauses(raw_text: &str) -> Vec<String> {
         let mut start = 0usize;
         let mut i = 1usize;
         while i < bytes.len() {
-            if bytes[i].is_ascii_digit()
-                && bytes[i - 1] == b' '
-                && i > start + 8
-            {
+            if bytes[i].is_ascii_digit() && bytes[i - 1] == b' ' && i > start + 8 {
                 let mut j = i;
                 while j < bytes.len() && bytes[j].is_ascii_digit() && j - i < 2 {
                     j += 1;
@@ -434,10 +694,18 @@ fn stages_conflict(target_stages: &[ExamStage], clause_stages: &[ExamStage]) -> 
         (ExamStage::Paper1, ExamStage::Paper2),
     ];
     for &(a, b) in &pairs {
-        if target_stages.contains(&a) && !target_stages.contains(&b) && clause_stages.contains(&b) && !clause_stages.contains(&a) {
+        if target_stages.contains(&a)
+            && !target_stages.contains(&b)
+            && clause_stages.contains(&b)
+            && !clause_stages.contains(&a)
+        {
             return true;
         }
-        if target_stages.contains(&b) && !target_stages.contains(&a) && clause_stages.contains(&a) && !clause_stages.contains(&b) {
+        if target_stages.contains(&b)
+            && !target_stages.contains(&a)
+            && clause_stages.contains(&a)
+            && !clause_stages.contains(&b)
+        {
             return true;
         }
     }
@@ -610,7 +878,11 @@ impl ExamScopeAnchors {
                 .iter()
                 .filter(|w| match_token_in_norm(w, norm_u).is_some())
                 .count();
-            let needed = if self.distinctive_words.len() == 1 { 1 } else { 2 };
+            let needed = if self.distinctive_words.len() == 1 {
+                1
+            } else {
+                2
+            };
             if hits >= needed {
                 return true;
             }
@@ -1130,7 +1402,8 @@ fn is_page_text_record(rec: &Record) -> bool {
     if !rec.contains_key("page") || (!rec.contains_key("raw_text") && !rec.contains_key("text")) {
         return false;
     }
-    rec.keys().all(|k| PAGE_RECORD_META_KEYS.contains(&k.as_str()))
+    rec.keys()
+        .all(|k| PAGE_RECORD_META_KEYS.contains(&k.as_str()))
 }
 
 fn flatten_value_text(val: &Value, depth: usize) -> String {
@@ -1588,10 +1861,7 @@ fn verify_evidence_tokens(
                 seg_hit_count += 1;
             }
         }
-        let bonus = if preferred_page.is_some()
-            && seg.page == preferred_page
-            && seg_hit_count > 0
-        {
+        let bonus = if preferred_page.is_some() && seg.page == preferred_page && seg_hit_count > 0 {
             1
         } else {
             0
@@ -1707,7 +1977,8 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .and_then(|v| v.as_object())
         .unwrap_or(&empty_map);
 
-    let as_of_dt = parse_iso_date(ctx.get("as_of_date")).or_else(|| parse_iso_date(spec.get("as_of_date")));
+    let as_of_dt =
+        parse_iso_date(ctx.get("as_of_date")).or_else(|| parse_iso_date(spec.get("as_of_date")));
     let as_of_iso = as_of_dt.map(|d| d.format("%Y-%m-%d").to_string());
 
     let mut meta = Map::new();
@@ -1739,10 +2010,10 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         ));
     }
 
-    let expected_sha = value_as_nonempty_str(ctx.get("expected_sha256"))
-        .map(|s| s.to_ascii_lowercase());
-    let observed_sha = value_as_nonempty_str(ctx.get("observed_sha256"))
-        .map(|s| s.to_ascii_lowercase());
+    let expected_sha =
+        value_as_nonempty_str(ctx.get("expected_sha256")).map(|s| s.to_ascii_lowercase());
+    let observed_sha =
+        value_as_nonempty_str(ctx.get("observed_sha256")).map(|s| s.to_ascii_lowercase());
     if let (Some(exp), Some(obs)) = (&expected_sha, &observed_sha) {
         if exp != obs {
             let label = if case_key.is_empty() {
@@ -1948,9 +2219,7 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     return Ok(make_unevaluable(
                         meta,
                         "primary_sha256_mismatch",
-                        format!(
-                            "P9 unevaluable ({case_key}): primary document SHA-256 mismatch."
-                        ),
+                        format!("P9 unevaluable ({case_key}): primary document SHA-256 mismatch."),
                         &case_key,
                     ));
                 }
@@ -1958,8 +2227,8 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     }
 
-    let expected_sec_sha = value_as_nonempty_str(ctx.get("secondary_expected_sha256"))
-        .map(|s| s.to_ascii_lowercase());
+    let expected_sec_sha =
+        value_as_nonempty_str(ctx.get("secondary_expected_sha256")).map(|s| s.to_ascii_lowercase());
     let mut observed_sec_candidates: Vec<String> = Vec::new();
     for k in [
         "secondary_observed_sha256",
@@ -2026,14 +2295,8 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mv_raw = selector.get("match_value");
     let mf_nonempty_raw = matches!(mf_raw, Some(v) if !v.is_null() && v.as_str() != Some(""));
     let mv_nonempty_raw = matches!(mv_raw, Some(v) if !v.is_null() && v.as_str() != Some(""));
-    let mf_clean = mf_raw
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let mv_clean = mv_raw
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
+    let mf_clean = mf_raw.and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    let mv_clean = mv_raw.and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
 
     if (mf_nonempty_raw != mv_nonempty_raw)
         || ((mf_nonempty_raw || mv_nonempty_raw) && (mf_clean.is_empty() || mv_clean.is_empty()))
@@ -2112,22 +2375,22 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let outcome_page_hint = positive_u32_strict(selector.get("outcome_page"));
 
     let combined_segments: Vec<TextSegment>;
-    let (schedule_segments, outcome_segments): (&[TextSegment], &[TextSegment]) =
-        if has_secondary && secondary_role == "schedule_document" {
-            (&secondary_segments, &primary_segments)
-        } else if has_secondary && (secondary_role.is_empty() || secondary_role == "outcome_document")
-        {
-            (&primary_segments, &secondary_segments)
-        } else if has_secondary && secondary_role == "corroborating_record" {
-            combined_segments = primary_segments
-                .iter()
-                .cloned()
-                .chain(secondary_segments.iter().cloned())
-                .collect();
-            (&combined_segments, &combined_segments)
-        } else {
-            (&primary_segments, &primary_segments)
-        };
+    let (schedule_segments, outcome_segments): (&[TextSegment], &[TextSegment]) = if has_secondary
+        && secondary_role == "schedule_document"
+    {
+        (&secondary_segments, &primary_segments)
+    } else if has_secondary && (secondary_role.is_empty() || secondary_role == "outcome_document") {
+        (&primary_segments, &secondary_segments)
+    } else if has_secondary && secondary_role == "corroborating_record" {
+        combined_segments = primary_segments
+            .iter()
+            .cloned()
+            .chain(secondary_segments.iter().cloned())
+            .collect();
+        (&combined_segments, &combined_segments)
+    } else {
+        (&primary_segments, &primary_segments)
+    };
 
     let schedule_ver =
         verify_evidence_tokens(&schedule_tokens, schedule_segments, schedule_page_hint);
@@ -2370,7 +2633,10 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let effective_as_of = as_of_dt.unwrap_or(win_end);
     if let Some(nd) = explicit_notice_dt {
         if nd > effective_as_of {
-            meta.insert("notice_date".into(), json!(nd.format("%Y-%m-%d").to_string()));
+            meta.insert(
+                "notice_date".into(),
+                json!(nd.format("%Y-%m-%d").to_string()),
+            );
             return Ok(make_unevaluable(
                 meta,
                 "notice_date_after_as_of_date",
@@ -2540,18 +2806,21 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         meta.insert("case_key".into(), json!(case_key));
         meta.insert("exam_slug".into(), json!(exam_slug));
         meta.insert("disruption_type".into(), json!(disruption_type));
-        meta.insert(
-            "disruption_reason_category".into(),
-            json!(reason_category),
-        );
+        meta.insert("disruption_reason_category".into(), json!(reason_category));
         meta.insert("scheduled_date".into(), json!(scheduled_date_iso));
         meta.insert("conduct_date".into(), json!(conduct_date_iso));
         meta.insert(
             "outcome_publication_date".into(),
             json!(outcome_publication_date_iso),
         );
-        meta.insert("actual_or_event_date".into(), json!(actual_or_event_date_iso));
-        meta.insert("schedule_tokens_matched".into(), json!(safe_schedule_tokens));
+        meta.insert(
+            "actual_or_event_date".into(),
+            json!(actual_or_event_date_iso),
+        );
+        meta.insert(
+            "schedule_tokens_matched".into(),
+            json!(safe_schedule_tokens),
+        );
         meta.insert("outcome_tokens_matched".into(), json!(safe_outcome_tokens));
         meta.insert("unevaluable_count".into(), json!(0));
         meta.insert("omitted_leads".into(), json!(0));
@@ -2768,7 +3037,10 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         "outcome_publication_date".into(),
         json!(outcome_publication_date_iso),
     );
-    anomaly_metrics.insert("actual_or_event_date".into(), json!(actual_or_event_date_iso));
+    anomaly_metrics.insert(
+        "actual_or_event_date".into(),
+        json!(actual_or_event_date_iso),
+    );
     anomaly_metrics.insert("delay_days".into(), json!(delay_days));
     anomaly_metrics.insert("disruption_type".into(), json!(disruption_type));
     anomaly_metrics.insert(
@@ -2786,7 +3058,10 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     anomaly_metrics.insert("schedule_document_ref".into(), json!(schedule_document_ref));
     anomaly_metrics.insert("schedule_excerpt".into(), json!(schedule_ver.excerpt));
     anomaly_metrics.insert("schedule_locator".into(), json!(schedule_locator));
-    anomaly_metrics.insert("schedule_tokens_matched".into(), json!(safe_schedule_tokens));
+    anomaly_metrics.insert(
+        "schedule_tokens_matched".into(),
+        json!(safe_schedule_tokens),
+    );
     anomaly_metrics.insert("outcome_summary".into(), json!(outcome_summary));
     anomaly_metrics.insert("outcome_document_ref".into(), json!(outcome_document_ref));
     anomaly_metrics.insert("outcome_excerpt".into(), json!(outcome_ver.excerpt));
@@ -2894,10 +3169,7 @@ mod tests {
         spec.insert("exam_category".into(), json!("teaching_and_faculty"));
         spec.insert("disruption_type".into(), json!(disruption_type));
         spec.insert("disruption_reason_category".into(), json!(reason));
-        spec.insert(
-            "students_took_exam_before_cancellation".into(),
-            json!(sat),
-        );
+        spec.insert("students_took_exam_before_cancellation".into(), json!(sat));
         spec.insert("scheduled_date".into(), json!("2024-06-18"));
         spec.insert("actual_or_event_date".into(), json!("2024-06-19"));
         spec.insert("delay_days".into(), json!(0));
@@ -3078,7 +3350,11 @@ mod tests {
 
     #[test]
     fn fails_closed_on_primary_and_secondary_sha256_mismatch_and_digest_flag() {
-        let spec = base_spec("cancelled_after_conduct", "paper_integrity_compromise", true);
+        let spec = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
 
         // 1. digest_verified == false
         let mut ctx1 = Map::new();
@@ -3175,7 +3451,10 @@ mod tests {
         )];
         let out = run_p9(&recs, &ctx).expect("run_p9 succeeds");
         assert_eq!(out.cleared_count, 1);
-        assert_eq!(out.engine_meta.get("conduct_date"), Some(&json!("2025-04-07")));
+        assert_eq!(
+            out.engine_meta.get("conduct_date"),
+            Some(&json!("2025-04-07"))
+        );
         assert_eq!(
             out.engine_meta.get("outcome_publication_date"),
             Some(&json!("2025-05-15"))
@@ -3213,7 +3492,10 @@ mod tests {
         );
         let mut ctx = Map::new();
         ctx.insert("as_of_date".into(), json!("2026-11-28"));
-        ctx.insert("auditing_government_exams".into(), Value::Object(spec.clone()));
+        ctx.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec.clone()),
+        );
         let recs = vec![page_rec(
             "primary",
             "Official Notification dated 14th November 2026 regarding merit list valid up to 31st December 2026.",
@@ -3249,8 +3531,14 @@ mod tests {
         spec_future_conduct.insert("scheduled_date".into(), json!("2025-05-20"));
         spec_future_conduct.insert("actual_or_event_date".into(), json!("2025-05-20"));
         spec_future_conduct.insert("delay_days".into(), json!(0));
-        spec_future_conduct.insert("schedule_evidence_tokens".into(), json!(["UGC-NET", "20.05.2025"]));
-        spec_future_conduct.insert("outcome_evidence_tokens".into(), json!(["UGC-NET", "20.05.2025"]));
+        spec_future_conduct.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "20.05.2025"]),
+        );
+        spec_future_conduct.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "20.05.2025"]),
+        );
         let mut ctx_future = Map::new();
         ctx_future.insert("as_of_date".into(), json!("2025-05-10"));
         ctx_future.insert(
@@ -3276,8 +3564,14 @@ mod tests {
         spec_postponed.insert("scheduled_date".into(), json!("2026-11-02"));
         spec_postponed.insert("actual_or_event_date".into(), json!("2026-12-15"));
         spec_postponed.insert("notice_date".into(), json!("2026-10-15"));
-        spec_postponed.insert("schedule_evidence_tokens".into(), json!(["UGC-NET", "02.11.2026"]));
-        spec_postponed.insert("outcome_evidence_tokens".into(), json!(["UGC-NET", "15.12.2026"]));
+        spec_postponed.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "02.11.2026"]),
+        );
+        spec_postponed.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "15.12.2026"]),
+        );
         let mut ctx_postponed = Map::new();
         ctx_postponed.insert("as_of_date".into(), json!("2026-11-28"));
         ctx_postponed.insert(
@@ -3324,7 +3618,11 @@ mod tests {
             ),
         ];
         let out1 = run_p9(&shared_numbered, &ctx).expect("run_p9 shared numbered");
-        assert_eq!(out1.cleared_count, 1, "CSIR-NET cancellation must not flip UGC-NET to conflict: {:?}", out1.engine_meta);
+        assert_eq!(
+            out1.cleared_count, 1,
+            "CSIR-NET cancellation must not flip UGC-NET to conflict: {:?}",
+            out1.engine_meta
+        );
         assert_eq!(out1.unevaluable_count, 0);
 
         // D-34 Case 2: Reversed order prose on same page (Target flawless first, Other exam cancelled second).
@@ -3341,7 +3639,11 @@ mod tests {
             ),
         ];
         let out2 = run_p9(&shared_prose_rev, &ctx).expect("run_p9 shared prose rev");
-        assert_eq!(out2.cleared_count, 1, "Trailing CSIR-NET cancellation must not leak into UGC-NET: {:?}", out2.engine_meta);
+        assert_eq!(
+            out2.cleared_count, 1,
+            "Trailing CSIR-NET cancellation must not leak into UGC-NET: {:?}",
+            out2.engine_meta
+        );
         assert_eq!(out2.unevaluable_count, 0);
 
         // D-34 Case 3: Multi-page shared notice where Page 1 cancels Exam A and Page 2 clears Exam B.
@@ -3375,7 +3677,10 @@ mod tests {
             page2,
         ];
         let out3 = run_p9(&multipage_recs, &ctx_mp).expect("run_p9 multipage");
-        assert_eq!(out3.cleared_count, 1, "Page 1 cancellation must not leak onto Page 2 exam");
+        assert_eq!(
+            out3.cleared_count, 1,
+            "Page 1 cancellation must not leak onto Page 2 exam"
+        );
         assert_eq!(out3.unevaluable_count, 0);
 
         // D-34 Case 4: Shared UPSC notice where CBI DSP LDCE stands withdrawn while UPSC ESE
@@ -3435,7 +3740,10 @@ mod tests {
             json!(["UGC-NET", "19.06.2024"]),
         );
         let mut ctx_gen = Map::new();
-        ctx_gen.insert("auditing_government_exams".into(), Value::Object(spec_genuine));
+        ctx_gen.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_genuine),
+        );
         let genuine_cancel = vec![
             page_rec(
                 "primary",
@@ -3482,8 +3790,14 @@ mod tests {
                 tid, "p9-union-ibps-common-recruitment-process-corrig-0459",
                 "duplicate IBPS task 0459 must be removed"
             );
-            let payload = task.get("payload").and_then(Value::as_object).expect("payload");
-            let ctx = payload.get("context").and_then(Value::as_object).expect("ctx");
+            let payload = task
+                .get("payload")
+                .and_then(Value::as_object)
+                .expect("payload");
+            let ctx = payload
+                .get("context")
+                .and_then(Value::as_object)
+                .expect("ctx");
             let spec = ctx
                 .get("auditing_government_exams")
                 .and_then(Value::as_object)

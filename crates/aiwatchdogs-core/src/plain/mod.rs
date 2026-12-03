@@ -83,7 +83,12 @@ fn extract_headline_metric(finding: &Value) -> Option<String> {
         return Some(inr);
     }
     let m = metrics(finding)?;
-    for key in ["overrun_days", "delay_days", "days_elapsed", "fulfillment_days"] {
+    for key in [
+        "overrun_days",
+        "delay_days",
+        "days_elapsed",
+        "fulfillment_days",
+    ] {
         if num(m.get(key)).is_some_and(|v| v > 0.0) {
             let d = fmt_days(m.get(key));
             if !d.is_empty() {
@@ -227,8 +232,14 @@ mod tests {
 
     #[test]
     fn ub1_and_p1_avoid_rounding_contradictions_and_word_cut_underflow() {
-        assert_eq!(ub1::word_cut("National Rural Employment Guarantee Scheme", 0), "");
-        assert_eq!(ub1::word_cut("National Rural Employment Guarantee Scheme", -10), "");
+        assert_eq!(
+            ub1::word_cut("National Rural Employment Guarantee Scheme", 0),
+            ""
+        );
+        assert_eq!(
+            ub1::word_cut("National Rural Employment Guarantee Scheme", -10),
+            ""
+        );
 
         let ub_finding = json!({
             "methodology_code": "UB1",
@@ -274,8 +285,14 @@ mod tests {
 
     #[test]
     fn p9_preserves_multi_group_parens_and_enforces_caution_on_special() {
-        assert_eq!(p9::unwrap_outer_parens("(Prelims) and (Mains)"), "(Prelims) and (Mains)");
-        assert_eq!(p9::unwrap_outer_parens("(Single Wrapper)"), "Single Wrapper");
+        assert_eq!(
+            p9::unwrap_outer_parens("(Prelims) and (Mains)"),
+            "(Prelims) and (Mains)"
+        );
+        assert_eq!(
+            p9::unwrap_outer_parens("(Single Wrapper)"),
+            "Single Wrapper"
+        );
 
         let caution_special = json!({
             "methodology_code": "P9",
@@ -296,7 +313,10 @@ mod tests {
 
     #[test]
     fn p10_preserves_state_and_central_jail_and_guards_caution() {
-        assert_eq!(p10::clean_prison_name("State and Central Jail"), "State and Central Jail");
+        assert_eq!(
+            p10::clean_prison_name("State and Central Jail"),
+            "State and Central Jail"
+        );
         assert_eq!(
             p10::clean_prison_name("Central Prison, Rongyek and to the Jail Authority fo"),
             "Central Prison, Rongyek"
@@ -340,7 +360,10 @@ mod tests {
         let (head, brief) = p7::render(&finding);
         let combined = format!("{head} {brief}");
         assert!(!combined.contains("500%"), "got {combined}");
-        assert!(!combined.to_lowercase().contains("ramesh"), "got {combined}");
+        assert!(
+            !combined.to_lowercase().contains("ramesh"),
+            "got {combined}"
+        );
     }
 
     #[test]

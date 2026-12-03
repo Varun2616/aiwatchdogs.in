@@ -16,7 +16,8 @@ pub const FEED_LIMIT: usize = 50;
 pub const ID_BASE: &str = "https://aiwatchdogs.in";
 pub const EPOCH: &str = "1970-01-01T00:00:00Z";
 
-const PUBLISHED_SQL: &str = "('verified', 'rti_filed', 'corrected', 'cleared', 'resolved_explained')";
+const PUBLISHED_SQL: &str =
+    "('verified', 'rti_filed', 'corrected', 'cleared', 'resolved_explained')";
 const VISIBLE_SQL: &str =
     "COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.is_demo_sample, 0) = 0";
 const GRAVEYARD_SQL: &str =
@@ -152,7 +153,10 @@ pub async fn feed_entries(
             "Cleared"
         };
         entries.push(FeedEntry {
-            key: format!("finding-{fid}-{}", if verified { "verified" } else { "cleared" }),
+            key: format!(
+                "finding-{fid}-{}",
+                if verified { "verified" } else { "cleared" }
+            ),
             updated: r.get_opt_str("at").unwrap_or_else(|| EPOCH.to_string()),
             term: if verified {
                 "finding_verified".to_string()
@@ -192,7 +196,9 @@ pub async fn feed_entries(
         let fid = r.get_str("finding_id");
         entries.push(FeedEntry {
             key: format!("correction-{}", r.get_str("id")),
-            updated: r.get_opt_str("created_at").unwrap_or_else(|| EPOCH.to_string()),
+            updated: r
+                .get_opt_str("created_at")
+                .unwrap_or_else(|| EPOCH.to_string()),
             term: term.to_string(),
             title: format!("{label}: {}", r.get_str("title")),
             path: format!("/findings?finding={}", quote_seg(&fid)),
@@ -214,7 +220,9 @@ pub async fn feed_entries(
         let fid = r.get_str("finding_id");
         entries.push(FeedEntry {
             key: format!("rti-{}", r.get_str("id")),
-            updated: r.get_opt_str("created_at").unwrap_or_else(|| EPOCH.to_string()),
+            updated: r
+                .get_opt_str("created_at")
+                .unwrap_or_else(|| EPOCH.to_string()),
             term: "rti_drafted".to_string(),
             title: format!("RTI drafted: {}", r.get_str("title")),
             path: format!("/findings?finding={}", quote_seg(&fid)),
@@ -249,7 +257,9 @@ pub async fn feed_entries(
         let mslug = r.get_str("mission_slug");
         entries.push(FeedEntry {
             key: format!("task-{}-completed", r.get_str("id")),
-            updated: r.get_opt_str("completed_at").unwrap_or_else(|| EPOCH.to_string()),
+            updated: r
+                .get_opt_str("completed_at")
+                .unwrap_or_else(|| EPOCH.to_string()),
             term: "task_completed".to_string(),
             title: format!("Task finished: {}", r.get_str("title")),
             path: format!("/projects/{}", quote_seg(&mslug)),
@@ -269,7 +279,9 @@ pub async fn feed_entries(
         let mslug = r.get_str("slug");
         entries.push(FeedEntry {
             key: format!("project-{mslug}"),
-            updated: r.get_opt_str("created_at").unwrap_or_else(|| EPOCH.to_string()),
+            updated: r
+                .get_opt_str("created_at")
+                .unwrap_or_else(|| EPOCH.to_string()),
             term: "project_listed".to_string(),
             title: format!("Project added: {}", r.get_str("title")),
             path: format!("/projects/{}", quote_seg(&mslug)),
@@ -407,10 +419,7 @@ pub fn render_atom(
             ("href", &format!("{origin}{page}")),
         ],
     );
-    let updated = entries
-        .first()
-        .map(|e| e.updated.as_str())
-        .unwrap_or(EPOCH);
+    let updated = entries.first().map(|e| e.updated.as_str()).unwrap_or(EPOCH);
     write_text_element(&mut writer, "updated", updated, &[]);
 
     let _ = writer.write_event(Event::Start(BytesStart::new("author")));
@@ -456,7 +465,13 @@ mod tests {
             href: None,
             summary: "Clean\x07 summary".into(),
         };
-        let xml = render_atom(&[entry], "https://aiwatchdogs.in", "/feed.atom", "Feed", "/");
+        let xml = render_atom(
+            &[entry],
+            "https://aiwatchdogs.in",
+            "/feed.atom",
+            "Feed",
+            "/",
+        );
         assert!(!xml.contains('\0'));
         assert!(!xml.contains('\x0B'));
         assert!(!xml.contains('\x0C'));

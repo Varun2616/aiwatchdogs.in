@@ -218,7 +218,10 @@ pub fn merge_wrapped_table_lines(text: &str, min_cols: usize) -> Vec<String> {
         if !HEADER_OR_FOOTER_RE.is_match(cur) && !has_ascii_digit(cur) {
             let mut j = i + 1;
             let max_j = lines.len().min(i + 5);
-            while j < max_j && !HEADER_OR_FOOTER_RE.is_match(&lines[j]) && !has_ascii_digit(&lines[j]) {
+            while j < max_j
+                && !HEADER_OR_FOOTER_RE.is_match(&lines[j])
+                && !has_ascii_digit(&lines[j])
+            {
                 j += 1;
             }
             if j < max_j
@@ -441,7 +444,13 @@ pub fn extract_state_metrics_from_pages(
 
 pub fn evaluate_state_metrics(
     m: &UdiseStateMetrics,
-) -> (bool, Vec<&'static str>, &'static str, &'static str, Severity) {
+) -> (
+    bool,
+    Vec<&'static str>,
+    &'static str,
+    &'static str,
+    Severity,
+) {
     // Compare raw unrounded ratios against thresholds and severity cutoffs before display rounding.
     let share_pct = m.single_teacher_share_pct_raw();
     let per_teacher = m.students_per_single_teacher_raw();
@@ -468,15 +477,22 @@ pub fn evaluate_state_metrics(
         return (false, triggered, "", "", Severity::Low);
     }
 
-    let (signal_category, rule_triggered) = if high_share && (severe_overcrowding || gov_primary_understaffed) {
-        ("severe_concentration_and_overcrowding", "P5-CONCENTRATION-OVERCROWDING")
-    } else if high_share {
-        ("high_single_teacher_concentration", "P5-HIGH-CONCENTRATION")
-    } else if severe_overcrowding {
-        ("severe_single_teacher_overcrowding", "P5-SEVERE-OVERCROWDING")
-    } else {
-        ("gov_primary_understaffed", "P5-GOV-PRIMARY-UNDERSTAFFED")
-    };
+    let (signal_category, rule_triggered) =
+        if high_share && (severe_overcrowding || gov_primary_understaffed) {
+            (
+                "severe_concentration_and_overcrowding",
+                "P5-CONCENTRATION-OVERCROWDING",
+            )
+        } else if high_share {
+            ("high_single_teacher_concentration", "P5-HIGH-CONCENTRATION")
+        } else if severe_overcrowding {
+            (
+                "severe_single_teacher_overcrowding",
+                "P5-SEVERE-OVERCROWDING",
+            )
+        } else {
+            ("gov_primary_understaffed", "P5-GOV-PRIMARY-UNDERSTAFFED")
+        };
 
     let severity = if (high_share && share_pct >= 15.0)
         || (m.single_teacher_schools >= MIN_SINGLE_TEACHER_SCHOOLS_FOR_PTR && per_teacher >= 45.0)
@@ -552,7 +568,9 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Department of School Education & Literacy, Ministry of Education, Government of India")
+        .unwrap_or(
+            "Department of School Education & Literacy, Ministry of Education, Government of India",
+        )
         .to_string();
 
     let mut meta = Map::new();
@@ -611,7 +629,8 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     };
 
-    let (flagged, triggered, signal_category, rule_triggered, severity) = evaluate_state_metrics(&m);
+    let (flagged, triggered, signal_category, rule_triggered, severity) =
+        evaluate_state_metrics(&m);
     let source_locator = format!(
         "UDISE+ {academic_year} Table 2.2 (p.{}), Table 3.3 (p.{}), Table 4.3 (p.{}), Table 5.2 (p.{})",
         m.table_2_2_page, m.table_3_3_page, m.table_4_3_page, m.table_5_2_page
@@ -666,10 +685,11 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     }
 
-    let entity_label: String = format!("{state_name} — School Education Dept (UDISE+ {academic_year})")
-        .chars()
-        .take(160)
-        .collect();
+    let entity_label: String =
+        format!("{state_name} — School Education Dept (UDISE+ {academic_year})")
+            .chars()
+            .take(160)
+            .collect();
     let title_full = match signal_category {
         "severe_concentration_and_overcrowding" => format!(
             "{state_name} ({academic_year}): {} single-teacher schools ({share_pct:.1}% of schools, {} students)",
@@ -721,7 +741,10 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let mut extra = Map::new();
         extra.insert("document".into(), Value::String(doc_title));
         extra.insert("landing_url".into(), Value::String(landing_url));
-        extra.insert("official_publisher".into(), Value::String(official_publisher));
+        extra.insert(
+            "official_publisher".into(),
+            Value::String(official_publisher),
+        );
         extra.insert(
             "table_pages".into(),
             json!({
@@ -731,7 +754,10 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 "table_5_2": m.table_5_2_page,
             }),
         );
-        extra.insert("source_locator".into(), Value::String(source_locator.clone()));
+        extra.insert(
+            "source_locator".into(),
+            Value::String(source_locator.clone()),
+        );
         let excerpt = format!(
             "{state_name} | Schools={}, Enrolments={}, Single-Teacher Schools={} ({share_pct:.2}%), Single-Teacher Enrolments={} | Gov Schools={}, Gov Primary(1-5) Schools={}, Gov Primary(1-5) Teachers={} ({gov_avg_str}/school)",
             format_int_commas(m.total_schools),
@@ -758,21 +784,42 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     metrics.insert("state_name".into(), Value::String(state_name.clone()));
     metrics.insert("state_key".into(), Value::String(state_key));
     metrics.insert("is_ut".into(), json!(is_ut));
-    metrics.insert("signal_category".into(), Value::String(signal_category.into()));
+    metrics.insert(
+        "signal_category".into(),
+        Value::String(signal_category.into()),
+    );
     metrics.insert("triggered_rules".into(), json!(triggered));
     metrics.insert("total_schools".into(), json!(m.total_schools));
     metrics.insert("total_enrolments".into(), json!(m.total_enrolments));
     metrics.insert("total_teachers".into(), json!(m.total_teachers));
     metrics.insert("overall_ptr".into(), json!(m.overall_ptr));
-    metrics.insert("zero_enrolment_schools".into(), json!(m.zero_enrolment_schools));
-    metrics.insert("single_teacher_schools".into(), json!(m.single_teacher_schools));
-    metrics.insert("single_teacher_enrolments".into(), json!(m.single_teacher_enrolments));
+    metrics.insert(
+        "zero_enrolment_schools".into(),
+        json!(m.zero_enrolment_schools),
+    );
+    metrics.insert(
+        "single_teacher_schools".into(),
+        json!(m.single_teacher_schools),
+    );
+    metrics.insert(
+        "single_teacher_enrolments".into(),
+        json!(m.single_teacher_enrolments),
+    );
     metrics.insert("single_teacher_share_pct".into(), json!(share_pct));
     metrics.insert("students_per_single_teacher".into(), json!(per_teacher));
     metrics.insert("gov_total_schools".into(), json!(m.gov_total_schools));
-    metrics.insert("gov_school_share_pct".into(), json!(m.gov_school_share_pct()));
-    metrics.insert("gov_primary_1_5_schools".into(), json!(m.gov_primary_1_5_schools));
-    metrics.insert("gov_primary_1_5_teachers".into(), json!(m.gov_primary_1_5_teachers));
+    metrics.insert(
+        "gov_school_share_pct".into(),
+        json!(m.gov_school_share_pct()),
+    );
+    metrics.insert(
+        "gov_primary_1_5_schools".into(),
+        json!(m.gov_primary_1_5_schools),
+    );
+    metrics.insert(
+        "gov_primary_1_5_teachers".into(),
+        json!(m.gov_primary_1_5_teachers),
+    );
     metrics.insert(
         "gov_primary_teachers_per_school".into(),
         json!(m.gov_primary_teachers_per_school()),
@@ -780,7 +827,10 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     metrics.insert("gov_total_teachers".into(), json!(m.gov_total_teachers));
     metrics.insert("gov_total_enrolments".into(), json!(m.gov_total_enrolments));
     metrics.insert("gov_overall_ptr".into(), json!(m.gov_overall_ptr()));
-    metrics.insert("gov_primary_enrolments".into(), json!(m.gov_primary_enrolments));
+    metrics.insert(
+        "gov_primary_enrolments".into(),
+        json!(m.gov_primary_enrolments),
+    );
     metrics.insert("gov_primary_ptr".into(), json!(m.gov_primary_ptr()));
     metrics.insert(
         "single_teacher_vs_gov_schools_pct".into(),
@@ -790,8 +840,14 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     metrics.insert("table_3_3_page".into(), json!(m.table_3_3_page));
     metrics.insert("table_4_3_page".into(), json!(m.table_4_3_page));
     metrics.insert("table_5_2_page".into(), json!(m.table_5_2_page));
-    metrics.insert("source_locator".into(), Value::String(source_locator.clone()));
-    metrics.insert("threshold_share_pct".into(), json!(HIGH_CONCENTRATION_SHARE_PCT));
+    metrics.insert(
+        "source_locator".into(),
+        Value::String(source_locator.clone()),
+    );
+    metrics.insert(
+        "threshold_share_pct".into(),
+        json!(HIGH_CONCENTRATION_SHARE_PCT),
+    );
     metrics.insert(
         "threshold_students_per_single_teacher".into(),
         json!(SEVERE_OVERCROWDING_STUDENTS_PER_TEACHER),
@@ -925,7 +981,10 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
         let good = run_p5(&mk_recs(true), &ctx).expect("run_p5 valid");
         assert_eq!(good.unevaluable_count, 0);
         assert_eq!(good.leads.len(), 1);
-        assert_eq!(good.leads[0].rule_triggered, "P5-CONCENTRATION-OVERCROWDING");
+        assert_eq!(
+            good.leads[0].rule_triggered,
+            "P5-CONCENTRATION-OVERCROWDING"
+        );
         assert_eq!(good.leads[0].severity, Severity::Critical);
     }
 
@@ -994,7 +1053,10 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
         // 4. Severity cutoff: 3,699 / 2,000 = 1.8495 (< 1.85) must be Critical, not Medium after rounding to 1.85.
         let mut crit_understaffed = base_metrics;
         crit_understaffed.gov_primary_1_5_teachers = 3_699;
-        assert_eq!(crit_understaffed.gov_primary_teachers_per_school(), Some(1.85));
+        assert_eq!(
+            crit_understaffed.gov_primary_teachers_per_school(),
+            Some(1.85)
+        );
         let (flagged_c, _, _, _, sev_c) = evaluate_state_metrics(&crit_understaffed);
         assert!(flagged_c);
         assert_eq!(sev_c, Severity::Critical);

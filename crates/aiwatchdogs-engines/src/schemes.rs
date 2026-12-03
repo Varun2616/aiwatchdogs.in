@@ -105,10 +105,7 @@ fn to_float_opt(val: Option<&Value>) -> Option<f64> {
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
         Value::String(s) => {
-            let cleaned = s
-                .trim()
-                .replace([',', '₹'], "")
-                .replace("INR", "");
+            let cleaned = s.trim().replace([',', '₹'], "").replace("INR", "");
             let cleaned = cleaned.trim();
             let low = cleaned.to_lowercase();
             if cleaned.is_empty()
@@ -505,7 +502,10 @@ fn eval_pmgsy(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     metrics.insert("scheme".into(), json!("PMGSY"));
     metrics.insert("work_id".into(), json!(work_id));
     metrics.insert("aggregate_level".into(), json!(aggregate_level));
-    metrics.insert("is_fallback_identifier".into(), json!(is_fallback_identifier));
+    metrics.insert(
+        "is_fallback_identifier".into(),
+        json!(is_fallback_identifier),
+    );
     metrics.insert("identifier_source".into(), json!(identifier_source));
     metrics.insert("financial_unit".into(), json!(financial_unit));
     metrics.insert("physical_unit".into(), json!(physical_unit));
@@ -750,8 +750,14 @@ fn eval_mplads(
     let jur_source = rec
         .get("jurisdiction")
         .filter(|v| !val_to_clean_str(Some(v)).is_empty())
-        .or_else(|| rec.get("state").filter(|v| !val_to_clean_str(Some(v)).is_empty()))
-        .or_else(|| rec.get("STATE").filter(|v| !val_to_clean_str(Some(v)).is_empty()));
+        .or_else(|| {
+            rec.get("state")
+                .filter(|v| !val_to_clean_str(Some(v)).is_empty())
+        })
+        .or_else(|| {
+            rec.get("STATE")
+                .filter(|v| !val_to_clean_str(Some(v)).is_empty())
+        });
     let jurisdiction = fmt_jurisdiction(jur_source, "Union of India");
     let fiscal_year = norm_str(rec.get("fiscal_year"), "MPLADS Registry");
 
@@ -762,13 +768,14 @@ fn eval_mplads(
             .unwrap_or(0.0)
             .max(0.0),
     );
-    let severity =
-        if triggers.len() >= 2 || months_elapsed.unwrap_or(0.0) >= 24.0 || exposure >= 5_000_000.0
-        {
-            Severity::High
-        } else {
-            Severity::Medium
-        };
+    let severity = if triggers.len() >= 2
+        || months_elapsed.unwrap_or(0.0) >= 24.0
+        || exposure >= 5_000_000.0
+    {
+        Severity::High
+    } else {
+        Severity::Medium
+    };
     let as_of_iso = effective_as_of.map(|d| d.format("%Y-%m-%d").to_string());
     let elapsed_str = months_elapsed
         .map(|m| format!("{m:.1} months"))
@@ -833,7 +840,10 @@ fn eval_mplads(
     let mut metrics = Map::new();
     metrics.insert("scheme".into(), json!("MPLADS"));
     metrics.insert("work_id".into(), json!(work_id));
-    metrics.insert("is_fallback_identifier".into(), json!(explicit_wid.is_empty()));
+    metrics.insert(
+        "is_fallback_identifier".into(),
+        json!(explicit_wid.is_empty()),
+    );
     metrics.insert(
         "identifier_source".into(),
         json!(if !explicit_wid.is_empty() {
@@ -950,8 +960,7 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     let sa_recovered_opt = to_float_opt(rec.get("social_audit_recovered_inr"));
 
     // Require BOTH inputs for each pair and reject negative spends/amounts!
-    let wm_negative =
-        wage_opt.is_some_and(|v| v < 0.0) || material_opt.is_some_and(|v| v < 0.0);
+    let wm_negative = wage_opt.is_some_and(|v| v < 0.0) || material_opt.is_some_and(|v| v < 0.0);
     let wm_partial = wage_opt.is_some() != material_opt.is_some();
     let can_eval_ratio =
         matches!((wage_opt, material_opt), (Some(w), Some(m)) if !wm_negative && (w + m) > 0.0);
@@ -1020,8 +1029,11 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     }
 
     if triggers.is_empty() {
-        let unevaluable =
-            (!can_eval_ratio && !can_eval_sa) || wm_partial || wm_negative || sa_partial || sa_negative;
+        let unevaluable = (!can_eval_ratio && !can_eval_sa)
+            || wm_partial
+            || wm_negative
+            || sa_partial
+            || sa_negative;
         return (None, audited, unevaluable);
     }
 
@@ -1149,7 +1161,10 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
             "district_aggregate"
         }),
     );
-    metrics.insert("is_fallback_identifier".into(), json!(explicit_wid.is_empty()));
+    metrics.insert(
+        "is_fallback_identifier".into(),
+        json!(explicit_wid.is_empty()),
+    );
     metrics.insert(
         "identifier_source".into(),
         json!(if !explicit_wid.is_empty() {
@@ -1169,7 +1184,9 @@ fn eval_mgnrega(idx: usize, rec: &Record) -> (Option<AuditLead>, f64, bool) {
     metrics.insert(
         "wage_spend_inr".into(),
         if can_eval_ratio {
-            wage_opt.map(|v| json!(round_dp(v, 2))).unwrap_or(Value::Null)
+            wage_opt
+                .map(|v| json!(round_dp(v, 2)))
+                .unwrap_or(Value::Null)
         } else {
             Value::Null
         },
@@ -1302,7 +1319,9 @@ pub fn run_m7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "MGNREGA" => eval_mgnrega(idx, rec),
             _ => (
                 None,
-                clamp_nonneg_finite(first_num(rec, &["sanctioned_inr", "expenditure_inr"], 0.0).max(0.0)),
+                clamp_nonneg_finite(
+                    first_num(rec, &["sanctioned_inr", "expenditure_inr"], 0.0).max(0.0),
+                ),
                 true,
             ),
         };
@@ -1330,7 +1349,11 @@ pub fn run_m7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let omitted_leads = total_detected.saturating_sub(leads.len());
 
     let lead_note = if total_detected > leads.len() {
-        format!("top {} of {} verification lead(s)", leads.len(), total_detected)
+        format!(
+            "top {} of {} verification lead(s)",
+            leads.len(),
+            total_detected
+        )
     } else {
         format!("{} verification lead(s)", leads.len())
     };
@@ -1348,10 +1371,7 @@ pub fn run_m7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         "as_of_date".into(),
         json!(as_of_override.map(|d| d.format("%Y-%m-%d").to_string())),
     );
-    engine_meta.insert(
-        "amount_type".into(),
-        json!("scheme_outlay_and_expenditure"),
-    );
+    engine_meta.insert("amount_type".into(), json!("scheme_outlay_and_expenditure"));
 
     Ok(EngineOutput {
         leads,
@@ -1380,9 +1400,13 @@ mod tests {
             // Missing social_audit_recovered_inr -> unevaluable!
             rec(json!({"scheme": "MGNREGA", "social_audit_flagged_inr": 500_000.0})),
             // Negative wage_spend_inr -> unevaluable & audited clamped >= 0!
-            rec(json!({"scheme": "MGNREGA", "wage_spend_inr": -50_000.0, "material_spend_inr": 100_000.0})),
+            rec(
+                json!({"scheme": "MGNREGA", "wage_spend_inr": -50_000.0, "material_spend_inr": 100_000.0}),
+            ),
             // Valid 60:40 breach (55% material)
-            rec(json!({"scheme": "MGNREGA", "entity_name": "Block A", "wage_spend_inr": 450_000.0, "material_spend_inr": 550_000.0})),
+            rec(
+                json!({"scheme": "MGNREGA", "entity_name": "Block A", "wage_spend_inr": 450_000.0, "material_spend_inr": 550_000.0}),
+            ),
         ];
         let out = run_m7(&records, &Context::new()).expect("m7 mgnrega");
         assert_eq!(out.unevaluable_count, 3);

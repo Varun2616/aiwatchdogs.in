@@ -806,7 +806,8 @@ pub fn atomic_write_text_0600(
             )));
         }
     }
-    tmp.persist(target_path).map_err(|e| ConfigError::Io(e.error))?;
+    tmp.persist(target_path)
+        .map_err(|e| ConfigError::Io(e.error))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -821,7 +822,10 @@ pub fn resolve_env_api_token(
     handle: &str,
     existing: Option<&AgentConfig>,
 ) -> String {
-    let env_tok = env::var(ENV_API_TOKEN).unwrap_or_default().trim().to_string();
+    let env_tok = env::var(ENV_API_TOKEN)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     if env_tok.is_empty() {
         return String::new();
     }
@@ -912,7 +916,10 @@ pub fn load_config(path: &Path) -> Result<Option<AgentConfig>, ConfigError> {
     }
     let raw_text = fs::read_to_string(path)?;
     let val: Value = serde_json::from_str(&raw_text).map_err(|e| {
-        ConfigError::InvalidValue(format!("Invalid JSON in config file {}: {e}", path.display()))
+        ConfigError::InvalidValue(format!(
+            "Invalid JSON in config file {}: {e}",
+            path.display()
+        ))
     })?;
     if !val.is_object() {
         return Err(ConfigError::InvalidValue(format!(
@@ -1041,7 +1048,9 @@ pub fn save_config_with_fallback(
 ) -> Result<(PathBuf, bool), ConfigError> {
     match save_config(config, override_path) {
         Ok(p) => Ok((p, false)),
-        Err(err) if is_readonly_or_denied(&err) && explicit_config_path(override_path).is_none() => {
+        Err(err)
+            if is_readonly_or_denied(&err) && explicit_config_path(override_path).is_none() =>
+        {
             let cleaned = clean_handle(Some(&config.handle));
             let fallback_path = if !cleaned.is_empty() && HANDLE_FILE_RE.is_match(&cleaned) {
                 fallback_temp_agents_dir().join(format!("{cleaned}.json"))
@@ -1859,9 +1868,14 @@ fn random_reservation_id() -> String {
 /// for a UTC date, failing closed (`Err`) on unreadable, non-owned, symlinked, or corrupt ledgers.
 ///
 /// Returns `Ok(0.0)` ONLY when the ledger file does not exist yet or has no entry for `date_utc`.
-pub fn try_load_daily_spend(ledger_path: &Path, date_utc: Option<&str>) -> Result<f64, ConfigError> {
+pub fn try_load_daily_spend(
+    ledger_path: &Path,
+    date_utc: Option<&str>,
+) -> Result<f64, ConfigError> {
     let root = read_ledger_dict_strict(ledger_path)?;
-    let day_key = date_utc.map(ToString::to_string).unwrap_or_else(utc_today_iso);
+    let day_key = date_utc
+        .map(ToString::to_string)
+        .unwrap_or_else(utc_today_iso);
     let Some(daily) = root.get("daily").and_then(Value::as_object) else {
         return Err(ConfigError::InvalidValue("Corrupt ledger daily map".into()));
     };
@@ -1907,7 +1921,9 @@ pub fn reserve_daily_spend(
             "Invalid daily_max_usd for reservation: {daily_max_usd}"
         )));
     }
-    let day_key = date_utc.map(ToString::to_string).unwrap_or_else(utc_today_iso);
+    let day_key = date_utc
+        .map(ToString::to_string)
+        .unwrap_or_else(utc_today_iso);
     let est = round6(estimated_usd);
 
     let _lock = acquire_file_lock(ledger_path)?;
@@ -2004,7 +2020,9 @@ pub fn reconcile_daily_spend(
             "Invalid actual_usd for spend reconciliation: {actual_usd}"
         )));
     }
-    let day_key = date_utc.map(ToString::to_string).unwrap_or_else(utc_today_iso);
+    let day_key = date_utc
+        .map(ToString::to_string)
+        .unwrap_or_else(utc_today_iso);
     let delta = if succeeded { actual_usd } else { 0.0 };
 
     let _lock = acquire_file_lock(ledger_path)?;
@@ -2161,7 +2179,15 @@ pub fn record_daily_spend(
             "Invalid amount_usd for spend ledger: {amount_usd}"
         )));
     }
-    reconcile_daily_spend(ledger_path, None, amount_usd, provider, model, true, date_utc)
+    reconcile_daily_spend(
+        ledger_path,
+        None,
+        amount_usd,
+        provider,
+        model,
+        true,
+        date_utc,
+    )
 }
 
 #[cfg(test)]
@@ -2216,7 +2242,10 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let dir_mode = fs::metadata(tmp.path()).expect("meta").permissions().mode() & 0o777;
-            assert_eq!(dir_mode, 0o755, "must NOT chmod 0700 an existing non-app dir");
+            assert_eq!(
+                dir_mode, 0o755,
+                "must NOT chmod 0700 an existing non-app dir"
+            );
             let file_mode = fs::metadata(&target).expect("meta").permissions().mode() & 0o777;
             assert_eq!(file_mode, 0o600, "credential file must be 0600");
         }
@@ -2307,7 +2336,8 @@ mod tests {
             .is_err());
             fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).expect("restore");
             assert!(
-                (try_load_daily_spend(&unreadable, Some("2026-12-01")).expect("readable again") - 0.45)
+                (try_load_daily_spend(&unreadable, Some("2026-12-01")).expect("readable again")
+                    - 0.45)
                     .abs()
                     < 1e-6,
                 "unreadable ledger must remain intact once permissions are restored"

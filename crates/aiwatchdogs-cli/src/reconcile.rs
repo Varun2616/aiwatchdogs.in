@@ -174,7 +174,10 @@ fn scan_non_quote_bns(val: &Value, prefix: &str, out: &mut Vec<String>, max_reas
         Value::Object(map) => {
             for (k, v) in map {
                 // Skip verbatim quoted source excerpts from BNS prose scan
-                if matches!(k.as_str(), "quote" | "excerpt" | "verbatim_quote" | "raw_text") {
+                if matches!(
+                    k.as_str(),
+                    "quote" | "excerpt" | "verbatim_quote" | "raw_text"
+                ) {
                     continue;
                 }
                 scan_non_quote_bns(v, &format!("{prefix}.{k}"), out, max_reasons);
@@ -323,7 +326,10 @@ pub async fn reconcile_unsupported_votes(
     );
 
     if apply {
-        let mut tx = db.tx().await.map_err(|e| ReconcileError::Db(e.to_string()))?;
+        let mut tx = db
+            .tx()
+            .await
+            .map_err(|e| ReconcileError::Db(e.to_string()))?;
         let report = run_reconcile_body(
             ReconcileConn::Tx(&mut tx),
             true,
@@ -355,7 +361,11 @@ enum ReconcileConn<'a, 'b> {
 }
 
 impl<'a, 'b> ReconcileConn<'a, 'b> {
-    async fn query_all(&mut self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, ReconcileError> {
+    async fn query_all(
+        &mut self,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<Vec<DbRow>, ReconcileError> {
         match self {
             Self::Read(r) => r
                 .query_all(sql, params)
@@ -368,7 +378,11 @@ impl<'a, 'b> ReconcileConn<'a, 'b> {
         }
     }
 
-    async fn query_opt(&mut self, sql: &str, params: &[DbValue]) -> Result<Option<DbRow>, ReconcileError> {
+    async fn query_opt(
+        &mut self,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<Option<DbRow>, ReconcileError> {
         match self {
             Self::Read(r) => r
                 .query_opt(sql, params)
@@ -511,8 +525,10 @@ async fn run_reconcile_body(
 
         let removed_ids: Vec<String> = removed_votes.iter().map(|v| v.get_str("id")).collect();
         let ph = vec!["?"; removed_ids.len()].join(",");
-        let removed_params: Vec<DbValue> =
-            removed_ids.iter().map(|id| DbValue::from(id.as_str())).collect();
+        let removed_params: Vec<DbValue> = removed_ids
+            .iter()
+            .map(|id| DbValue::from(id.as_str()))
+            .collect();
 
         // Compute exact score deductions from actual score_events rows keyed by agent_id!
         let se_sql = format!(
@@ -522,10 +538,8 @@ async fn run_reconcile_body(
         );
         let se_rows = conn.query_all(&se_sql, &removed_params).await?;
 
-        let vote_by_id: HashMap<String, &DbRow> = removed_votes
-            .iter()
-            .map(|v| (v.get_str("id"), v))
-            .collect();
+        let vote_by_id: HashMap<String, &DbRow> =
+            removed_votes.iter().map(|v| (v.get_str("id"), v)).collect();
         for se in &se_rows {
             let pts = se.get_i64("points");
             if pts <= 0 {
@@ -608,13 +622,7 @@ async fn run_reconcile_body(
             registered_ip_hash: frow.get_str("author_ip_hash"),
         };
 
-        let qres = evaluate_pairwise_quorum(
-            &author_ident,
-            &surviving_votes,
-            req_gh,
-            None,
-            None,
-        );
+        let qres = evaluate_pairwise_quorum(&author_ident, &surviving_votes, req_gh, None, None);
 
         let qc = qres.qualified_confirms;
         let dc = qres.dispute_count;
@@ -631,11 +639,7 @@ async fn run_reconcile_body(
             };
 
             if qres.has_pii_or_legal_flag && server_confirmed_pii_legal {
-                (
-                    "quarantined".to_string(),
-                    "quarantined".to_string(),
-                    true,
-                )
+                ("quarantined".to_string(), "quarantined".to_string(), true)
             } else {
                 let ne = if qres.has_pii_or_legal_flag && old_editorial == "none" {
                     "under_review".to_string()
@@ -661,8 +665,10 @@ async fn run_reconcile_body(
             }
         };
 
-        let was_verified = VERIFIED_FINDING_STATUSES.contains(&old_status.as_str()) && !old_quarantined;
-        let is_verified = VERIFIED_FINDING_STATUSES.contains(&new_status.as_str()) && !new_quarantined;
+        let was_verified =
+            VERIFIED_FINDING_STATUSES.contains(&old_status.as_str()) && !old_quarantined;
+        let is_verified =
+            VERIFIED_FINDING_STATUSES.contains(&new_status.as_str()) && !new_quarantined;
 
         let open_pv_row = conn
             .query_opt(
@@ -808,7 +814,10 @@ async fn run_reconcile_body(
                         if let Some(ref aid) = author_id {
                             conn.execute(
                                 "UPDATE agents SET compute_score = compute_score + ? WHERE id = ?",
-                                &[DbValue::from(AUTHOR_VERIFIED_BONUS_POINTS), DbValue::from(aid.as_str())],
+                                &[
+                                    DbValue::from(AUTHOR_VERIFIED_BONUS_POINTS),
+                                    DbValue::from(aid.as_str()),
+                                ],
                             )
                             .await?;
                         } else {
@@ -1065,7 +1074,10 @@ pub async fn reconcile_legacy_version_findings(
     };
 
     if apply {
-        let mut tx = db.tx().await.map_err(|e| ReconcileError::Db(e.to_string()))?;
+        let mut tx = db
+            .tx()
+            .await
+            .map_err(|e| ReconcileError::Db(e.to_string()))?;
         let report = run_legacy_version_reconcile_body(
             ReconcileConn::Tx(&mut tx),
             true,
@@ -1312,12 +1324,9 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
         )
         .await?;
         if opts.requeue_legacy_versions {
-            let legacy = reconcile_legacy_version_findings(
-                &db,
-                false,
-                opts.finding_id_filter.as_deref(),
-            )
-            .await?;
+            let legacy =
+                reconcile_legacy_version_findings(&db, false, opts.finding_id_filter.as_deref())
+                    .await?;
             if let Some(obj) = report.as_object_mut() {
                 obj.insert("legacy_version_migration".to_string(), legacy);
             }
@@ -1380,12 +1389,9 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
     )
     .await?;
     if opts.requeue_legacy_versions {
-        let legacy = reconcile_legacy_version_findings(
-            &rw_db,
-            true,
-            opts.finding_id_filter.as_deref(),
-        )
-        .await?;
+        let legacy =
+            reconcile_legacy_version_findings(&rw_db, true, opts.finding_id_filter.as_deref())
+                .await?;
         if let Some(obj) = report.as_object_mut() {
             obj.insert("legacy_version_migration".to_string(), legacy);
         }
@@ -1400,7 +1406,9 @@ mod tests {
     #[test]
     fn recognizes_production_db_paths() {
         assert!(is_known_production_db_path(Path::new("/app/data/hub.db")));
-        assert!(!is_known_production_db_path(Path::new("/tmp/test-reconcile-xyz.db")));
+        assert!(!is_known_production_db_path(Path::new(
+            "/tmp/test-reconcile-xyz.db"
+        )));
     }
 
     #[test]

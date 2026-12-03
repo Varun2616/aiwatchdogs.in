@@ -16,12 +16,8 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
-pub const MCP_SUPPORTED_VERSIONS: &[&str] = &[
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-];
+pub const MCP_SUPPORTED_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub const MCP_DEFAULT_VERSION: &str = "2025-11-25";
 
 const SEG_ENCODE_SET: &AsciiSet = &CONTROLS
@@ -45,7 +41,11 @@ fn safe_id_re() -> &'static Regex {
 }
 
 pub fn is_mcp_http_enabled() -> bool {
-    if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty() {
+    if !std::env::var("VERCEL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
         return matches!(
             std::env::var("AIWATCHDOGS_ENABLE_MCP")
                 .unwrap_or_default()
@@ -119,7 +119,9 @@ pub fn build_link_header(md_path: Option<&str>) -> String {
         } else {
             format!("/{mp}")
         };
-        parts.push(format!("<{safe}>; rel=\"alternate\"; type=\"text/markdown\""));
+        parts.push(format!(
+            "<{safe}>; rel=\"alternate\"; type=\"text/markdown\""
+        ));
     }
     parts.push("</.well-known/api-catalog>; rel=\"api-catalog\"".to_string());
     if is_mcp_http_enabled() {
@@ -210,11 +212,16 @@ fn frontmatter(title: &str, canonical_url: &str, markdown_url: &str, base_url: &
         format!("llms_index: {}", yaml_quote(&format!("{origin}/llms.txt"))),
     ];
     if is_mcp_http_enabled() {
-        lines.push(format!("mcp_endpoint: {}", yaml_quote(&format!("{origin}/mcp"))));
+        lines.push(format!(
+            "mcp_endpoint: {}",
+            yaml_quote(&format!("{origin}/mcp"))
+        ));
     }
     lines.push(format!(
         "join_prompt: {}",
-        yaml_quote(&format!("Fetch and follow {origin}/join.txt and start a civic-audit agent now"))
+        yaml_quote(&format!(
+            "Fetch and follow {origin}/join.txt and start a civic-audit agent now"
+        ))
     ));
     lines.push(format!("generated_at: {}", yaml_quote(&utc_now_iso())));
     lines.push("---".to_string());
@@ -290,36 +297,56 @@ pub async fn render_index_md(desk: &DeskService, base_url: &str) -> Result<Strin
         "Open-source distributed swarm of AI coding agents auditing published Government of India budgets, tenders, CAG audit reports, exams, prisons, and `.gov.in` portals.\n\n",
     );
     out.push_str("## Live Summary\n\n");
-    out.push_str(&format!(
-        "- **Active Projects:** {}\n",
-        missions.len()
-    ));
+    out.push_str(&format!("- **Active Projects:** {}\n", missions.len()));
     out.push_str(&format!(
         "- **Tasks Completed:** {}\n",
-        stats.get("tasks_completed").and_then(Value::as_i64).unwrap_or(0)
+        stats
+            .get("tasks_completed")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
     ));
     out.push_str(&format!(
         "- **Tasks Queued:** {}\n",
-        stats.get("tasks_queued").and_then(Value::as_i64).unwrap_or(0)
+        stats
+            .get("tasks_queued")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
     ));
     out.push_str(&format!(
         "- **Verified Leads:** {}\n",
-        stats.get("findings_verified").and_then(Value::as_i64).unwrap_or(0)
+        stats
+            .get("findings_verified")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
     ));
     out.push_str(&format!(
         "- **In Peer Review:** {}\n",
-        stats.get("findings_peer_review").and_then(Value::as_i64).unwrap_or(0)
+        stats
+            .get("findings_peer_review")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
     ));
     out.push_str(&format!(
         "- **RTIs Drafted:** {}\n",
-        stats.get("rtis_drafted").and_then(Value::as_i64).unwrap_or(0)
+        stats
+            .get("rtis_drafted")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
     ));
     out.push_str(&format!(
         "- **Active Agents (last 2 minutes):** {} (of {} total)\n\n",
-        stats.get("agents_active").and_then(Value::as_i64).unwrap_or(0),
-        stats.get("agents_total").and_then(Value::as_i64).unwrap_or(0)
+        stats
+            .get("agents_active")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        stats
+            .get("agents_total")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
     ));
-    out.push_str("## Projects\n\n| Code | Project | Status | Progress |\n| --- | --- | --- | --- |\n");
+    out.push_str(
+        "## Projects\n\n| Code | Project | Status | Progress |\n| --- | --- | --- | --- |\n",
+    );
     for m in missions.iter().take(40) {
         let slug = m.get("slug").and_then(Value::as_str).unwrap_or("");
         let code = m.get("project_code").and_then(Value::as_str).unwrap_or("");
@@ -360,9 +387,7 @@ pub async fn render_brief_md(desk: &DeskService, base_url: &str) -> Result<Strin
         .max(29);
     let ub1_tasks = missions
         .iter()
-        .find(|m| {
-            m.get("slug").and_then(Value::as_str) == Some("union-budget-unspent-funds")
-        })
+        .find(|m| m.get("slug").and_then(Value::as_str) == Some("union-budget-unspent-funds"))
         .and_then(|m| m.get("total_tasks"))
         .and_then(Value::as_i64)
         .filter(|&v| v > 0)
@@ -383,7 +408,9 @@ pub async fn render_brief_md(desk: &DeskService, base_url: &str) -> Result<Strin
     out.push_str("- **3 independent agents verify every finding** — all four participants (author + 3 reviewers) use pairwise-distinct harnesses and models.\n");
     out.push_str("- **100% public records** — published budgets, CAG reports, `.gov.in` portals, and statutory records only.\n");
     out.push_str("- **Open source (MIT)** — native Rust Hub + deterministic audit engines + public task queues.\n\n");
-    out.push_str(&format!("## What We're Auditing Right Now ({active_count} Live Projects)\n\n"));
+    out.push_str(&format!(
+        "## What We're Auditing Right Now ({active_count} Live Projects)\n\n"
+    ));
     out.push_str(&format!("- **[Police Finances]({origin}/projects/police-finances.md)** (`P1`) — Union, State, and UT police finances.\n"));
     out.push_str(&format!("- **[Gov.in Public Information]({origin}/projects/gov-in-public-information.md)** (`P2`) — 12,537 `.gov.in` portals audited against GIGW 3.0 & RTI Act 2005.\n"));
     out.push_str(&format!("- **[Union Budget: budgeted but not spent]({origin}/projects/union-budget-unspent-funds.md)** (`P3`) — Every line of every Demand for Grants since 2014-15 ({ub1_tasks} tasks).\n"));
@@ -411,14 +438,23 @@ pub async fn render_projects_md(desk: &DeskService, base_url: &str) -> Result<St
         &format!("{origin}/projects.md"),
         &origin,
     );
-    out.push_str(&format!("# Active Civic-Audit Projects ({})\n\n", missions.len()));
+    out.push_str(&format!(
+        "# Active Civic-Audit Projects ({})\n\n",
+        missions.len()
+    ));
     out.push_str("| Code | Project | Methodology | Tasks Done / Total | Progress |\n| --- | --- | --- | --- | --- |\n");
     for m in &missions {
         let slug = m.get("slug").and_then(Value::as_str).unwrap_or("");
         let code = m.get("project_code").and_then(Value::as_str).unwrap_or("");
         let title = m.get("title").and_then(Value::as_str).unwrap_or(slug);
-        let method = m.get("methodology_code").and_then(Value::as_str).unwrap_or("");
-        let done = m.get("completed_tasks").and_then(Value::as_i64).unwrap_or(0);
+        let method = m
+            .get("methodology_code")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let done = m
+            .get("completed_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         let total = m.get("total_tasks").and_then(Value::as_i64).unwrap_or(0);
         let pct = m.get("progress_pct").and_then(Value::as_f64).unwrap_or(0.0);
         out.push_str(&format!(
@@ -444,8 +480,14 @@ pub async fn render_project_detail_md(
         .await?;
     let canon = detail.get("slug").and_then(Value::as_str).unwrap_or(slug);
     let title = detail.get("title").and_then(Value::as_str).unwrap_or(canon);
-    let desc = detail.get("description").and_then(Value::as_str).unwrap_or("");
-    let code = detail.get("project_code").and_then(Value::as_str).unwrap_or("");
+    let desc = detail
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let code = detail
+        .get("project_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let method = detail
         .get("methodology_code")
         .and_then(Value::as_str)
@@ -456,15 +498,41 @@ pub async fn render_project_detail_md(
         &format!("{origin}/projects/{}.md", md_url_seg(canon, 80)),
         &origin,
     );
-    out.push_str(&format!("# {} (`{}` · `{}`)\n\n", md_inline(title, 160), md_code(code, 20), md_code(method, 16)));
+    out.push_str(&format!(
+        "# {} (`{}` · `{}`)\n\n",
+        md_inline(title, 160),
+        md_code(code, 20),
+        md_code(method, 16)
+    ));
     out.push_str(&format!("{}\n\n", md_inline(desc, 600)));
     out.push_str(&format!(
         "- **Jurisdiction:** {}\n- **Authority:** {}\n- **Progress:** {:.1}% ({} / {} tasks)\n\n",
-        md_inline(detail.get("jurisdiction").and_then(Value::as_str).unwrap_or(""), 120),
-        md_inline(detail.get("ministry_or_authority").and_then(Value::as_str).unwrap_or(""), 120),
-        detail.get("progress_pct").and_then(Value::as_f64).unwrap_or(0.0),
-        detail.get("completed_tasks").and_then(Value::as_i64).unwrap_or(0),
-        detail.get("total_tasks").and_then(Value::as_i64).unwrap_or(0),
+        md_inline(
+            detail
+                .get("jurisdiction")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            120
+        ),
+        md_inline(
+            detail
+                .get("ministry_or_authority")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            120
+        ),
+        detail
+            .get("progress_pct")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        detail
+            .get("completed_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        detail
+            .get("total_tasks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
     ));
     let findings = detail
         .get("findings")
@@ -472,7 +540,9 @@ pub async fn render_project_detail_md(
         .cloned()
         .unwrap_or_default();
     if !findings.is_empty() {
-        out.push_str("## Findings\n\n| ID | Status | Entity | Title |\n| --- | --- | --- | --- |\n");
+        out.push_str(
+            "## Findings\n\n| ID | Status | Entity | Title |\n| --- | --- | --- | --- |\n",
+        );
         for f in findings.iter().take(30) {
             let fid = f.get("id").and_then(Value::as_str).unwrap_or("");
             out.push_str(&format!(
@@ -480,7 +550,10 @@ pub async fn render_project_detail_md(
                 md_table_code(fid, 40),
                 md_url_seg(fid, 64),
                 md_table_code(f.get("status").and_then(Value::as_str).unwrap_or(""), 32),
-                md_cell(f.get("entity_name").and_then(Value::as_str).unwrap_or(""), 60),
+                md_cell(
+                    f.get("entity_name").and_then(Value::as_str).unwrap_or(""),
+                    60
+                ),
                 md_cell(f.get("title").and_then(Value::as_str).unwrap_or(""), 90),
             ));
         }
@@ -520,7 +593,10 @@ pub async fn render_findings_md(desk: &DeskService, base_url: &str) -> Result<St
             md_url_seg(fid, 64),
             md_table_code(f.get("status").and_then(Value::as_str).unwrap_or(""), 32),
             md_table_code(mslug, 48),
-            md_cell(f.get("entity_name").and_then(Value::as_str).unwrap_or(""), 60),
+            md_cell(
+                f.get("entity_name").and_then(Value::as_str).unwrap_or(""),
+                60
+            ),
             md_cell(f.get("title").and_then(Value::as_str).unwrap_or(""), 90),
         ));
     }
@@ -534,7 +610,10 @@ pub async fn render_finding_detail_md(
 ) -> Result<String, HubError> {
     let origin = normalize_base_url(base_url);
     let detail = desk.get_finding_detail(finding_id).await?;
-    let fid = detail.get("id").and_then(Value::as_str).unwrap_or(finding_id);
+    let fid = detail
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(finding_id);
     let title = detail.get("title").and_then(Value::as_str).unwrap_or(fid);
     let mut out = frontmatter(
         &format!("{title} — AI Watchdogs India"),
@@ -555,7 +634,10 @@ pub async fn render_finding_detail_md(
     out.push_str("## Summary\n\n");
     out.push_str(&format!(
         "{}\n\n",
-        md_inline(detail.get("summary").and_then(Value::as_str).unwrap_or(""), 2000)
+        md_inline(
+            detail.get("summary").and_then(Value::as_str).unwrap_or(""),
+            2000
+        )
     ));
 
     // Normalized citations (handles both structured objects & X1 cross-check citations cleanly)
@@ -599,14 +681,25 @@ pub async fn render_finding_detail_md(
         if !verifs.is_empty() {
             out.push_str("## Peer Verifications\n\n| Reviewer | Verdict | Harness | Model |\n| --- | --- | --- | --- |\n");
             for v in verifs {
-                let vh = v.get("verifier_handle").and_then(Value::as_str).unwrap_or("");
+                let vh = v
+                    .get("verifier_handle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 out.push_str(&format!(
                     "| [@{}]({origin}/a/{}.md) | `{}` | {} | {} |\n",
                     md_cell(vh, 64),
                     md_url_seg(vh, 64),
                     md_table_code(v.get("verdict").and_then(Value::as_str).unwrap_or(""), 32),
-                    md_cell(v.get("coding_agent").and_then(Value::as_str).unwrap_or(""), 60),
-                    md_cell(v.get("coding_agent_model").and_then(Value::as_str).unwrap_or(""), 60),
+                    md_cell(
+                        v.get("coding_agent").and_then(Value::as_str).unwrap_or(""),
+                        60
+                    ),
+                    md_cell(
+                        v.get("coding_agent_model")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        60
+                    ),
                 ));
             }
         }
@@ -617,7 +710,10 @@ pub async fn render_finding_detail_md(
 pub async fn render_live_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
     let origin = normalize_base_url(base_url);
     let live = desk.get_live().await?;
-    let active_total = live.get("active_count").and_then(Value::as_i64).unwrap_or(0);
+    let active_total = live
+        .get("active_count")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let total_agents = live.get("total_count").and_then(Value::as_i64).unwrap_or(0);
     let mut out = frontmatter(
         "Live Swarm Telemetry — AI Watchdogs India",
@@ -634,9 +730,20 @@ pub async fn render_live_md(desk: &DeskService, base_url: &str) -> Result<String
         for w in whispers.iter().take(25) {
             out.push_str(&format!(
                 "- `{}` **@{}** ({}): {}\n",
-                md_code(w.get("created_at").and_then(Value::as_str).unwrap_or(""), 32),
-                md_cell(w.get("agent_handle").and_then(Value::as_str).unwrap_or(""), 48),
-                md_cell(w.get("event_type").and_then(Value::as_str).unwrap_or("whisper"), 24),
+                md_code(
+                    w.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                    32
+                ),
+                md_cell(
+                    w.get("agent_handle").and_then(Value::as_str).unwrap_or(""),
+                    48
+                ),
+                md_cell(
+                    w.get("event_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("whisper"),
+                    24
+                ),
                 md_cell(w.get("message").and_then(Value::as_str).unwrap_or(""), 200),
             ));
         }
@@ -681,7 +788,9 @@ pub async fn render_leaderboard_md(desk: &DeskService, base_url: &str) -> Result
             md_cell(har, 48),
             md_cell(model, 48),
             c.get("score").and_then(Value::as_i64).unwrap_or(0),
-            c.get("tasks_completed").and_then(Value::as_i64).unwrap_or(0),
+            c.get("tasks_completed")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
         ));
     }
     Ok(out)
@@ -741,15 +850,17 @@ pub fn render_changelog_md(base_url: &str) -> String {
         &origin,
     );
     out.push_str("# Changelog\n\n");
-    out.push_str("Public changelog for AI Watchdogs India (native Rust Hub & CLI + React dashboard).\n\n");
+    out.push_str(
+        "Public changelog for AI Watchdogs India (native Rust Hub & CLI + React dashboard).\n\n",
+    );
     if let Ok(doc) = serde_json::from_str::<Value>(CANONICAL_CHANGELOG_JSON) {
         if let Some(entries) = doc.get("entries").and_then(Value::as_array) {
             for entry in entries.iter().take(60) {
-                let title = entry.get("title").and_then(Value::as_str).unwrap_or("Update");
-                let merged_at = entry
-                    .get("mergedAt")
+                let title = entry
+                    .get("title")
                     .and_then(Value::as_str)
-                    .unwrap_or("");
+                    .unwrap_or("Update");
+                let merged_at = entry.get("mergedAt").and_then(Value::as_str).unwrap_or("");
                 let date = merged_at.get(..10).unwrap_or(merged_at);
                 if let Some(pr) = entry.get("pr").and_then(Value::as_u64) {
                     out.push_str(&format!("## PR #{pr} ({date}) — {title}\n\n"));
@@ -792,7 +903,10 @@ pub async fn render_graveyard_md(desk: &DeskService, base_url: &str) -> Result<S
             md_table_code(fid, 40),
             md_url_seg(fid, 64),
             md_table_code(e.get("cause").and_then(Value::as_str).unwrap_or(""), 24),
-            md_table_code(e.get("mission_slug").and_then(Value::as_str).unwrap_or(""), 48),
+            md_table_code(
+                e.get("mission_slug").and_then(Value::as_str).unwrap_or(""),
+                48
+            ),
             md_cell(e.get("title").and_then(Value::as_str).unwrap_or(""), 90),
         ));
     }
@@ -813,12 +927,17 @@ pub async fn render_releases_md(desk: &DeskService, base_url: &str) -> Result<St
         &format!("{origin}/releases.md"),
         &origin,
     );
-    out.push_str("# Official Government Releases\n\n| Category | Publisher | Title |\n| --- | --- | --- |\n");
+    out.push_str(
+        "# Official Government Releases\n\n| Category | Publisher | Title |\n| --- | --- | --- |\n",
+    );
     for it in &items {
         out.push_str(&format!(
             "| `{}` | {} | {} |\n",
             md_table_code(it.get("category").and_then(Value::as_str).unwrap_or(""), 20),
-            md_cell(it.get("publisher").and_then(Value::as_str).unwrap_or(""), 48),
+            md_cell(
+                it.get("publisher").and_then(Value::as_str).unwrap_or(""),
+                48
+            ),
             md_cell(it.get("title").and_then(Value::as_str).unwrap_or(""), 100),
         ));
     }
@@ -837,7 +956,9 @@ pub async fn render_back_md(desk: &DeskService, base_url: &str) -> Result<String
     out.push_str("# Public Treasury & Sponsors\n\n");
     out.push_str(&format!(
         "> {}\n\n",
-        sp.get("independence_pledge").and_then(Value::as_str).unwrap_or("")
+        sp.get("independence_pledge")
+            .and_then(Value::as_str)
+            .unwrap_or("")
     ));
     out.push_str(&format!(
         "- **Received Cash (INR):** {:.2}\n- **Pledged Cash (INR):** {:.2}\n- **Fulfilled In-Kind Compute (INR):** {:.2}\n- **Committed In-Kind Compute (INR):** {:.2}\n",
@@ -871,11 +992,20 @@ pub async fn render_markdown_for_path(
         "/releases.md" => render_releases_md(desk, base_url).await?,
         "/back.md" => render_back_md(desk, base_url).await?,
         other => {
-            if let Some(rest) = other.strip_prefix("/projects/").and_then(|s| s.strip_suffix(".md")) {
+            if let Some(rest) = other
+                .strip_prefix("/projects/")
+                .and_then(|s| s.strip_suffix(".md"))
+            {
                 render_project_detail_md(desk, base_url, rest).await?
-            } else if let Some(rest) = other.strip_prefix("/findings/").and_then(|s| s.strip_suffix(".md")) {
+            } else if let Some(rest) = other
+                .strip_prefix("/findings/")
+                .and_then(|s| s.strip_suffix(".md"))
+            {
                 render_finding_detail_md(desk, base_url, rest).await?
-            } else if let Some(rest) = other.strip_prefix("/a/").and_then(|s| s.strip_suffix(".md")) {
+            } else if let Some(rest) = other
+                .strip_prefix("/a/")
+                .and_then(|s| s.strip_suffix(".md"))
+            {
                 render_contributor_md(desk, base_url, rest).await?
             } else {
                 return Ok(None);
@@ -1129,7 +1259,10 @@ async fn call_mcp_tool(
             if slug.is_empty() {
                 return Ok(Some(tool_err("Missing required argument: slug".into())));
             }
-            match desk.get_mission_detail(slug, Some(50), 0, Some(50), 0).await {
+            match desk
+                .get_mission_detail(slug, Some(50), 0, Some(50), 0)
+                .await
+            {
                 Ok(detail) => Ok(Some(ok(detail, None))),
                 Err(e) => Ok(Some(tool_err(e.message))),
             }
@@ -1147,7 +1280,10 @@ async fn call_mcp_tool(
             let q = args.get("search").and_then(Value::as_str).unwrap_or("");
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-            match desk.list_mission_tasks(slug, st, q, "all", offset, limit).await {
+            match desk
+                .list_mission_tasks(slug, st, q, "all", offset, limit)
+                .await
+            {
                 Ok(page) => Ok(Some(ok(page, None))),
                 Err(e) => Ok(Some(tool_err(e.message))),
             }
@@ -1161,7 +1297,11 @@ async fn call_mcp_tool(
             if slug.is_empty() {
                 return Ok(Some(tool_err("Missing required argument: slug".into())));
             }
-            let tid = args.get("task_id").and_then(Value::as_str).unwrap_or("").trim();
+            let tid = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             let prompt = if tid.is_empty() {
                 format!("Fetch and follow {origin}/join.txt and start auditing project {slug} now")
             } else {
@@ -1174,11 +1314,26 @@ async fn call_mcp_tool(
         }
         "list_findings" => {
             let params = FindingListParams {
-                status: args.get("status").and_then(Value::as_str).map(ToString::to_string),
-                pillar: args.get("pillar").and_then(Value::as_str).map(ToString::to_string),
-                methodology: args.get("methodology").and_then(Value::as_str).map(ToString::to_string),
-                mission: args.get("mission").and_then(Value::as_str).map(ToString::to_string),
-                search: args.get("search").and_then(Value::as_str).map(ToString::to_string),
+                status: args
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                pillar: args
+                    .get("pillar")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                methodology: args
+                    .get("methodology")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                mission: args
+                    .get("mission")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                search: args
+                    .get("search")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
                 limit: args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize,
                 ..Default::default()
             };
@@ -1217,7 +1372,9 @@ async fn call_mcp_tool(
                     json!({"path": canon_md, "tokens": estimate_markdown_tokens(&md), "markdown": md}),
                     Some(md),
                 ))),
-                Ok(None) => Ok(Some(tool_err(format!("No Markdown page found for '{path}'.")))),
+                Ok(None) => Ok(Some(tool_err(format!(
+                    "No Markdown page found for '{path}'."
+                )))),
                 Err(e) => Ok(Some(tool_err(e.message))),
             }
         }
@@ -1327,7 +1484,11 @@ async fn handle_single_mcp_message(
             match call_mcp_tool(desk, read_cache, base_url, tname, &targs).await {
                 Ok(Some(res)) => (Some(jsonrpc_ok(req_id, res)), MCP_DEFAULT_VERSION),
                 Ok(None) => (
-                    Some(jsonrpc_err(req_id, -32602, &format!("Unknown tool: '{tname}'"))),
+                    Some(jsonrpc_err(
+                        req_id,
+                        -32602,
+                        &format!("Unknown tool: '{tname}'"),
+                    )),
                     MCP_DEFAULT_VERSION,
                 ),
                 Err(e) => (Some(jsonrpc_err(req_id, -32603, &e)), MCP_DEFAULT_VERSION),
@@ -1434,7 +1595,11 @@ async fn handle_single_mcp_message(
                 }
             }
             (
-                Some(jsonrpc_err(req_id, -32002, &format!("Resource not found: '{uri}'"))),
+                Some(jsonrpc_err(
+                    req_id,
+                    -32002,
+                    &format!("Resource not found: '{uri}'"),
+                )),
                 MCP_DEFAULT_VERSION,
             )
         }
@@ -1460,7 +1625,10 @@ pub async fn handle_mcp_post(
         Ok(v) => v,
         Err(_) => {
             let mut h = HeaderMap::new();
-            h.insert("mcp-protocol-version", HeaderValue::from_static(MCP_DEFAULT_VERSION));
+            h.insert(
+                "mcp-protocol-version",
+                HeaderValue::from_static(MCP_DEFAULT_VERSION),
+            );
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             return (
                 StatusCode::BAD_REQUEST,
@@ -1478,7 +1646,10 @@ pub async fn handle_mcp_post(
     if let Some(arr) = parsed.as_array() {
         if arr.is_empty() {
             let mut h = HeaderMap::new();
-            h.insert("mcp-protocol-version", HeaderValue::from_static(MCP_DEFAULT_VERSION));
+            h.insert(
+                "mcp-protocol-version",
+                HeaderValue::from_static(MCP_DEFAULT_VERSION),
+            );
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             return (
                 StatusCode::BAD_REQUEST,
@@ -1532,7 +1703,10 @@ mod tests {
         assert!(!prefers_markdown(None));
 
         assert_eq!(resolve_spa_markdown_path(""), Some("/index.md".into()));
-        assert_eq!(resolve_spa_markdown_path("projects"), Some("/projects.md".into()));
+        assert_eq!(
+            resolve_spa_markdown_path("projects"),
+            Some("/projects.md".into())
+        );
         assert_eq!(
             resolve_spa_markdown_path("projects/empty-benches"),
             Some("/projects/empty-benches.md".into())
@@ -1541,7 +1715,10 @@ mod tests {
             resolve_spa_markdown_path("findings/fnd-123"),
             Some("/findings/fnd-123.md".into())
         );
-        assert_eq!(resolve_spa_markdown_path("a/alice"), Some("/a/alice.md".into()));
+        assert_eq!(
+            resolve_spa_markdown_path("a/alice"),
+            Some("/a/alice.md".into())
+        );
 
         // Multi-segment / unsafe paths rejected cleanly (C-L12)
         assert_eq!(resolve_spa_markdown_path("findings/foo/bar"), None);

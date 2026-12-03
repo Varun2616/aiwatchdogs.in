@@ -15,7 +15,10 @@ impl DeskService {
         public_authority_override: Option<&str>,
         preview: Option<bool>,
     ) -> Result<Value, HubError> {
-        let clean_override = match public_authority_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_override = match public_authority_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(raw) => {
                 let single = validate_strict_single_line_text(raw, "public_authority", 200, true)
                     .map_err(HubError::unprocessable)?;
@@ -38,17 +41,27 @@ impl DeskService {
 
         let read = self.db.read().await;
         let row = read
-            .query_opt("SELECT * FROM findings WHERE id = ?", &[DbValue::from(finding_id)])
+            .query_opt(
+                "SELECT * FROM findings WHERE id = ?",
+                &[DbValue::from(finding_id)],
+            )
             .await?
             .ok_or_else(|| HubError::not_found(format!("Finding '{finding_id}' not found.")))?;
         let status_low = row.get_str("status").to_ascii_lowercase();
         let ed_low = row.get_str("editorial_status").to_ascii_lowercase();
         if row.get_bool("quarantined")
             || status_low == "quarantined"
-            || matches!(ed_low.as_str(), "under_review" | "retracted" | "quarantined")
+            || matches!(
+                ed_low.as_str(),
+                "under_review" | "retracted" | "quarantined"
+            )
             || matches!(
                 status_low.as_str(),
-                "under_review" | "under_editorial_review" | "retracted" | "retracted_false_positive" | "disputed"
+                "under_review"
+                    | "under_editorial_review"
+                    | "retracted"
+                    | "retracted_false_positive"
+                    | "disputed"
             )
         {
             return Err(HubError::conflict(format!(
@@ -81,8 +94,10 @@ impl DeskService {
         let is_verified = matches!(status_low.as_str(), "verified" | "rti_filed" | "corrected");
         // Any custom addressee override MUST stay a private non-persisted preview!
         let has_override = clean_override.is_some();
-        let want_preview =
-            has_override || preview.unwrap_or(!is_verified) || !is_verified || self.db.is_read_only();
+        let want_preview = has_override
+            || preview.unwrap_or(!is_verified)
+            || !is_verified
+            || self.db.is_read_only();
 
         if !want_preview {
             if let Some(existing) = existing_draft {
@@ -106,7 +121,10 @@ impl DeskService {
             Some(default_auth.as_str())
         });
         let source_url = row.get_str("source_url");
-        let metrics = loads_json(row.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
+        let metrics = loads_json(
+            row.get_opt_str("anomaly_metrics_json").as_deref(),
+            json!({}),
+        );
 
         let citations = loads_json(row.get_opt_str("citations_json").as_deref(), json!([]));
         let finding_val = json!({
@@ -125,8 +143,7 @@ impl DeskService {
             "citations": citations,
         });
 
-        let draft = generate_rti_draft(&finding_val, eff_auth)
-            .map_err(HubError::unprocessable)?;
+        let draft = generate_rti_draft(&finding_val, eff_auth).map_err(HubError::unprocessable)?;
         let now = utc_now_iso();
 
         if want_preview {
@@ -160,21 +177,30 @@ impl DeskService {
         let mut tx = self.db.tx().await?;
         // Re-check finding & existing draft inside transaction to avoid TOCTOU races.
         let fresh_row = tx
-            .query_opt("SELECT status, editorial_status, quarantined FROM findings WHERE id = ?", &[DbValue::from(finding_id)])
+            .query_opt(
+                "SELECT status, editorial_status, quarantined FROM findings WHERE id = ?",
+                &[DbValue::from(finding_id)],
+            )
             .await?
             .ok_or_else(|| HubError::not_found(format!("Finding '{finding_id}' not found.")))?;
         let fresh_st = fresh_row.get_str("status").to_ascii_lowercase();
         let fresh_ed = fresh_row.get_str("editorial_status").to_ascii_lowercase();
         if fresh_row.get_bool("quarantined")
             || !matches!(fresh_st.as_str(), "verified" | "rti_filed" | "corrected")
-            || matches!(fresh_ed.as_str(), "under_review" | "retracted" | "quarantined")
+            || matches!(
+                fresh_ed.as_str(),
+                "under_review" | "retracted" | "quarantined"
+            )
         {
             return Err(HubError::conflict(format!(
                 "RTI draft persistence blocked for finding '{finding_id}' (status='{fresh_st}', editorial_status='{fresh_ed}')."
             )));
         }
         if let Some(ex) = tx
-            .query_opt("SELECT * FROM rti_drafts WHERE finding_id = ? LIMIT 1", &[DbValue::from(finding_id)])
+            .query_opt(
+                "SELECT * FROM rti_drafts WHERE finding_id = ? LIMIT 1",
+                &[DbValue::from(finding_id)],
+            )
             .await?
         {
             let ex_st = ex.get_str("status").to_ascii_lowercase();
@@ -322,13 +348,19 @@ impl DeskService {
         let clean_details = scrub_pii(params.details.trim());
         let safe_evidence_url = match params.source_evidence_url.as_deref().map(str::trim) {
             Some(u) if !u.is_empty() => Some(
-                validate_safe_http_url_opts(u, false, false, 2048)
-                    .map_err(|e| HubError::unprocessable(format!("Invalid source_evidence_url: {e}")))?,
+                validate_safe_http_url_opts(u, false, false, 2048).map_err(|e| {
+                    HubError::unprocessable(format!("Invalid source_evidence_url: {e}"))
+                })?,
             ),
             _ => None,
         };
 
-        let clean_updated_title = match params.updated_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_updated_title = match params
+            .updated_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(t) => {
                 let s = validate_strict_single_line_text(t, "updated_title", 240, true)
                     .map_err(HubError::unprocessable)?;
@@ -341,7 +373,12 @@ impl DeskService {
             }
             None => None,
         };
-        let clean_updated_summary = match params.updated_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_updated_summary = match params
+            .updated_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(s) => {
                 let scrubbed = scrub_pii(s);
                 if contains_pii(&scrubbed) || !scan_forbidden_terms(&scrubbed).is_empty() {
@@ -414,7 +451,10 @@ impl DeskService {
         // D-4 / A-U2: Merge updated_anomaly_metrics into existing anomaly_metrics_json instead of
         // overwriting wholesale, preserving UB1 metadata keys (line_key, link, unit, thresholds, etc.)
         // and normalizing legacy `*_crore` aliases onto canonical UB1 keys when applicable.
-        let existing_metrics = loads_json(row.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
+        let existing_metrics = loads_json(
+            row.get_opt_str("anomaly_metrics_json").as_deref(),
+            json!({}),
+        );
         let merged_metrics_opt: Option<Value> = clean_updated_metrics.as_ref().map(|upd| {
             let mut merged = existing_metrics.as_object().cloned().unwrap_or_default();
             let is_ub1 = row.get_str("methodology_code").eq_ignore_ascii_case("UB1")
@@ -468,7 +508,10 @@ impl DeskService {
                 "SELECT id FROM finding_corrections \
                  WHERE finding_id = ? AND payload_hash = ? \
                  ORDER BY created_at DESC LIMIT 1",
-                &[DbValue::from(finding_id), DbValue::from(payload_hash.as_str())],
+                &[
+                    DbValue::from(finding_id),
+                    DbValue::from(payload_hash.as_str()),
+                ],
             )
             .await?
         {
@@ -539,7 +582,9 @@ impl DeskService {
 
         // A-U5: Prevent silently stamping 'verified'/'rti_filed'/'corrected' without full pairwise
         // independence quorum unless 'editorially_verified'.
-        let req_q = row.get_i64("required_quorum").max(DEFAULT_REQUIRED_QUORUM as i64) as usize;
+        let req_q = row
+            .get_i64("required_quorum")
+            .max(DEFAULT_REQUIRED_QUORUM as i64) as usize;
         if !is_quar
             && matches!(eff_status, "verified" | "rti_filed" | "corrected")
             && new_ed != "editorially_verified"
@@ -587,7 +632,8 @@ impl DeskService {
             .as_ref()
             .map(dumps_json)
             .unwrap_or_else(|| row.get_str("anomaly_metrics_json"));
-        let new_exposure_val = clean_updated_exposure.unwrap_or_else(|| row.get_f64("monetary_exposure_inr"));
+        let new_exposure_val =
+            clean_updated_exposure.unwrap_or_else(|| row.get_f64("monetary_exposure_inr"));
 
         tx.execute(
             "UPDATE findings SET status = ?, editorial_status = ?, quarantined = ?, \
@@ -617,7 +663,10 @@ impl DeskService {
 
         // Clawback points & decrement author findings_verified on retraction or quarantine
         let mut clawed_points = 0i64;
-        if matches!(eff_status, "retracted" | "retracted_false_positive" | "quarantined") {
+        if matches!(
+            eff_status,
+            "retracted" | "retracted_false_positive" | "quarantined"
+        ) {
             clawed_points =
                 Self::clawback_retracted_finding_points(&mut tx, finding_id, &row, &now).await?;
             Self::cancel_remaining_peer_verify_tasks(&mut tx, finding_id, "", &now).await?;
@@ -666,7 +715,12 @@ impl DeskService {
             .await?;
         } else if matches!(
             eff_status,
-            "retracted" | "retracted_false_positive" | "under_review" | "under_editorial_review" | "disputed" | "peer_review"
+            "retracted"
+                | "retracted_false_positive"
+                | "under_review"
+                | "under_editorial_review"
+                | "disputed"
+                | "peer_review"
         ) || matches!(new_ed, "retracted" | "under_review")
         {
             tx.execute(
@@ -701,7 +755,11 @@ impl DeskService {
                 let default_auth = row.get_str("suggested_authority");
                 if let Ok(regen) = generate_rti_draft(
                     &updated_finding_val,
-                    if default_auth.is_empty() { None } else { Some(default_auth.as_str()) },
+                    if default_auth.is_empty() {
+                        None
+                    } else {
+                        Some(default_auth.as_str())
+                    },
                 ) {
                     let rti_updated = tx
                         .execute(

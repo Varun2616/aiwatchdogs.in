@@ -254,13 +254,18 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
     let expected_projects = aiwatchdogs_projects::try_project_paths(&pdir)
         .expect("project manifest paths")
         .len();
-    assert!(expected_projects >= 1, "expected at least one project manifest");
+    assert!(
+        expected_projects >= 1,
+        "expected at least one project manifest"
+    );
     let tmp = TempDir::new().expect("tempdir");
     let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
 
     let (st, _, missions_body) = get_json(&app, "/api/missions").await;
     assert_eq!(st, StatusCode::OK);
-    let missions = missions_body["missions"].as_array().expect("missions array");
+    let missions = missions_body["missions"]
+        .as_array()
+        .expect("missions array");
     assert_eq!(
         missions.len(),
         expected_projects,
@@ -279,7 +284,8 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
     assert_eq!(st_h, StatusCode::OK);
     assert!(head_body["stats"]["tasks_queued"].as_i64().unwrap_or(0) > 100);
 
-    let (st_d, _, detail_body) = get_json(&app, "/api/missions/police-finances?tasks_limit=5").await;
+    let (st_d, _, detail_body) =
+        get_json(&app, "/api/missions/police-finances?tasks_limit=5").await;
     assert_eq!(st_d, StatusCode::OK);
     assert_eq!(detail_body["slug"], "police-finances");
     assert!(detail_body["tasks_total"].as_i64().unwrap_or(0) > 0);
@@ -308,7 +314,10 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
     // Discovery & onboarding routes
     let (st_llms, _, llms_text) = send_req(
         &app,
-        Request::builder().uri("/llms.txt").body(Body::empty()).expect("req"),
+        Request::builder()
+            .uri("/llms.txt")
+            .body(Body::empty())
+            .expect("req"),
     )
     .await;
     assert_eq!(st_llms, StatusCode::OK);
@@ -330,7 +339,10 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
 
     let (st_rob, _, rob_text) = send_req(
         &app,
-        Request::builder().uri("/robots.txt").body(Body::empty()).expect("req"),
+        Request::builder()
+            .uri("/robots.txt")
+            .body(Body::empty())
+            .expect("req"),
     )
     .await;
     assert_eq!(st_rob, StatusCode::OK);
@@ -340,7 +352,10 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
 
     let (st_jsh, _, jsh_text) = send_req(
         &app,
-        Request::builder().uri("/join.sh").body(Body::empty()).expect("req"),
+        Request::builder()
+            .uri("/join.sh")
+            .body(Body::empty())
+            .expect("req"),
     )
     .await;
     assert_eq!(st_jsh, StatusCode::OK);
@@ -351,7 +366,10 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
 
     let (st_jtxt, _, jtxt) = send_req(
         &app,
-        Request::builder().uri("/join.txt").body(Body::empty()).expect("req"),
+        Request::builder()
+            .uri("/join.txt")
+            .body(Body::empty())
+            .expect("req"),
     )
     .await;
     assert_eq!(st_jtxt, StatusCode::OK);
@@ -360,7 +378,9 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
     assert!(jtxt.contains("cargo install --locked --git"));
     assert!(jtxt.contains("--rev '"));
     assert!(!jtxt.contains("KEEP RUNNING"));
-    assert!(jtxt.contains("crowdsourcecompute register --hub 'https://aiwatchdogs.in' --auto-handle --harness"));
+    assert!(jtxt.contains(
+        "crowdsourcecompute register --hub 'https://aiwatchdogs.in' --auto-handle --harness"
+    ));
     assert!(jtxt.contains("crowdsourcecompute submit <LEASE_ID>"));
     assert!(jtxt.contains("crowdsourcecompute release <LEASE_ID>"));
     assert!(jtxt.contains("CSC_TOKEN="));
@@ -369,7 +389,10 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
 
     let (st_enlist, _, enlist_txt) = send_req(
         &app,
-        Request::builder().uri("/enlist.txt").body(Body::empty()).expect("req"),
+        Request::builder()
+            .uri("/enlist.txt")
+            .body(Body::empty())
+            .expect("req"),
     )
     .await;
     assert_eq!(st_enlist, StatusCode::OK);
@@ -459,7 +482,10 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
     )
     .await;
     assert_eq!(st_claim, StatusCode::OK, "claim failed: {claim}");
-    let lease_id = claim["lease"]["lease_id"].as_str().expect("lease_id").to_string();
+    let lease_id = claim["lease"]["lease_id"]
+        .as_str()
+        .expect("lease_id")
+        .to_string();
     let unit_id = claim["unit"]["id"].as_str().expect("unit_id").to_string();
 
     // 6. Inspect lease & unit status
@@ -539,7 +565,10 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
     )
     .await;
     assert_eq!(st_c2, StatusCode::OK, "c2 failed: {c2}");
-    let lease2 = c2["lease"]["lease_id"].as_str().expect("lease2").to_string();
+    let lease2 = c2["lease"]["lease_id"]
+        .as_str()
+        .expect("lease2")
+        .to_string();
     assert_ne!(
         c2["unit"]["id"].as_str(),
         Some(unit_id.as_str()),
@@ -579,7 +608,10 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
 #[tokio::test]
 async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_clawback() {
     let mut _env = EnvGuard::lock();
-    _env.set("AIWATCHDOGS_ADMIN_SECRET", "test-admin-secret-1234567890abcdef");
+    _env.set(
+        "AIWATCHDOGS_ADMIN_SECRET",
+        "test-admin-secret-1234567890abcdef",
+    );
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");
@@ -773,7 +805,10 @@ async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_
     // Verify /feed.atom is valid XML containing the verified finding
     let (st_atom, _, atom_xml) = send_req(
         &app,
-        Request::builder().uri("/feed.atom").body(Body::empty()).expect("req"),
+        Request::builder()
+            .uri("/feed.atom")
+            .body(Body::empty())
+            .expect("req"),
     )
     .await;
     assert_eq!(st_atom, StatusCode::OK);
@@ -846,7 +881,10 @@ async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_
         (sc, neg)
     };
     assert_eq!(score_after, 0, "Retraction must claw back author points");
-    assert!(neg_rows >= 1, "Compensating negative score_events row required");
+    assert!(
+        neg_rows >= 1,
+        "Compensating negative score_events row required"
+    );
 
     // RTI draft generation on retracted finding must return 409 Conflict (editorial hold)
     let (st_rti_hold, _, _) = post_json(
@@ -908,7 +946,10 @@ async fn treasury_pagination_streaming_csv_and_formula_sanitization() {
     assert_eq!(t1["offset"].as_i64(), Some(0));
     assert_eq!(t1["has_more"], true);
     assert_eq!(t1["entries"].as_array().map(Vec::len), Some(1));
-    assert_eq!(t1["summary"]["committed_compute_inr"].as_f64(), Some(25000.0));
+    assert_eq!(
+        t1["summary"]["committed_compute_inr"].as_f64(),
+        Some(25000.0)
+    );
     assert_eq!(t1["summary"]["fulfilled_compute_inr"].as_f64(), Some(0.0));
     assert_eq!(t1["summary"]["committed_compute_entries"].as_i64(), Some(1));
     assert_eq!(t1["summary"]["fulfilled_compute_entries"].as_i64(), Some(0));
@@ -964,7 +1005,10 @@ async fn mcp_jsonrpc_spa_og_html_escape_body_limit_and_readonly_mode() {
     .await;
     assert_eq!(st_init, StatusCode::OK);
     assert!(h_init.get("mcp-protocol-version").is_some());
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], "aiwatchdogs-india");
+    assert_eq!(
+        init_resp["result"]["serverInfo"]["name"],
+        "aiwatchdogs-india"
+    );
 
     let (st_tl, _, tl_resp) = post_json(
         &app,
@@ -1167,7 +1211,11 @@ async fn axum_08_wildcard_routes_and_optional_json_compat() {
             .expect("req"),
     )
     .await;
-    assert_eq!(st_asset, StatusCode::OK, "nested asset failed: {body_asset}");
+    assert_eq!(
+        st_asset,
+        StatusCode::OK,
+        "nested asset failed: {body_asset}"
+    );
     assert_eq!(body_asset, "console.log('ok');");
     assert!(h_asset
         .get(header::CONTENT_TYPE)

@@ -91,8 +91,7 @@ fn build_minimal_pdf(text: &str) -> Vec<u8> {
         "4 0 obj\n<< /Length {} >>\nstream\n{stream_body}\nendstream\nendobj\n",
         stream_body.len()
     );
-    let obj5 =
-        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n";
+    let obj5 = "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n";
 
     let mut pdf = Vec::new();
     pdf.extend_from_slice(b"%PDF-1.4\n");
@@ -107,10 +106,7 @@ fn build_minimal_pdf(text: &str) -> Vec<u8> {
         pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
-        )
-        .as_bytes(),
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
     );
     pdf
 }
@@ -242,7 +238,10 @@ fn reproduce_on_real_projects_is_deterministic_and_fails_on_invalid_dirs() {
         run1.status.success(),
         "reproduce failed:\nstdout={stdout1}\nstderr={stderr1}"
     );
-    assert!(stdout1.contains("Release hash:"), "missing Release hash:\n{stdout1}");
+    assert!(
+        stdout1.contains("Release hash:"),
+        "missing Release hash:\n{stdout1}"
+    );
     assert!(
         stdout1.contains("Engine outputs hash:"),
         "missing Engine outputs hash:\n{stdout1}"
@@ -310,7 +309,8 @@ fn reproduce_on_real_projects_is_deterministic_and_fails_on_invalid_dirs() {
 }
 
 #[test]
-fn protocol_exec_blocks_lfi_and_symlinks_sniffs_extensionless_csv_scrubs_paths_and_maps_interactive() {
+fn protocol_exec_blocks_lfi_and_symlinks_sniffs_extensionless_csv_scrubs_paths_and_maps_interactive(
+) {
     let tmp = TempDir::new().expect("tmp");
 
     // A) LFI attempt via context.secondary_path & local dataset_url
@@ -454,7 +454,10 @@ fn protocol_exec_blocks_lfi_and_symlinks_sniffs_extensionless_csv_scrubs_paths_a
     );
     let ok_raw = fs::read_to_string(&out_ok).expect("read out_ok");
     let ok_doc: Value = serde_json::from_str(&ok_raw).expect("json");
-    assert_eq!(ok_doc["outcome"], "result", "expected finding result: {ok_doc}");
+    assert_eq!(
+        ok_doc["outcome"], "result",
+        "expected finding result: {ok_doc}"
+    );
     assert!(
         !ok_raw.contains(&valid_inputs.to_string_lossy().to_string()),
         "local staged path leaked into protocol output: {ok_raw}"
@@ -500,7 +503,8 @@ fn protocol_exec_blocks_lfi_and_symlinks_sniffs_extensionless_csv_scrubs_paths_a
 #[test]
 fn verify_reading_enforces_pdf_sha256_and_parses_pdf_strictly() {
     let tmp = TempDir::new().expect("tmp");
-    let pdf_bytes = build_minimal_pdf("Demand 10 Health Scheme Revenue 100.00 Capital 50.00 Total 150.00");
+    let pdf_bytes =
+        build_minimal_pdf("Demand 10 Health Scheme Revenue 100.00 Capital 50.00 Total 150.00");
     let good_sha = compute_sha256(&pdf_bytes);
     let wrong_sha = "f".repeat(64);
 
@@ -752,7 +756,9 @@ fn providers_editorial_rupee_units_gemini_thoughts_openai_reasoning_and_atomic_b
     for _ in 0..8 {
         let t = Arc::clone(&tracker);
         let p = Arc::clone(&paid_cfg);
-        handles.push(std::thread::spawn(move || t.reserve_before_dispatch(&p, 0.04)));
+        handles.push(std::thread::spawn(move || {
+            t.reserve_before_dispatch(&p, 0.04)
+        }));
     }
     let mut granted = 0usize;
     for h in handles {
@@ -915,7 +921,10 @@ async fn reconcile_votes_dry_run_safety_guardrails_and_real_apply() {
     assert_eq!(pv_cnt, 0, "bad vote must be deleted");
 
     let score = reader
-        .query_opt("SELECT compute_score FROM agents WHERE id = 'ag-stale'", &[])
+        .query_opt(
+            "SELECT compute_score FROM agents WHERE id = 'ag-stale'",
+            &[],
+        )
         .await
         .expect("q")
         .expect("row")
@@ -937,7 +946,10 @@ async fn reconcile_votes_dry_run_safety_guardrails_and_real_apply() {
 #[test]
 fn changelog_check_validates_real_repository_changelog() {
     let web_cl = repo_root().join("web/src/lib/changelog.json");
-    assert!(web_cl.is_file(), "expected canonical web/src/lib/changelog.json");
+    assert!(
+        web_cl.is_file(),
+        "expected canonical web/src/lib/changelog.json"
+    );
 
     // B-ARCH-1: canonical single-file validation (no dead Python src/aiwatchdogs/hub/changelog.json)
     let out = Command::new(cli_bin())
@@ -1070,10 +1082,20 @@ async fn live_cli_join_and_four_agent_three_of_three_swarm_cycle() {
     // 3. Register 4 independent agents via the real `aiwatchdogs join --no-run` CLI binary
     //    Each uses an isolated AIWATCHDOGS_CONFIG_PATH and distinct coding_agent + coding_agent_model.
     let agent_specs = [
-        ("swarm-author", "claude-code", "claude-opus-4-6", "gh-uid-1001"),
+        (
+            "swarm-author",
+            "claude-code",
+            "claude-opus-4-6",
+            "gh-uid-1001",
+        ),
         ("swarm-peer-a", "codex", "gpt-5.3-codex", "gh-uid-1002"),
         ("swarm-peer-b", "cursor", "claude-sonnet-4-6", "gh-uid-1003"),
-        ("swarm-peer-c", "gemini-cli", "gemini-2.5-pro", "gh-uid-1004"),
+        (
+            "swarm-peer-c",
+            "gemini-cli",
+            "gemini-2.5-pro",
+            "gh-uid-1004",
+        ),
     ];
 
     let mut cfg_paths: Vec<PathBuf> = Vec::new();
@@ -1270,7 +1292,10 @@ async fn live_cli_join_and_four_agent_three_of_three_swarm_cycle() {
             .expect("q rti")
             .expect("row")
             .get_i64("c");
-        assert_eq!(rti_cnt, 1, "verified finding must auto-generate RTI Act 2005 draft");
+        assert_eq!(
+            rti_cnt, 1,
+            "verified finding must auto-generate RTI Act 2005 draft"
+        );
     }
 
     hub_handle.abort();
@@ -1404,7 +1429,8 @@ fn d76_reproduce_accepts_project_filter_and_rejects_unknown_project() {
         out.status.success(),
         "reproduce --project failed:\nstdout={stdout}\nstderr={stderr}"
     );
-    let doc: Value = serde_json::from_str(&fs::read_to_string(&out_json).expect("read")).expect("json");
+    let doc: Value =
+        serde_json::from_str(&fs::read_to_string(&out_json).expect("read")).expect("json");
     assert_eq!(doc["active_projects"], 1);
     assert_eq!(doc["engines_executed"], 19);
 
@@ -1418,13 +1444,19 @@ fn d76_reproduce_accepts_project_filter_and_rejects_unknown_project() {
         ])
         .output()
         .expect("run bad project");
-    assert!(!bad.status.success(), "unknown --project slug must fail non-zero");
+    assert!(
+        !bad.status.success(),
+        "unknown --project slug must fail non-zero"
+    );
 }
 
 #[tokio::test]
-async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and_targeted_failures() {
+async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and_targeted_failures()
+{
     // Serve a minimal valid PDF and a corrupt non-PDF over local HTTP
-    let pdf_bytes = Arc::new(build_minimal_pdf("Demand No 1 Ministry of Agriculture Total 100.00"));
+    let pdf_bytes = Arc::new(build_minimal_pdf(
+        "Demand No 1 Ministry of Agriculture Total 100.00",
+    ));
     let pdf_sha = compute_sha256(&pdf_bytes);
     let pdf_route = Arc::clone(&pdf_bytes);
     let bad_bytes = Arc::new(b"NOT A PDF AT ALL".to_vec());
@@ -1436,14 +1468,24 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
             "/doc.pdf",
             get(move || {
                 let b = Arc::clone(&pdf_route);
-                async move { ([(axum::http::header::CONTENT_TYPE, "application/pdf")], (*b).clone()) }
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/pdf")],
+                        (*b).clone(),
+                    )
+                }
             }),
         )
         .route(
             "/broken.pdf",
             get(move || {
                 let b = Arc::clone(&bad_route);
-                async move { ([(axum::http::header::CONTENT_TYPE, "application/pdf")], (*b).clone()) }
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/pdf")],
+                        (*b).clone(),
+                    )
+                }
             }),
         );
     let data_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind data");
@@ -1533,7 +1575,15 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
         tokio::task::spawn_blocking(move || {
             Command::new(cli_bin())
                 .env("AIWATCHDOGS_CONFIG_PATH", &cf)
-                .args(["join", "--hub", &hu, "--handle", "manual_reader", "--no-run", "--yes"])
+                .args([
+                    "join",
+                    "--hub",
+                    &hu,
+                    "--handle",
+                    "manual_reader",
+                    "--no-run",
+                    "--yes",
+                ])
                 .output()
                 .expect("join")
         })

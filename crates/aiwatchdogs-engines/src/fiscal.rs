@@ -33,8 +33,10 @@ static NUMBERED_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 // Rupee amount regex (trailing non-word boundary checked manually in Rust)
 static RUPEE_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?)")
-        .expect("valid static regex")
+    Regex::new(
+        r"(?i)(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?)",
+    )
+    .expect("valid static regex")
 });
 
 static TOC_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -107,8 +109,10 @@ static WORD_LOWER_3_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[a-z]{3,}").expect("valid static regex"));
 
 static ABBREV_DOT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(Rs|Cr|No|Nos|Sr|Dr|Mr|Mrs|Ms|Fig|Sec|Art|Vol|Ltd|Pvt|Para|Dept|Govt|pp|p)\.\s+")
-        .expect("valid static regex")
+    Regex::new(
+        r"(?i)\b(Rs|Cr|No|Nos|Sr|Dr|Mr|Mrs|Ms|Fig|Sec|Art|Vol|Ltd|Pvt|Para|Dept|Govt|pp|p)\.\s+",
+    )
+    .expect("valid static regex")
 });
 
 static TABLE_MULTI_SPACE_RE: LazyLock<Regex> =
@@ -121,8 +125,9 @@ static ATN_SETTLED_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid static regex")
 });
 
-static ATN_SETTLED_VERB_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:settled|dropped|closed)\b").expect("valid static regex"));
+static ATN_SETTLED_VERB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:settled|dropped|closed)\b").expect("valid static regex")
+});
 
 static ATN_NEGATED_SETTLED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -367,13 +372,11 @@ fn to_float_opt(val: Option<&Value>) -> Option<f64> {
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
         Value::String(s) => {
-            let cleaned = s
-                .trim()
-                .replace([',', '₹'], "")
-                .replace("INR", "");
+            let cleaned = s.trim().replace([',', '₹'], "").replace("INR", "");
             let cleaned = cleaned.trim();
             let low = cleaned.to_lowercase();
-            if cleaned.is_empty() || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none")
+            if cleaned.is_empty()
+                || matches!(low.as_str(), "--" | "-" | "na" | "n/a" | "null" | "none")
             {
                 return None;
             }
@@ -538,8 +541,7 @@ fn has_unit_token(unit_str: &str, tokens: &[&str]) -> bool {
             let abs_pos = start + pos;
             let prev_ok = abs_pos == 0 || !bytes[abs_pos - 1].is_ascii_lowercase();
             let after_idx = abs_pos + tlen;
-            let next_ok =
-                after_idx == bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+            let next_ok = after_idx == bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
             if prev_ok && next_ok {
                 return true;
             }
@@ -870,7 +872,9 @@ fn rollup_obds_demands(records: &[Record]) -> (Vec<Record>, usize) {
             };
             ObdsEntry {
                 demand_no: format!("Demand-{demand_no}/{head_key}"),
-                ministry_name: format!("{agency} — {demand_desc} (Demand {demand_no}, {head_display})"),
+                ministry_name: format!(
+                    "{agency} — {demand_desc} (Demand {demand_no}, {head_display})"
+                ),
                 jurisdiction: format!("State:{state}"),
                 fiscal_year: prev_fy_label,
                 budget_book_fy,
@@ -988,14 +992,20 @@ fn normalize_policystack_schemes(records: &[Record]) -> Vec<Record> {
             );
             m.insert(
                 "source_url".into(),
-                json!(norm_str(rec.get("source_url"), "https://indiabudget.gov.in")),
+                json!(norm_str(
+                    rec.get("source_url"),
+                    "https://indiabudget.gov.in"
+                )),
             );
             m
         })
         .collect()
 }
 
-fn eval_cga_monthly_accounts(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
+fn eval_cga_monthly_accounts(
+    records: &[Record],
+    ctx: &Context,
+) -> Result<EngineOutput, EngineError> {
     let q4_ceiling_pct = to_float(ctx.get("q4_ceiling_pct"), 33.0);
     let variance_ceiling_pct = to_float(ctx.get("variance_ceiling_pct"), 25.0);
 
@@ -1085,7 +1095,11 @@ fn eval_cga_monthly_accounts(records: &[Record], ctx: &Context) -> Result<Engine
         let excess_over_be = (actual_inr - be_inr).max(0.0);
         let pro_rata_inr = be_inr * (pro_rata_pct / 100.0);
         let exposure_inr = (if q4_backlog_flag { remaining_inr } else { 0.0 })
-            .max(if be_exceeded_flag { excess_over_be } else { 0.0 })
+            .max(if be_exceeded_flag {
+                excess_over_be
+            } else {
+                0.0
+            })
             .max(if pro_rata_divergence_flag {
                 (actual_inr - pro_rata_inr).abs()
             } else {
@@ -1699,10 +1713,7 @@ pub fn run_m5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 .unwrap_or(Value::Null),
         );
         metrics.insert("mof_waiver_recorded".into(), json!(mof_waiver));
-        metrics.insert(
-            "pac_explanatory_note_tabled".into(),
-            json!(pac_note_tabled),
-        );
+        metrics.insert("pac_explanatory_note_tabled".into(), json!(pac_note_tabled));
         metrics.insert(
             "pac_explanatory_note_missing".into(),
             json!(pac_note_missing),
@@ -1924,14 +1935,21 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn extract_linked_cag_amount(heading: &str, body_text: &str) -> (Option<f64>, &'static str, Option<String>) {
+fn extract_linked_cag_amount(
+    heading: &str,
+    body_text: &str,
+) -> (Option<f64>, &'static str, Option<String>) {
     if AUDIT_IMPACT_LINK_RE.is_match(heading)
         && !MACRO_AGGREGATE_EXCLUSION_RE.is_match(heading)
         && !NON_FINDING_HEADING_RE.is_match(heading)
     {
         let heading_amounts = extract_amounts_inr(heading);
         if let Some(mx) = heading_amounts.into_iter().reduce(f64::max) {
-            return (Some(mx), "heading_explicit", Some(heading.trim().to_string()));
+            return (
+                Some(mx),
+                "heading_explicit",
+                Some(heading.trim().to_string()),
+            );
         }
     }
 
@@ -2123,8 +2141,12 @@ fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>
                 } else if let (Some(d_m), Some(mo_m), Some(y_m)) =
                     (caps.get(1), caps.get(2), caps.get(3))
                 {
-                    let prefix: String =
-                        mo_m.as_str().chars().take(3).collect::<String>().to_uppercase();
+                    let prefix: String = mo_m
+                        .as_str()
+                        .chars()
+                        .take(3)
+                        .collect::<String>()
+                        .to_uppercase();
                     let mnum = month_prefix_to_num(&prefix).max(1);
                     let y = y_m.as_str().parse::<i32>().ok();
                     let d = d_m.as_str().parse::<u32>().ok();
@@ -2133,8 +2155,12 @@ fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>
                         _ => None,
                     }
                 } else if let (Some(mo_m), Some(y_m)) = (caps.get(4), caps.get(5)) {
-                    let prefix: String =
-                        mo_m.as_str().chars().take(3).collect::<String>().to_uppercase();
+                    let prefix: String = mo_m
+                        .as_str()
+                        .chars()
+                        .take(3)
+                        .collect::<String>()
+                        .to_uppercase();
                     let mnum = month_prefix_to_num(&prefix).max(1);
                     y_m.as_str()
                         .parse::<i32>()
@@ -2152,10 +2178,8 @@ fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>
                     (found_dates.iter().min(), found_dates.iter().max())
                 {
                     if latest > earliest {
-                        years_pending = Some(round_dp(
-                            (latest - earliest).num_days() as f64 / 365.25,
-                            2,
-                        ));
+                        years_pending =
+                            Some(round_dp((latest - earliest).num_days() as f64 / 365.25, 2));
                         evidence_date = Some(format!(
                             "{}..{}",
                             earliest.format("%Y-%m-%d"),
@@ -2212,12 +2236,7 @@ fn detect_report_metadata(full_text: &str, source_ref: &str) -> (String, String,
         if ISO_TAIL_DATE_RE.is_match(tail) {
             continue;
         }
-        let Ok(start_y) = caps
-            .get(1)
-            .map(|m| m.as_str())
-            .unwrap_or("")
-            .parse::<i32>()
-        else {
+        let Ok(start_y) = caps.get(1).map(|m| m.as_str()).unwrap_or("").parse::<i32>() else {
             continue;
         };
         let (end_y, end_2) = if let Some(m2) = caps.get(2) {
@@ -2292,7 +2311,8 @@ fn extract_paras_from_pages(
         found
     };
 
-    let (report_no, mut jurisdiction, fiscal_year) = detect_report_metadata(&full_text, &source_ref);
+    let (report_no, mut jurisdiction, fiscal_year) =
+        detect_report_metadata(&full_text, &source_ref);
     if let Some(hint) = jurisdiction_hint {
         if !hint.trim().is_empty() {
             jurisdiction = hint.trim().to_string();
@@ -2354,8 +2374,7 @@ fn extract_paras_from_pages(
 
     let mut candidate_passes: Vec<(bool, Vec<HeaderMatch>)> = Vec::new();
     if !numbered_matches.is_empty()
-        && (legacy_matches.is_empty()
-            || numbered_matches.len() >= 3.max(legacy_matches.len() + 1))
+        && (legacy_matches.is_empty() || numbered_matches.len() >= 3.max(legacy_matches.len() + 1))
     {
         candidate_passes.push((true, numbered_matches));
         if !legacy_matches.is_empty() {
@@ -2373,7 +2392,10 @@ fn extract_paras_from_pages(
 
         for (i, hm) in matches.iter().enumerate() {
             let start = hm.start;
-            let next_start = matches.get(i + 1).map(|m| m.start).unwrap_or(full_text.len());
+            let next_start = matches
+                .get(i + 1)
+                .map(|m| m.start)
+                .unwrap_or(full_text.len());
             let mut end = next_start.min(start + 3000);
             while end < full_text.len() && !full_text.is_char_boundary(end) {
                 end -= 1;
@@ -2459,7 +2481,8 @@ fn extract_paras_from_pages(
             record.insert("fiscal_year".into(), json!(fiscal_year));
 
             if let Some(&existing_idx) = seen_keys.get(&dedup_key) {
-                let existing_amt = to_float(extracted[existing_idx].get("quantified_impact_inr"), 0.0);
+                let existing_amt =
+                    to_float(extracted[existing_idx].get("quantified_impact_inr"), 0.0);
                 if amount_inr.unwrap_or(0.0) > existing_amt {
                     extracted[existing_idx] = record;
                 }
@@ -2514,7 +2537,8 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         }
 
-        let status = first_nonempty_str(rec, &["atn_status", "status"], "unrecorded").to_lowercase();
+        let status =
+            first_nonempty_str(rec, &["atn_status", "status"], "unrecorded").to_lowercase();
         let mut years_pending_val = to_float_opt(rec.get("years_pending"));
         let mut disposition_date = {
             let s = norm_str(rec.get("disposition_evidence_date"), "");
@@ -2534,8 +2558,7 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             );
             if let (Some(rd), Some(fd)) = (ref_dt, follow_dt) {
                 if fd > rd && matches!(status.as_str(), "pending" | "unresolved") {
-                    years_pending_val =
-                        Some(round_dp((fd - rd).num_days() as f64 / 365.25, 2));
+                    years_pending_val = Some(round_dp((fd - rd).num_days() as f64 / 365.25, 2));
                     disposition_date = Some(format!(
                         "{}..{}",
                         rd.format("%Y-%m-%d"),
@@ -2562,7 +2585,10 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         };
 
-        if matches!(status.as_str(), "settled" | "resolved" | "closed" | "dropped") {
+        if matches!(
+            status.as_str(),
+            "settled" | "resolved" | "closed" | "dropped"
+        ) {
             cleared_count += 1;
             continue;
         }
@@ -2625,15 +2651,14 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         let exposure_val = impact_inr.filter(|&v| v > 0.0).unwrap_or(0.0);
         let yp_or_zero = years_pending_val.unwrap_or(0.0);
-        let severity = if exposure_val >= 100.0 * INR_CRORE
-            || (repeat_cycles >= 3 && yp_or_zero >= 3.0)
-        {
-            Severity::Critical
-        } else if exposure_val >= 25.0 * INR_CRORE || repeat_cycles >= 2 || yp_or_zero >= 3.0 {
-            Severity::High
-        } else {
-            Severity::Medium
-        };
+        let severity =
+            if exposure_val >= 100.0 * INR_CRORE || (repeat_cycles >= 3 && yp_or_zero >= 3.0) {
+                Severity::Critical
+            } else if exposure_val >= 25.0 * INR_CRORE || repeat_cycles >= 2 || yp_or_zero >= 3.0 {
+                Severity::High
+            } else {
+                Severity::Medium
+            };
 
         let impact_text = if impact_inr.is_some_and(|v| v > 0.0) {
             format!(
@@ -2824,7 +2849,10 @@ mod tests {
             lead.anomaly_metrics.get("be_variance_pct"),
             Some(&json!(-100.0))
         );
-        assert_eq!(lead.anomaly_metrics.get("march_share_pct"), Some(&Value::Null));
+        assert_eq!(
+            lead.anomaly_metrics.get("march_share_pct"),
+            Some(&Value::Null)
+        );
         assert_eq!(lead.anomaly_metrics.get("q4_share_pct"), Some(&Value::Null));
         assert!(
             lead.title.contains("RE unrecorded"),
@@ -2872,13 +2900,17 @@ mod tests {
         let (st1, _, _, _) = extract_dated_disposition(
             "The audit para was not, however, settled by the department.",
         );
-        assert_ne!(st1, "settled", "parenthetical comma negation must not mark settled");
+        assert_ne!(
+            st1, "settled",
+            "parenthetical comma negation must not mark settled"
+        );
 
         let (st2, _, _, _) = extract_dated_disposition("The audit observation was not\nsettled.");
         assert_ne!(st2, "settled", "newline negation must not mark settled");
 
-        let (st3, _, _, _) =
-            extract_dated_disposition("The audit para was reconciled and settled by the department.");
+        let (st3, _, _, _) = extract_dated_disposition(
+            "The audit para was reconciled and settled by the department.",
+        );
         assert_eq!(st3, "settled");
 
         // TOC line + real Para + bad page string
@@ -2888,7 +2920,10 @@ mod tests {
         }))];
         let out = run_m6(&raw_pages, &Context::new()).expect("m6");
         assert_eq!(out.leads.len(), 1);
-        assert_eq!(out.leads[0].anomaly_metrics.get("para_id"), Some(&json!("Para 2.2")));
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("para_id"),
+            Some(&json!("Para 2.2"))
+        );
         assert_eq!(out.leads[0].anomaly_metrics.get("page"), Some(&json!(1)));
         assert_ne!(
             out.leads[0].anomaly_metrics.get("atn_status"),
@@ -3049,7 +3084,11 @@ mod tests {
                 sgb_nonnull.push((tid.to_string(), exp));
             }
         }
-        assert_eq!(sgb_nonnull.len(), 2, "unexpected non-null SGB exposures: {sgb_nonnull:?}");
+        assert_eq!(
+            sgb_nonnull.len(),
+            2,
+            "unexpected non-null SGB exposures: {sgb_nonnull:?}"
+        );
         assert_eq!(sgb_nonnull[0].0, "p8-union-sgb-anchor-0001");
         assert!((sgb_nonnull[0].1 - 673_220_000_000.0).abs() < 1.0);
         assert_eq!(sgb_nonnull[1].0, "p8-union-sovereign-gold-bond-scheme-0069");

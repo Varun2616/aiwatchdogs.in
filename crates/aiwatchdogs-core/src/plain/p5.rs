@@ -15,7 +15,16 @@ use crate::safety::scan_forbidden_terms;
 const HEADLINE_TARGET: usize = 95;
 const STATE_MAX: usize = 45;
 const NOT_TEXT: &[&str] = &[
-    "none", "nan", "null", "inf", "true", "false", "n/a", "na", "unknown", "unspecified",
+    "none",
+    "nan",
+    "null",
+    "inf",
+    "true",
+    "false",
+    "n/a",
+    "na",
+    "unknown",
+    "unspecified",
 ];
 
 const SHARE: &str = "single_teacher_share_ge_10pct";
@@ -56,7 +65,9 @@ fn state_name(finding: &Value) -> String {
         .next()
         .unwrap_or(&entity_raw)
         .to_string();
-    let m_state = metrics(finding).map(|m| text_val(m.get("state_name"))).unwrap_or_default();
+    let m_state = metrics(finding)
+        .map(|m| text_val(m.get("state_name")))
+        .unwrap_or_default();
     let jur = text_val(finding.get("jurisdiction"));
 
     for raw in [m_state, jur, entity] {
@@ -218,7 +229,9 @@ pub fn render(finding: &Value) -> (String, String) {
 
     let gov_headline = if !gov_avg_text.is_empty() {
         fit(&[
-            format!("{state} government primary schools averaged {gov_avg_text} teachers each{in_year}"),
+            format!(
+                "{state} government primary schools averaged {gov_avg_text} teachers each{in_year}"
+            ),
             format!("{state} government primary schools averaged {gov_avg_text} teachers each"),
         ])
     } else {
@@ -322,10 +335,14 @@ pub fn render(finding: &Value) -> (String, String) {
                     "{source} show {state} had {n_schools} single-teacher schools, {share_text} of the total."
                 ));
             } else {
-                sentences.push(format!("{source} show {state} had {n_schools} single-teacher schools."));
+                sentences.push(format!(
+                    "{source} show {state} had {n_schools} single-teacher schools."
+                ));
             }
         } else {
-            sentences.push(format!("{source} show {share_text} of {own} schools had one teacher."));
+            sentences.push(format!(
+                "{source} show {share_text} of {own} schools had one teacher."
+            ));
         }
         if let Some(en) = enrolled {
             if !per_text.is_empty() {

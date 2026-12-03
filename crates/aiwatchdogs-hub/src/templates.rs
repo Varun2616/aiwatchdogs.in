@@ -43,7 +43,8 @@ static SAFE_HOST_RE: OnceLock<Regex> = OnceLock::new();
 static SAFE_PATH_RE: OnceLock<Regex> = OnceLock::new();
 
 fn safe_host_re() -> &'static Regex {
-    SAFE_HOST_RE.get_or_init(|| Regex::new(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$").expect("regex"))
+    SAFE_HOST_RE
+        .get_or_init(|| Regex::new(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$").expect("regex"))
 }
 
 fn safe_path_re() -> &'static Regex {
@@ -63,8 +64,26 @@ pub fn normalize_base_url(base_url: &str) -> String {
             || c == 127
             || matches!(
                 ch,
-                '"' | '\'' | '`' | '$' | '\\' | ';' | '<' | '>' | '|' | '&' | '(' | ')' | '{'
-                    | '}' | '!' | '#' | '*' | ' ' | '\t' | '\n' | '\r'
+                '"' | '\''
+                    | '`'
+                    | '$'
+                    | '\\'
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '&'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '!'
+                    | '#'
+                    | '*'
+                    | ' '
+                    | '\t'
+                    | '\n'
+                    | '\r'
             )
     }) {
         return DEFAULT_PUBLIC_HUB_URL.to_string();
@@ -627,17 +646,16 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
         }
         let slug = m.get("slug").and_then(Value::as_str).unwrap_or("");
         let title = m.get("title").and_then(Value::as_str).unwrap_or(slug);
-        let code = m
-            .get("project_code")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let code = m.get("project_code").and_then(Value::as_str).unwrap_or("");
         if !slug.is_empty() {
             let prefix = if code.is_empty() {
                 String::new()
             } else {
                 format!("{code} · ")
             };
-            out.push_str(&format!("- [{prefix}{title}]({origin}/projects/{slug}.md)\n"));
+            out.push_str(&format!(
+                "- [{prefix}{title}]({origin}/projects/{slug}.md)\n"
+            ));
         }
     }
     out
@@ -682,10 +700,22 @@ mod tests {
 
     #[test]
     fn normalizes_base_url_and_blocks_injection() {
-        assert_eq!(normalize_base_url("https://aiwatchdogs.in/"), "https://aiwatchdogs.in");
-        assert_eq!(normalize_base_url("http://127.0.0.1:8000"), "http://127.0.0.1:8000");
-        assert_eq!(normalize_base_url("https://evil.com/$(whoami)"), DEFAULT_PUBLIC_HUB_URL);
-        assert_eq!(normalize_base_url("javascript:alert(1)"), DEFAULT_PUBLIC_HUB_URL);
+        assert_eq!(
+            normalize_base_url("https://aiwatchdogs.in/"),
+            "https://aiwatchdogs.in"
+        );
+        assert_eq!(
+            normalize_base_url("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000"
+        );
+        assert_eq!(
+            normalize_base_url("https://evil.com/$(whoami)"),
+            DEFAULT_PUBLIC_HUB_URL
+        );
+        assert_eq!(
+            normalize_base_url("javascript:alert(1)"),
+            DEFAULT_PUBLIC_HUB_URL
+        );
     }
 
     #[test]
@@ -720,7 +750,10 @@ mod tests {
         let txt = render_join_txt("https://aiwatchdogs.in", &[]);
         assert!(txt.contains(CSC_INSTALL_SH_SHA256));
         assert!(txt.contains("sha256sum -c -"));
-        assert!(!txt.contains("/tmp/csc-install.sh"), "must use mktemp, not fixed /tmp path");
+        assert!(
+            !txt.contains("/tmp/csc-install.sh"),
+            "must use mktemp, not fixed /tmp path"
+        );
     }
 
     #[test]
@@ -747,7 +780,10 @@ mod tests {
             .status()
             .expect("run sh -n");
         let _ = std::fs::remove_file(&tmp);
-        assert!(status.success(), "render_join_sh must pass `sh -n` POSIX syntax check");
+        assert!(
+            status.success(),
+            "render_join_sh must pass `sh -n` POSIX syntax check"
+        );
     }
 
     #[test]

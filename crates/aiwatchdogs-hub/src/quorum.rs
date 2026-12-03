@@ -32,11 +32,7 @@ pub const KNOWN_DISPUTE_VERDICTS: &[&str] = &[
     "flag_pii_or_legal",
 ];
 
-pub const IN_REVIEW_FINDING_STATUSES: &[&str] = &[
-    "peer_review",
-    "raw_lead",
-    "needs_adjudication",
-];
+pub const IN_REVIEW_FINDING_STATUSES: &[&str] = &["peer_review", "raw_lead", "needs_adjudication"];
 
 pub const RESOLVED_REVIEW_FINDING_STATUSES: &[&str] = &[
     "verified",
@@ -123,7 +119,10 @@ pub fn is_attribution_required() -> bool {
         .unwrap_or_default()
         .trim()
         .to_lowercase();
-    if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty()
+    if !std::env::var("VERCEL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
         || matches!(env_name.as_str(), "prod" | "production")
     {
         return true;
@@ -173,7 +172,11 @@ pub fn meets_consensus_threshold(qualified: usize, disputes: usize) -> bool {
 }
 
 /// Normalize a single check state; missing values ALWAYS become `"unrecorded"`.
-pub fn normalize_check_state(raw: Option<&Value>, field_name: &str, strict: bool) -> Result<String, String> {
+pub fn normalize_check_state(
+    raw: Option<&Value>,
+    field_name: &str,
+    strict: bool,
+) -> Result<String, String> {
     let Some(val) = raw else {
         return Ok("unrecorded".to_string());
     };
@@ -202,7 +205,10 @@ pub fn normalize_check_state(raw: Option<&Value>, field_name: &str, strict: bool
 }
 
 /// Normalize verification checks to the 4 canonical tri-state keys.
-pub fn normalize_checks(raw: Option<&Value>, strict: bool) -> Result<HashMap<String, String>, String> {
+pub fn normalize_checks(
+    raw: Option<&Value>,
+    strict: bool,
+) -> Result<HashMap<String, String>, String> {
     let mut result: HashMap<String, String> = CANONICAL_CHECKS
         .iter()
         .map(|k| ((*k).to_string(), "unrecorded".to_string()))
@@ -930,8 +936,12 @@ mod tests {
 
     #[test]
     fn anchored_unsupported_engine_note_rejects_error_prefix_only() {
-        assert!(is_unsupported_engine_note("Error: unknown methodology_code X9"));
-        assert!(is_unsupported_engine_note("Auto-dispute: no engine for methodology P99"));
+        assert!(is_unsupported_engine_note(
+            "Error: unknown methodology_code X9"
+        ));
+        assert!(is_unsupported_engine_note(
+            "Auto-dispute: no engine for methodology P99"
+        ));
         assert!(!is_unsupported_engine_note(
             "Reproduced cleanly; verified no unknown methodology errors occurred."
         ));
@@ -945,8 +955,8 @@ mod tests {
         assert!(!meets_consensus_threshold(2, 1)); // 2/3 = 66.7% < 75%
         assert!(!meets_consensus_threshold(2, 2)); // 2/4 = 50%
         assert!(meets_consensus_threshold(6, 2)); // 6/8 = 75%
-        // Previously `q.saturating_mul(4) >= (q.saturating_add(d)).saturating_mul(3)` returned true
-        // for `(usize::MAX / 2, usize::MAX / 2)` (50%) because both sides saturated to `usize::MAX`!
+                                                  // Previously `q.saturating_mul(4) >= (q.saturating_add(d)).saturating_mul(3)` returned true
+                                                  // for `(usize::MAX / 2, usize::MAX / 2)` (50%) because both sides saturated to `usize::MAX`!
         let half = usize::MAX / 2;
         assert!(
             !meets_consensus_threshold(half, half),

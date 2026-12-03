@@ -317,7 +317,13 @@ impl InMemoryRateLimiter {
         }
     }
 
-    pub fn check(&self, bucket_key: &str, limit: i64, window_seconds: i64, cost: i64) -> Result<(), HubError> {
+    pub fn check(
+        &self,
+        bucket_key: &str,
+        limit: i64,
+        window_seconds: i64,
+        cost: i64,
+    ) -> Result<(), HubError> {
         if is_rate_limit_disabled() {
             return Ok(());
         }
@@ -398,13 +404,7 @@ pub fn validate_hub_production_secrets(force: bool) -> Result<(), String> {
 pub fn is_release_watch_configured() -> bool {
     ["CRON_SECRET", "AIWATCHDOGS_RELEASES_SECRET"]
         .into_iter()
-        .any(|var| {
-            std::env::var(var)
-                .unwrap_or_default()
-                .trim()
-                .len()
-                >= MIN_CRYPTO_SECRET_LENGTH
-        })
+        .any(|var| std::env::var(var).unwrap_or_default().trim().len() >= MIN_CRYPTO_SECRET_LENGTH)
 }
 
 fn extract_hostname(raw: &str) -> Option<String> {
@@ -442,10 +442,14 @@ pub(crate) fn extra_allowed_hosts() -> HashSet<String> {
 }
 
 pub(crate) fn configured_vercel_hosts() -> HashSet<String> {
-    ["VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"]
-        .into_iter()
-        .filter_map(|k| extract_hostname(&std::env::var(k).unwrap_or_default()))
-        .collect()
+    [
+        "VERCEL_URL",
+        "VERCEL_BRANCH_URL",
+        "VERCEL_PROJECT_PRODUCTION_URL",
+    ]
+    .into_iter()
+    .filter_map(|k| extract_hostname(&std::env::var(k).unwrap_or_default()))
+    .collect()
 }
 
 pub(crate) fn vercel_team_host_re() -> Option<Regex> {
@@ -480,7 +484,10 @@ fn is_trusted_host(host_header: &str) -> bool {
             return true;
         }
     }
-    std::env::var("VERCEL").unwrap_or_default().trim().is_empty()
+    std::env::var("VERCEL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
         && LOCAL_DEV_HOSTS.contains(&hostname)
 }
 
@@ -554,7 +561,11 @@ pub(crate) fn is_trusted_cloudflare_peer(peer_host: Option<&str>) -> bool {
 /// Return `true` iff the direct TCP peer (or Vercel edge runtime) is authorized to supply
 /// `X-Forwarded-Proto` for HSTS emission and public URL scheme resolution.
 pub fn is_trusted_forwarded_proto_peer(peer: Option<SocketAddr>) -> bool {
-    if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty() {
+    if !std::env::var("VERCEL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
         return true;
     }
     let peer_str = peer.map(|s| s.ip().to_string());
@@ -566,7 +577,11 @@ pub fn is_trusted_forwarded_proto_peer(peer: Option<SocketAddr>) -> bool {
 /// Return `true` iff the incoming request arrived over HTTPS according to Vercel edge runtime
 /// or an `X-Forwarded-Proto` header from a verified trusted proxy / Cloudflare peer.
 pub fn is_https_request(headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
-    if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty() {
+    if !std::env::var("VERCEL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
         return true;
     }
     if !is_trusted_forwarded_proto_peer(peer) {
@@ -723,7 +738,10 @@ impl HubState {
             return normalize_base_url(&env_url);
         }
 
-        let is_vercel = !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
+        let is_vercel = !std::env::var("VERCEL")
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
         let mut candidates: Vec<String> = Vec::new();
         if let Some(host) = headers
             .get(header::HOST)
@@ -787,7 +805,11 @@ impl HubState {
             }
         }
 
-        if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty() {
+        if !std::env::var("VERCEL")
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        {
             if let Some(vercel_ip) = headers
                 .get("x-vercel-forwarded-for")
                 .and_then(|v| v.to_str().ok())
@@ -908,12 +930,16 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
                 projects_dir.display()
             );
             tracing::error!(projects_dir = %projects_dir.display(), "{err_msg}");
+            desk.record_catalog_sync_error(&err_msg);
             let mut st = catalog_sync.lock();
             st.ok = false;
             st.synced_count = 0;
             st.last_error = Some(err_msg);
         } else {
-            let on_vercel = !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
+            let on_vercel = !std::env::var("VERCEL")
+                .unwrap_or_default()
+                .trim()
+                .is_empty();
             let existing_mission_count = db
                 .read()
                 .await

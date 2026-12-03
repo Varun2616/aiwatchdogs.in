@@ -25,54 +25,388 @@ const SHORT_UPPER_WORDS: &[&str] = &[
 ];
 
 const COMMON_WORDS: &[&str] = &[
-    "absence", "access", "across", "action", "addendum", "addition", "additional", "advanced",
-    "admission", "admissions", "admit", "admitted", "advertisement", "advertisements", "advisory",
-    "affected", "affiliated", "affiliation", "against", "allocation", "allowed", "amendment",
-    "and", "annexure", "announcement", "annual", "answer", "appeals", "appointment",
-    "appointments", "approval", "approved", "attacks", "attending", "audit", "backlog", "bar",
-    "barcode", "barred", "based", "before", "both", "bound", "cadre", "calendar", "cancellation",
-    "cancelled", "candidate", "candidates", "cap", "card", "category", "centre", "centres",
-    "certificate", "challenge", "change", "cities", "city", "clash", "code", "codes",
-    "compliance", "conduct", "conducting", "confirmation", "consolidated", "constraints",
-    "continuation", "continued", "controversy", "coordinated", "copies", "copying", "correction",
-    "corrigendum", "counselling", "course", "cover", "cut", "cyber", "cycle", "data", "dated",
-    "dates", "day", "deadline", "declaration", "deferment", "deferral", "deferred", "deficit",
-    "delay", "delayed", "denied", "despite", "direct", "direction", "directives", "disaffiliated",
-    "disclosure", "discontinued", "disruptions", "document", "documents", "down", "downgraded",
-    "draft", "drive", "dropped", "edit", "eligible", "enquiry", "entry", "evaluation", "exam",
-    "examination", "examinations", "exams", "exempting", "exemption", "expanding", "extended",
-    "extending", "extension", "extra", "faculty", "fee", "filling", "final", "first", "flood",
-    "for", "format", "four", "framework", "friction", "from", "further", "gap", "glitch",
-    "grievance", "grievances", "guidelines", "hall", "halting", "heavy", "held", "historical",
-    "hold", "hybrid", "implementation", "important", "in", "inclusion", "inconsistencies",
-    "infrastructure", "initial", "inspection", "integration", "integrity", "interview", "judgment",
-    "judicial", "jump", "jurisdiction", "key", "keys", "knowledge", "last", "lateral", "launched",
-    "leak", "level", "levy", "linkage", "list", "lowering", "main", "mains", "mandating",
-    "mandatory", "matrix", "measurement", "mid", "minute", "missing", "mode", "modified", "module",
-    "month", "months", "multi", "multiple", "nationwide", "new", "no", "non", "notice",
-    "notification", "of", "off", "official", "officials", "omission", "on", "online", "optional",
-    "order", "ordered", "orders", "other", "over", "overhaul", "overhauled", "pan", "paper",
-    "papers", "part", "peak", "pen", "pending", "per", "percentile", "personal", "petition",
-    "petitioners", "phase", "physical", "placed", "policy", "portal", "post", "postponed",
-    "postponement", "posts", "practical", "pre", "prelim", "preliminary", "prelims",
-    "preparedness", "preponed", "procedure", "proceedings", "process", "processed", "promised",
-    "proposal", "provisional", "provisionally", "put", "qualifying", "question", "quota", "rain",
-    "rank", "re", "readvertisement", "reappearing", "recruitment", "reduction", "refund", "region",
-    "regional", "registered", "registrants", "registration", "regular", "reintroduction",
-    "release", "released", "relocation", "removal", "reopened", "reopening", "replacing",
-    "reports", "representations", "requests", "requirement", "reschedule", "rescheduled",
-    "rescheduling", "reservation", "reserve", "reserved", "residual", "restart", "result",
-    "results", "retest", "review", "revised", "revision", "rolling", "round", "rule", "rules",
-    "sanctioned", "scanned", "schedule", "scheduled", "schools", "screening", "scrutiny", "sealed",
-    "seat", "seats", "second", "secondary", "section", "security", "select", "selected",
-    "selection", "selections", "senior", "sequence", "session", "share", "shift", "shifts",
-    "shortfall", "shortlist", "shortlisted", "single", "skill", "slot", "snowfall", "special",
-    "specific", "sponsoring", "sports", "spot", "stage", "staged", "standing", "statutory",
-    "still", "stray", "student", "subject", "supplementary", "suspension", "swapped", "syllabus",
-    "system", "systemic", "table", "teaching", "technical", "tenure", "test", "testing", "the",
-    "timeline", "to", "tracking", "transition", "two", "typing", "under", "unfilled", "update",
-    "updates", "upload", "upto", "vacancies", "vacancy", "vacant", "verification", "week",
-    "window", "winter", "wise", "with", "withheld", "without", "written", "year", "zero",
+    "absence",
+    "access",
+    "across",
+    "action",
+    "addendum",
+    "addition",
+    "additional",
+    "advanced",
+    "admission",
+    "admissions",
+    "admit",
+    "admitted",
+    "advertisement",
+    "advertisements",
+    "advisory",
+    "affected",
+    "affiliated",
+    "affiliation",
+    "against",
+    "allocation",
+    "allowed",
+    "amendment",
+    "and",
+    "annexure",
+    "announcement",
+    "annual",
+    "answer",
+    "appeals",
+    "appointment",
+    "appointments",
+    "approval",
+    "approved",
+    "attacks",
+    "attending",
+    "audit",
+    "backlog",
+    "bar",
+    "barcode",
+    "barred",
+    "based",
+    "before",
+    "both",
+    "bound",
+    "cadre",
+    "calendar",
+    "cancellation",
+    "cancelled",
+    "candidate",
+    "candidates",
+    "cap",
+    "card",
+    "category",
+    "centre",
+    "centres",
+    "certificate",
+    "challenge",
+    "change",
+    "cities",
+    "city",
+    "clash",
+    "code",
+    "codes",
+    "compliance",
+    "conduct",
+    "conducting",
+    "confirmation",
+    "consolidated",
+    "constraints",
+    "continuation",
+    "continued",
+    "controversy",
+    "coordinated",
+    "copies",
+    "copying",
+    "correction",
+    "corrigendum",
+    "counselling",
+    "course",
+    "cover",
+    "cut",
+    "cyber",
+    "cycle",
+    "data",
+    "dated",
+    "dates",
+    "day",
+    "deadline",
+    "declaration",
+    "deferment",
+    "deferral",
+    "deferred",
+    "deficit",
+    "delay",
+    "delayed",
+    "denied",
+    "despite",
+    "direct",
+    "direction",
+    "directives",
+    "disaffiliated",
+    "disclosure",
+    "discontinued",
+    "disruptions",
+    "document",
+    "documents",
+    "down",
+    "downgraded",
+    "draft",
+    "drive",
+    "dropped",
+    "edit",
+    "eligible",
+    "enquiry",
+    "entry",
+    "evaluation",
+    "exam",
+    "examination",
+    "examinations",
+    "exams",
+    "exempting",
+    "exemption",
+    "expanding",
+    "extended",
+    "extending",
+    "extension",
+    "extra",
+    "faculty",
+    "fee",
+    "filling",
+    "final",
+    "first",
+    "flood",
+    "for",
+    "format",
+    "four",
+    "framework",
+    "friction",
+    "from",
+    "further",
+    "gap",
+    "glitch",
+    "grievance",
+    "grievances",
+    "guidelines",
+    "hall",
+    "halting",
+    "heavy",
+    "held",
+    "historical",
+    "hold",
+    "hybrid",
+    "implementation",
+    "important",
+    "in",
+    "inclusion",
+    "inconsistencies",
+    "infrastructure",
+    "initial",
+    "inspection",
+    "integration",
+    "integrity",
+    "interview",
+    "judgment",
+    "judicial",
+    "jump",
+    "jurisdiction",
+    "key",
+    "keys",
+    "knowledge",
+    "last",
+    "lateral",
+    "launched",
+    "leak",
+    "level",
+    "levy",
+    "linkage",
+    "list",
+    "lowering",
+    "main",
+    "mains",
+    "mandating",
+    "mandatory",
+    "matrix",
+    "measurement",
+    "mid",
+    "minute",
+    "missing",
+    "mode",
+    "modified",
+    "module",
+    "month",
+    "months",
+    "multi",
+    "multiple",
+    "nationwide",
+    "new",
+    "no",
+    "non",
+    "notice",
+    "notification",
+    "of",
+    "off",
+    "official",
+    "officials",
+    "omission",
+    "on",
+    "online",
+    "optional",
+    "order",
+    "ordered",
+    "orders",
+    "other",
+    "over",
+    "overhaul",
+    "overhauled",
+    "pan",
+    "paper",
+    "papers",
+    "part",
+    "peak",
+    "pen",
+    "pending",
+    "per",
+    "percentile",
+    "personal",
+    "petition",
+    "petitioners",
+    "phase",
+    "physical",
+    "placed",
+    "policy",
+    "portal",
+    "post",
+    "postponed",
+    "postponement",
+    "posts",
+    "practical",
+    "pre",
+    "prelim",
+    "preliminary",
+    "prelims",
+    "preparedness",
+    "preponed",
+    "procedure",
+    "proceedings",
+    "process",
+    "processed",
+    "promised",
+    "proposal",
+    "provisional",
+    "provisionally",
+    "put",
+    "qualifying",
+    "question",
+    "quota",
+    "rain",
+    "rank",
+    "re",
+    "readvertisement",
+    "reappearing",
+    "recruitment",
+    "reduction",
+    "refund",
+    "region",
+    "regional",
+    "registered",
+    "registrants",
+    "registration",
+    "regular",
+    "reintroduction",
+    "release",
+    "released",
+    "relocation",
+    "removal",
+    "reopened",
+    "reopening",
+    "replacing",
+    "reports",
+    "representations",
+    "requests",
+    "requirement",
+    "reschedule",
+    "rescheduled",
+    "rescheduling",
+    "reservation",
+    "reserve",
+    "reserved",
+    "residual",
+    "restart",
+    "result",
+    "results",
+    "retest",
+    "review",
+    "revised",
+    "revision",
+    "rolling",
+    "round",
+    "rule",
+    "rules",
+    "sanctioned",
+    "scanned",
+    "schedule",
+    "scheduled",
+    "schools",
+    "screening",
+    "scrutiny",
+    "sealed",
+    "seat",
+    "seats",
+    "second",
+    "secondary",
+    "section",
+    "security",
+    "select",
+    "selected",
+    "selection",
+    "selections",
+    "senior",
+    "sequence",
+    "session",
+    "share",
+    "shift",
+    "shifts",
+    "shortfall",
+    "shortlist",
+    "shortlisted",
+    "single",
+    "skill",
+    "slot",
+    "snowfall",
+    "special",
+    "specific",
+    "sponsoring",
+    "sports",
+    "spot",
+    "stage",
+    "staged",
+    "standing",
+    "statutory",
+    "still",
+    "stray",
+    "student",
+    "subject",
+    "supplementary",
+    "suspension",
+    "swapped",
+    "syllabus",
+    "system",
+    "systemic",
+    "table",
+    "teaching",
+    "technical",
+    "tenure",
+    "test",
+    "testing",
+    "the",
+    "timeline",
+    "to",
+    "tracking",
+    "transition",
+    "two",
+    "typing",
+    "under",
+    "unfilled",
+    "update",
+    "updates",
+    "upload",
+    "upto",
+    "vacancies",
+    "vacancy",
+    "vacant",
+    "verification",
+    "week",
+    "window",
+    "winter",
+    "wise",
+    "with",
+    "withheld",
+    "without",
+    "written",
+    "year",
+    "zero",
 ];
 
 fn reason_label(key: &str) -> Option<&'static str> {
@@ -503,7 +837,9 @@ fn exam_label(exam_name: &str, authority: &str, who: &str) -> String {
         .get_or_init(|| Regex::new(r"_\S*\z").expect("valid"))
         .replace(&name, "")
         .into_owned();
-    name = trailing_notice_re().replace(&balanced(&name), "").into_owned();
+    name = trailing_notice_re()
+        .replace(&balanced(&name), "")
+        .into_owned();
     name = fix_caps(&tidy(&name));
     static LONG_PAREN: OnceLock<Regex> = OnceLock::new();
     name = LONG_PAREN
@@ -792,7 +1128,9 @@ fn source_info(m: &Map<String, Value>) -> (&'static str, String) {
     if when.is_empty() {
         static SPELLED_RE: OnceLock<Regex> = OnceLock::new();
         if let Some(caps) = SPELLED_RE
-            .get_or_init(|| Regex::new(r"dated (\d{1,2}) ([A-Z][a-z]{2})[a-z]* (\d{4})").expect("valid"))
+            .get_or_init(|| {
+                Regex::new(r"dated (\d{1,2}) ([A-Z][a-z]{2})[a-z]* (\d{4})").expect("valid")
+            })
             .captures(&ref_s)
         {
             if let (Some(d), Some(mo), Some(yr)) = (caps.get(1), caps.get(2), caps.get(3)) {
@@ -813,7 +1151,12 @@ fn dated_source(kind: &str, when: &str) -> String {
     }
 }
 
-fn special(m: &Map<String, Value>, exam: &str, stage: &str, dtype: &str) -> Option<(String, String)> {
+fn special(
+    m: &Map<String, Value>,
+    exam: &str,
+    stage: &str,
+    dtype: &str,
+) -> Option<(String, String)> {
     let (kind, when) = source_info(m);
     let src = dated_source(kind, &when);
 
@@ -837,7 +1180,9 @@ fn special(m: &Map<String, Value>, exam: &str, stage: &str, dtype: &str) -> Opti
     static VACANT_RE: OnceLock<Regex> = OnceLock::new();
     if !inst.is_empty() {
         if let Some(caps) = VACANT_RE
-            .get_or_init(|| Regex::new(r"\(([\d,]+) Vacant of ([\d,]+) Sanctioned Posts\)").expect("valid"))
+            .get_or_init(|| {
+                Regex::new(r"\(([\d,]+) Vacant of ([\d,]+) Sanctioned Posts\)").expect("valid")
+            })
             .captures(stage)
         {
             let combined = format!("{stage}{exam}");
@@ -926,7 +1271,8 @@ fn special(m: &Map<String, Value>, exam: &str, stage: &str, dtype: &str) -> Opti
             let n = count_str(caps.get(1)?.as_str());
             let students = plural(&n, "student", "students");
             let st_word = if n == "1" { "student" } else { "students" };
-            let mut head = format!("{n} government school {st_word} in {region} had no APAAR ID yet");
+            let mut head =
+                format!("{n} government school {st_word} in {region} had no APAAR ID yet");
             if char_len(&head) > HEAD_SOFT {
                 head = format!("{region}: {students} had no APAAR ID yet");
             }
@@ -986,7 +1332,8 @@ fn special(m: &Map<String, Value>, exam: &str, stage: &str, dtype: &str) -> Opti
             .captures(stage),
         CUET_RE
             .get_or_init(|| {
-                Regex::new(r"\A(CUET \(UG\) \d{4}) Hybrid-Mode Examination — (.+)\z").expect("valid")
+                Regex::new(r"\A(CUET \(UG\) \d{4}) Hybrid-Mode Examination — (.+)\z")
+                    .expect("valid")
             })
             .captures(exam),
     ) {
@@ -994,7 +1341,8 @@ fn special(m: &Map<String, Value>, exam: &str, stage: &str, dtype: &str) -> Opti
         let people = plural(&n, "candidate", "candidates");
         let cname = cuet.get(1)?.as_str();
         let cplace = cuet.get(2)?.as_str();
-        let mut head = format!("{cname} moved to hybrid pen-and-paper mode for {people} in {cplace}");
+        let mut head =
+            format!("{cname} moved to hybrid pen-and-paper mode for {people} in {cplace}");
         if char_len(&head) > HEAD_SOFT {
             head = format!("{cplace}: {cname} format changed for {people}");
         }
@@ -1013,13 +1361,16 @@ fn special(m: &Map<String, Value>, exam: &str, stage: &str, dtype: &str) -> Opti
     if let (Some(centres), Some(imu)) = (
         CENTRES_RE
             .get_or_init(|| {
-                Regex::new(r"Zero In-Jurisdiction CBT Centres Despite ([\d,]+) Registered Candidates?")
-                    .expect("valid")
+                Regex::new(
+                    r"Zero In-Jurisdiction CBT Centres Despite ([\d,]+) Registered Candidates?",
+                )
+                .expect("valid")
             })
             .captures(stage),
         IMU_RE
             .get_or_init(|| {
-                Regex::new(r"\A(IMU-CET \d{4}) Examination — (.+?) Centre Deficit\z").expect("valid")
+                Regex::new(r"\A(IMU-CET \d{4}) Examination — (.+?) Centre Deficit\z")
+                    .expect("valid")
             })
             .captures(exam),
     ) {
@@ -1122,7 +1473,8 @@ fn first_sentence_skip_abbr(text: &str) -> &str {
     for i in 1..bytes.len().saturating_sub(2) {
         if bytes[i] == b'.' && bytes[i + 1].is_ascii_whitespace() {
             let prev = bytes[i - 1];
-            if !(prev.is_ascii_lowercase() || prev.is_ascii_digit() || prev == b')' || prev == b'%') {
+            if !(prev.is_ascii_lowercase() || prev.is_ascii_digit() || prev == b')' || prev == b'%')
+            {
                 continue;
             }
             let mut j = i + 1;
@@ -1153,7 +1505,10 @@ fn summary_brief(m: &Map<String, Value>) -> String {
         let text = SEMI_WORD
             .get_or_init(|| Regex::new(r";\s+(\w)").expect("valid"))
             .replace_all(&raw, |caps: &Captures<'_>| {
-                format!(". {}", caps.get(1).map(|x| x.as_str()).unwrap_or("").to_uppercase())
+                format!(
+                    ". {}",
+                    caps.get(1).map(|x| x.as_str()).unwrap_or("").to_uppercase()
+                )
             })
             .into_owned();
         let mut first = first_sentence_skip_abbr(&text).to_string();
@@ -1161,14 +1516,22 @@ fn summary_brief(m: &Map<String, Value>) -> String {
             .replace_all(&first, |caps: &Captures<'_>| {
                 let s = caps.get(0).map(|x| x.as_str()).unwrap_or("");
                 let d = fmt_date_str(s);
-                if d.is_empty() { s.to_string() } else { d }
+                if d.is_empty() {
+                    s.to_string()
+                } else {
+                    d
+                }
             })
             .into_owned();
         first = dot_date_re()
             .replace_all(&first, |caps: &Captures<'_>| {
                 let s = caps.get(0).map(|x| x.as_str()).unwrap_or("");
                 let d = fmt_date_str(s);
-                if d.is_empty() { s.to_string() } else { d }
+                if d.is_empty() {
+                    s.to_string()
+                } else {
+                    d
+                }
             })
             .into_owned();
         first = tidy(&first.replace("Hon'ble ", "").replace("Hon’ble ", ""));
@@ -1428,8 +1791,8 @@ pub fn render(finding: &Value) -> (String, String) {
         };
         let plain = paren_re().replace_all(&name, "").to_ascii_lowercase();
         let last_stage_word = stage_noun.split(' ').next_back().unwrap_or("");
-        let repeats_stage = !stage_noun.is_empty()
-            && plain.split_whitespace().any(|w| w == last_stage_word);
+        let repeats_stage =
+            !stage_noun.is_empty() && plain.split_whitespace().any(|w| w == last_stage_word);
         static EXAM_WORDS_RE: OnceLock<Regex> = OnceLock::new();
         let already_exam = stage_noun == "exam"
             && EXAM_WORDS_RE
@@ -1443,7 +1806,9 @@ pub fn render(finding: &Value) -> (String, String) {
         } else if !stage_noun.is_empty() && stage_noun != "exam" {
             static TRAIL_EXAM_RE: OnceLock<Regex> = OnceLock::new();
             let trimmed = TRAIL_EXAM_RE
-                .get_or_init(|| Regex::new(r",?\s*\b(?:Examination|Exam)\b[^A-Za-z]*\z").expect("valid"))
+                .get_or_init(|| {
+                    Regex::new(r",?\s*\b(?:Examination|Exam)\b[^A-Za-z]*\z").expect("valid")
+                })
                 .replace(&name, "")
                 .trim()
                 .to_string();
@@ -1471,10 +1836,24 @@ pub fn render(finding: &Value) -> (String, String) {
         .collect();
     if !lead.is_empty() && !templated {
         for c in &cores {
-            verb_forms.push(verb_headline("", c, !label.is_empty(), &dtype, days, templated));
+            verb_forms.push(verb_headline(
+                "",
+                c,
+                !label.is_empty(),
+                &dtype,
+                days,
+                templated,
+            ));
         }
     }
-    verb_forms.push(verb_headline(&who, &generic_core, false, &dtype, days, templated));
+    verb_forms.push(verb_headline(
+        &who,
+        &generic_core,
+        false,
+        &dtype,
+        days,
+        templated,
+    ));
 
     let mut candidates = Vec::new();
     if noun.is_none() && !stage.is_empty() {
@@ -1537,9 +1916,7 @@ pub fn render(finding: &Value) -> (String, String) {
                 "postponed" => format!("postponed{span}"),
                 "rescheduled" => format!("rescheduled{span}"),
                 "cancelled_before_conduct" => "cancelled before being held".to_string(),
-                "cancelled_after_conduct" => {
-                    "cancelled after candidates had sat it".to_string()
-                }
+                "cancelled_after_conduct" => "cancelled after candidates had sat it".to_string(),
                 _ => String::new(),
             };
             for subj in &subjects {

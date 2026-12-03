@@ -511,12 +511,8 @@ const CENTRAL_AUTHORITY_CUES: &[&str] = &[
     "krishna water disputes tribunal",
 ];
 
-const EXPLICIT_UNION_JURISDICTION_VALUES: &[&str] = &[
-    "union",
-    "union of india",
-    "central",
-    "government of india",
-];
+const EXPLICIT_UNION_JURISDICTION_VALUES: &[&str] =
+    &["union", "union of india", "central", "government of india"];
 
 const BROAD_INDIA_JURISDICTION_VALUES: &[&str] = &["all-india", "all india", "india", "national"];
 
@@ -765,9 +761,7 @@ fn match_region(text: &str) -> Option<MatchedRegion> {
 
 fn is_central_authority_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    CENTRAL_AUTHORITY_CUES
-        .iter()
-        .any(|cue| lower.contains(cue))
+    CENTRAL_AUTHORITY_CUES.iter().any(|cue| lower.contains(cue))
 }
 
 fn is_local_or_state_authority_text(text: &str) -> bool {
@@ -897,8 +891,10 @@ pub fn resolve_rti_jurisdiction_with_authority(
                 .split_once(':')
                 .map(|(_, r)| r.trim())
                 .unwrap_or("");
-            region = match_region(raw_region)
-                .or_else(|| (!raw_region.is_empty()).then(|| MatchedRegion::Unknown(raw_region.to_ascii_lowercase())));
+            region = match_region(raw_region).or_else(|| {
+                (!raw_region.is_empty())
+                    .then(|| MatchedRegion::Unknown(raw_region.to_ascii_lowercase()))
+            });
         } else {
             // Check explicit Central authority cues BEFORE state/UT aliases so Central PSUs
             // and banks naming a state/city (Punjab National Bank, Bank of Maharashtra, etc.)
@@ -1146,10 +1142,16 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
         .or_else(|| val_str(finding, "project_slug"))
         .unwrap_or("")
         .to_ascii_lowercase();
-    let pillar = val_str(finding, "pillar").unwrap_or("").to_ascii_lowercase();
+    let pillar = val_str(finding, "pillar")
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let title = val_str(finding, "title").unwrap_or("").to_ascii_lowercase();
-    let summary = val_str(finding, "summary").unwrap_or("").to_ascii_lowercase();
-    let entity = val_str(finding, "entity_name").unwrap_or("").to_ascii_lowercase();
+    let summary = val_str(finding, "summary")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let entity = val_str(finding, "entity_name")
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let authority = val_str(finding, "suggested_authority")
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -1197,7 +1199,8 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
                 "higher education",
                 "academic",
             ],
-        ) {
+        )
+    {
         &[
             "Certified copies of sanctioned versus filled faculty and teaching staff strength statements (department-wise and category-wise) along with recruitment advertisement status for the referenced institution(s).",
             "Certified copies of scholarship or fellowship fund-release statements, pending disbursement counts, and recorded administrative reasons for delays for the referenced academic year.",
@@ -1217,7 +1220,8 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
                 "medical officer",
                 "rural health statistics",
             ],
-        ) {
+        )
+    {
         &[
             "Certified copies of sanctioned versus in-position staffing statements for doctors, specialists, and paramedical personnel at the referenced public health facilities or districts.",
             "Certified copies of National Health Mission (NHM) / health programme fund releases, expenditure statements, and unspent balance reconciliations for the referenced fiscal year.",
@@ -1234,7 +1238,8 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
                 "section 20",
                 "section 4(1)(b)",
             ],
-        ) {
+        )
+    {
         &[
             "Certified copies of annual RTI statistical returns showing applications received, section-wise rejections, pending first and second appeals, and penalties imposed or recovered under Section 20 for the referenced period.",
             "Certified copies of Section 4(1)(b) proactive disclosure audit reports and compliance action-taken notes for the referenced public authority.",
@@ -1251,7 +1256,8 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
                 "loco pilot",
                 "zonal railway",
             ],
-        ) {
+        )
+    {
         &[
             "Certified copies of sanctioned versus working strength and vacancy statements for safety-category posts across the referenced Railway zone(s) or division(s).",
             "Certified copies of Rashtriya Rail Sanraksha Kosh (RRSK) / railway safety budget allocations, actual expenditure statements, and unspent balance notes for the referenced fiscal year.",
@@ -1273,7 +1279,8 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
                 "corridor",
                 "expressway",
             ],
-        ) {
+        )
+    {
         &[
             "Certified copies of the official project / blackspot inventory, baseline schedule, and latest physical milestone or rectification status report for the referenced corridor or stretch.",
             "Certified copies of safety audit inspection reports, independent engineer progress abstracts, and revised completion timeline approvals on record.",
@@ -1292,7 +1299,8 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
                 "effluent",
                 "air quality",
             ],
-        ) {
+        )
+    {
         &[
             "Certified copies of environmental compensation / penalty demand registers showing amounts imposed, collected, and pending recovery pursuant to NGT, CPCB, or SPCB directions.",
             "Certified copies of compliance affidavits, inspection monitoring reports, and enforcement action-taken status filed for the referenced pollution orders.",
@@ -1310,7 +1318,8 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
                 "npa",
                 "scheduled commercial bank",
             ],
-        ) {
+        )
+    {
         &[
             "Certified copies of aggregate (institution-level, non-personal) statements of loan write-offs, recoveries against written-off accounts, and IBC resolution realization percentages for the referenced reporting period (excluding third-party borrower data exempt under Section 8(1)(d)/(j)).",
             "Certified copies of published RBI / IBBI statistical abstracts or parliamentary reply backup tables underlying the referenced aggregate figures.",
@@ -1326,7 +1335,8 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
                 "safai karamchari",
                 "namaste scheme",
             ],
-        ) {
+        )
+    {
         &[
             "Certified copies of official district/state survey counts of manual scavengers and recorded hazardous sewer/septic-tank cleaning fatalities for the referenced period.",
             "Certified copies of statutory compensation disbursement status statements and rehabilitation/mechanization scheme expenditure records pursuant to the 2013 Act and Supreme Court directions (with personal PII redacted under Section 8(1)(j)).",
@@ -1346,14 +1356,16 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
                 "amrut",
                 "cess",
             ],
-        ) {
+        )
+    {
         &[
             "Certified copies of statutory cess, grant, or scheme-wise receipts, transfers, actual beneficiary/project expenditure, and closing unspent balance statements for the referenced period.",
             "Certified copies of physical progress dashboards, project completion status sheets, and official review meeting minutes explaining delays or under-utilization.",
             "Certified copies of proactive disclosures published under Section 4(1)(b) of the RTI Act, 2005 for the referenced public welfare or urban scheme.",
         ]
     } else if slug.contains("flagged-and-forgotten")
-        || (pillar == "audit" && contains_any_cue(&combined, &["cag", "audit para", "audit report", "atn"]))
+        || (pillar == "audit"
+            && contains_any_cue(&combined, &["cag", "audit para", "audit report", "atn"]))
     {
         &[
             "Certified copy of the latest Action Taken Note (ATN) submitted to the Audit Office / APMS addressing the referenced CAG Audit Report paragraph.",
@@ -1362,7 +1374,10 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
         ]
     } else if pillar == "procurement"
         || slug.contains("procurement")
-        || contains_any_cue(&combined, &["tender", "procurement", "bidder", "award of contract"])
+        || contains_any_cue(
+            &combined,
+            &["tender", "procurement", "bidder", "award of contract"],
+        )
     {
         &[
             "Certified copies of the tender notice, bid comparative statement, and competent authority sanction or award order for the referenced procurement record.",
@@ -1370,7 +1385,16 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
             "Certified copies of proactive procurement disclosures published under Section 4(1)(b) of the RTI Act, 2005.",
         ]
     } else if pillar == "budget"
-        || contains_any_cue(&combined, &["budget", "subsidy", "subsidies", "appropriation", "expenditure"])
+        || contains_any_cue(
+            &combined,
+            &[
+                "budget",
+                "subsidy",
+                "subsidies",
+                "appropriation",
+                "expenditure",
+            ],
+        )
     {
         &[
             "Certified copies of the approved Budget Estimate (BE), Revised Estimate (RE), and Actual expenditure / disbursement statements for the referenced head or scheme.",
@@ -1563,7 +1587,8 @@ pub fn generate_rti_draft(
         finding,
         (!cleaned_override.is_empty()).then_some(cleaned_override.as_str()),
     );
-    let jurisdiction = clean_single_line(Some(&resolved.jurisdiction), 100, "Unresolved Jurisdiction");
+    let jurisdiction =
+        clean_single_line(Some(&resolved.jurisdiction), 100, "Unresolved Jurisdiction");
     let jurisdiction_level = resolved.jurisdiction_level.clone();
     let pio_title = resolved.pio_title.clone();
     let portal_url = resolved.portal_url.clone();
@@ -1571,7 +1596,8 @@ pub fn generate_rti_draft(
     let fee_rules = clean_single_line(Some(&resolved.fee_rules), 300, "");
     let central_warning = resolved.central_portal_warning.clone();
 
-    let fiscal_year = clean_single_line(val_str(finding, "fiscal_year"), 48, "Relevant Fiscal Year");
+    let fiscal_year =
+        clean_single_line(val_str(finding, "fiscal_year"), 48, "Relevant Fiscal Year");
     let entity_name = if cleaned_entity.is_empty() {
         authority.clone()
     } else {
@@ -1728,11 +1754,34 @@ mod tests {
     use serde_json::json;
 
     const ALL_28_STATES: &[&str] = &[
-        "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chhattisgarh", "Goa",
-        "Gujarat", "Haryana", "Himachal Pradesh", "Jharkhand", "Karnataka", "Kerala",
-        "Madhya Pradesh", "Maharashtra", "Manipur", "Meghalaya", "Mizoram", "Nagaland",
-        "Odisha", "Punjab", "Rajasthan", "Sikkim", "Tamil Nadu", "Telangana",
-        "Tripura", "Uttar Pradesh", "Uttarakhand", "West Bengal",
+        "Andhra Pradesh",
+        "Arunachal Pradesh",
+        "Assam",
+        "Bihar",
+        "Chhattisgarh",
+        "Goa",
+        "Gujarat",
+        "Haryana",
+        "Himachal Pradesh",
+        "Jharkhand",
+        "Karnataka",
+        "Kerala",
+        "Madhya Pradesh",
+        "Maharashtra",
+        "Manipur",
+        "Meghalaya",
+        "Mizoram",
+        "Nagaland",
+        "Odisha",
+        "Punjab",
+        "Rajasthan",
+        "Sikkim",
+        "Tamil Nadu",
+        "Telangana",
+        "Tripura",
+        "Uttar Pradesh",
+        "Uttarakhand",
+        "West Bengal",
     ];
 
     const ALL_8_UTS: &[&str] = &[
@@ -1882,7 +1931,10 @@ mod tests {
                 "entity_name": entity,
             }));
             assert_eq!(res.jurisdiction_level, "unresolved", "entity={entity}");
-            assert_eq!(res.portal_url, "", "must not route to rtionline.gov.in: {entity}");
+            assert_eq!(
+                res.portal_url, "",
+                "must not route to rtionline.gov.in: {entity}"
+            );
             assert_eq!(res.filing_mode, "verify_jurisdiction");
             assert!(res.central_portal_warning.is_some());
 
@@ -1897,7 +1949,9 @@ mod tests {
             .expect("draft");
             assert_eq!(draft.jurisdiction_level, "unresolved");
             assert_eq!(draft.rti_portal_url, "");
-            assert!(!draft.body_text.contains("Online Filing Portal: https://rtionline.gov.in"));
+            assert!(!draft
+                .body_text
+                .contains("Online Filing Portal: https://rtionline.gov.in"));
             assert!(draft.central_portal_warning.is_some());
         }
 
@@ -1962,28 +2016,81 @@ mod tests {
         )
         .expect("judicial draft");
         assert!(
-            judicial.body_text.contains("sanctioned strength, working strength, and vacancy statements"),
+            judicial
+                .body_text
+                .contains("sanctioned strength, working strength, and vacancy statements"),
             "got:\n{}",
             judicial.body_text
         );
-        assert!(!judicial.body_text.to_ascii_lowercase().contains("evaluation committee minutes"));
-        assert!(!judicial.body_text.to_ascii_lowercase().contains("single-tender"));
+        assert!(!judicial
+            .body_text
+            .to_ascii_lowercase()
+            .contains("evaluation committee minutes"));
+        assert!(!judicial
+            .body_text
+            .to_ascii_lowercase()
+            .contains("single-tender"));
         assert!(!judicial.body_text.contains("recorded public outlay"));
         assert!(judicial.word_count <= MAX_RTI_WORDS);
         assert!(scan_forbidden_terms(&judicial.body_text).is_empty());
 
         // Other active S1/R1/X1 domains
         for (slug, pillar, method, expected) in [
-            ("empty-lecture-halls", "scheme", "S1", "faculty and teaching staff strength"),
-            ("no-doctor-on-duty", "scheme", "S1", "doctors, specialists, and paramedical"),
-            ("right-to-wait", "disclosure", "S1", "annual RTI statistical returns"),
-            ("off-the-tracks", "audit", "S1", "Rashtriya Rail Sanraksha Kosh"),
+            (
+                "empty-lecture-halls",
+                "scheme",
+                "S1",
+                "faculty and teaching staff strength",
+            ),
+            (
+                "no-doctor-on-duty",
+                "scheme",
+                "S1",
+                "doctors, specialists, and paramedical",
+            ),
+            (
+                "right-to-wait",
+                "disclosure",
+                "S1",
+                "annual RTI statistical returns",
+            ),
+            (
+                "off-the-tracks",
+                "audit",
+                "S1",
+                "Rashtriya Rail Sanraksha Kosh",
+            ),
             ("deadly-highways", "infra", "S1", "blackspot inventory"),
-            ("fined-on-paper", "audit", "R1", "environmental compensation"),
-            ("written-off-never-recovered", "audit", "X1", "loan write-offs"),
-            ("sewer-deaths-vs-manual-scavenging-count", "scheme", "S1", "manual scavengers"),
-            ("cess-without-benefit", "budget", "S1", "statutory cess, grant, or scheme-wise"),
-            ("flagged-and-forgotten", "audit", "S1", "Action Taken Note (ATN)"),
+            (
+                "fined-on-paper",
+                "audit",
+                "R1",
+                "environmental compensation",
+            ),
+            (
+                "written-off-never-recovered",
+                "audit",
+                "X1",
+                "loan write-offs",
+            ),
+            (
+                "sewer-deaths-vs-manual-scavenging-count",
+                "scheme",
+                "S1",
+                "manual scavengers",
+            ),
+            (
+                "cess-without-benefit",
+                "budget",
+                "S1",
+                "statutory cess, grant, or scheme-wise",
+            ),
+            (
+                "flagged-and-forgotten",
+                "audit",
+                "S1",
+                "Action Taken Note (ATN)",
+            ),
         ] {
             let draft = generate_rti_draft(
                 &json!({
@@ -2017,9 +2124,17 @@ mod tests {
             None,
         )
         .expect("empty method draft");
-        assert!(!empty_method.body_text.to_ascii_lowercase().contains("single-tender"));
-        assert!(!empty_method.body_text.to_ascii_lowercase().contains("evaluation committee minutes"));
-        assert!(empty_method.body_text.contains("official published source dataset"));
+        assert!(!empty_method
+            .body_text
+            .to_ascii_lowercase()
+            .contains("single-tender"));
+        assert!(!empty_method
+            .body_text
+            .to_ascii_lowercase()
+            .contains("evaluation committee minutes"));
+        assert!(empty_method
+            .body_text
+            .contains("official published source dataset"));
     }
 
     #[test]
@@ -2040,12 +2155,16 @@ mod tests {
         assert!(held.body_text.contains("Figures under verification"));
         assert!(held.word_count <= MAX_RTI_WORDS);
 
-        let wrapped = apply_editorial_hold_notice("To,\nThe CPIO", Some("Do not file pending re-audit."));
+        let wrapped =
+            apply_editorial_hold_notice("To,\nThe CPIO", Some("Do not file pending re-audit."));
         assert!(wrapped.starts_with(EDITORIAL_HOLD_BANNER_TAG));
         assert!(wrapped.contains("Do not file pending re-audit."));
         assert!(wrapped.contains("To,\nThe CPIO"));
         // Idempotent when applied twice
-        assert_eq!(apply_editorial_hold_notice(&wrapped, Some("Other")), wrapped);
+        assert_eq!(
+            apply_editorial_hold_notice(&wrapped, Some("Other")),
+            wrapped
+        );
         // Uses default notice when empty
         let fallback = apply_editorial_hold_notice("To,\nThe CPIO", Some("   "));
         assert!(fallback.contains(DEFAULT_EDITORIAL_HOLD_NOTICE));

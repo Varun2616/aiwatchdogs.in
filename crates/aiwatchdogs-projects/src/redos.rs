@@ -673,7 +673,10 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
             let grp_sig = if frame.has_broad_atom {
                 "broad".to_string()
             } else {
-                format!("grp:{:x}:{:x}", frame.union_mask.ascii, frame.union_mask.non_ascii)
+                format!(
+                    "grp:{:x}:{:x}",
+                    frame.union_mask.ascii, frame.union_mask.non_ascii
+                )
             };
             let grp_atom = AtomInfo {
                 sig: grp_sig,
@@ -700,7 +703,11 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                         return true;
                     }
                 }
-                if atoms_may_overlap(frame.outer_prev.as_ref(), Some(&grp_atom), frame.outer_chain) {
+                if atoms_may_overlap(
+                    frame.outer_prev.as_ref(),
+                    Some(&grp_atom),
+                    frame.outer_chain,
+                ) {
                     return true;
                 }
                 if frame
@@ -762,8 +769,11 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                 }
             }
             if q.is_unbounded_or_large {
-                if atoms_may_overlap(prev_quant_atom.as_ref(), last_atom.as_ref(), overlap_chain_len)
-                {
+                if atoms_may_overlap(
+                    prev_quant_atom.as_ref(),
+                    last_atom.as_ref(),
+                    overlap_chain_len,
+                ) {
                     return true;
                 }
                 if last_atom.as_ref().is_some_and(|a| a.is_broad) {
@@ -870,7 +880,10 @@ mod tests {
         ];
 
         for pat in unsafe_patterns {
-            assert!(is_unsafe_regex(pat), "Expected ReDoS pattern to be rejected: {pat:?}");
+            assert!(
+                is_unsafe_regex(pat),
+                "Expected ReDoS pattern to be rejected: {pat:?}"
+            );
         }
     }
 
@@ -889,7 +902,10 @@ mod tests {
         ];
 
         for pat in safe_patterns {
-            assert!(!is_unsafe_regex(pat), "Legitimate pattern falsely rejected: {pat:?}");
+            assert!(
+                !is_unsafe_regex(pat),
+                "Legitimate pattern falsely rejected: {pat:?}"
+            );
         }
     }
 }

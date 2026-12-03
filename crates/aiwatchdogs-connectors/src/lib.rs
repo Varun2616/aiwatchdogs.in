@@ -87,15 +87,9 @@ pub use formats::{
 };
 pub use http::{
     check_robots_permission, fetch_url, fetch_url_with_validator, polite_wait,
-    resolve_and_validate_url, FetchOptions, FetchedBytes, RobotsRules,
-    DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_REDIRECTS, DEFAULT_POLITE_INTERVAL_SECS,
-    DEFAULT_TIMEOUT_SECS, MAX_ROBOTS_BYTES, USER_AGENT,
-};
-pub use portal_index::{
-    default_portal_polite_interval, fetch_portal_documents, fetch_portal_documents_from_url,
-    load_portal_document, parse_portal_documents, parse_portal_fiscal_year,
-    resolve_portal_download_url, validate_portal_doc_id, validate_portal_url, PortalDocument,
-    PortalIndexConfig, DEFAULT_MAX_INDEX_BYTES, DEFAULT_MAX_INDEX_REDIRECTS,
+    resolve_and_validate_url, FetchOptions, FetchedBytes, RobotsRules, DEFAULT_MAX_DOWNLOAD_BYTES,
+    DEFAULT_MAX_REDIRECTS, DEFAULT_POLITE_INTERVAL_SECS, DEFAULT_TIMEOUT_SECS, MAX_ROBOTS_BYTES,
+    USER_AGENT,
 };
 pub use loader::{
     load_dataset, load_dataset_from_bytes, normalize_company_name, LoadDatasetOptions,
@@ -104,4 +98,10 @@ pub use loader::{
 pub use ocds::{
     flatten_ocds_release, infer_ocds_jurisdiction, is_ocds_flat_row, looks_like_ocds_release,
     normalize_ocds_flat_row,
+};
+pub use portal_index::{
+    default_portal_polite_interval, fetch_portal_documents, fetch_portal_documents_from_url,
+    load_portal_document, parse_portal_documents, parse_portal_fiscal_year,
+    resolve_portal_download_url, validate_portal_doc_id, validate_portal_url, PortalDocument,
+    PortalIndexConfig, DEFAULT_MAX_INDEX_BYTES, DEFAULT_MAX_INDEX_REDIRECTS,
 };

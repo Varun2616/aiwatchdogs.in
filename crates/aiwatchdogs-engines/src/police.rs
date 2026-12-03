@@ -20,9 +20,8 @@ const MAX_WINDOW_LINES: usize = 12;
 
 static NUM_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[-\u{2212}]?\d[\d,]*(?:\.\d+)?$").expect("valid NUM_TOKEN_RE"));
-static ACB_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\banti[\s-]+corruption\s+bureau\b").expect("valid ACB_RE")
-});
+static ACB_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\s+bureau\b").expect("valid ACB_RE"));
 static FORBIDDEN_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:scam(?:s|med|mer|mers)?|corrupt(?:ed|ing|ly|ion)?|brib(?:e|es|ed|ing|ery)|fraud(?:s|ulent|ulently|ster|sters)?|kickback(?:s)?|guilty|stolen|rigged|crook(?:s|ed)?|loot(?:s|ed|ing|er|ers)?|embezzl(?:e|es|ed|ing|ement))",
@@ -320,16 +319,8 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .and_then(Value::as_str)
             .unwrap_or("line")
             .to_string();
-        let entity = neutralize_text(
-            spec.get("entity")
-                .and_then(Value::as_str)
-                .unwrap_or(&key),
-        );
-        let label = neutralize_text(
-            spec.get("label")
-                .and_then(Value::as_str)
-                .unwrap_or(&key),
-        );
+        let entity = neutralize_text(spec.get("entity").and_then(Value::as_str).unwrap_or(&key));
+        let label = neutralize_text(spec.get("label").and_then(Value::as_str).unwrap_or(&key));
         let unit = spec
             .get("unit")
             .and_then(Value::as_str)
@@ -364,10 +355,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 ok = false;
                 break;
             };
-            let pattern = part
-                .get("pattern")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let pattern = part.get("pattern").and_then(Value::as_str).unwrap_or("");
             let line_opt = find_line(
                 &pages,
                 page,
@@ -385,9 +373,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 break;
             };
             for (name, idx_val) in val_map {
-                let idx_opt = idx_val
-                    .as_i64()
-                    .and_then(|v| usize::try_from(v).ok());
+                let idx_opt = idx_val.as_i64().and_then(|v| usize::try_from(v).ok());
                 match idx_opt {
                     Some(idx) if idx < nums.len() => {
                         values.insert(name.clone(), nums[idx]);
@@ -427,9 +413,10 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 let Some(ref_obj) = ref_val.as_object() else {
                     continue;
                 };
-                let Some(fval) = ref_obj
-                    .get("value")
-                    .and_then(|v| if v.is_boolean() { None } else { v.as_f64() })
+                let Some(fval) =
+                    ref_obj
+                        .get("value")
+                        .and_then(|v| if v.is_boolean() { None } else { v.as_f64() })
                 else {
                     continue;
                 };
@@ -442,12 +429,9 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 );
-                let ref_page = parse_page_val(ref_obj.get("page"))
-                    .and_then(|p| u32::try_from(p).ok());
-                let ref_sha = ref_obj
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let ref_page =
+                    parse_page_val(ref_obj.get("page")).and_then(|p| u32::try_from(p).ok());
+                let ref_sha = ref_obj.get("sha256").and_then(Value::as_str).unwrap_or("");
                 let mut extra = Map::new();
                 extra.insert(
                     "printed_line".into(),
@@ -550,7 +534,10 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
             let mut metrics = Map::new();
             metrics.insert("line_key".into(), Value::String(key.clone()));
-            metrics.insert("compare".into(), Value::String(format!("{a_name}_vs_{b_name}")));
+            metrics.insert(
+                "compare".into(),
+                Value::String(format!("{a_name}_vs_{b_name}")),
+            );
             metrics.insert(a_name.to_string(), json!(a_val));
             metrics.insert(b_name.to_string(), json!(b_val));
             metrics.insert("unit".into(), Value::String(unit.clone()));
@@ -657,10 +644,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .then_with(|| a.title.cmp(&b.title))
     });
     let total_detected = leads.len();
-    let max_leads = ctx
-        .get("max_leads")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
+    let max_leads = ctx.get("max_leads").and_then(Value::as_u64).unwrap_or(0) as usize;
     if max_leads > 0 && leads.len() > max_leads {
         leads.truncate(max_leads);
     }
@@ -674,9 +658,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         lines.len()
     );
     if omitted > 0 {
-        summary.push_str(&format!(
-            " The configured limit omitted {omitted} signals."
-        ));
+        summary.push_str(&format!(" The configured limit omitted {omitted} signals."));
     }
 
     let mut meta = Map::new();
@@ -743,7 +725,10 @@ mod tests {
             }))
             .expect("ctx");
             let out = run_p1(std::slice::from_ref(&rec), &ctx).expect("run_p1");
-            assert_eq!(out.unevaluable_count, 1, "unsafe regex must fail closed: {pat}");
+            assert_eq!(
+                out.unevaluable_count, 1,
+                "unsafe regex must fail closed: {pat}"
+            );
             assert!(out.leads.is_empty());
         }
         // Legitimate P1 patterns still accepted
@@ -755,7 +740,10 @@ mod tests {
             r"^\S+ 2055\s+\d+\s+\d+\s+\d+\s+\d+\s*$",
             r"^12,63,59,87\s+[\d,]+\s+[\d,]+\s+\(Voted\)\s+[\d,]+$",
         ] {
-            assert!(!is_unsafe_regex(safe_pat), "legitimate pattern rejected: {safe_pat}");
+            assert!(
+                !is_unsafe_regex(safe_pat),
+                "legitimate pattern rejected: {safe_pat}"
+            );
         }
     }
 

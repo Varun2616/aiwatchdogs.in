@@ -91,7 +91,12 @@ pub fn round_to(x: f64, digits: usize) -> f64 {
 
 /// Collapse consecutive duplicate words (`"foo foo"` -> `"foo"`), optionally case-insensitively
 /// and optionally handling comma-separated repeats (`"word, word"` -> `"word"`).
-pub fn collapse_repeated_words(text: &str, min_len: usize, ignore_case: bool, allow_comma: bool) -> String {
+pub fn collapse_repeated_words(
+    text: &str,
+    min_len: usize,
+    ignore_case: bool,
+    allow_comma: bool,
+) -> String {
     let tokens: Vec<&str> = text.split(' ').collect();
     if tokens.len() < 2 {
         return text.to_string();
@@ -278,7 +283,10 @@ pub fn fmt_inr_f64(n: f64) -> String {
     }
     if n >= 1e7 {
         let crore = n / 1e7;
-        return format!("₹{} crore", fmt_num_f64(crore, if crore < 100.0 { 2 } else { 0 }));
+        return format!(
+            "₹{} crore",
+            fmt_num_f64(crore, if crore < 100.0 { 2 } else { 0 })
+        );
     }
     if n >= 1e5 || n.round() >= 100_000.0 {
         if round_to(n / 1e5, 1) >= 100.0 {

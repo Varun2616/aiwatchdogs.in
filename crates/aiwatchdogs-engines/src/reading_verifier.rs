@@ -560,11 +560,9 @@ struct VerifyOptions<'a> {
 }
 
 fn ctx_get<'a>(context: &'a Value, key: &str) -> Option<&'a Value> {
-    context.get(key).or_else(|| {
-        context
-            .get("reading")
-            .and_then(|r| r.get(key))
-    })
+    context
+        .get(key)
+        .or_else(|| context.get("reading").and_then(|r| r.get(key)))
 }
 
 fn parse_options<'a>(context: &'a Value) -> VerifyOptions<'a> {
@@ -779,9 +777,7 @@ pub fn verify_budget_extraction(
         Some(p) => {
             if let Some(mp) = effective_max_page {
                 if p > mp {
-                    errors.push(format!(
-                        "'page' ({p}) exceeds document page count ({mp})."
-                    ));
+                    errors.push(format!("'page' ({p}) exceeds document page count ({mp})."));
                 }
             }
         }
@@ -809,7 +805,11 @@ pub fn verify_budget_extraction(
         errors.push("Missing valid 64-char hex 'document_sha256'.".into());
     }
 
-    let Some(rows) = sub_obj.get("rows").and_then(Value::as_array).filter(|r| !r.is_empty()) else {
+    let Some(rows) = sub_obj
+        .get("rows")
+        .and_then(Value::as_array)
+        .filter(|r| !r.is_empty())
+    else {
         errors.push("'rows' must be a non-empty list of extracted table rows.".into());
         return build_outcome(
             false,
@@ -888,7 +888,10 @@ pub fn verify_budget_extraction(
             .filter(|h| !is_meaningful_header(h))
             .collect();
         if !invalid_hdrs.is_empty() {
-            checks.insert("column_headers_anchored".into(), Value::String("fail".into()));
+            checks.insert(
+                "column_headers_anchored".into(),
+                Value::String("fail".into()),
+            );
             errors.push(format!(
                 "Column header(s) must contain alphanumeric text, not punctuation-only strings: {}.",
                 invalid_hdrs.iter().take(3).copied().collect::<Vec<_>>().join(", ")
@@ -900,13 +903,24 @@ pub fn verify_budget_extraction(
                 .filter(|h| !combined_norm_text.contains(&norm_text(h)))
                 .collect();
             if !missing_hdrs.is_empty() {
-                checks.insert("column_headers_anchored".into(), Value::String("fail".into()));
+                checks.insert(
+                    "column_headers_anchored".into(),
+                    Value::String("fail".into()),
+                );
                 errors.push(format!(
                     "Column header(s) not found on cited page(s): {}.",
-                    missing_hdrs.iter().take(3).copied().collect::<Vec<_>>().join(", ")
+                    missing_hdrs
+                        .iter()
+                        .take(3)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             } else {
-                checks.insert("column_headers_anchored".into(), Value::String("pass".into()));
+                checks.insert(
+                    "column_headers_anchored".into(),
+                    Value::String("pass".into()),
+                );
             }
         } else {
             checks.insert(
@@ -918,7 +932,10 @@ pub fn verify_budget_extraction(
             );
         }
     } else {
-        checks.insert("column_headers_anchored".into(), Value::String("fail".into()));
+        checks.insert(
+            "column_headers_anchored".into(),
+            Value::String("fail".into()),
+        );
         errors.push(
             "'column_headers' must quote the printed table column headings to prevent column swaps.".into(),
         );
@@ -926,7 +943,10 @@ pub fn verify_budget_extraction(
 
     // 4. Vertical Grand Total + Official Anchor + Horizontal checks
     let mut printed_gt: BTreeMap<String, f64> = BTreeMap::new();
-    if let Some(gt_obj) = sub_obj.get("printed_grand_total").and_then(Value::as_object) {
+    if let Some(gt_obj) = sub_obj
+        .get("printed_grand_total")
+        .and_then(Value::as_object)
+    {
         for (col, raw_val) in gt_obj {
             if let Some(num) = to_float(raw_val) {
                 printed_gt.insert(col.trim().to_string(), num);
@@ -970,7 +990,8 @@ pub fn verify_budget_extraction(
         }
     }
 
-    let mut column_sums: BTreeMap<String, f64> = printed_gt.keys().map(|c| (c.clone(), 0.0)).collect();
+    let mut column_sums: BTreeMap<String, f64> =
+        printed_gt.keys().map(|c| (c.clone(), 0.0)).collect();
     let mut horizontal_checked = 0usize;
     let mut horizontal_failed = 0usize;
     let mut quote_checked = 0usize;
@@ -1012,7 +1033,9 @@ pub fn verify_budget_extraction(
                     p
                 }
                 None => {
-                    errors.push(format!("rows[{idx}].page must be a positive integer (>= 1)."));
+                    errors.push(format!(
+                        "rows[{idx}].page must be a positive integer (>= 1)."
+                    ));
                     page_no.unwrap_or(1)
                 }
             }
@@ -1096,10 +1119,7 @@ pub fn verify_budget_extraction(
                     unverified_scan_rows += 1;
                 } else {
                     quote_checked += 1;
-                    let target_text = norm_pages
-                        .get(&row_page)
-                        .map(String::as_str)
-                        .unwrap_or("");
+                    let target_text = norm_pages.get(&row_page).map(String::as_str).unwrap_or("");
                     if !target_text.contains(&norm_q) {
                         quote_failed += 1;
                         errors.push(format!(
@@ -1293,7 +1313,12 @@ pub fn verify_budget_extraction(
         for (col, &expected_tot) in &printed_gt {
             let obs_tot = round4(*column_sums.get(col).unwrap_or(&0.0));
             column_sums.insert(col.clone(), obs_tot);
-            if !within_tol(obs_tot, expected_tot, opts.abs_tolerance, opts.rel_tolerance) {
+            if !within_tol(
+                obs_tot,
+                expected_tot,
+                opts.abs_tolerance,
+                opts.rel_tolerance,
+            ) {
                 gt_mismatches.push(format!(
                     "{col}: sum={obs_tot:.2} != printed_grand_total={expected_tot:.2}"
                 ));
@@ -1313,7 +1338,14 @@ pub fn verify_budget_extraction(
     if horizontal_checked > 0 {
         checks.insert(
             "horizontal_row_totals".into(),
-            Value::String(if horizontal_failed > 0 { "fail" } else { "pass" }.into()),
+            Value::String(
+                if horizontal_failed > 0 {
+                    "fail"
+                } else {
+                    "pass"
+                }
+                .into(),
+            ),
         );
     }
 
@@ -1620,7 +1652,10 @@ pub fn verify_document_extraction(
                 .filter(|h| !is_meaningful_header(h))
                 .collect();
             if !invalid_headers.is_empty() {
-                checks.insert("column_headers_anchored".into(), Value::String("fail".into()));
+                checks.insert(
+                    "column_headers_anchored".into(),
+                    Value::String("fail".into()),
+                );
                 errors.push(format!(
                     "Column header(s) must contain alphanumeric text, not punctuation-only strings: {}.",
                     invalid_headers.iter().take(3).copied().collect::<Vec<_>>().join(", ")
@@ -1637,13 +1672,24 @@ pub fn verify_document_extraction(
                     .filter(|h| !combined_norm.contains(&norm_text(h)))
                     .collect();
                 if !missing.is_empty() {
-                    checks.insert("column_headers_anchored".into(), Value::String("fail".into()));
+                    checks.insert(
+                        "column_headers_anchored".into(),
+                        Value::String("fail".into()),
+                    );
                     errors.push(format!(
                         "Quoted column_headers not found verbatim in document text: {}.",
-                        missing.iter().take(3).copied().collect::<Vec<_>>().join(", ")
+                        missing
+                            .iter()
+                            .take(3)
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 } else {
-                    checks.insert("column_headers_anchored".into(), Value::String("pass".into()));
+                    checks.insert(
+                        "column_headers_anchored".into(),
+                        Value::String("pass".into()),
+                    );
                 }
             }
         }
@@ -1651,7 +1697,10 @@ pub fn verify_document_extraction(
 
     // Optional printed_grand_total check
     let mut printed_gt: BTreeMap<String, f64> = BTreeMap::new();
-    if let Some(raw_gt) = sub_obj.get("printed_grand_total").and_then(Value::as_object) {
+    if let Some(raw_gt) = sub_obj
+        .get("printed_grand_total")
+        .and_then(Value::as_object)
+    {
         for (k, v) in raw_gt {
             let col = k.trim();
             if col.is_empty() {
@@ -1716,7 +1765,8 @@ pub fn verify_document_extraction(
     };
 
     let num_fields_set: HashSet<&str> = opts.numeric_fields.iter().map(String::as_str).collect();
-    let mut column_sums: BTreeMap<String, f64> = printed_gt.keys().map(|c| (c.clone(), 0.0)).collect();
+    let mut column_sums: BTreeMap<String, f64> =
+        printed_gt.keys().map(|c| (c.clone(), 0.0)).collect();
     let mut seen_quotes: HashSet<(usize, String)> = HashSet::new();
     let mut quote_checked = 0usize;
     let mut quote_failed = 0usize;
@@ -1856,7 +1906,9 @@ pub fn verify_document_extraction(
         if !raw_unit_str.is_empty() {
             match try_unit_to_inr_multiplier(&raw_unit_str) {
                 None => {
-                    if row_nums.contains_key("amount_printed") || row_nums.contains_key("amount_inr") {
+                    if row_nums.contains_key("amount_printed")
+                        || row_nums.contains_key("amount_inr")
+                    {
                         errors.push(format!(
                             "rows[{idx}].unit ({raw_unit_str:?}) is not a recognized Indian currency unit (use printed unit such as crore, lakh, thousand, million, billion, rupees, Rs, or ₹)."
                         ));
@@ -1874,8 +1926,8 @@ pub fn verify_document_extraction(
                                 .checked_sub(1)
                                 .and_then(|prev| page_header_scale_mults.get(&prev))
                                 .is_some_and(|s| s.contains(&mult_bits));
-                            let doc_ok =
-                                doc_header_scales.len() == 1 && doc_header_scales.contains(&mult_bits);
+                            let doc_ok = doc_header_scales.len() == 1
+                                && doc_header_scales.contains(&mult_bits);
                             unit_scale_grounded = prev_ok || doc_ok;
                         }
                         if !unit_scale_grounded {
@@ -1890,12 +1942,8 @@ pub fn verify_document_extraction(
                         seen_row_unit_mults.insert(u_mult.to_bits());
                         let expected_inr = round2(amt_printed * u_mult);
                         if let Some(&amt_inr) = row_nums.get("amount_inr") {
-                            if !within_tol(
-                                amt_inr,
-                                expected_inr,
-                                opts.abs_tolerance.max(1.0),
-                                1e-4,
-                            ) {
+                            if !within_tol(amt_inr, expected_inr, opts.abs_tolerance.max(1.0), 1e-4)
+                            {
                                 errors.push(format!(
                                     "rows[{idx}].amount_inr={amt_inr} does not match amount_printed={amt_printed} * unit({raw_unit_str:?}) = {expected_inr}."
                                 ));
@@ -1971,19 +2019,30 @@ pub fn verify_document_extraction(
                             grounded_failed += 1;
                             errors.push(format!(
                                 "rows[{idx}] figure(s) not printed on page {r_page}: {}.",
-                                missing_on_page.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                                missing_on_page
+                                    .iter()
+                                    .take(3)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             ));
                         } else if !missing_in_quote.is_empty() {
                             grounded_failed += 1;
                             errors.push(format!(
                                 "rows[{idx}] figure(s) not present in verbatim_quote: {}.",
-                                missing_in_quote.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                                missing_in_quote
+                                    .iter()
+                                    .take(3)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             ));
                         }
                     }
 
                     // Ground label and string required_fields against quote/page text
-                    let mut str_fields_to_check: Vec<(&str, &str)> = vec![("label", label.as_str())];
+                    let mut str_fields_to_check: Vec<(&str, &str)> =
+                        vec![("label", label.as_str())];
                     for rf in &opts.required_fields {
                         if rf == "label"
                             || row_nums.contains_key(rf)
@@ -2003,7 +2062,8 @@ pub fn verify_document_extraction(
                         if nf.len() < 3 || norm_q.contains(&nf) {
                             continue;
                         }
-                        let words: Vec<&str> = nf.split_whitespace().filter(|w| w.len() >= 3).collect();
+                        let words: Vec<&str> =
+                            nf.split_whitespace().filter(|w| w.len() >= 3).collect();
                         if words.is_empty() {
                             continue;
                         }
@@ -2060,7 +2120,12 @@ pub fn verify_document_extraction(
         let mut gt_mismatches = Vec::new();
         for (col, expected_tot) in &target_gt {
             let obs_tot = *column_sums.get(col).unwrap_or(&0.0);
-            if !within_tol(obs_tot, *expected_tot, opts.abs_tolerance, opts.rel_tolerance) {
+            if !within_tol(
+                obs_tot,
+                *expected_tot,
+                opts.abs_tolerance,
+                opts.rel_tolerance,
+            ) {
                 gt_mismatches.push(format!(
                     "{col}: sum={obs_tot:.2} != printed_grand_total={expected_tot:.2}"
                 ));
@@ -2210,11 +2275,22 @@ mod tests {
         }
 
         // Genuine crore / million / billion contexts ground cleanly
-        assert!(extract_scale_multipliers_in_text("Statement (Rs. in Cr.)").contains(&10_000_000.0_f64.to_bits()));
-        assert!(extract_scale_multipliers_in_text("Expenditure Rs. 12.50 Cr.").contains(&10_000_000.0_f64.to_bits()));
-        assert!(extract_scale_multipliers_in_text("Potka PHC | Sanctioned: 12.50 Cr").contains(&10_000_000.0_f64.to_bits()));
-        assert!(extract_scale_multipliers_in_text("Statement (Rs. in Millions)").contains(&1_000_000.0_f64.to_bits()));
-        assert!(extract_scale_multipliers_in_text("Summary (INR billion)").contains(&1_000_000_000.0_f64.to_bits()));
+        assert!(extract_scale_multipliers_in_text("Statement (Rs. in Cr.)")
+            .contains(&10_000_000.0_f64.to_bits()));
+        assert!(
+            extract_scale_multipliers_in_text("Expenditure Rs. 12.50 Cr.")
+                .contains(&10_000_000.0_f64.to_bits())
+        );
+        assert!(
+            extract_scale_multipliers_in_text("Potka PHC | Sanctioned: 12.50 Cr")
+                .contains(&10_000_000.0_f64.to_bits())
+        );
+        assert!(
+            extract_scale_multipliers_in_text("Statement (Rs. in Millions)")
+                .contains(&1_000_000.0_f64.to_bits())
+        );
+        assert!(extract_scale_multipliers_in_text("Summary (INR billion)")
+            .contains(&1_000_000_000.0_f64.to_bits()));
     }
 
     #[test]
@@ -2238,13 +2314,19 @@ mod tests {
             &mut errors,
         );
         assert_eq!(acc, Some(0.5));
-        assert_eq!(checks.get("golden_calibration").and_then(Value::as_str), Some("fail"));
+        assert_eq!(
+            checks.get("golden_calibration").and_then(Value::as_str),
+            Some("fail")
+        );
     }
 
     #[test]
     fn tight_amount_inr_tolerance_and_string_amount_verification() {
         let mut pages = BTreeMap::new();
-        pages.insert(1, "Table 1 (Rs. in crores): Scheme Alpha allocated 50.00 crore in FY2024-25".into());
+        pages.insert(
+            1,
+            "Table 1 (Rs. in crores): Scheme Alpha allocated 50.00 crore in FY2024-25".into(),
+        );
         let bad_sub = json!({
             "document_sha256": SHA_A,
             "page": 1,
@@ -2259,8 +2341,14 @@ mod tests {
         });
         let ctx = json!({"document_type": "audit_report", "expected_sha256": SHA_A});
         let res = verify_document_extraction(&bad_sub, &pages, &ctx);
-        assert!(!res.accepted, "0.4% error exceeds tight 1e-4 amount_inr tolerance");
-        assert!(res.errors.iter().any(|e| e.contains("does not match amount_printed")));
+        assert!(
+            !res.accepted,
+            "0.4% error exceeds tight 1e-4 amount_inr tolerance"
+        );
+        assert!(res
+            .errors
+            .iter()
+            .any(|e| e.contains("does not match amount_printed")));
     }
 
     #[test]
@@ -2284,9 +2372,13 @@ mod tests {
                 "verbatim_quote": "1. Road Works 100.00 2. Bridge Works 200.00"
             }]
         });
-        let res_mix = verify_budget_extraction(&mix_sub, &pages, &json!({"expected_sha256": SHA_A}));
+        let res_mix =
+            verify_budget_extraction(&mix_sub, &pages, &json!({"expected_sha256": SHA_A}));
         assert!(!res_mix.accepted);
-        assert!(res_mix.errors.iter().any(|e| e.contains("cross-line figure mixing")));
+        assert!(res_mix
+            .errors
+            .iter()
+            .any(|e| e.contains("cross-line figure mixing")));
 
         // Punctuation-only column headers
         let punct_sub = json!({
@@ -2301,7 +2393,8 @@ mod tests {
                 "verbatim_quote": "1. Road Works 100.00"
             }]
         });
-        let res_p = verify_budget_extraction(&punct_sub, &pages, &json!({"expected_sha256": SHA_A}));
+        let res_p =
+            verify_budget_extraction(&punct_sub, &pages, &json!({"expected_sha256": SHA_A}));
         assert!(!res_p.accepted);
         assert!(res_p.errors.iter().any(|e| e.contains("punctuation-only")));
 
@@ -2316,9 +2409,16 @@ mod tests {
                 {"page": 1, "label": "Bridge Works", "be": 100.0, "verbatim_quote": "1. Road Works 100.00"}
             ]
         });
-        let res_dup = verify_budget_extraction(&dup_scan, &BTreeMap::new(), &json!({"expected_sha256": SHA_A}));
+        let res_dup = verify_budget_extraction(
+            &dup_scan,
+            &BTreeMap::new(),
+            &json!({"expected_sha256": SHA_A}),
+        );
         assert!(!res_dup.accepted);
-        assert!(res_dup.errors.iter().any(|e| e.contains("duplicates verbatim_quote")));
+        assert!(res_dup
+            .errors
+            .iter()
+            .any(|e| e.contains("duplicates verbatim_quote")));
 
         // NUL-only required field on SBE rejected via verify_document_extraction + comma-formatted expected_grand_total
         let nul_sbe = json!({
@@ -2339,6 +2439,9 @@ mod tests {
         });
         let res_nul = verify_document_extraction(&nul_sbe, &pages, &ctx_sbe);
         assert!(!res_nul.accepted);
-        assert!(res_nul.errors.iter().any(|e| e.contains("missing required field 'scheme_code'")));
+        assert!(res_nul
+            .errors
+            .iter()
+            .any(|e| e.contains("missing required field 'scheme_code'")));
     }
 }

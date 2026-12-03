@@ -462,13 +462,16 @@ pub fn with_handle_suffix(base: &str, suffix: &str) -> String {
         clean_suffix_cow.into_owned()
     };
     let clean_base = sanitize_handle(base).unwrap_or_else(|| "civic".to_string());
-    let max_base_len = MAX_HANDLE_LEN
-        .saturating_sub(1 + clean_suffix.len())
-        .max(1);
+    let max_base_len = MAX_HANDLE_LEN.saturating_sub(1 + clean_suffix.len()).max(1);
     let mut trimmed = clean_base[..clean_base.len().min(max_base_len)]
         .trim_end_matches(['-', '_'])
         .to_string();
-    if trimmed.is_empty() || !trimmed.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
         trimmed = "civic"[.."civic".len().min(max_base_len)].to_string();
     }
     let candidate = format!("{trimmed}-{clean_suffix}");
@@ -484,9 +487,18 @@ mod tests {
 
     #[test]
     fn sanitize_handle_is_idempotent_and_rejects_reserved_and_generic() {
-        assert_eq!(sanitize_handle("@Piyush_Boda"), Some("piyush-boda".to_string()));
-        assert_eq!(sanitize_handle("piyush-boda"), Some("piyush-boda".to_string()));
-        assert_eq!(sanitize_handle("  José García  "), Some("jose-garcia".to_string()));
+        assert_eq!(
+            sanitize_handle("@Piyush_Boda"),
+            Some("piyush-boda".to_string())
+        );
+        assert_eq!(
+            sanitize_handle("piyush-boda"),
+            Some("piyush-boda".to_string())
+        );
+        assert_eq!(
+            sanitize_handle("  José García  "),
+            Some("jose-garcia".to_string())
+        );
         assert_eq!(sanitize_handle("dependabot[bot]"), None);
         assert_eq!(sanitize_handle("admin"), None);
         assert_eq!(sanitize_handle("AIWATCHDOGS"), None);
@@ -496,7 +508,12 @@ mod tests {
         assert_eq!(sanitize_handle("codex"), None);
         assert_eq!(sanitize_handle("a"), None);
 
-        for raw in ["Civic Auditor 01", "@alice.dev", "  bob--smith  ", "very-long-contributor-handle-exceeding-32-chars"] {
+        for raw in [
+            "Civic Auditor 01",
+            "@alice.dev",
+            "  bob--smith  ",
+            "very-long-contributor-handle-exceeding-32-chars",
+        ] {
             if let Some(first) = sanitize_handle(raw) {
                 assert_eq!(sanitize_handle(&first), Some(first.clone()));
                 assert!(is_valid_handle(&first));
@@ -507,7 +524,10 @@ mod tests {
     #[test]
     fn parses_gh_auth_status_and_git_config() {
         let gh_out = "github.com\n  ✓ Logged in to github.com account alice-dev (keyring)\n  - Active account: false\n  ✓ Logged in to github.com account bob-civic (keyring)\n  - Active account: true\n";
-        assert_eq!(parse_gh_auth_status_user(gh_out).as_deref(), Some("bob-civic"));
+        assert_eq!(
+            parse_gh_auth_status_user(gh_out).as_deref(),
+            Some("bob-civic")
+        );
 
         let gitcfg = "[user]\n  name = Civic Auditor # comment\n  email = \"12345+civic-user@users.noreply.github.com\"\n[github]\n  user = civic-user\n";
         assert_eq!(parse_git_config_value(gitcfg, "github.user"), "civic-user");

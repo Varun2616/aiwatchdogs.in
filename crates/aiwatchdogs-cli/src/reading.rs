@@ -144,7 +144,8 @@ fn build_fenced_retry_block(
     if lines.is_empty() {
         return (String::new(), None);
     }
-    let (wrapped, nonce) = wrap_untrusted_data_block("UNTRUSTED_VERIFIER_FEEDBACK", &lines.join("\n"));
+    let (wrapped, nonce) =
+        wrap_untrusted_data_block("UNTRUSTED_VERIFIER_FEEDBACK", &lines.join("\n"));
     (wrapped, Some(nonce))
 }
 
@@ -182,8 +183,16 @@ fn format_untrusted_metadata_block(
         }
     };
     insert_str("title", task.get("title"), None);
-    insert_str("official_publisher", payload.get("official_publisher"), None);
-    insert_str("audit_question", reading_ctx.get("audit_question"), Some(600));
+    insert_str(
+        "official_publisher",
+        payload.get("official_publisher"),
+        None,
+    );
+    insert_str(
+        "audit_question",
+        reading_ctx.get("audit_question"),
+        Some(600),
+    );
     insert_str("extraction_goal", reading_ctx.get("extraction_goal"), None);
     insert_str("relevance_quote", reading_ctx.get("relevance_quote"), None);
     if meta.is_empty() {
@@ -415,7 +424,10 @@ pub fn build_budget_reading_prompt(
             .map(|(k, v)| (k.clone(), json!(v)))
             .collect()
     } else {
-        column_keys.iter().map(|k| (k.clone(), json!(0.0))).collect()
+        column_keys
+            .iter()
+            .map(|k| (k.clone(), json!(0.0)))
+            .collect()
     };
 
     let schema_example = json!({
@@ -551,9 +563,13 @@ pub fn build_generalized_reading_prompt(
     sample_row.insert("label".into(), json!("<record label from text>"));
     for rf in &req_fields {
         let is_num = num_fields.iter().any(|nf| nf == rf);
-        sample_row
-            .entry(rf.clone())
-            .or_insert_with(|| if is_num { json!(0.0) } else { json!(format!("<{rf}>")) });
+        sample_row.entry(rf.clone()).or_insert_with(|| {
+            if is_num {
+                json!(0.0)
+            } else {
+                json!(format!("<{rf}>"))
+            }
+        });
     }
     for nf in &num_fields {
         sample_row.entry(nf.clone()).or_insert_with(|| json!(0.0));
@@ -823,14 +839,8 @@ where
             }
             Err(err @ ProviderError::Transient { .. }) => {
                 if err.was_billed_http_200() && is_paid_provider(provider_cfg) {
-                    let fallback_cost = calculate_actual_cost_usd(
-                        provider_cfg,
-                        None,
-                        None,
-                        true,
-                        None,
-                        est_cost,
-                    );
+                    let fallback_cost =
+                        calculate_actual_cost_usd(provider_cfg, None, None, true, None, est_cost);
                     let _ = budget_tracker.reconcile_call(
                         provider_cfg,
                         reservation_id.as_deref(),
@@ -851,14 +861,8 @@ where
             }
             Err(err) => {
                 if err.was_billed_http_200() && is_paid_provider(provider_cfg) {
-                    let fallback_cost = calculate_actual_cost_usd(
-                        provider_cfg,
-                        None,
-                        None,
-                        true,
-                        None,
-                        est_cost,
-                    );
+                    let fallback_cost =
+                        calculate_actual_cost_usd(provider_cfg, None, None, true, None, est_cost);
                     total_cost += budget_tracker.reconcile_call(
                         provider_cfg,
                         reservation_id.as_deref(),
@@ -907,7 +911,8 @@ where
         }
 
         let sub_val = Value::Object(parsed);
-        let vres = verify_document_extraction(&sub_val, page_texts, &Value::Object(verify_ctx.clone()));
+        let vres =
+            verify_document_extraction(&sub_val, page_texts, &Value::Object(verify_ctx.clone()));
         if vres.accepted {
             return Ok((
                 sub_val,
@@ -938,10 +943,7 @@ where
 // ============================================================================
 
 fn pdftoppm_available() -> bool {
-    Command::new("pdftoppm")
-        .arg("-v")
-        .output()
-        .is_ok()
+    Command::new("pdftoppm").arg("-v").output().is_ok()
 }
 
 /// Render selected PDF pages to private `0600` PNG files via Poppler's `pdftoppm`.
@@ -1221,9 +1223,13 @@ pub fn build_coding_agent_reading_bundle(
     }
     for rf in &req_fields {
         let is_num = num_fields.iter().any(|nf| nf == rf);
-        sample_row
-            .entry(rf.clone())
-            .or_insert_with(|| if is_num { json!(0.0) } else { json!(format!("<{rf}>")) });
+        sample_row.entry(rf.clone()).or_insert_with(|| {
+            if is_num {
+                json!(0.0)
+            } else {
+                json!(format!("<{rf}>"))
+            }
+        });
     }
     for k in &col_keys {
         sample_row.entry(k.clone()).or_insert_with(|| json!(0.0));
@@ -1381,14 +1387,35 @@ pub fn build_coding_agent_swarm_bundle(
     ]);
 
     let mut common = Map::new();
-    common.insert("lease_id".into(), lease.get("lease_id").cloned().unwrap_or(Value::Null));
-    common.insert("lease_expires_at".into(), lease.get("lease_expires_at").cloned().unwrap_or(Value::Null));
-    common.insert("task_id".into(), task.get("id").cloned().unwrap_or(Value::Null));
+    common.insert(
+        "lease_id".into(),
+        lease.get("lease_id").cloned().unwrap_or(Value::Null),
+    );
+    common.insert(
+        "lease_expires_at".into(),
+        lease
+            .get("lease_expires_at")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    common.insert(
+        "task_id".into(),
+        task.get("id").cloned().unwrap_or(Value::Null),
+    );
     common.insert("task_type".into(), Value::String(task_type.clone()));
     common.insert("methodology_code".into(), Value::String(method.clone()));
-    common.insert("mission_slug".into(), task.get("mission_slug").cloned().unwrap_or(Value::Null));
-    common.insert("title".into(), task.get("title").cloned().unwrap_or(Value::Null));
-    common.insert("instructions".into(), task.get("instructions").cloned().unwrap_or(Value::Null));
+    common.insert(
+        "mission_slug".into(),
+        task.get("mission_slug").cloned().unwrap_or(Value::Null),
+    );
+    common.insert(
+        "title".into(),
+        task.get("title").cloned().unwrap_or(Value::Null),
+    );
+    common.insert(
+        "instructions".into(),
+        task.get("instructions").cloned().unwrap_or(Value::Null),
+    );
     common.insert("safety_rules".into(), safety_rules);
 
     if method == "S1" {
@@ -1432,11 +1459,17 @@ pub fn build_coding_agent_swarm_bundle(
         common.insert("discovery_context".into(), Value::Object(disc_ctx));
         common.insert(
             "official_publisher".into(),
-            payload.get("official_publisher").cloned().unwrap_or(Value::Null),
+            payload
+                .get("official_publisher")
+                .cloned()
+                .unwrap_or(Value::Null),
         );
         common.insert(
             "source_landing_page".into(),
-            payload.get("source_landing_page").cloned().unwrap_or(Value::Null),
+            payload
+                .get("source_landing_page")
+                .cloned()
+                .unwrap_or(Value::Null),
         );
         common.insert(
             "helper_command".into(),
@@ -1523,7 +1556,9 @@ pub fn build_coding_agent_swarm_bundle(
         };
         common.insert(
             "title".into(),
-            json!(format!("Peer-verify finding {fid_label} (see finding_to_verify.title)")),
+            json!(format!(
+                "Peer-verify finding {fid_label} (see finding_to_verify.title)"
+            )),
         );
         common.insert("stage".into(), json!("X1_peer_verify"));
         common.insert(
@@ -1536,7 +1571,11 @@ pub fn build_coding_agent_swarm_bundle(
         );
         common.insert(
             "untrusted_fields".into(),
-            json!(["untrusted_source_metadata", "finding_to_verify", "verified_readings"]),
+            json!([
+                "untrusted_source_metadata",
+                "finding_to_verify",
+                "verified_readings"
+            ]),
         );
         common.insert("untrusted_source_metadata".into(), untrusted_pv_meta);
         common.insert(
@@ -1645,10 +1684,7 @@ pub fn build_coding_agent_swarm_bundle(
     common.insert("stage".into(), json!("X1_cross_check"));
     common.insert("untrusted_fields".into(), json!(["verified_readings"]));
     common.insert("cross_check_context".into(), Value::Object(cc_ctx));
-    common.insert(
-        "verified_readings".into(),
-        Value::Array(unwrapped_readings),
-    );
+    common.insert("verified_readings".into(), Value::Array(unwrapped_readings));
     common.insert(
         "submission_template_finding".into(),
         json!({
@@ -1702,7 +1738,10 @@ mod tests {
             "bare filename must resolve to a path with non-empty parent, got {}",
             resolved.display()
         );
-        assert_eq!(resolved.file_name().and_then(|s| s.to_str()), Some("bundle.json"));
+        assert_eq!(
+            resolved.file_name().and_then(|s| s.to_str()),
+            Some("bundle.json")
+        );
     }
 
     #[test]
@@ -1764,7 +1803,10 @@ mod tests {
             pv_bundle["untrusted_source_metadata"]["finding_title"],
             "Verified capital underspend in Demand 1"
         );
-        assert_eq!(pv_bundle["verified_readings"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            pv_bundle["verified_readings"].as_array().map(Vec::len),
+            Some(1)
+        );
         assert_eq!(
             pv_bundle["submission_template"]["verification"]["ruleset_version"],
             "X1-v3"
@@ -1795,9 +1837,13 @@ mod tests {
             None,
         );
         assert_eq!(cc_bundle["stage"], "X1_cross_check");
-        assert_eq!(cc_bundle["verified_readings"].as_array().map(Vec::len), Some(1));
         assert_eq!(
-            cc_bundle["submission_template_finding"]["finding"]["evidence_quotes"][0]["reading_task_id"],
+            cc_bundle["verified_readings"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            cc_bundle["submission_template_finding"]["finding"]["evidence_quotes"][0]
+                ["reading_task_id"],
             "tsk-r1-001"
         );
     }

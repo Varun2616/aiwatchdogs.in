@@ -200,11 +200,7 @@ impl DeskService {
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or(&slug);
-            let summary = pf
-                .data
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let summary = pf.data.get("summary").and_then(Value::as_str).unwrap_or("");
             let pillar = pf
                 .data
                 .get("pillar")
@@ -230,11 +226,7 @@ impl DeskService {
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("active");
-            let priority = pf
-                .data
-                .get("priority")
-                .and_then(Value::as_i64)
-                .unwrap_or(5);
+            let priority = pf.data.get("priority").and_then(Value::as_i64).unwrap_or(5);
             let posted_by = pf.data.get("posted_by").and_then(Value::as_object);
             let pb_name = posted_by
                 .and_then(|o| o.get("name"))
@@ -253,11 +245,7 @@ impl DeskService {
                 .get("statutory_anchors")
                 .cloned()
                 .unwrap_or_else(|| json!([]));
-            let sources = pf
-                .data
-                .get("sources")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
+            let sources = pf.data.get("sources").cloned().unwrap_or_else(|| json!([]));
             let scope_obj = json!({
                 "scope": pf.data.get("scope").cloned().unwrap_or_else(|| json!([])),
                 "out_of_scope": pf.data.get("out_of_scope").cloned().unwrap_or_else(|| json!([])),
@@ -288,26 +276,41 @@ impl DeskService {
                 let old_mid = project_mission_id(&old_slug);
                 if old_mid != mid {
                     let old_exists = tx
-                        .query_opt("SELECT id FROM missions WHERE id = ?", &[DbValue::from(old_mid.as_str())])
+                        .query_opt(
+                            "SELECT id FROM missions WHERE id = ?",
+                            &[DbValue::from(old_mid.as_str())],
+                        )
                         .await?;
                     let new_exists = tx
-                        .query_opt("SELECT id FROM missions WHERE id = ?", &[DbValue::from(mid.as_str())])
+                        .query_opt(
+                            "SELECT id FROM missions WHERE id = ?",
+                            &[DbValue::from(mid.as_str())],
+                        )
                         .await?;
                     if old_exists.is_some() && new_exists.is_none() {
                         // Rename slug in place before upsert, updating tasks.mission_slug and findings.mission_slug
                         tx.execute(
                             "UPDATE missions SET slug = ? WHERE id = ?",
-                            &[DbValue::from(slug.as_str()), DbValue::from(old_mid.as_str())],
+                            &[
+                                DbValue::from(slug.as_str()),
+                                DbValue::from(old_mid.as_str()),
+                            ],
                         )
                         .await?;
                         tx.execute(
                             "UPDATE tasks SET mission_slug = ? WHERE mission_id = ?",
-                            &[DbValue::from(slug.as_str()), DbValue::from(old_mid.as_str())],
+                            &[
+                                DbValue::from(slug.as_str()),
+                                DbValue::from(old_mid.as_str()),
+                            ],
                         )
                         .await?;
                         tx.execute(
                             "UPDATE findings SET mission_slug = ? WHERE mission_id = ?",
-                            &[DbValue::from(slug.as_str()), DbValue::from(old_mid.as_str())],
+                            &[
+                                DbValue::from(slug.as_str()),
+                                DbValue::from(old_mid.as_str()),
+                            ],
                         )
                         .await?;
                     }
@@ -368,7 +371,10 @@ impl DeskService {
 
             // Resolve actual mission_id (in case of adopted rename)
             let actual_mid = tx
-                .query_opt("SELECT id FROM missions WHERE slug = ?", &[DbValue::from(slug.as_str())])
+                .query_opt(
+                    "SELECT id FROM missions WHERE slug = ?",
+                    &[DbValue::from(slug.as_str())],
+                )
                 .await?
                 .map(|r| r.get_str("id"))
                 .unwrap_or_else(|| mid.clone());
@@ -403,7 +409,8 @@ impl DeskService {
                     let src_hash = compute_sha256(format!("{slug}|{s_url}|{s_name}").as_bytes());
                     let src_slug = format!("{slug}-src-{}-{}", sidx + 1, &src_hash[..8]);
                     let src_id = format!("src-{}", &src_hash[..12]);
-                    let s_notes = format!("Official source declared in project '{title}' ({slug}).");
+                    let s_notes =
+                        format!("Official source declared in project '{title}' ({slug}).");
                     tx.execute(
                         "INSERT INTO public_sources (\
                             id, slug, name, pillar, authority, base_url, \
@@ -477,7 +484,8 @@ impl DeskService {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let mut manifest_task_ids: HashSet<String> = HashSet::with_capacity(manifest_tasks.len());
+            let mut manifest_task_ids: HashSet<String> =
+                HashSet::with_capacity(manifest_tasks.len());
             let mut pending_inserts: Vec<[DbValue; 16]> = Vec::new();
 
             for t in &manifest_tasks {
@@ -509,7 +517,10 @@ impl DeskService {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let est_tokens = t.get("estimated_tokens").and_then(Value::as_i64);
-                let est_basis = t.get("estimate_basis").and_then(Value::as_str).unwrap_or("");
+                let est_basis = t
+                    .get("estimate_basis")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let mut t_payload = t.get("payload").cloned().unwrap_or_else(|| json!({}));
 
                 // UB1 stage-aware filtering of completed lines
@@ -806,5 +817,4 @@ impl DeskService {
             "tasks_upserted": total_tasks_upserted,
         }))
     }
-
 }

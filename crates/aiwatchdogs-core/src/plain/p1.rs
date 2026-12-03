@@ -22,7 +22,16 @@ const PCT_MAX: f64 = 100_000.0;
 const CAPF: &str = "Central Armed Police Forces";
 
 const NOT_TEXT: &[&str] = &[
-    "none", "nan", "null", "inf", "true", "false", "n/a", "na", "unknown", "unspecified",
+    "none",
+    "nan",
+    "null",
+    "inf",
+    "true",
+    "false",
+    "n/a",
+    "na",
+    "unknown",
+    "unspecified",
 ];
 const FIGURES: &[&str] = &["be", "be_next", "re", "actual", "be_of_actual_year"];
 
@@ -154,7 +163,9 @@ fn headline_name(entity: &str, line_key: &str) -> String {
     if char_len(entity) <= LONG_NAME {
         return entity.to_string();
     }
-    let mut short = paren_after_comma_re().replace_all(entity, "($1)").into_owned();
+    let mut short = paren_after_comma_re()
+        .replace_all(entity, "($1)")
+        .into_owned();
     if line_key.contains("capf") {
         short = short.replace(CAPF, "CAPFs");
     }
@@ -276,7 +287,16 @@ fn fmt_exact_crore(val: f64) -> String {
 }
 
 fn adds_up(a_val: f64, b_val: f64, diff_inr: f64, exact_precision: bool) -> bool {
-    let shown = |v: f64| round_to(v, if exact_precision || v.abs() < 100.0 { 2 } else { 0 });
+    let shown = |v: f64| {
+        round_to(
+            v,
+            if exact_precision || v.abs() < 100.0 {
+                2
+            } else {
+                0
+            },
+        )
+    };
     ((shown(a_val) - shown(b_val)).abs() - shown(diff_inr / 1e7)).abs() <= 0.5
 }
 
@@ -325,8 +345,15 @@ fn render_equal(
     };
     let headline = choose_headline(
         head_name,
-        &join_parts(&[&budget, &for_year, "unchanged at the revised estimate stage"]),
-        &format!("{} unchanged at revised stage", join_parts(&[year, &budget])),
+        &join_parts(&[
+            &budget,
+            &for_year,
+            "unchanged at the revised estimate stage",
+        ]),
+        &format!(
+            "{} unchanged at revised stage",
+            join_parts(&[year, &budget])
+        ),
         "",
     );
     let mut brief = format!(
@@ -385,7 +412,12 @@ pub fn render(finding: &Value) -> (String, String) {
     let summary_str = text_val(finding.get("summary"));
     let (mut summary_a, mut summary_b) = summary_years_re()
         .captures(&summary_str)
-        .and_then(|c| Some((c.get(1)?.as_str().to_string(), c.get(2)?.as_str().to_string())))
+        .and_then(|c| {
+            Some((
+                c.get(1)?.as_str().to_string(),
+                c.get(2)?.as_str().to_string(),
+            ))
+        })
         .unwrap_or_default();
     if !year.is_empty() && !summary_a.is_empty() && summary_a != year {
         summary_a.clear();
@@ -516,8 +548,15 @@ pub fn render(finding: &Value) -> (String, String) {
     if a_name == "actual" && b_name == "be_of_actual_year" {
         let headline = choose_headline(
             &head_name,
-            &join_parts(&[&spending, &in_year, &format!("was {pct_text} {above} budget")]),
-            &format!("{} {pct_text} {above} budget", join_parts(&[&year, &spending])),
+            &join_parts(&[
+                &spending,
+                &in_year,
+                &format!("was {pct_text} {above} budget"),
+            ]),
+            &format!(
+                "{} {pct_text} {above} budget",
+                join_parts(&[&year, &spending])
+            ),
             "",
         );
         let in_y_sp = if in_year.is_empty() {
@@ -613,7 +652,11 @@ pub fn render(finding: &Value) -> (String, String) {
     let verb = if a_name == "be_next" { "set" } else { "is" };
     let headline = choose_headline(
         &head_name,
-        &join_parts(&[&budget, &for_year, &format!("{verb} {pct_text} {above} {base_head}")]),
+        &join_parts(&[
+            &budget,
+            &for_year,
+            &format!("{verb} {pct_text} {above} {base_head}"),
+        ]),
         &format!("{year_budget} {pct_text} {above} {base_head}"),
         &format!("{year_budget} {pct_text} {above} {base_tight}"),
     );

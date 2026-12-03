@@ -401,7 +401,10 @@ pub fn get_engine_fingerprint(
 
     let mut core_map = Map::new();
     core_map.insert("methodology_code".into(), Value::String(norm_code));
-    core_map.insert("engine_version".into(), Value::String(ENGINE_VERSION.into()));
+    core_map.insert(
+        "engine_version".into(),
+        Value::String(ENGINE_VERSION.into()),
+    );
     core_map.insert(
         "ruleset_version".into(),
         Value::String(entry.ruleset_version.into()),
@@ -414,9 +417,7 @@ pub fn get_engine_fingerprint(
     core_map.insert("config_hash".into(), Value::String(config_hash));
     core_map.insert(
         "as_of_date".into(),
-        normalized_as_of
-            .map(Value::String)
-            .unwrap_or(Value::Null),
+        normalized_as_of.map(Value::String).unwrap_or(Value::Null),
     );
 
     let core_json = canonical_json_string(&Value::Object(core_map.clone()));
@@ -548,8 +549,7 @@ pub fn run_engine(
     let mut effective_ctx = Context::new();
     for (k, v) in ctx {
         let strip = STRIPPED_ENGINE_CTX_KEYS.contains(&k.as_str())
-            && !(keep_secondary_url
-                && (k == "secondary_url" || k == "secondary_dataset_url"));
+            && !(keep_secondary_url && (k == "secondary_url" || k == "secondary_dataset_url"));
         if !strip {
             effective_ctx.insert(k.clone(), v.clone());
         }
@@ -568,13 +568,10 @@ pub fn run_engine(
         verified_leads.push(sanitize_and_lint_lead(lead, ruleset_version)?);
     }
 
-    let resolved_as_of = normalized_as_of
-        .or_else(|| normalize_as_of_date_val(output.engine_meta.get("as_of_date")));
-    let fingerprint = get_engine_fingerprint(
-        &norm_code,
-        &effective_ctx,
-        resolved_as_of.as_deref(),
-    )?;
+    let resolved_as_of =
+        normalized_as_of.or_else(|| normalize_as_of_date_val(output.engine_meta.get("as_of_date")));
+    let fingerprint =
+        get_engine_fingerprint(&norm_code, &effective_ctx, resolved_as_of.as_deref())?;
     let script_hash = fingerprint
         .get("combined_hash")
         .and_then(Value::as_str)
@@ -635,7 +632,11 @@ mod tests {
     #[test]
     fn list_engines_returns_all_19_and_supported_matches_17() {
         let engines = list_engines();
-        assert_eq!(engines.len(), 19, "Expected 17 deterministic + W1 + R1 = 19 engines");
+        assert_eq!(
+            engines.len(),
+            19,
+            "Expected 17 deterministic + W1 + R1 = 19 engines"
+        );
         assert!(engines.iter().any(|e| e.code == "W1"));
         assert!(engines.iter().any(|e| e.code == "R1"));
         assert!(is_supported_methodology("UB1"));
@@ -674,11 +675,20 @@ mod tests {
 
         let pre_hash = get_engine_script_hash("P1", &ctx).expect("script hash");
         let res = run_engine("P1", &[rec], &ctx).expect("run_engine");
-        assert_eq!(pre_hash, res.script_hash, "get_engine_script_hash and run_engine.script_hash MUST match identically");
+        assert_eq!(
+            pre_hash, res.script_hash,
+            "get_engine_script_hash and run_engine.script_hash MUST match identically"
+        );
         assert_eq!(res.as_of_date.as_deref(), Some("2026-11-28"));
         assert_eq!(res.fingerprint_manifest["as_of_date"], json!("2026-11-28"));
         assert_eq!(res.leads.len(), 1);
-        assert!(res.leads[0].plain_brief.as_deref().is_some_and(|s| !s.is_empty()));
-        assert!(res.leads[0].plain_detail.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(res.leads[0]
+            .plain_brief
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(res.leads[0]
+            .plain_detail
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()));
     }
 }

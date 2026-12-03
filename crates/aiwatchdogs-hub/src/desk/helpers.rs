@@ -11,7 +11,11 @@ pub fn effective_max_concurrent_leases() -> usize {
 }
 
 /// Deterministic difficulty tier for a task unit based on task type, methodology, and token budget.
-pub fn task_difficulty(task_type: &str, methodology_code: &str, estimated_tokens: Option<i64>) -> &'static str {
+pub fn task_difficulty(
+    task_type: &str,
+    methodology_code: &str,
+    estimated_tokens: Option<i64>,
+) -> &'static str {
     let tt = task_type.trim().to_ascii_lowercase();
     let method = methodology_code.trim().to_ascii_uppercase();
     if tt == "peer_verify" {
@@ -31,12 +35,14 @@ pub fn difficulty_matches_filter(unit_diff: &str, requested: &[String]) -> bool 
     if requested.is_empty() {
         return true;
     }
-    requested.iter().any(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-        "easy" | "quick" => unit_diff == "easy",
-        "solid" | "standard" | "medium" => unit_diff == "solid",
-        "hard" | "deep" => unit_diff == "hard",
-        _ => false,
-    })
+    requested
+        .iter()
+        .any(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "easy" | "quick" => unit_diff == "easy",
+            "solid" | "standard" | "medium" => unit_diff == "solid",
+            "hard" | "deep" => unit_diff == "hard",
+            _ => false,
+        })
 }
 
 pub fn score_weight(event_type: &str) -> i64 {
@@ -69,9 +75,15 @@ pub(super) fn financial_quantity_label(qty: &str) -> &'static str {
         "budget_and_treasury_expenditure" => "Budgeted & actual treasury expenditure",
         "procurement_tender_estimates" => "Public procurement tender estimates & awards",
         "cag_report_monetary_figures" => "CAG audit report monetary figures",
-        "scheme_promises_and_revisions" => "Scheme launch promises, amendments, & published outlays",
-        "public_examination_conduct" => "Public examination conduct, schedule disruptions, & candidate impact",
-        "custody_overrun_and_contempt" => "Post-acquittal detention overrun days, court contempt orders & compensation",
+        "scheme_promises_and_revisions" => {
+            "Scheme launch promises, amendments, & published outlays"
+        }
+        "public_examination_conduct" => {
+            "Public examination conduct, schedule disruptions, & candidate impact"
+        }
+        "custody_overrun_and_contempt" => {
+            "Post-acquittal detention overrun days, court contempt orders & compensation"
+        }
         "website_conformity_checks" => "Public .gov.in portal statutory & GIGW conformity checks",
         _ => "Audited public financial records",
     }
@@ -185,7 +197,10 @@ pub(super) const PARENT_PROVENANCE_KEYS: &[&str] = &[
     "context",
 ];
 
-pub(super) fn copy_parent_provenance_into_payload(target: &mut Map<String, Value>, parent_payload: &Value) {
+pub(super) fn copy_parent_provenance_into_payload(
+    target: &mut Map<String, Value>,
+    parent_payload: &Value,
+) {
     let Some(pobj) = parent_payload.as_object() else {
         return;
     };
@@ -250,13 +265,19 @@ pub fn check_reproduced_metrics_consistency(
     let Some(r_obj) = reproduced_metrics.as_object() else {
         return (
             false,
-            vec!["reproduced_metrics is empty while finding declares numeric anomaly_metrics".to_string()],
+            vec![
+                "reproduced_metrics is empty while finding declares numeric anomaly_metrics"
+                    .to_string(),
+            ],
         );
     };
     if r_obj.is_empty() {
         return (
             false,
-            vec!["reproduced_metrics is empty while finding declares numeric anomaly_metrics".to_string()],
+            vec![
+                "reproduced_metrics is empty while finding declares numeric anomaly_metrics"
+                    .to_string(),
+            ],
         );
     }
 
@@ -346,7 +367,8 @@ pub fn check_reproduced_metrics_consistency(
     }
 
     if matched_keys.is_empty() && mismatches.is_empty() {
-        mismatches.push("reproduced_metrics omits all expected numeric anomaly_metrics keys".to_string());
+        mismatches
+            .push("reproduced_metrics omits all expected numeric anomaly_metrics keys".to_string());
     }
     (mismatches.is_empty(), mismatches)
 }
@@ -357,7 +379,9 @@ pub(super) fn validate_whisper_text(raw: Option<&str>) -> Result<String, HubErro
         return Ok(String::new());
     }
     if cleaned.chars().count() > 1500 {
-        return Err(HubError::unprocessable("whisper must be at most 1500 characters."));
+        return Err(HubError::unprocessable(
+            "whisper must be at most 1500 characters.",
+        ));
     }
     let scrubbed = scrub_pii(cleaned);
     let bad_terms = scan_forbidden_terms(&scrubbed);
@@ -375,7 +399,10 @@ pub(super) fn validate_whisper_text(raw: Option<&str>) -> Result<String, HubErro
     }
 }
 
-pub(super) fn validate_submission_neutrality_and_pii(val: &Value, label: &str) -> Result<(), HubError> {
+pub(super) fn validate_submission_neutrality_and_pii(
+    val: &Value,
+    label: &str,
+) -> Result<(), HubError> {
     pub(super) fn walk(v: &Value, path: &str) -> Result<(), HubError> {
         match v {
             Value::String(s) => {
@@ -450,4 +477,3 @@ pub(super) fn require_github_verified_quorum() -> bool {
         &env_name,
     )
 }
-

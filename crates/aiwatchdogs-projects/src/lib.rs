@@ -20,12 +20,11 @@ pub use crowdsourcecompute::models::ProjectManifest;
 pub use redos::{is_unsafe_regex, MAX_PATTERN_LEN};
 pub use schema::{
     decode_url_path_fully, filter_completed_ub_payload, former_slugs, is_hub_spawned_task,
-    project_mission_id, project_task_id, ub_line_keys, ub_line_stage,
-    validate_github_immutability, validate_project, validate_url_clean,
-    AUDITING_GOVERNMENT_EXAMS_METHODOLOGY, CANONICAL_PROJECT_CODES, COMMIT_SHA40_RE,
-    DEFAULT_PRIORITY, ENLISTED_PR_URL_RE, FORBIDDEN_CONTEXT_KEYS,
-    INNOCENT_BUT_LOCKED_UP_METHODOLOGY, KNOWN_METHODOLOGIES, MAX_FORMER_SLUGS,
-    MAX_PART_WINDOW_LINES, MAX_PROJECT_TASKS, MAX_WEBSITE_PROJECT_TASKS,
+    project_mission_id, project_task_id, ub_line_keys, ub_line_stage, validate_github_immutability,
+    validate_project, validate_url_clean, AUDITING_GOVERNMENT_EXAMS_METHODOLOGY,
+    CANONICAL_PROJECT_CODES, COMMIT_SHA40_RE, DEFAULT_PRIORITY, ENLISTED_PR_URL_RE,
+    FORBIDDEN_CONTEXT_KEYS, INNOCENT_BUT_LOCKED_UP_METHODOLOGY, KNOWN_METHODOLOGIES,
+    MAX_FORMER_SLUGS, MAX_PART_WINDOW_LINES, MAX_PROJECT_TASKS, MAX_WEBSITE_PROJECT_TASKS,
     ONE_ROAD_TWO_BILLS_METHODOLOGY, ONE_TEACHER_FIVE_GRADES_METHODOLOGY, ONLY_ONE_BID_METHODOLOGY,
     P10_TASK_ID_RE, P7_TASK_ID_RE, P8_TASK_ID_RE, P9_TASK_ID_RE,
     PARLIAMENTS_TO_DO_LIST_METHODOLOGY, PINNED_GITHUB_RAW_PATH_RE, PROJECT_CODE_RE,
@@ -152,16 +151,58 @@ mod tests {
 
         // Verify project codes map covers all 29 canonical codes.
         let codes = project_codes_by_slug(&pdir);
-        assert_eq!(codes.get(POLICE_FINANCES_PROJECT_SLUG).map(String::as_str), Some("P1"));
-        assert_eq!(codes.get(GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG).map(String::as_str), Some("P2"));
-        assert_eq!(codes.get(UNION_BUDGET_PROJECT_SLUG).map(String::as_str), Some("P3"));
-        assert_eq!(codes.get(ONE_ROAD_TWO_BILLS_PROJECT_SLUG).map(String::as_str), Some("P4"));
-        assert_eq!(codes.get(ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG).map(String::as_str), Some("P5"));
-        assert_eq!(codes.get(PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG).map(String::as_str), Some("P6"));
-        assert_eq!(codes.get(ONLY_ONE_BID_PROJECT_SLUG).map(String::as_str), Some("P7"));
-        assert_eq!(codes.get(SOVEREIGN_LIES_PROJECT_SLUG).map(String::as_str), Some("P8"));
-        assert_eq!(codes.get(AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG).map(String::as_str), Some("P9"));
-        assert_eq!(codes.get(INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG).map(String::as_str), Some("P10"));
+        assert_eq!(
+            codes.get(POLICE_FINANCES_PROJECT_SLUG).map(String::as_str),
+            Some("P1")
+        );
+        assert_eq!(
+            codes
+                .get(GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG)
+                .map(String::as_str),
+            Some("P2")
+        );
+        assert_eq!(
+            codes.get(UNION_BUDGET_PROJECT_SLUG).map(String::as_str),
+            Some("P3")
+        );
+        assert_eq!(
+            codes
+                .get(ONE_ROAD_TWO_BILLS_PROJECT_SLUG)
+                .map(String::as_str),
+            Some("P4")
+        );
+        assert_eq!(
+            codes
+                .get(ONE_TEACHER_FIVE_GRADES_PROJECT_SLUG)
+                .map(String::as_str),
+            Some("P5")
+        );
+        assert_eq!(
+            codes
+                .get(PARLIAMENTS_TO_DO_LIST_PROJECT_SLUG)
+                .map(String::as_str),
+            Some("P6")
+        );
+        assert_eq!(
+            codes.get(ONLY_ONE_BID_PROJECT_SLUG).map(String::as_str),
+            Some("P7")
+        );
+        assert_eq!(
+            codes.get(SOVEREIGN_LIES_PROJECT_SLUG).map(String::as_str),
+            Some("P8")
+        );
+        assert_eq!(
+            codes
+                .get(AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG)
+                .map(String::as_str),
+            Some("P9")
+        );
+        assert_eq!(
+            codes
+                .get(INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG)
+                .map(String::as_str),
+            Some("P10")
+        );
 
         // Verify EVERY real regex pattern in police-finances.json passes is_unsafe_regex with 0 false positives.
         let police_pf = result
@@ -220,10 +261,7 @@ mod tests {
             assert_eq!(exported.units.len(), pf.task_count());
             if pf.methodology_code().as_deref() == Some("W1") {
                 assert_eq!(exported.verification.profile, "deterministic");
-            } else if matches!(
-                pf.methodology_code().as_deref(),
-                Some("S1" | "R1" | "X1")
-            ) {
+            } else if matches!(pf.methodology_code().as_deref(), Some("S1" | "R1" | "X1")) {
                 assert_eq!(exported.verification.profile, "staged_pipeline");
             } else {
                 assert_eq!(exported.verification.profile, "peer_quorum");
@@ -267,7 +305,10 @@ mod tests {
             ("use_cache", json!(true)),
             ("allow_local_files", json!(true)),
             ("secondary_records", json!([])),
-            ("secondary_dataset_url", json!("https://example.org/data.csv")),
+            (
+                "secondary_dataset_url",
+                json!("https://example.org/data.csv"),
+            ),
             ("max_pdf_chars", json!(999_999_999)),
             ("secondary_sha256", json!(SHA_B)),
             ("_archive_member", json!("secret.csv")),
@@ -335,7 +376,9 @@ mod tests {
         // GitHub immutability bypasses: %2e%2e traversal, ?raw=1, ?raw=true, unpinned gist, raw.github.com
         let bad_urls = [
             format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/%2e%2e/main/evil.csv"),
-            format!("https://raw.githubusercontent.com/org/repo/{COMMIT_40}/%252e%252e/main/evil.csv"),
+            format!(
+                "https://raw.githubusercontent.com/org/repo/{COMMIT_40}/%252e%252e/main/evil.csv"
+            ),
             "https://github.com/org/repo/blob/main/data.csv?raw=1".to_string(),
             "https://github.com/org/repo/blob/main/data.csv?raw=true".to_string(),
             "https://gist.githubusercontent.com/alice/deadbeef1234/raw/data.csv".to_string(),
@@ -350,13 +393,17 @@ mod tests {
             let mut p = make_valid_project("gh-test", "M5", "active");
             p["tasks"][0]["payload"]["retrieval_url"] = json!(bad);
             let errs = validate_project(&p, Some("gh-test"));
-            assert!(!errs.is_empty(), "Expected validate_project rejection for {bad:?}");
+            assert!(
+                !errs.is_empty(),
+                "Expected validate_project rejection for {bad:?}"
+            );
         }
 
         // Pinned gist URL with 40-char commit SHA passes.
         let mut p_ok = make_valid_project("gh-ok", "M5", "active");
-        p_ok["tasks"][0]["payload"]["retrieval_url"] =
-            json!(format!("https://gist.githubusercontent.com/alice/deadbeef1234/raw/{COMMIT_40}/data.csv"));
+        p_ok["tasks"][0]["payload"]["retrieval_url"] = json!(format!(
+            "https://gist.githubusercontent.com/alice/deadbeef1234/raw/{COMMIT_40}/data.csv"
+        ));
         assert!(validate_project(&p_ok, Some("gh-ok")).is_empty());
     }
 
@@ -489,7 +536,10 @@ mod tests {
         assert_eq!(loaded.invalid.len(), 2);
 
         let aliases = slug_aliases(pdir);
-        assert_eq!(aliases.get("old-zzz-slug").map(String::as_str), Some("zzz-valid"));
+        assert_eq!(
+            aliases.get("old-zzz-slug").map(String::as_str),
+            Some("zzz-valid")
+        );
 
         // Two individually VALID projects sharing a task_id must BOTH be reported invalid.
         let tmp2 = TempDir::new().expect("tempdir2");
@@ -515,8 +565,12 @@ mod tests {
             .find(|i| i.filename == "valid-two.json")
             .expect("valid-two")
             .errors;
-        assert!(err_one.iter().any(|e| e.contains("dup-id-1") && e.contains("valid-two.json")));
-        assert!(err_two.iter().any(|e| e.contains("dup-id-1") && e.contains("valid-one.json")));
+        assert!(err_one
+            .iter()
+            .any(|e| e.contains("dup-id-1") && e.contains("valid-two.json")));
+        assert!(err_two
+            .iter()
+            .any(|e| e.contains("dup-id-1") && e.contains("valid-one.json")));
 
         // list_active_project_headers guards malformed JSON and excludes paused/archived projects.
         let tmp3 = TempDir::new().expect("tempdir3");
@@ -544,7 +598,8 @@ mod tests {
     #[test]
     fn export_csc_rejects_ssrf_and_invalid_hub_urls() {
         let mut p = make_valid_project("csc-ssrf-test", "M5", "active");
-        p["tasks"][0]["payload"]["secondary_url"] = json!("http://169.254.169.254/latest/meta-data/");
+        p["tasks"][0]["payload"]["secondary_url"] =
+            json!("http://169.254.169.254/latest/meta-data/");
         p["tasks"][0]["payload"]["secondary_expected_sha256"] = json!(SHA_B);
 
         let pf = ProjectFile {
@@ -594,7 +649,10 @@ mod tests {
             }
         });
         let errs_or1 = validate_project(&or1, Some("or1-overlap-proj"));
-        assert!(errs_or1.iter().any(|e| e.contains("overlaps")), "{errs_or1:?}");
+        assert!(
+            errs_or1.iter().any(|e| e.contains("overlaps")),
+            "{errs_or1:?}"
+        );
 
         // UB1 verbatim printed head name under estimates/actuals exempted from BNS Sec 356,
         // while reported lines[0].name outside estimates/actuals is still checked.
@@ -612,7 +670,10 @@ mod tests {
                 ]
             }
         });
-        assert_eq!(validate_project(&ub1, Some("ub1-verbatim-proj")), Vec::<String>::new());
+        assert_eq!(
+            validate_project(&ub1, Some("ub1-verbatim-proj")),
+            Vec::<String>::new()
+        );
 
         ub1["tasks"][0]["payload"]["context"]["union_budget"]["lines"][0]["name"] =
             json!("Alleged Fraudulent Scheme");
@@ -624,7 +685,10 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         fs::write(tmp.path().join("broken-manifest.json"), "{invalid json").expect("write");
         let loaded = load_projects(tmp.path());
-        assert_eq!(loaded.invalid_present_mission_ids(), vec!["project-broken-manifest"]);
+        assert_eq!(
+            loaded.invalid_present_mission_ids(),
+            vec!["project-broken-manifest"]
+        );
         assert_eq!(files_fingerprint(tmp.path()).len(), 64);
     }
 
@@ -637,17 +701,29 @@ mod tests {
 
         // B-ARCH-9: canonical_project_code maps known slugs case-insensitively
         assert_eq!(canonical_project_code("police-finances"), Some("P1"));
-        assert_eq!(canonical_project_code("UNION-BUDGET-UNSPENT-FUNDS"), Some("P3"));
-        assert_eq!(canonical_project_code("innocent-but-locked-up"), Some("P10"));
+        assert_eq!(
+            canonical_project_code("UNION-BUDGET-UNSPENT-FUNDS"),
+            Some("P3")
+        );
+        assert_eq!(
+            canonical_project_code("innocent-but-locked-up"),
+            Some("P10")
+        );
         assert_eq!(canonical_project_code("unknown-project-slug"), None);
 
         // Schema validation checks invalid slug and missing tasks/planned_tasks
         let mut bad = make_valid_project("Bad Slug!", "M5", "active");
         let errs = validate_project(&bad, None);
-        assert!(errs.iter().any(|e| e.to_lowercase().contains("slug")), "{errs:?}");
+        assert!(
+            errs.iter().any(|e| e.to_lowercase().contains("slug")),
+            "{errs:?}"
+        );
         bad["slug"] = json!("empty-tasks-proj");
         bad["tasks"] = json!([]);
         let errs_empty = validate_project(&bad, Some("empty-tasks-proj"));
-        assert!(!errs_empty.is_empty(), "empty tasks without planned_tasks must fail");
+        assert!(
+            !errs_empty.is_empty(),
+            "empty tasks without planned_tasks must fail"
+        );
     }
 }

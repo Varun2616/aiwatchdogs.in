@@ -120,10 +120,12 @@ static NON_ALNUM_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-z0-9\s]+").expect("valid static regex"));
 static DASH_VARIANTS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\u{2010}-\u{2015}\u{2212}]").expect("valid static regex"));
-static QUOTE_SINGLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\u{2018}\u{2019}\u{201a}\u{201b}]").expect("valid static regex"));
-static QUOTE_DOUBLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\u{201c}\u{201d}\u{201e}\u{201f}]").expect("valid static regex"));
+static QUOTE_SINGLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\u{2018}\u{2019}\u{201a}\u{201b}]").expect("valid static regex")
+});
+static QUOTE_DOUBLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\u{201c}\u{201d}\u{201e}\u{201f}]").expect("valid static regex")
+});
 static ACB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\b").expect("valid static regex"));
 static NEUTRAL_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -188,13 +190,17 @@ static NUM_OR_NIL_CELL_INNER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static TWO_YEARS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:two|2)\s+(?:consecutive\s+)?(?:recent\s+)?(?:financial\s+|fiscal\s+)?years?\b")
-        .expect("valid static regex")
+    Regex::new(
+        r"(?i)\b(?:two|2)\s+(?:consecutive\s+)?(?:recent\s+)?(?:financial\s+|fiscal\s+)?years?\b",
+    )
+    .expect("valid static regex")
 });
 
 static THREE_YEARS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:three|3)\s+(?:consecutive\s+)?(?:recent\s+)?(?:financial\s+|fiscal\s+)?years?\b")
-        .expect("valid static regex")
+    Regex::new(
+        r"(?i)\b(?:three|3)\s+(?:consecutive\s+)?(?:recent\s+)?(?:financial\s+|fiscal\s+)?years?\b",
+    )
+    .expect("valid static regex")
 });
 
 static PROSE_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -476,7 +482,10 @@ fn format_inr_brief(amount: Option<f64>) -> String {
     } else if a >= 100_000.0 {
         format!("INR {} L", format_commas_2(a / 100_000.0))
     } else {
-        format!("INR {}", insert_thousands_commas(&(a.round() as u128).to_string()))
+        format!(
+            "INR {}",
+            insert_thousands_commas(&(a.round() as u128).to_string())
+        )
     }
 }
 
@@ -773,12 +782,7 @@ fn extract_announced_end_date(
     }
 
     for caps in FY_RANGE_END_RE.captures_iter(&promise_text) {
-        let Ok(y_start) = caps
-            .get(1)
-            .map(|m| m.as_str())
-            .unwrap_or("")
-            .parse::<i32>()
-        else {
+        let Ok(y_start) = caps.get(1).map(|m| m.as_str()).unwrap_or("").parse::<i32>() else {
             continue;
         };
         let y_end = if let Some(m2) = caps.get(2) {
@@ -898,9 +902,7 @@ fn is_numeric_cell_token(tok: &str) -> bool {
     if matches!(t.as_str(), "nil" | "zero" | "-" | "—" | "–" | "n/a" | "na") {
         return true;
     }
-    t.replace(',', "")
-        .parse::<f64>()
-        .is_ok_and(f64::is_finite)
+    t.replace(',', "").parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 fn extract_num_or_nil_cells(text: &str) -> Vec<String> {
@@ -1134,7 +1136,9 @@ fn verify_numeric_funding_binding(
                         .zip(aligned_cells.iter().map(String::as_str))
                         .collect();
                     if !claimed_fys.is_empty()
-                        && claimed_fys.iter().all(|fy| col_map.contains_key(fy.as_str()))
+                        && claimed_fys
+                            .iter()
+                            .all(|fy| col_map.contains_key(fy.as_str()))
                     {
                         let all_zero = claimed_fys.iter().all(|fy| {
                             col_map
@@ -1245,7 +1249,11 @@ fn split_primary_and_secondary(records: &[Record]) -> (Vec<Record>, Vec<Record>,
     (primary, secondary, sec_sha)
 }
 
-fn apply_record_selector(pool: &[Record], match_field: &str, match_value: &str) -> (Vec<Record>, bool) {
+fn apply_record_selector(
+    pool: &[Record],
+    match_field: &str,
+    match_value: &str,
+) -> (Vec<Record>, bool) {
     if match_field.is_empty() || match_value.is_empty() {
         return (pool.to_vec(), false);
     }
@@ -1334,7 +1342,10 @@ fn extract_verbatim_window(raw_text: &str, token: &str, window_chars: usize) -> 
     let end = (start + window_chars).min(compact_chars.len());
     if start > 0 {
         let look_end = (start + 24).min(compact_chars.len());
-        if let Some(rel) = compact_chars[start..look_end].iter().position(|&c| c == ' ') {
+        if let Some(rel) = compact_chars[start..look_end]
+            .iter()
+            .position(|&c| c == ' ')
+        {
             start = start + rel + 1;
         }
     }
@@ -1501,9 +1512,7 @@ fn evaluate_walkback_rule(
         || (retroactive_impact == "retroactive_existing_holders"
             && matches!(
                 walkback_mechanism,
-                "retroactive_tax_reversal"
-                    | "midstream_benefit_cut"
-                    | "lockin_or_exit_restriction"
+                "retroactive_tax_reversal" | "midstream_benefit_cut" | "lockin_or_exit_restriction"
             ))
         || exposure >= CRITICAL_EXPOSURE_INR
     {
@@ -1534,7 +1543,8 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let empty_map = Map::new();
     let spec = spec_opt.unwrap_or(&empty_map);
 
-    let as_of_dt = parse_iso_date(ctx.get("as_of_date")).or_else(|| parse_iso_date(spec.get("as_of_date")));
+    let as_of_dt =
+        parse_iso_date(ctx.get("as_of_date")).or_else(|| parse_iso_date(spec.get("as_of_date")));
     let as_of_iso = as_of_dt.map(|d| d.format("%Y-%m-%d").to_string());
 
     let mut meta = Map::new();
@@ -1572,7 +1582,11 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "digest_verification_failed",
             format!(
                 "P8 unevaluable ({}): artifact SHA-256 verification failed.",
-                if case_key.is_empty() { "unknown" } else { &case_key }
+                if case_key.is_empty() {
+                    "unknown"
+                } else {
+                    &case_key
+                }
             ),
         );
     }
@@ -1588,7 +1602,11 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "primary_sha256_mismatch",
             format!(
                 "P8 unevaluable ({}): primary document SHA-256 mismatch.",
-                if case_key.is_empty() { "unknown" } else { &case_key }
+                if case_key.is_empty() {
+                    "unknown"
+                } else {
+                    &case_key
+                }
             ),
         );
     }
@@ -1602,8 +1620,12 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
     }
 
-    let walkback_mechanism = val_to_str(spec.get("walkback_mechanism")).trim().to_lowercase();
-    let retroactive_impact = val_to_str(spec.get("retroactive_impact")).trim().to_lowercase();
+    let walkback_mechanism = val_to_str(spec.get("walkback_mechanism"))
+        .trim()
+        .to_lowercase();
+    let retroactive_impact = val_to_str(spec.get("retroactive_impact"))
+        .trim()
+        .to_lowercase();
     if !VALID_WALKBACK_MECHANISMS.contains(&walkback_mechanism.as_str())
         || !VALID_RETROACTIVE_IMPACTS.contains(&retroactive_impact.as_str())
     {
@@ -1733,16 +1755,14 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let mf_raw = selector.get("match_field");
     let mv_raw = selector.get("match_value");
-    let mf_present = mf_raw.is_some_and(|v| !matches!(v, Value::Null) && !matches!(v, Value::String(s) if s.is_empty()));
-    let mv_present = mv_raw.is_some_and(|v| !matches!(v, Value::Null) && !matches!(v, Value::String(s) if s.is_empty()));
-    let mf_clean = mf_raw
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let mv_clean = mv_raw
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+    let mf_present = mf_raw.is_some_and(|v| {
+        !matches!(v, Value::Null) && !matches!(v, Value::String(s) if s.is_empty())
+    });
+    let mv_present = mv_raw.is_some_and(|v| {
+        !matches!(v, Value::Null) && !matches!(v, Value::String(s) if s.is_empty())
+    });
+    let mf_clean = mf_raw.and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let mv_clean = mv_raw.and_then(Value::as_str).map(str::trim).unwrap_or("");
     if mf_present != mv_present
         || ((mf_present || mv_present) && (mf_clean.is_empty() || mv_clean.is_empty()))
     {
@@ -2008,7 +2028,10 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let authority = {
         let s = clean_scheme_text(
-            &val_to_str(spec.get("authority").or_else(|| ctx.get("official_publisher"))),
+            &val_to_str(
+                spec.get("authority")
+                    .or_else(|| ctx.get("official_publisher")),
+            ),
             Some(200),
         );
         if s.is_empty() {
@@ -2170,16 +2193,17 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let is_sgb_anchor = spec.get("is_sgb_anchor") == Some(&Value::Bool(true));
     let is_anchor_case = spec.get("is_anchor_case") == Some(&Value::Bool(true)) || is_sgb_anchor;
 
-    let (flagged, rule_triggered, signal_category, triggered_rules, severity) = evaluate_walkback_rule(
-        &walkback_mechanism,
-        &retroactive_impact,
-        is_sgb_anchor,
-        &scheme_slug,
-        estimated_exposure_inr,
-        days_between,
-        announced_end_dt,
-        actual_end_dt,
-    );
+    let (flagged, rule_triggered, signal_category, triggered_rules, severity) =
+        evaluate_walkback_rule(
+            &walkback_mechanism,
+            &retroactive_impact,
+            is_sgb_anchor,
+            &scheme_slug,
+            estimated_exposure_inr,
+            days_between,
+            announced_end_dt,
+            actual_end_dt,
+        );
 
     let safe_promise_tokens: Vec<String> = promise_ver
         .matched_tokens
@@ -2230,7 +2254,9 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
     let landing_url = [
         safe_record_url,
-        val_to_str(ctx.get("source_landing_page")).trim().to_string(),
+        val_to_str(ctx.get("source_landing_page"))
+            .trim()
+            .to_string(),
         val_to_str(ctx.get("source_url")).trim().to_string(),
         retrieval_url.clone(),
     ]
@@ -2643,7 +2669,10 @@ mod tests {
         );
         let out_early = run_p8(&early_records, &ctx_early).expect("p8 early");
         assert_eq!(out_early.leads.len(), 1);
-        assert_eq!(out_early.leads[0].rule_triggered, "P8-PREMATURE-DISCONTINUATION");
+        assert_eq!(
+            out_early.leads[0].rule_triggered,
+            "P8-PREMATURE-DISCONTINUATION"
+        );
         assert_eq!(
             out_early.leads[0].anomaly_metrics.get("announced_end_date"),
             Some(&json!("2026-03-31"))
@@ -2701,7 +2730,10 @@ mod tests {
         // Sibling fields preserved when extra structured key exists alongside page & raw_text
         let mixed = rec(json!({"page": 1, "raw_text": "Body text", "beneficiary_state": "Kerala"}));
         let flat = flatten_record_text(&mixed, 0);
-        assert!(flat.contains("Kerala"), "sibling field must be preserved: {flat}");
+        assert!(
+            flat.contains("Kerala"),
+            "sibling field must be preserved: {flat}"
+        );
 
         // Digest verified == false -> unevaluable
         let mut ctx = Context::new();
@@ -2709,7 +2741,10 @@ mod tests {
         ctx.insert("sovereign_lies".into(), json!({"case_key": "bad-sha"}));
         let out = run_p8(std::slice::from_ref(&mixed), &ctx).expect("p8 bad digest");
         assert_eq!(out.unevaluable_count, 1);
-        assert_eq!(out.engine_meta.get("reason"), Some(&json!("digest_verification_failed")));
+        assert_eq!(
+            out.engine_meta.get("reason"),
+            Some(&json!("digest_verification_failed"))
+        );
 
         // Primary SHA mismatch -> unevaluable
         let mut ctx2 = Context::new();
@@ -2718,6 +2753,9 @@ mod tests {
         ctx2.insert("sovereign_lies".into(), json!({"case_key": "sha-diff"}));
         let out2 = run_p8(&[mixed], &ctx2).expect("p8 sha diff");
         assert_eq!(out2.unevaluable_count, 1);
-        assert_eq!(out2.engine_meta.get("reason"), Some(&json!("primary_sha256_mismatch")));
+        assert_eq!(
+            out2.engine_meta.get("reason"),
+            Some(&json!("primary_sha256_mismatch"))
+        );
     }
 }

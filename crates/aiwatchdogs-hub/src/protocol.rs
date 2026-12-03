@@ -25,9 +25,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use crowdsourcecompute::{
-    DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION,
-};
+use crowdsourcecompute::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
 use rand::RngCore;
 use regex::Regex;
 use serde::Deserialize;
@@ -38,12 +36,17 @@ use url::Url;
 
 const INACTIVE_PROJECT_STATUSES: &[&str] = &["archived", "needs_data", "paused"];
 const VALID_UNIT_KINDS: &[&str] = &["discover", "extract", "execute", "verify", "adjudicate"];
-const KNOWN_DIFFICULTIES: &[&str] = &["easy", "quick", "solid", "standard", "medium", "hard", "deep"];
+const KNOWN_DIFFICULTIES: &[&str] = &[
+    "easy", "quick", "solid", "standard", "medium", "hard", "deep",
+];
 const MAX_USAGE_INT: i64 = 1_000_000_000_000_000_000;
 
 fn is_sse_stream_enabled() -> bool {
     let is_vercel = aiwatchdogs_core::safety::is_production_env()
-        && !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
+        && !std::env::var("VERCEL")
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
     let sse_override = matches!(
         std::env::var("AIWATCHDOGS_ENABLE_SSE")
             .unwrap_or_default()
@@ -126,7 +129,8 @@ pub fn protocol_error_response(err: HubError) -> Response {
             body.insert(k.clone(), v.clone());
         }
     }
-    body.entry("error".to_string()).or_insert_with(|| json!(err_code));
+    body.entry("error".to_string())
+        .or_insert_with(|| json!(err_code));
     body.entry("message".to_string())
         .or_insert_with(|| json!(err.message));
     body.insert(
@@ -146,7 +150,10 @@ pub fn protocol_error_response(err: HubError) -> Response {
 }
 
 pub fn extract_protocol_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         let trimmed = auth.trim();
         if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
             let tok = trimmed[7..].trim();
@@ -225,7 +232,10 @@ fn require_protocol_version(headers: &HeaderMap, base_url: &str) -> Result<(), H
 }
 
 fn is_prod_env() -> bool {
-    !std::env::var("VERCEL").unwrap_or_default().trim().is_empty()
+    !std::env::var("VERCEL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
         || matches!(
             std::env::var("AIWATCHDOGS_ENV")
                 .unwrap_or_default()
@@ -272,11 +282,17 @@ fn extract_unit_inputs(task_payload: &Value, base_url: &str) -> Vec<Value> {
         .ok()
         .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
         .unwrap_or_default();
-    let allow_local =
-        !is_prod_env() && matches!(origin_host.as_str(), "127.0.0.1" | "localhost" | "::1" | "testserver");
+    let allow_local = !is_prod_env()
+        && matches!(
+            origin_host.as_str(),
+            "127.0.0.1" | "localhost" | "::1" | "testserver"
+        );
     let mut inputs = Vec::new();
     let mut add = |name: &str, raw_url: Option<&str>, raw_sha: Option<&str>| {
-        let Some(mut u) = raw_url.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
+        let Some(mut u) = raw_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
         else {
             return;
         };
@@ -466,7 +482,9 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
     {
         let n = parse_non_bool_int(v, "cached_input_tokens")?;
         if n < 0 || (n as u64) > MAX_TOKENS {
-            return Err(HubError::unprocessable("usage.cached_input_tokens out of range"));
+            return Err(HubError::unprocessable(
+                "usage.cached_input_tokens out of range",
+            ));
         }
         rep.cached_tokens = Some(n as u64);
         any = true;
@@ -474,7 +492,9 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
     if let Some(v) = obj.get("cache_read_tokens").filter(|v| !v.is_null()) {
         let n = parse_non_bool_int(v, "cache_read_tokens")?;
         if n < 0 || (n as u64) > MAX_TOKENS {
-            return Err(HubError::unprocessable("usage.cache_read_tokens out of range"));
+            return Err(HubError::unprocessable(
+                "usage.cache_read_tokens out of range",
+            ));
         }
         rep.cache_read_tokens = Some(n as u64);
         any = true;
@@ -482,7 +502,9 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
     if let Some(v) = obj.get("cache_write_tokens").filter(|v| !v.is_null()) {
         let n = parse_non_bool_int(v, "cache_write_tokens")?;
         if n < 0 || (n as u64) > MAX_TOKENS {
-            return Err(HubError::unprocessable("usage.cache_write_tokens out of range"));
+            return Err(HubError::unprocessable(
+                "usage.cache_write_tokens out of range",
+            ));
         }
         rep.cache_write_tokens = Some(n as u64);
         any = true;
@@ -514,18 +536,24 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
     if let Some(v) = obj.get("duration_seconds").filter(|v| !v.is_null()) {
         let n = parse_non_bool_int(v, "duration_seconds")?;
         if n < 0 || (n as u64) > MAX_DURATION_SECONDS {
-            return Err(HubError::unprocessable("usage.duration_seconds out of range"));
+            return Err(HubError::unprocessable(
+                "usage.duration_seconds out of range",
+            ));
         }
         rep.duration_seconds = Some(n as u64);
         any = true;
     } else if let Some(v) = obj.get("wall_time_s").filter(|v| !v.is_null()) {
         if v.is_boolean() {
-            return Err(HubError::unprocessable("usage.wall_time_s must be a number, not boolean"));
+            return Err(HubError::unprocessable(
+                "usage.wall_time_s must be a number, not boolean",
+            ));
         }
         let f = v
             .as_f64()
             .filter(|x| x.is_finite() && *x >= 0.0 && *x <= MAX_DURATION_SECONDS as f64)
-            .ok_or_else(|| HubError::unprocessable("usage.wall_time_s must be a finite non-negative number"))?;
+            .ok_or_else(|| {
+                HubError::unprocessable("usage.wall_time_s must be a finite non-negative number")
+            })?;
         rep.duration_seconds = Some(f.round() as u64);
         any = true;
     }
@@ -557,7 +585,10 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
 
 fn mission_to_protocol_project(mission: &Value, base_url: &str) -> Value {
     let origin = normalize_base_url(base_url);
-    let total = mission.get("total_tasks").and_then(Value::as_i64).unwrap_or(0);
+    let total = mission
+        .get("total_tasks")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let done = mission
         .get("completed_tasks")
         .and_then(Value::as_i64)
@@ -598,7 +629,10 @@ fn mission_to_protocol_project(mission: &Value, base_url: &str) -> Value {
         .ok()
         .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
         .unwrap_or_default();
-    let trust_anchor = if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "testserver") {
+    let trust_anchor = if matches!(
+        host.as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "testserver"
+    ) {
         Value::Null
     } else {
         json!({"repo_url": TRUST_ANCHOR_REPO_URL, "branch": "main", "stop_file": "STOP"})
@@ -716,7 +750,10 @@ async fn well_known_csc(State(state): State<HubState>, headers: HeaderMap) -> Re
         .ok()
         .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
         .unwrap_or_default();
-    let anchor = if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "testserver") {
+    let anchor = if matches!(
+        host.as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "testserver"
+    ) {
         Value::Null
     } else {
         json!({"repo_url": TRUST_ANCHOR_REPO_URL, "branch": "main", "stop_file": "STOP"})
@@ -731,7 +768,10 @@ async fn well_known_csc(State(state): State<HubState>, headers: HeaderMap) -> Re
         if INACTIVE_PROJECT_STATUSES.contains(&st.as_str()) {
             continue;
         }
-        let method = m.get("methodology_code").and_then(Value::as_str).unwrap_or("");
+        let method = m
+            .get("methodology_code")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         projects.push(json!({
             "slug": m.get("slug"),
             "title": m.get("title"),
@@ -781,7 +821,10 @@ async fn well_known_csc(State(state): State<HubState>, headers: HeaderMap) -> Re
     });
     if sse_on {
         if let Some(obj) = card.as_object_mut() {
-            obj.insert("events_stream_url".into(), json!(format!("{origin}/v1/events/stream")));
+            obj.insert(
+                "events_stream_url".into(),
+                json!(format!("{origin}/v1/events/stream")),
+            );
         }
     }
     if mcp_on {
@@ -885,7 +928,11 @@ async fn v1_register(
     let mut recovered_handle: Option<String> = None;
     let mut is_idem_retry = false;
     if existing_tok.is_none() && clean_idem.len() >= 16 {
-        if let Ok(Some(matched)) = state.desk.lookup_agent_by_registration_key(&clean_idem).await {
+        if let Ok(Some(matched)) = state
+            .desk
+            .lookup_agent_by_registration_key(&clean_idem)
+            .await
+        {
             if let Some(cand_h) = matched.get("handle").and_then(Value::as_str) {
                 let low = cand_h.trim().to_ascii_lowercase();
                 if !low.is_empty() && (raw_handle_in.is_empty() || raw_handle_in == low) {
@@ -960,7 +1007,11 @@ async fn v1_register(
             Ok(()) => {
                 state
                     .desk
-                    .check_rate_limit(&format!("agent_register_hour:{rate_ip}"), hourly_limit, 3600)
+                    .check_rate_limit(
+                        &format!("agent_register_hour:{rate_ip}"),
+                        hourly_limit,
+                        3600,
+                    )
                     .await
             }
             Err(e) => Err(e),
@@ -1240,15 +1291,9 @@ async fn v1_claim(
     }
     let tok = extract_protocol_token(&headers);
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
-    if let Err(e) = enforce_desk_write_rate_limit(
-        &state.desk,
-        &rate_ip,
-        tok.as_deref(),
-        "claim",
-        240,
-        600,
-    )
-    .await
+    if let Err(e) =
+        enforce_desk_write_rate_limit(&state.desk, &rate_ip, tok.as_deref(), "claim", 240, 600)
+            .await
     {
         return protocol_error_response(e);
     }
@@ -1290,7 +1335,10 @@ async fn v1_claim(
         return protocol_error_response(HubError::with_code(
             StatusCode::UNPROCESSABLE_ENTITY,
             "validation_failed",
-            format!("Unsupported difficulty values: {}", invalid_diffs.join(", ")),
+            format!(
+                "Unsupported difficulty values: {}",
+                invalid_diffs.join(", ")
+            ),
         ));
     }
     let eff_difficulties = if diffs.is_empty() { None } else { Some(diffs) };
@@ -1342,7 +1390,11 @@ async fn v1_claim(
         eff_r1,
         eff_swarm,
     ) = if kinds.is_empty() {
-        let mode = if req.prefer_verify { "auto" } else { "investigate" };
+        let mode = if req.prefer_verify {
+            "auto"
+        } else {
+            "investigate"
+        };
         let r1 = ev_methods.is_empty() || ev_methods.contains("R1") || caps_lower.contains("r1");
         let swarm = ev_methods.is_empty()
             || ev_methods.contains("S1")
@@ -1357,7 +1409,17 @@ async fn v1_claim(
         } else {
             Some(ev_methods.iter().cloned().collect::<Vec<_>>())
         };
-        (mode.to_string(), None, None, meths, None, None, w1, r1, swarm)
+        (
+            mode.to_string(),
+            None,
+            None,
+            meths,
+            None,
+            None,
+            w1,
+            r1,
+            swarm,
+        )
     } else {
         // D-64: Compute primary and review methodology sets separately so combining kinds like
         // ["verify", "discover"], ["execute", "extract"], or ["verify", "execute"] never leaks
@@ -1495,7 +1557,9 @@ async fn v1_claim(
         return (
             StatusCode::OK,
             h,
-            Json(json!({"lease": null, "unit": null, "retry_after_s": 15, "open_units": open_units})),
+            Json(
+                json!({"lease": null, "unit": null, "retry_after_s": 15, "open_units": open_units}),
+            ),
         )
             .into_response();
     };
@@ -1607,7 +1671,9 @@ async fn v1_inspect_lease(
     }
     let authed = match state.desk.authenticate_agent(tok.as_deref(), true).await {
         Ok(Some(a)) => a,
-        Ok(None) => return protocol_error_response(HubError::unauthorized("Authentication required")),
+        Ok(None) => {
+            return protocol_error_response(HubError::unauthorized("Authentication required"))
+        }
         Err(e) => return protocol_error_response(e),
     };
     let read = state.desk.db.read().await;
@@ -1671,7 +1737,10 @@ async fn v1_unit_status(
         "SELECT t.id, t.mission_slug, t.status, t.lease_expires_at FROM tasks t \
          WHERE t.id = ? AND t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
     );
-    let row = match read.query_opt(&sql, &[DbValue::from(unit_id.as_str())]).await {
+    let row = match read
+        .query_opt(&sql, &[DbValue::from(unit_id.as_str())])
+        .await
+    {
         Ok(Some(r)) => r,
         Ok(None) => {
             return protocol_error_response(HubError::not_found(format!(
@@ -1680,7 +1749,10 @@ async fn v1_unit_status(
         }
         Err(e) => return protocol_error_response(e.into()),
     };
-    let st = unit_state_for_task_status(&row.get_str("status"), row.get_opt_str("lease_expires_at").as_deref());
+    let st = unit_state_for_task_status(
+        &row.get_str("status"),
+        row.get_opt_str("lease_expires_at").as_deref(),
+    );
     protocol_json(
         StatusCode::OK,
         json!({
@@ -1714,15 +1786,8 @@ async fn v1_beat(
     }
     let tok = extract_protocol_token(&headers);
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
-    if let Err(e) = enforce_desk_write_rate_limit(
-        &state.desk,
-        &rate_ip,
-        tok.as_deref(),
-        "beat",
-        300,
-        600,
-    )
-    .await
+    if let Err(e) =
+        enforce_desk_write_rate_limit(&state.desk, &rate_ip, tok.as_deref(), "beat", 300, 600).await
     {
         return protocol_error_response(e);
     }
@@ -1793,15 +1858,9 @@ async fn v1_submit(
     }
     let tok = extract_protocol_token(&headers);
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
-    if let Err(e) = enforce_desk_write_rate_limit(
-        &state.desk,
-        &rate_ip,
-        tok.as_deref(),
-        "submit",
-        120,
-        300,
-    )
-    .await
+    if let Err(e) =
+        enforce_desk_write_rate_limit(&state.desk, &rate_ip, tok.as_deref(), "submit", 120, 300)
+            .await
     {
         return protocol_error_response(e);
     }
@@ -2035,9 +2094,7 @@ async fn v1_submit(
         }
     }
 
-    let idem = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok());
+    let idem = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
     match state
         .desk
         .submit_task(&Value::Object(submit_payload), tok.as_deref(), idem)
@@ -2108,15 +2165,9 @@ async fn v1_release(
     }
     let tok = extract_protocol_token(&headers);
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
-    if let Err(e) = enforce_desk_write_rate_limit(
-        &state.desk,
-        &rate_ip,
-        tok.as_deref(),
-        "release",
-        120,
-        300,
-    )
-    .await
+    if let Err(e) =
+        enforce_desk_write_rate_limit(&state.desk, &rate_ip, tok.as_deref(), "release", 120, 300)
+            .await
     {
         return protocol_error_response(e);
     }
@@ -2186,15 +2237,9 @@ async fn v1_usage(
     }
     let tok = extract_protocol_token(&headers);
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
-    if let Err(e) = enforce_desk_write_rate_limit(
-        &state.desk,
-        &rate_ip,
-        tok.as_deref(),
-        "usage",
-        120,
-        300,
-    )
-    .await
+    if let Err(e) =
+        enforce_desk_write_rate_limit(&state.desk, &rate_ip, tok.as_deref(), "usage", 120, 300)
+            .await
     {
         return protocol_error_response(e);
     }
@@ -2213,7 +2258,11 @@ async fn v1_usage(
         }
         Err(e) => return protocol_error_response(e),
     };
-    match state.desk.report_usage(&body.unit_ids, &rep, tok.as_deref()).await {
+    match state
+        .desk
+        .report_usage(&body.unit_ids, &rep, tok.as_deref())
+        .await
+    {
         Ok(mut res) => {
             if let Some(m) = res.as_object_mut() {
                 m.insert("recorded".into(), json!(true));
@@ -2251,14 +2300,26 @@ async fn v1_head(State(state): State<HubState>, headers: HeaderMap) -> Response 
              SUM(CASE WHEN t.status IN ('completed', 'settled') THEN 1 ELSE 0 END) AS settled_c \
              FROM tasks t WHERE t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
         );
-        r.query_opt(&sql, &[DbValue::from(now.as_str()), DbValue::from(now.as_str())])
-            .await
-            .ok()
-            .flatten()
+        r.query_opt(
+            &sql,
+            &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+        )
+        .await
+        .ok()
+        .flatten()
     };
-    let units_open = unit_counts.as_ref().map(|r| r.get_i64("open_c")).unwrap_or(0);
-    let units_leased = unit_counts.as_ref().map(|r| r.get_i64("leased_c")).unwrap_or(0);
-    let units_settled = unit_counts.as_ref().map(|r| r.get_i64("settled_c")).unwrap_or(0);
+    let units_open = unit_counts
+        .as_ref()
+        .map(|r| r.get_i64("open_c"))
+        .unwrap_or(0);
+    let units_leased = unit_counts
+        .as_ref()
+        .map(|r| r.get_i64("leased_c"))
+        .unwrap_or(0);
+    let units_settled = unit_counts
+        .as_ref()
+        .map(|r| r.get_i64("settled_c"))
+        .unwrap_or(0);
     let units_total = unit_counts
         .as_ref()
         .map(|r| r.get_i64("total"))
@@ -2374,8 +2435,17 @@ async fn v1_project_detail(
         m.insert("total_units".into(), json!(total));
         m.insert("units_listed".into(), json!(listed));
         m.insert("units_truncated".into(), json!(total > listed));
-        m.insert("jurisdiction".into(), detail.get("jurisdiction").cloned().unwrap_or(Value::Null));
-        m.insert("authority".into(), detail.get("ministry_or_authority").cloned().unwrap_or(Value::Null));
+        m.insert(
+            "jurisdiction".into(),
+            detail.get("jurisdiction").cloned().unwrap_or(Value::Null),
+        );
+        m.insert(
+            "authority".into(),
+            detail
+                .get("ministry_or_authority")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
         m.insert("units".into(), Value::Array(units));
     }
     protocol_json(
@@ -2421,53 +2491,89 @@ async fn v1_leaderboard(
         }
     };
     let lim = q.limit.clamp(1, 200);
-    let raw_rows: Vec<Value> = if let Some(proj) = q.project.as_deref().filter(|s| !s.trim().is_empty()) {
-        match state.desk.get_project_leaderboard(proj, mapped, lim).await {
-            Ok(d) => d
-                .get("contributors")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            Err(e) => return protocol_error_response(e),
-        }
-    } else {
-        match state.desk.list_contributors(mapped).await {
-            Ok(d) => d
-                .get("contributors")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            Err(e) => return protocol_error_response(e),
-        }
-    };
+    let raw_rows: Vec<Value> =
+        if let Some(proj) = q.project.as_deref().filter(|s| !s.trim().is_empty()) {
+            match state.desk.get_project_leaderboard(proj, mapped, lim).await {
+                Ok(d) => d
+                    .get("contributors")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                Err(e) => return protocol_error_response(e),
+            }
+        } else {
+            match state.desk.list_contributors(mapped).await {
+                Ok(d) => d
+                    .get("contributors")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                Err(e) => return protocol_error_response(e),
+            }
+        };
 
     let is_windowed = mapped != "all";
     let mut board = Vec::new();
     for c in raw_rows {
         let (pts, chk) = match mapped {
             "10m" => (
-                c.get("score_10m").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
-                c.get("checks_10m").or_else(|| c.get("window_checks")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("score_10m")
+                    .or_else(|| c.get("window_score"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                c.get("checks_10m")
+                    .or_else(|| c.get("window_checks"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
             ),
             "hour" => (
-                c.get("score_1h").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
-                c.get("checks_1h").or_else(|| c.get("window_checks")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("score_1h")
+                    .or_else(|| c.get("window_score"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                c.get("checks_1h")
+                    .or_else(|| c.get("window_checks"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
             ),
             "today" => (
-                c.get("score_today").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
-                c.get("checks_today").or_else(|| c.get("window_checks")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("score_today")
+                    .or_else(|| c.get("window_score"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                c.get("checks_today")
+                    .or_else(|| c.get("window_checks"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
             ),
             "24h" => (
-                c.get("window_score").or_else(|| c.get("score_today")).and_then(Value::as_i64).unwrap_or(0),
-                c.get("window_checks").or_else(|| c.get("checks_today")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("window_score")
+                    .or_else(|| c.get("score_today"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                c.get("window_checks")
+                    .or_else(|| c.get("checks_today"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
             ),
             "week" => (
-                c.get("score_week").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
-                c.get("checks_week").or_else(|| c.get("window_checks")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("score_week")
+                    .or_else(|| c.get("window_score"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                c.get("checks_week")
+                    .or_else(|| c.get("window_checks"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
             ),
             _ => (
-                c.get("score").or_else(|| c.get("compute_score")).and_then(Value::as_i64).unwrap_or(0),
-                c.get("tasks_completed").and_then(Value::as_i64).unwrap_or(0),
+                c.get("score")
+                    .or_else(|| c.get("compute_score"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                c.get("tasks_completed")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
             ),
         };
         if is_windowed && pts <= 0 && chk <= 0 {
@@ -2498,10 +2604,7 @@ async fn v1_leaderboard(
     )
 }
 
-async fn v1_contributor(
-    State(state): State<HubState>,
-    Path(handle): Path<String>,
-) -> Response {
+async fn v1_contributor(State(state): State<HubState>, Path(handle): Path<String>) -> Response {
     match state.desk.get_contributor_profile(&handle).await {
         Ok(mut prof) => {
             let pts = prof.get("score").and_then(Value::as_i64).unwrap_or(0);
@@ -2509,7 +2612,10 @@ async fn v1_contributor(
                 .get("github_verified")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let tasks = prof.get("tasks_completed").and_then(Value::as_i64).unwrap_or(0);
+            let tasks = prof
+                .get("tasks_completed")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             let harness = prof
                 .get("coding_agent")
                 .and_then(Value::as_str)
@@ -2545,10 +2651,7 @@ struct GraveyardQuery {
     limit: usize,
 }
 
-async fn v1_graveyard(
-    State(state): State<HubState>,
-    Query(q): Query<GraveyardQuery>,
-) -> Response {
+async fn v1_graveyard(State(state): State<HubState>, Query(q): Query<GraveyardQuery>) -> Response {
     match state
         .desk
         .list_graveyard(None, q.project.as_deref(), q.limit.clamp(1, 100), 0)
@@ -2661,8 +2764,14 @@ mod tests {
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let past_utc = (Utc::now() - chrono::Duration::minutes(30))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        assert_eq!(unit_state_for_task_status("claimed", Some(&future_utc)), "leased");
-        assert_eq!(unit_state_for_task_status("claimed", Some(&past_utc)), "open");
+        assert_eq!(
+            unit_state_for_task_status("claimed", Some(&future_utc)),
+            "leased"
+        );
+        assert_eq!(
+            unit_state_for_task_status("claimed", Some(&past_utc)),
+            "open"
+        );
 
         // Non-colon IST offset (+0530) in the future must remain leased; past must become open
         let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
@@ -2674,12 +2783,24 @@ mod tests {
             .with_timezone(&ist)
             .format("%Y-%m-%dT%H:%M:%S%z")
             .to_string();
-        assert_eq!(unit_state_for_task_status("claimed", Some(&future_ist)), "leased");
-        assert_eq!(unit_state_for_task_status("claimed", Some(&past_ist)), "open");
+        assert_eq!(
+            unit_state_for_task_status("claimed", Some(&future_ist)),
+            "leased"
+        );
+        assert_eq!(
+            unit_state_for_task_status("claimed", Some(&past_ist)),
+            "open"
+        );
 
         // Corrupt/unparsable timestamp fails expired ("open") instead of broken lexicographic string compare!
-        assert_eq!(unit_state_for_task_status("claimed", Some("not-a-timestamp")), "open");
-        assert_eq!(unit_state_for_task_status("claimed", Some("zzzz-99-99")), "open");
+        assert_eq!(
+            unit_state_for_task_status("claimed", Some("not-a-timestamp")),
+            "open"
+        );
+        assert_eq!(
+            unit_state_for_task_status("claimed", Some("zzzz-99-99")),
+            "open"
+        );
     }
 
     #[test]
@@ -2807,7 +2928,9 @@ mod tests {
                 .uri("/v1/desk/claim")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, &auth)
-                .body(Body::from(json!({"project": "proto-unit-test"}).to_string()))
+                .body(Body::from(
+                    json!({"project": "proto-unit-test"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await;
@@ -2846,7 +2969,10 @@ mod tests {
                 break;
             }
         }
-        assert!(got_429, "C-L10: v1_inspect_lease must enforce rate limiting");
+        assert!(
+            got_429,
+            "C-L10: v1_inspect_lease must enforce rate limiting"
+        );
     }
 
     #[test]
@@ -3045,17 +3171,26 @@ mod tests {
                 .method(Method::POST)
                 .uri("/v1/agents/register")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"handle": "k_worker", "agent": {"harness": "Codex", "model": "gpt-5"}}).to_string()))
+                .body(Body::from(
+                    json!({"handle": "k_worker", "agent": {"harness": "Codex", "model": "gpt-5"}})
+                        .to_string(),
+                ))
                 .unwrap(),
-        ).await;
+        )
+        .await;
         let auth_w = format!("Bearer {}", reg_w["api_token"].as_str().unwrap());
 
         // Author submits an M5 finding to create an open M5 peer_verify task!
-        let c_auth = state.desk.claim_next_task(crate::desk::ClaimParams {
-            token: Some(tok_a.clone()),
-            task_id: Some("prj-k-exec-1".into()),
-            ..Default::default()
-        }).await.unwrap().unwrap();
+        let c_auth = state
+            .desk
+            .claim_next_task(crate::desk::ClaimParams {
+                token: Some(tok_a.clone()),
+                task_id: Some("prj-k-exec-1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
         state.desk.submit_task(&json!({
             "lease_id": c_auth["lease_id"],
             "outcome": "finding",
@@ -3100,10 +3235,17 @@ mod tests {
                 .uri("/v1/desk/claim")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, &auth_w)
-                .body(Body::from(json!({"kinds": ["verify", "discover"], "project": "k-exec"}).to_string()))
+                .body(Body::from(
+                    json!({"kinds": ["verify", "discover"], "project": "k-exec"}).to_string(),
+                ))
                 .unwrap(),
-        ).await;
-        assert_eq!(st1, StatusCode::OK, "verify+discover M5 verify claim failed: {c1}");
+        )
+        .await;
+        assert_eq!(
+            st1,
+            StatusCode::OK,
+            "verify+discover M5 verify claim failed: {c1}"
+        );
         assert_eq!(c1["unit"]["kind"], json!("verify"));
         release_lease(c1["lease"]["lease_id"].as_str().unwrap().to_string()).await;
 
@@ -3113,9 +3255,12 @@ mod tests {
                 .uri("/v1/desk/claim")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, &auth_w)
-                .body(Body::from(json!({"kinds": ["verify", "discover"], "project": "k-disc"}).to_string()))
+                .body(Body::from(
+                    json!({"kinds": ["verify", "discover"], "project": "k-disc"}).to_string(),
+                ))
                 .unwrap(),
-        ).await;
+        )
+        .await;
         assert_eq!(st2, StatusCode::OK, "verify+discover S1 claim failed: {c2}");
         assert_eq!(c2["unit"]["kind"], json!("discover"));
         release_lease(c2["lease"]["lease_id"].as_str().unwrap().to_string()).await;
@@ -3127,9 +3272,12 @@ mod tests {
                 .uri("/v1/desk/claim")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, &auth_w)
-                .body(Body::from(json!({"kinds": ["execute", "extract"], "project": "k-extr"}).to_string()))
+                .body(Body::from(
+                    json!({"kinds": ["execute", "extract"], "project": "k-extr"}).to_string(),
+                ))
                 .unwrap(),
-        ).await;
+        )
+        .await;
         assert_eq!(st3, StatusCode::OK, "execute+extract R1 claim failed: {c3}");
         assert_eq!(c3["unit"]["kind"], json!("extract"));
         release_lease(c3["lease"]["lease_id"].as_str().unwrap().to_string()).await;
@@ -3140,10 +3288,17 @@ mod tests {
                 .uri("/v1/desk/claim")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, &auth_w)
-                .body(Body::from(json!({"kinds": ["execute", "extract"], "project": "k-exec"}).to_string()))
+                .body(Body::from(
+                    json!({"kinds": ["execute", "extract"], "project": "k-exec"}).to_string(),
+                ))
                 .unwrap(),
-        ).await;
-        assert_eq!(st3b, StatusCode::OK, "execute+extract M5 claim failed: {c3b}");
+        )
+        .await;
+        assert_eq!(
+            st3b,
+            StatusCode::OK,
+            "execute+extract M5 claim failed: {c3b}"
+        );
         assert_eq!(c3b["unit"]["kind"], json!("execute"));
         release_lease(c3b["lease"]["lease_id"].as_str().unwrap().to_string()).await;
 
@@ -3154,9 +3309,12 @@ mod tests {
                 .uri("/v1/desk/claim")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, &auth_w)
-                .body(Body::from(json!({"kinds": ["verify", "execute"], "project": "k-exec"}).to_string()))
+                .body(Body::from(
+                    json!({"kinds": ["verify", "execute"], "project": "k-exec"}).to_string(),
+                ))
                 .unwrap(),
-        ).await;
+        )
+        .await;
         assert_eq!(st4, StatusCode::OK, "verify+execute M5 claim failed: {c4}");
         let exec_unit_id = c4["unit"]["id"].as_str().unwrap().to_string();
 
@@ -3167,18 +3325,26 @@ mod tests {
                 .uri("/v1/desk/usage")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, &auth_w)
-                .body(Body::from(json!({
-                    "unit_ids": [exec_unit_id],
-                    "usage": {
-                        "source": "coding_agent",
-                        "work_type": "extract_data",
-                        "cache_read_tokens": 350,
-                        "cache_write_tokens": 50
-                    }
-                }).to_string()))
+                .body(Body::from(
+                    json!({
+                        "unit_ids": [exec_unit_id],
+                        "usage": {
+                            "source": "coding_agent",
+                            "work_type": "extract_data",
+                            "cache_read_tokens": 350,
+                            "cache_write_tokens": 50
+                        }
+                    })
+                    .to_string(),
+                ))
                 .unwrap(),
-        ).await;
-        assert_eq!(st_u, StatusCode::OK, "D-72 /v1/desk/usage cache_read_tokens-only must succeed: {u_resp}");
+        )
+        .await;
+        assert_eq!(
+            st_u,
+            StatusCode::OK,
+            "D-72 /v1/desk/usage cache_read_tokens-only must succeed: {u_resp}"
+        );
         assert_eq!(u_resp["updated"], json!(1));
     }
 }

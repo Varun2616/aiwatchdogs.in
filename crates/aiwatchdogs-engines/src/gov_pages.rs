@@ -62,14 +62,7 @@ const LANDMARK_ROLES: &[&str] = &["main", "navigation", "banner", "contentinfo"]
 const HEADING_TAGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
 const IGNORED_INPUT_TYPES: &[&str] = &["hidden", "submit", "button", "reset", "image"];
 const GENERIC_TITLES: &[&str] = &[
-    "home",
-    "homepage",
-    "index",
-    "untitled",
-    "document",
-    "welcome",
-    "default",
-    "page",
+    "home", "homepage", "index", "untitled", "document", "welcome", "default", "page",
 ];
 
 // --- Navigation & content link patterns (English + major Indian official languages) ---
@@ -94,8 +87,10 @@ static FEEDBACK_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 static NATIONAL_PORTAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|\.)india\.gov\.in\b|national\s+portal\s+of\s+india|भारत\s+का\s+राष्ट्रीय\s+पोर्टल")
-        .expect("valid static regex")
+    Regex::new(
+        r"(?i)(?:^|\.)india\.gov\.in\b|national\s+portal\s+of\s+india|भारत\s+का\s+राष्ट्रीय\s+पोर्टल",
+    )
+    .expect("valid static regex")
 });
 static WIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)web\s+information\s+manager|web[-_]?information[-_]?manager|वेब\s+सूचना\s+प्रबंधक")
@@ -124,8 +119,10 @@ static UNDER_CONSTRUCTION_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 static SKIP_TO_MAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)skip\s+to\s+(?:main\s+)?content|skip\s+navigation|मुख्य\s+(?:सामग्री|विषय)\s+पर\s+जा")
-        .expect("valid static regex")
+    Regex::new(
+        r"(?i)skip\s+to\s+(?:main\s+)?content|skip\s+navigation|मुख्य\s+(?:सामग्री|विषय)\s+पर\s+जा",
+    )
+    .expect("valid static regex")
 });
 static SITEMAP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bsite\s*map\b|साइट\s*मैप").expect("valid static regex"));
@@ -219,9 +216,8 @@ static HINDI_SWITCH_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
 static HINDI_SWITCH_HREF_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|/)(?:hi|hindi)(?:/|[.?#]|\z)|[?&]lang=hi\b").expect("valid static regex")
 });
-static ENGLISH_SWITCH_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\benglish\b|अंग्रेजी|अंग्रेज़ी").expect("valid static regex")
-});
+static ENGLISH_SWITCH_LABEL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\benglish\b|अंग्रेजी|अंग्रेज़ी").expect("valid static regex"));
 static STQC_CQW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bstqc\b.{0,80}\b(?:certif[a-z]*|cqw|quality|gigw|compliant|badge)\b|\b(?:certif[a-z]*|cqw|quality|gigw)\b.{0,80}\bstqc\b|certified\s+quality\s+website|\bcqw\s+(?:certif[a-z]*|badge|compliant|logo)\b|stqc\.gov\.in|gigw\s+(?:certified|compliant|conformity\s+certificate)")
         .expect("valid static regex")
@@ -230,8 +226,9 @@ static OPEN_DATA_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|\.)(?:data|apisetu)\.gov\.in\b|\bopen\s+(?:government\s+)?data\b|\bopen[-_]?data\b|\bdatasets?\b|ओपन\s+डेटा")
         .expect("valid static regex")
 });
-static OPEN_DATA_EXT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\.(?:csv|json|xml|ods)(?:[?#]|\z)").expect("valid static regex"));
+static OPEN_DATA_EXT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\.(?:csv|json|xml|ods)(?:[?#]|\z)").expect("valid static regex")
+});
 static LEGACY_PLUGIN_MIME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)application/(?:x-shockwave-flash|x-silverlight(?:-[0-9]+)?|x-java-applet|x-oleobject|futuresplash)")
         .expect("valid static regex")
@@ -255,8 +252,9 @@ static TITLE_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:404\b|page not found\b|access denied\b|service unavailable\b)")
         .expect("valid static regex")
 });
-static TITLE_LOGIN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:log[ -]?in|sign[ -]?in)\b").expect("valid static regex"));
+static TITLE_LOGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:log[ -]?in|sign[ -]?in)\b").expect("valid static regex")
+});
 static BOT_WALL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)verify (?:that )?you are human|checking your browser|enable javascript to (?:continue|run this app)|access denied|just a moment\.\.\.")
         .expect("valid static regex")
@@ -350,7 +348,11 @@ fn collect_accessible_chunks(
     if !is_root && is_hidden_element(el) {
         return;
     }
-    if let Some(al) = el.attr("aria-label").map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(al) = el
+        .attr("aria-label")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         out.push(al.to_string());
     }
     if is_root && include_root_alt_title {
@@ -553,17 +555,14 @@ impl ParsedPage {
             let name = el.attr("name").unwrap_or("").trim().to_ascii_lowercase();
             let content = el.attr("content").unwrap_or("").trim();
             if charset == "utf-8"
-                || (http_equiv == "content-type"
-                    && content.to_ascii_lowercase().contains("utf-8"))
+                || (http_equiv == "content-type" && content.to_ascii_lowercase().contains("utf-8"))
             {
                 self.has_utf8_meta = true;
             }
             if name == "viewport" && !content.is_empty() {
                 self.has_viewport_meta = true;
             }
-            if matches!(name.as_str(), "description" | "keywords")
-                && content.chars().count() >= 3
-            {
+            if matches!(name.as_str(), "description" | "keywords") && content.chars().count() >= 3 {
                 self.has_meta_desc_or_keywords = true;
             }
         } else if tag == "link" {
@@ -587,8 +586,7 @@ impl ParsedPage {
             if !self.element_text_by_id.contains_key(id_val) {
                 let acc_text = collect_accessible_text(elem, true);
                 if !acc_text.is_empty() {
-                    self.element_text_by_id
-                        .insert(id_val.to_string(), acc_text);
+                    self.element_text_by_id.insert(id_val.to_string(), acc_text);
                 }
             }
         }
@@ -1057,9 +1055,9 @@ impl ParsedPage {
         if INDIC_SCRIPT_RE.is_match(&self.body) {
             return true;
         }
-        self.links
-            .iter()
-            .any(|(href, label)| LANGUAGE_SWITCH_RE.is_match(label) || LANGUAGE_HREF_RE.is_match(href))
+        self.links.iter().any(|(href, label)| {
+            LANGUAGE_SWITCH_RE.is_match(label) || LANGUAGE_HREF_RE.is_match(href)
+        })
     }
 
     /// Return true iff the UTF-8 page exposes BOTH English and identifiable Hindi (`lang="hi"`,
@@ -1084,22 +1082,17 @@ impl ParsedPage {
                 .links
                 .iter()
                 .any(|(_, label)| ENGLISH_SWITCH_LABEL_RE.is_match(label));
-        let has_hindi_switch = self
-            .links
-            .iter()
-            .zip(self.link_attrs.iter())
-            .any(|((href, label), attrs)| {
-                HINDI_SWITCH_LABEL_RE.is_match(label)
-                    || HINDI_SWITCH_HREF_RE.is_match(href)
-                    || attrs
-                        .hreflang
-                        .trim()
-                        .to_ascii_lowercase()
-                        .split('-')
-                        .next()
-                        == Some("hi")
-                    || attrs.lang.trim().to_ascii_lowercase().split('-').next() == Some("hi")
-            });
+        let has_hindi_switch =
+            self.links
+                .iter()
+                .zip(self.link_attrs.iter())
+                .any(|((href, label), attrs)| {
+                    HINDI_SWITCH_LABEL_RE.is_match(label)
+                        || HINDI_SWITCH_HREF_RE.is_match(href)
+                        || attrs.hreflang.trim().to_ascii_lowercase().split('-').next()
+                            == Some("hi")
+                        || attrs.lang.trim().to_ascii_lowercase().split('-').next() == Some("hi")
+                });
         let has_hindi = lang_primary == "hi" || self.has_hindi_lang_element || has_hindi_switch;
         has_english && has_hindi
     }
@@ -1277,10 +1270,7 @@ fn is_restrictive_frame_ancestor_source(token: &str) -> bool {
     } else {
         tok.as_str()
     };
-    let authority = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
         return false;
     }
@@ -1297,9 +1287,7 @@ fn is_restrictive_frame_ancestor_source(token: &str) -> bool {
     }
     if let Some(rest) = host.strip_prefix("*.") {
         let labels: Vec<&str> = rest.split('.').collect();
-        return !rest.contains('*')
-            && labels.len() >= 2
-            && labels.iter().all(|l| !l.is_empty());
+        return !rest.contains('*') && labels.len() >= 2 && labels.iter().all(|l| !l.is_empty());
     }
     !host.contains('*')
 }
@@ -1334,7 +1322,10 @@ fn inspect_csp_frame_ancestors(csp: &str) -> CspFrameAncestors {
     }
 }
 
-fn header_security_checks(headers: &HashMap<String, String>, home_url: &str) -> [(&'static str, &'static str); 4] {
+fn header_security_checks(
+    headers: &HashMap<String, String>,
+    home_url: &str,
+) -> [(&'static str, &'static str); 4] {
     let https_ok = home_url.starts_with("https://");
     let hsts_val = headers
         .get("strict-transport-security")
@@ -1364,13 +1355,22 @@ fn header_security_checks(headers: &HashMap<String, String>, home_url: &str) -> 
     };
 
     let server_hdr = headers.get("server").map(String::as_str).unwrap_or("");
-    let powered_hdr = headers.get("x-powered-by").map(String::as_str).unwrap_or("");
+    let powered_hdr = headers
+        .get("x-powered-by")
+        .map(String::as_str)
+        .unwrap_or("");
     let banner_leaked =
         SERVER_VERSION_LEAK_RE.is_match(server_hdr) || SERVER_VERSION_LEAK_RE.is_match(powered_hdr);
 
     [
-        ("https_valid_tls", if https_ok { "observed" } else { "not_observed" }),
-        ("hsts_header", if hsts_ok { "observed" } else { "not_observed" }),
+        (
+            "https_valid_tls",
+            if https_ok { "observed" } else { "not_observed" },
+        ),
+        (
+            "hsts_header",
+            if hsts_ok { "observed" } else { "not_observed" },
+        ),
         (
             "security_headers",
             if nosniff && clickjack_ok {
@@ -1492,7 +1492,10 @@ impl EvalState {
 
         // 28 GIGW 3.0 automated checks
         put("emblem_or_logo", obs(home.has_emblem_or_logo_img));
-        put("ownership_statement", obs(OWNERSHIP_RE.is_match(&home.body)));
+        put(
+            "ownership_statement",
+            obs(OWNERSHIP_RE.is_match(&home.body)),
+        );
         put("download_metadata", home.download_metadata_state());
         put(
             "feedback_link",
@@ -1527,7 +1530,10 @@ impl EvalState {
             "terms_copyright_link",
             obs(home.has_matching_link(&TERMS_COPYRIGHT_RE)),
         );
-        put("external_link_notice", home.external_link_notice_state(domain));
+        put(
+            "external_link_notice",
+            home.external_link_notice_state(domain),
+        );
         put("no_under_construction", obs(!home_under_construction));
         put(
             "bilingual_unicode",
@@ -1761,7 +1767,12 @@ pub fn observe_html_pages(domain: &str, pages: &[HtmlPageInput]) -> Value {
         return unassessable_result(&norm_domain, "unsupported_page");
     }
     if let Some(ct) = home_headers.get("content-type") {
-        let media = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let media = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         if !media.is_empty() && !matches!(media.as_str(), "text/html" | "application/xhtml+xml") {
             return unassessable_result(&norm_domain, "unsupported_page");
         }
@@ -1933,7 +1944,11 @@ impl LiveReader {
             return Ok((status, hdr_map, String::new()));
         }
 
-        if let Some(raw_ce) = resp.headers().get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()) {
+        if let Some(raw_ce) = resp
+            .headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+        {
             let ce_tokens: Vec<String> = raw_ce
                 .split(',')
                 .map(|t| t.trim().to_ascii_lowercase())
@@ -1965,7 +1980,8 @@ impl LiveReader {
 
         if !self.rules.contains_key(&host) {
             let robots_url = format!("https://{host}/robots.txt");
-            let (mut status, mut headers, mut body) = self.request(&robots_url, MAX_PAGE_BYTES).await?;
+            let (mut status, mut headers, mut body) =
+                self.request(&robots_url, MAX_PAGE_BYTES).await?;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = headers.get(LOCATION.as_str()).cloned() {
                     let target = page_url(&robots_url, &loc, &self.domain)
@@ -2026,14 +2042,23 @@ impl LiveReader {
         Ok(())
     }
 
-    async fn fetch_page(&mut self, initial_url: &str) -> Result<(String, ParsedPage), &'static str> {
+    async fn fetch_page(
+        &mut self,
+        initial_url: &str,
+    ) -> Result<(String, ParsedPage), &'static str> {
         let mut current = initial_url.to_string();
         for _ in 0..3 {
             self.permission(&current).await?;
             let (status, headers, body) = self.request(&current, MAX_PAGE_BYTES).await?;
             let media = headers
                 .get(CONTENT_TYPE.as_str())
-                .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+                .map(|s| {
+                    s.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                })
                 .unwrap_or_default();
             if status == 200 && matches!(media.as_str(), "text/html" | "application/xhtml+xml") {
                 self.page_headers.insert(current.clone(), headers);
@@ -2056,7 +2081,11 @@ impl LiveReader {
     }
 }
 
-async fn observe_live(domain: &str, start_url: &str, timeout_secs: f64) -> Result<Value, &'static str> {
+async fn observe_live(
+    domain: &str,
+    start_url: &str,
+    timeout_secs: f64,
+) -> Result<Value, &'static str> {
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(0.2));
     let mut reader = LiveReader::new(domain.to_string());
 
@@ -2076,9 +2105,10 @@ async fn observe_live(domain: &str, start_url: &str, timeout_secs: f64) -> Resul
     let mut evidence_pages = vec![public_evidence_url(&home_url, domain)?];
 
     let needs_rti_fetch = state.rti_found
-        && state.rti_url.as_deref().is_some_and(|ru| {
-            ru != home_url && Some(ru) != state.contact_url.as_deref()
-        });
+        && state
+            .rti_url
+            .as_deref()
+            .is_some_and(|ru| ru != home_url && Some(ru) != state.contact_url.as_deref());
 
     let mut contact_failed = false;
     let mut rti_failed = false;
@@ -2182,8 +2212,11 @@ pub async fn observe_site(spec: &Value) -> Value {
     };
 
     let ceiling = Duration::from_secs_f64(SITE_TIMEOUT_SECONDS + 2.0);
-    match tokio::time::timeout(ceiling, observe_live(&domain, &start_url, SITE_TIMEOUT_SECONDS))
-        .await
+    match tokio::time::timeout(
+        ceiling,
+        observe_live(&domain, &start_url, SITE_TIMEOUT_SECONDS),
+    )
+    .await
     {
         Ok(Ok(result)) => result,
         Ok(Err(reason)) => unassessable_result(&domain, reason),
@@ -2198,7 +2231,10 @@ mod tests {
 
     fn utf8_hdrs() -> Vec<(String, String)> {
         vec![
-            ("content-type".to_string(), "text/html; charset=utf-8".to_string()),
+            (
+                "content-type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            ),
             (
                 "strict-transport-security".to_string(),
                 "max-age=31536000; includeSubDomains".to_string(),
@@ -2221,7 +2257,11 @@ mod tests {
         "#;
         let res_partial = observe_html_pages(
             "water.gov.in",
-            &[("https://water.gov.in/".to_string(), html_partial.to_string(), utf8_hdrs())],
+            &[(
+                "https://water.gov.in/".to_string(),
+                html_partial.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_partial["checks"]["download_metadata"], "not_observed");
         assert!(validate_website_report(&res_partial).is_ok());
@@ -2237,7 +2277,11 @@ mod tests {
         "#;
         let res_full = observe_html_pages(
             "water.gov.in",
-            &[("https://water.gov.in/".to_string(), html_full.to_string(), utf8_hdrs())],
+            &[(
+                "https://water.gov.in/".to_string(),
+                html_full.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_full["checks"]["download_metadata"], "observed");
         assert!(validate_website_report(&res_full).is_ok());
@@ -2255,7 +2299,11 @@ mod tests {
         "#;
         let res_mr = observe_html_pages(
             "maharashtra.gov.in",
-            &[("https://maharashtra.gov.in/".to_string(), html_mr.to_string(), utf8_hdrs())],
+            &[(
+                "https://maharashtra.gov.in/".to_string(),
+                html_mr.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_mr["checks"]["bilingual_unicode"], "observed");
         assert_eq!(res_mr["checks"]["hindi_english_bilingual"], "not_observed");
@@ -2270,7 +2318,11 @@ mod tests {
         "#;
         let res_hi = observe_html_pages(
             "union.nic.in",
-            &[("https://union.nic.in/".to_string(), html_hi.to_string(), utf8_hdrs())],
+            &[(
+                "https://union.nic.in/".to_string(),
+                html_hi.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_hi["checks"]["hindi_english_bilingual"], "observed");
         assert_eq!(res_hi["checks"]["gov_domain_canonical"], "observed");
@@ -2289,7 +2341,11 @@ mod tests {
         "#;
         let res_inv = observe_html_pages(
             "dept.gov.in",
-            &[("https://dept.gov.in/".to_string(), html_invisible.to_string(), utf8_hdrs())],
+            &[(
+                "https://dept.gov.in/".to_string(),
+                html_invisible.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_inv["checks"]["external_link_notice"], "not_observed");
 
@@ -2303,7 +2359,11 @@ mod tests {
         "#;
         let res_notice = observe_html_pages(
             "dept.gov.in",
-            &[("https://dept.gov.in/".to_string(), html_notice.to_string(), utf8_hdrs())],
+            &[(
+                "https://dept.gov.in/".to_string(),
+                html_notice.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_notice["checks"]["external_link_notice"], "observed");
     }
@@ -2324,7 +2384,11 @@ mod tests {
         "#;
         let res_bad = observe_html_pages(
             "citizen.gov.in",
-            &[("https://citizen.gov.in/".to_string(), html_bad.to_string(), utf8_hdrs())],
+            &[(
+                "https://citizen.gov.in/".to_string(),
+                html_bad.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_bad["checks"]["form_input_labels"], "not_observed");
 
@@ -2342,7 +2406,11 @@ mod tests {
         "#;
         let res_good = observe_html_pages(
             "citizen.gov.in",
-            &[("https://citizen.gov.in/".to_string(), html_good.to_string(), utf8_hdrs())],
+            &[(
+                "https://citizen.gov.in/".to_string(),
+                html_good.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_good["checks"]["form_input_labels"], "observed");
     }
@@ -2364,7 +2432,10 @@ mod tests {
         assert!(validate_website_report(&res_ok).is_ok());
 
         let mut h_bad = utf8_hdrs();
-        h_bad.push(("Content-Encoding".to_string(), " identity, gzip ".to_string()));
+        h_bad.push((
+            "Content-Encoding".to_string(),
+            " identity, gzip ".to_string(),
+        ));
         let res_bad = observe_html_pages(
             "bsf.gov.in",
             &[("https://bsf.gov.in/".to_string(), html.to_string(), h_bad)],
@@ -2378,7 +2449,8 @@ mod tests {
         let robots_clean = "User-agent: *\nAllow: /\nCrawl-delay: 1\n";
         assert!(!robots_has_visit_time(robots_clean, AGENT));
         // Specific group without Visit-time overrides wildcard with Visit-time
-        let robots_specific = "User-agent: *\nVisit-time: 0100-0200\n\nUser-agent: AIWatchdogs\nAllow: /\n";
+        let robots_specific =
+            "User-agent: *\nVisit-time: 0100-0200\n\nUser-agent: AIWatchdogs\nAllow: /\n";
         assert!(!robots_has_visit_time(robots_specific, AGENT));
     }
 
@@ -2434,7 +2506,11 @@ mod tests {
         "#;
         let res_mixed = observe_html_pages(
             "stats.gov.in",
-            &[("https://stats.gov.in/".to_string(), html_mixed.to_string(), utf8_hdrs())],
+            &[(
+                "https://stats.gov.in/".to_string(),
+                html_mixed.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_mixed["checks"]["data_table_headers"], "not_observed");
 
@@ -2448,7 +2524,11 @@ mod tests {
         "#;
         let res_nested = observe_html_pages(
             "stats.gov.in",
-            &[("https://stats.gov.in/".to_string(), html_nested.to_string(), utf8_hdrs())],
+            &[(
+                "https://stats.gov.in/".to_string(),
+                html_nested.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_nested["checks"]["data_table_headers"], "not_observed");
 
@@ -2491,7 +2571,11 @@ mod tests {
         "#;
         let res_good = observe_html_pages(
             "stats.gov.in",
-            &[("https://stats.gov.in/".to_string(), html_all_good.to_string(), utf8_hdrs())],
+            &[(
+                "https://stats.gov.in/".to_string(),
+                html_all_good.to_string(),
+                utf8_hdrs(),
+            )],
         );
         assert_eq!(res_good["checks"]["data_table_headers"], "observed");
     }
@@ -2503,7 +2587,10 @@ mod tests {
 
         let check_sec = |csp: &str, xfo: Option<&str>| -> Value {
             let mut hdrs = vec![
-                ("content-type".to_string(), "text/html; charset=utf-8".to_string()),
+                (
+                    "content-type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                ),
                 ("x-content-type-options".to_string(), "nosniff".to_string()),
                 ("content-security-policy".to_string(), csp.to_string()),
             ];

@@ -60,7 +60,6 @@ pub const TASK_NOT_QUARANTINED_SQL: &str = "NOT EXISTS (SELECT 1 FROM findings f
 
 pub const HIDDEN_RELEASE_TASK_SQL: &str = "NOT EXISTS (SELECT 1 FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL AND (ri.task_id = t.id OR (t.source_release_task_id IS NOT NULL AND ri.task_id = t.source_release_task_id)))";
 
-
 mod agents;
 mod catalog;
 mod editorial;
@@ -73,12 +72,12 @@ mod treasury;
 #[cfg(test)]
 mod tests;
 
+use helpers::*;
 pub use helpers::{
     budget_exposure_dedup_key, check_reproduced_metrics_consistency, difficulty_matches_filter,
     effective_max_concurrent_leases, score_weight, score_weights_json, task_difficulty,
 };
 pub(crate) use helpers::{is_timestamp_expired, parse_iso_utc};
-use helpers::*;
 
 #[derive(Debug, Clone, Default)]
 pub struct ClaimParams {
@@ -198,5 +197,4 @@ impl DeskService {
         }
         fallback.to_string()
     }
-
 }

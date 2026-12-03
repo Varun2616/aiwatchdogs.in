@@ -183,7 +183,9 @@ mod tests {
     fn skip_reasons_exclude_releaser() {
         assert!(is_skip_reason_excluding_releaser("source_http_forbidden"));
         assert!(is_skip_reason_excluding_releaser("SOURCE_403"));
-        assert!(is_skip_reason_excluding_releaser("reading_verification_failed"));
+        assert!(is_skip_reason_excluding_releaser(
+            "reading_verification_failed"
+        ));
         assert!(!is_skip_reason_excluding_releaser("network_timeout"));
         assert!(!is_skip_reason_excluding_releaser(""));
     }

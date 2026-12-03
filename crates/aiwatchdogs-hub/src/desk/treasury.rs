@@ -76,7 +76,9 @@ impl DeskService {
             )
             .await?;
         if exists.is_none() {
-            return Err(HubError::not_found(format!("Finding '{finding_id}' not found.")));
+            return Err(HubError::not_found(format!(
+                "Finding '{finding_id}' not found."
+            )));
         }
 
         if vote == 0 {
@@ -184,10 +186,26 @@ impl DeskService {
             .cloned()
             .collect();
 
-        let total_pledged = round2(agg.as_ref().map(|r| r.get_f64("total_pledged")).unwrap_or(0.0));
-        let received_cash = round2(agg.as_ref().map(|r| r.get_f64("received_cash")).unwrap_or(0.0));
-        let fulfilled_compute = round2(agg.as_ref().map(|r| r.get_f64("in_kind_compute")).unwrap_or(0.0));
-        let committed_compute = round2(agg.as_ref().map(|r| r.get_f64("unreviewed_in_kind")).unwrap_or(0.0));
+        let total_pledged = round2(
+            agg.as_ref()
+                .map(|r| r.get_f64("total_pledged"))
+                .unwrap_or(0.0),
+        );
+        let received_cash = round2(
+            agg.as_ref()
+                .map(|r| r.get_f64("received_cash"))
+                .unwrap_or(0.0),
+        );
+        let fulfilled_compute = round2(
+            agg.as_ref()
+                .map(|r| r.get_f64("in_kind_compute"))
+                .unwrap_or(0.0),
+        );
+        let committed_compute = round2(
+            agg.as_ref()
+                .map(|r| r.get_f64("unreviewed_in_kind"))
+                .unwrap_or(0.0),
+        );
 
         Ok(json!({
             "independence_pledge": INDEPENDENCE_PLEDGE,
@@ -308,7 +326,11 @@ impl DeskService {
             &[
                 DbValue::from(sid.as_str()),
                 DbValue::from(name.as_str()),
-                DbValue::from(if handle_or_org.is_empty() { None } else { Some(handle_or_org.as_str()) }),
+                DbValue::from(if handle_or_org.is_empty() {
+                    None
+                } else {
+                    Some(handle_or_org.as_str())
+                }),
                 DbValue::Float(amount_inr),
                 DbValue::Float(in_kind_val),
                 DbValue::from(credits_desc.as_str()),
@@ -383,13 +405,19 @@ impl DeskService {
         }
 
         let sp_row = tx
-            .query_opt("SELECT * FROM sponsors WHERE id = ?", &[DbValue::from(sid.as_str())])
+            .query_opt(
+                "SELECT * FROM sponsors WHERE id = ?",
+                &[DbValue::from(sid.as_str())],
+            )
             .await?
             .ok_or_else(|| HubError::internal("Failed to read inserted sponsor"))?;
         let mut ledger_entries = Vec::with_capacity(inserted_lids.len());
         for lid in &inserted_lids {
             let led_row = tx
-                .query_opt("SELECT * FROM treasury_ledger WHERE id = ?", &[DbValue::from(lid.as_str())])
+                .query_opt(
+                    "SELECT * FROM treasury_ledger WHERE id = ?",
+                    &[DbValue::from(lid.as_str())],
+                )
                 .await?
                 .ok_or_else(|| HubError::internal("Failed to read inserted ledger entry"))?;
             ledger_entries.push(Self::serialize_ledger_row(&led_row));
@@ -440,7 +468,11 @@ impl DeskService {
             .await?;
 
         let total = agg.as_ref().map(|r| r.get_i64("entry_count")).unwrap_or(0);
-        let pledged_inr = round2(agg.as_ref().map(|r| r.get_f64("pledged_inr")).unwrap_or(0.0));
+        let pledged_inr = round2(
+            agg.as_ref()
+                .map(|r| r.get_f64("pledged_inr"))
+                .unwrap_or(0.0),
+        );
         let received_cash_inr = round2(
             agg.as_ref()
                 .map(|r| r.get_f64("received_cash_inr"))
@@ -517,7 +549,8 @@ impl DeskService {
     pub fn stream_ledger_csv(
         &self,
         chunk_size: usize,
-    ) -> impl tokio_stream::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static {
+    ) -> impl tokio_stream::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static
+    {
         let db = self.db.clone();
         let eff_chunk = chunk_size.clamp(1, 2000) as i64;
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);

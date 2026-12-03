@@ -58,7 +58,10 @@ async fn send_req(app: &Router, req: Request<Body>) -> (StatusCode, axum::http::
 async fn get_json(app: &Router, uri: &str) -> (StatusCode, Value) {
     let (st, _, text) = send_req(
         app,
-        Request::builder().uri(uri).body(Body::empty()).expect("req"),
+        Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .expect("req"),
     )
     .await;
     let val = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "_raw": text }));
@@ -89,15 +92,21 @@ async fn post_json(
 #[tokio::test]
 async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
     let mut _env = EnvGuard::lock();
-    _env.set("AIWATCHDOGS_ADMIN_SECRET", "test-admin-secret-0123456789abcdef");
+    _env.set(
+        "AIWATCHDOGS_ADMIN_SECRET",
+        "test-admin-secret-0123456789abcdef",
+    );
 
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir projects");
     let dist = tmp.path().join("dist");
     std::fs::create_dir_all(&dist).expect("mkdir dist");
-    std::fs::write(dist.join("index.html"), "<!doctype html><html><body>SPA</body></html>")
-        .expect("write index");
+    std::fs::write(
+        dist.join("index.html"),
+        "<!doctype html><html><body>SPA</body></html>",
+    )
+    .expect("write index");
 
     let sha = "1111111111111111111111111111111111111111111111111111111111111111";
     let pdf_url = "https://www.indiabudget.gov.in/budget2025-26/doc/eb/sbe87.pdf";
@@ -249,7 +258,10 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
     // 1. M-N12: Known SPA route returns 200; unknown browser route returns 404
     let (st_known, _, _) = send_req(
         &app,
-        Request::builder().uri("/projects").body(Body::empty()).expect("req"),
+        Request::builder()
+            .uri("/projects")
+            .body(Body::empty())
+            .expect("req"),
     )
     .await;
     assert_eq!(st_known, StatusCode::OK);
@@ -448,7 +460,11 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
         &[],
     )
     .await;
-    assert_eq!(st_ovr, StatusCode::OK, "override preview failed: {ovr_resp}");
+    assert_eq!(
+        st_ovr,
+        StatusCode::OK,
+        "override preview failed: {ovr_resp}"
+    );
     assert_eq!(ovr_resp["rti_draft"]["is_preview"], json!(true));
     assert_eq!(ovr_resp["rti_draft"]["persisted"], json!(false));
     assert_eq!(

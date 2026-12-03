@@ -66,14 +66,13 @@ const VERHOEFF_INV: [usize; 10] = [0, 4, 3, 2, 1, 5, 6, 7, 8, 9];
 /// Every `Nd` script occupies a contiguous 10-codepoint block `[z..z+10]`.
 /// Crucially excludes `No` (Other_Number) superscripts/subscripts like `²`, `₄`, `¹`.
 const UNICODE_ND_ZEROS: &[u32] = &[
-    0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6,
-    0x0d66, 0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
-    0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
-    0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x10d40, 0x11066, 0x110f0, 0x11136, 0x111d0,
-    0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x116d0, 0x116da, 0x11730, 0x118e0, 0x11950,
-    0x11bf0, 0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16130, 0x16a60, 0x16ac0, 0x16b50, 0x16d70,
-    0x1ccf0, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1,
-    0x1e950, 0x1fbf0,
+    0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6, 0x0d66,
+    0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
+    0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10,
+    0x104a0, 0x10d30, 0x10d40, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0,
+    0x11650, 0x116c0, 0x116d0, 0x116da, 0x11730, 0x118e0, 0x11950, 0x11bf0, 0x11c50, 0x11d50,
+    0x11da0, 0x11f50, 0x16130, 0x16a60, 0x16ac0, 0x16b50, 0x16d70, 0x1ccf0, 0x1d7ce, 0x1d7d8,
+    0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950, 0x1fbf0,
 ];
 
 /// Map a non-ASCII Unicode `Nd` decimal digit to its ASCII `'0'..='9'` digit.
@@ -255,8 +254,7 @@ fn is_valid_aadhaar(candidate: &str) -> bool {
 // ============================================================================
 
 const AADHAAR_NONSPACE_SEPS: &[char] = &[
-    '-', '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '.', '/', '_',
-    ',',
+    '-', '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '.', '/', '_', ',',
 ];
 
 const DASH_CHARS: &[char] = &[
@@ -323,7 +321,9 @@ fn pan_context_re() -> &'static Regex {
 
 fn pan_strict_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\A[A-Za-z]{5}[0-9]{4}[A-Za-z]\z").expect("valid pan_strict_key_re"))
+    RE.get_or_init(|| {
+        Regex::new(r"\A[A-Za-z]{5}[0-9]{4}[A-Za-z]\z").expect("valid pan_strict_key_re")
+    })
 }
 
 fn ifsc_re() -> &'static Regex {
@@ -586,7 +586,9 @@ fn bare_phone_non_phone_prefix_re() -> &'static Regex {
 
 fn aadhaar_context_cue_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b(?:aadhaar|aadhar|uidai)\b|आधार").expect("valid aadhaar_context_cue_re"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:aadhaar|aadhar|uidai)\b|आधार").expect("valid aadhaar_context_cue_re")
+    })
 }
 
 fn official_switchboard_re() -> &'static Regex {
@@ -764,7 +766,11 @@ fn build_normalized_views(text: &str) -> NormalizedViews {
 }
 
 /// Apply non-overlapping sorted byte-span replacements to `text`.
-fn apply_span_replacements(text: &str, spans: &BTreeSet<(usize, usize)>, replacement: &str) -> String {
+fn apply_span_replacements(
+    text: &str,
+    spans: &BTreeSet<(usize, usize)>,
+    replacement: &str,
+) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
     for &(start, end) in spans {
@@ -948,7 +954,11 @@ fn is_statistical_table_digits(
     {
         return false;
     }
-    let line_start = text.get(..start).and_then(|s| s.rfind('\n')).map(|i| i + 1).unwrap_or(0);
+    let line_start = text
+        .get(..start)
+        .and_then(|s| s.rfind('\n'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
     let line_end = text
         .get(end..)
         .and_then(|s| s.find('\n'))
@@ -1083,9 +1093,11 @@ fn aadhaar_spans(
                 if matched.matches('.').count() == 3 {
                     let parts: Vec<&str> = matched.split('.').collect();
                     if parts.len() == 4
-                        && parts
-                            .iter()
-                            .all(|p| !p.is_empty() && p.bytes().all(|x| x.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|v| v <= 255))
+                        && parts.iter().all(|p| {
+                            !p.is_empty()
+                                && p.bytes().all(|x| x.is_ascii_digit())
+                                && p.parse::<u16>().is_ok_and(|v| v <= 255)
+                        })
                     {
                         pos = e.max(next_char_boundary(view_str, s));
                         continue;
@@ -1591,10 +1603,10 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
                 0,
                 needs_view,
                 |_c, v, s, e| {
-                    !prev_char(v, s).is_some_and(|c| {
-                        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
-                    }) && !next_char(v, e)
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                    !prev_char(v, s)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                        && !next_char(v, e)
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
                 },
             );
             cleaned = next;
@@ -1639,7 +1651,8 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
             1,
             needs_view,
             |caps, v, s, e| {
-                if prev_char(v, s).is_some_and(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_')
+                if prev_char(v, s)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_')
                     || next_char(v, e).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
                 {
                     return false;
@@ -1968,40 +1981,166 @@ const SENSITIVE_PHONE_KEYS: &[&str] = &[
     "personal_phone",
 ];
 
-const SENSITIVE_AADHAAR_KEYS: &[&str] = &["aadhaar", "aadhar", "aadhaar_no", "aadhaar_number", "uidai"];
+const SENSITIVE_AADHAAR_KEYS: &[&str] =
+    &["aadhaar", "aadhar", "aadhaar_no", "aadhaar_number", "uidai"];
 const SENSITIVE_PAN_KEYS: &[&str] = &["pan", "pan_no", "pan_number", "personal_pan"];
 const SENSITIVE_PASSPORT_KEYS: &[&str] = &["passport", "passport_no", "passport_number"];
-const SENSITIVE_VOTER_KEYS: &[&str] = &["epic", "epic_no", "voter_id", "voter_id_no", "voter_id_number"];
+const SENSITIVE_VOTER_KEYS: &[&str] = &[
+    "epic",
+    "epic_no",
+    "voter_id",
+    "voter_id_no",
+    "voter_id_number",
+];
 const SENSITIVE_DL_KEYS: &[&str] = &["driving_licence", "driving_license", "dl_no", "dl_number"];
-const SENSITIVE_CARD_KEYS: &[&str] = &["card_no", "card_number", "credit_card", "debit_card", "payment_card"];
+const SENSITIVE_CARD_KEYS: &[&str] = &[
+    "card_no",
+    "card_number",
+    "credit_card",
+    "debit_card",
+    "payment_card",
+];
 const SENSITIVE_UPI_KEYS: &[&str] = &["upi", "upi_id", "vpa"];
 
 const NON_PII_NUMERIC_KEYS: &[&str] = &[
-    "amount", "value", "budget", "spend", "cost", "outlay", "allocation", "expenditure", "revenue",
-    "estimate", "actual", "be", "re", "total", "subtotal", "sum", "count", "size", "length",
-    "bytes", "timestamp", "epoch", "numerator", "denominator", "population", "enrolment",
-    "enrollment", "candidates", "voters", "schools", "teachers", "students", "beds", "seats",
-    "rows", "pages", "page", "offset", "limit", "id", "task_id", "finding_id", "mission_id",
-    "agent_id", "run_id", "lease_id", "event_id", "github_user_id", "tender_id", "award_id",
-    "contract_id", "work_id", "scheme_id", "record_id", "row_id", "doc_id", "document_id",
-    "project_id", "sponsor_id", "pid", "port", "status_code", "http_status", "retry_count",
-    "duration_ms", "year", "days", "months", "quantity", "qty",
+    "amount",
+    "value",
+    "budget",
+    "spend",
+    "cost",
+    "outlay",
+    "allocation",
+    "expenditure",
+    "revenue",
+    "estimate",
+    "actual",
+    "be",
+    "re",
+    "total",
+    "subtotal",
+    "sum",
+    "count",
+    "size",
+    "length",
+    "bytes",
+    "timestamp",
+    "epoch",
+    "numerator",
+    "denominator",
+    "population",
+    "enrolment",
+    "enrollment",
+    "candidates",
+    "voters",
+    "schools",
+    "teachers",
+    "students",
+    "beds",
+    "seats",
+    "rows",
+    "pages",
+    "page",
+    "offset",
+    "limit",
+    "id",
+    "task_id",
+    "finding_id",
+    "mission_id",
+    "agent_id",
+    "run_id",
+    "lease_id",
+    "event_id",
+    "github_user_id",
+    "tender_id",
+    "award_id",
+    "contract_id",
+    "work_id",
+    "scheme_id",
+    "record_id",
+    "row_id",
+    "doc_id",
+    "document_id",
+    "project_id",
+    "sponsor_id",
+    "pid",
+    "port",
+    "status_code",
+    "http_status",
+    "retry_count",
+    "duration_ms",
+    "year",
+    "days",
+    "months",
+    "quantity",
+    "qty",
 ];
 
 const EXPLICIT_MEASURE_NUMERIC_SUFFIXES: &[&str] = &[
-    "_inr", "_rupees", "_rs", "_crore", "_cr", "_lakh", "_lakhs", "_usd", "_amt", "_amount",
-    "_cost", "_price", "_budget", "_spend", "_outlay", "_exposure", "_pct", "_percent", "_ratio",
-    "_rate", "_share", "_days", "_months", "_years", "_year", "_ms", "_sec", "_seconds", "_bytes",
+    "_inr",
+    "_rupees",
+    "_rs",
+    "_crore",
+    "_cr",
+    "_lakh",
+    "_lakhs",
+    "_usd",
+    "_amt",
+    "_amount",
+    "_cost",
+    "_price",
+    "_budget",
+    "_spend",
+    "_outlay",
+    "_exposure",
+    "_pct",
+    "_percent",
+    "_ratio",
+    "_rate",
+    "_share",
+    "_days",
+    "_months",
+    "_years",
+    "_year",
+    "_ms",
+    "_sec",
+    "_seconds",
+    "_bytes",
 ];
 
 const AMBIGUOUS_NUMERIC_SUFFIXES: &[&str] = &[
-    "_value", "_total", "_sum", "_count", "_cnt", "_qty", "_score", "_rank", "_index", "_ts",
-    "_timestamp", "_size", "_len", "_length", "_rows", "_pages",
+    "_value",
+    "_total",
+    "_sum",
+    "_count",
+    "_cnt",
+    "_qty",
+    "_score",
+    "_rank",
+    "_index",
+    "_ts",
+    "_timestamp",
+    "_size",
+    "_len",
+    "_length",
+    "_rows",
+    "_pages",
 ];
 
 const SENSITIVE_NUMERIC_KEY_TOKENS: &[&str] = &[
-    "aadhaar", "aadhar", "uidai", "uid", "phone", "mobile", "mob", "ph", "cell", "tel",
-    "telephone", "whatsapp", "contact", "helpline",
+    "aadhaar",
+    "aadhar",
+    "uidai",
+    "uid",
+    "phone",
+    "mobile",
+    "mob",
+    "ph",
+    "cell",
+    "tel",
+    "telephone",
+    "whatsapp",
+    "contact",
+    "helpline",
 ];
 
 fn normalize_pii_scalar_str(raw: &str) -> String {
@@ -2029,7 +2168,10 @@ fn value_to_pii_scalar(val: &Value) -> Option<String> {
             } else if let Some(i) = n.as_i64() {
                 Some(i.to_string())
             } else if let Some(f) = n.as_f64() {
-                if f.is_finite() && f.fract() == 0.0 && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f) {
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f)
+                {
                     Some((f as i64).to_string())
                 } else {
                     Some(f.to_string())
@@ -2102,7 +2244,10 @@ fn scrub_sensitive_field_value_norm(
     val: &Value,
     redactions: &mut Vec<String>,
 ) -> Option<Value> {
-    if matches!(val, Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)) {
+    if matches!(
+        val,
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)
+    ) {
         return None;
     }
     if !is_any_sensitive_key(norm_key) {
@@ -2153,8 +2298,8 @@ fn scrub_sensitive_field_value_norm(
     }
     if SENSITIVE_VOTER_KEYS.contains(&norm_key) {
         static EPIC_FULL: OnceLock<Regex> = OnceLock::new();
-        let re = EPIC_FULL
-            .get_or_init(|| Regex::new(r"\A[A-Za-z]{3}\d{7}\z").expect("valid EPIC_FULL"));
+        let re =
+            EPIC_FULL.get_or_init(|| Regex::new(r"\A[A-Za-z]{3}\d{7}\z").expect("valid EPIC_FULL"));
         if re.is_match(&raw) {
             record_redaction(redactions, "voter_id");
             return Some(Value::String("[REDACTED_VOTER_ID]".to_string()));
@@ -2246,10 +2391,7 @@ fn walk_value_pii(
                 } else if let Some(i) = n.as_i64() {
                     (i >= 0).then_some(i as u64)
                 } else if let Some(f) = n.as_f64() {
-                    if f.is_finite()
-                        && f >= 0.0
-                        && f.fract() == 0.0
-                        && f <= 9_007_199_254_740_992.0
+                    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= 9_007_199_254_740_992.0
                     {
                         Some(f as u64)
                     } else {
@@ -2295,7 +2437,8 @@ fn walk_value_pii(
                 let norm_k = normalize_sensitive_key(&clean_k);
                 let is_sens = is_any_sensitive_key(&norm_k);
                 if is_sens {
-                    if let Some(redacted_v) = scrub_sensitive_field_value_norm(&norm_k, v, redactions)
+                    if let Some(redacted_v) =
+                        scrub_sensitive_field_value_norm(&norm_k, v, redactions)
                     {
                         out.insert(clean_k, redacted_v);
                         continue;
@@ -2358,47 +2501,85 @@ fn neutral_statutory_exemptions_re() -> &'static Regex {
 fn map_confusable_homoglyph(ch: char) -> char {
     match ch {
         // Cyrillic lowercase & uppercase
-        '\u{0430}' => 'a', '\u{0410}' => 'A',
-        '\u{0432}' => 'b', '\u{0412}' => 'B',
-        '\u{0441}' => 'c', '\u{0421}' => 'C',
-        '\u{0501}' => 'd', '\u{0500}' => 'D',
-        '\u{0435}' | '\u{0451}' => 'e', '\u{0415}' | '\u{0401}' => 'E',
-        '\u{04bb}' | '\u{043d}' => 'h', '\u{04ba}' | '\u{041d}' => 'H',
-        '\u{0456}' | '\u{0457}' => 'i', '\u{0406}' | '\u{0407}' => 'I',
-        '\u{0458}' => 'j', '\u{0408}' => 'J',
-        '\u{043a}' => 'k', '\u{041a}' => 'K',
-        '\u{04cf}' => 'l', '\u{04c0}' => 'I',
-        '\u{043c}' => 'm', '\u{041c}' => 'M',
-        '\u{043e}' => 'o', '\u{041e}' => 'O',
-        '\u{0440}' => 'p', '\u{0420}' => 'P',
-        '\u{0455}' => 's', '\u{0405}' => 'S',
-        '\u{0442}' => 't', '\u{0422}' => 'T',
-        '\u{0443}' => 'y', '\u{0423}' => 'Y',
-        '\u{0445}' => 'x', '\u{0425}' => 'X',
-        '\u{0475}' => 'v', '\u{0474}' => 'V',
-        '\u{051d}' => 'w', '\u{051c}' => 'W',
+        '\u{0430}' => 'a',
+        '\u{0410}' => 'A',
+        '\u{0432}' => 'b',
+        '\u{0412}' => 'B',
+        '\u{0441}' => 'c',
+        '\u{0421}' => 'C',
+        '\u{0501}' => 'd',
+        '\u{0500}' => 'D',
+        '\u{0435}' | '\u{0451}' => 'e',
+        '\u{0415}' | '\u{0401}' => 'E',
+        '\u{04bb}' | '\u{043d}' => 'h',
+        '\u{04ba}' | '\u{041d}' => 'H',
+        '\u{0456}' | '\u{0457}' => 'i',
+        '\u{0406}' | '\u{0407}' => 'I',
+        '\u{0458}' => 'j',
+        '\u{0408}' => 'J',
+        '\u{043a}' => 'k',
+        '\u{041a}' => 'K',
+        '\u{04cf}' => 'l',
+        '\u{04c0}' => 'I',
+        '\u{043c}' => 'm',
+        '\u{041c}' => 'M',
+        '\u{043e}' => 'o',
+        '\u{041e}' => 'O',
+        '\u{0440}' => 'p',
+        '\u{0420}' => 'P',
+        '\u{0455}' => 's',
+        '\u{0405}' => 'S',
+        '\u{0442}' => 't',
+        '\u{0422}' => 'T',
+        '\u{0443}' => 'y',
+        '\u{0423}' => 'Y',
+        '\u{0445}' => 'x',
+        '\u{0425}' => 'X',
+        '\u{0475}' => 'v',
+        '\u{0474}' => 'V',
+        '\u{051d}' => 'w',
+        '\u{051c}' => 'W',
         // Greek lowercase & uppercase
-        '\u{03b1}' => 'a', '\u{0391}' => 'A',
-        '\u{03b2}' => 'b', '\u{0392}' => 'B',
-        '\u{03b5}' => 'e', '\u{0395}' => 'E',
-        '\u{03b6}' => 'z', '\u{0396}' => 'Z',
-        '\u{03b7}' => 'n', '\u{0397}' => 'H',
-        '\u{03b9}' => 'i', '\u{0399}' => 'I',
-        '\u{03ba}' => 'k', '\u{039a}' => 'K',
-        '\u{03bc}' => 'm', '\u{039c}' => 'M',
-        '\u{03bd}' => 'n', '\u{039d}' => 'N',
-        '\u{03bf}' => 'o', '\u{039f}' => 'O',
-        '\u{03c1}' => 'p', '\u{03a1}' => 'P',
-        '\u{03c2}' => 's', '\u{03f2}' => 'c', '\u{03f9}' => 'C',
-        '\u{03c4}' => 't', '\u{03a4}' => 'T',
-        '\u{03c5}' => 'u', '\u{03a5}' => 'Y',
-        '\u{03c7}' => 'x', '\u{03a7}' => 'X',
+        '\u{03b1}' => 'a',
+        '\u{0391}' => 'A',
+        '\u{03b2}' => 'b',
+        '\u{0392}' => 'B',
+        '\u{03b5}' => 'e',
+        '\u{0395}' => 'E',
+        '\u{03b6}' => 'z',
+        '\u{0396}' => 'Z',
+        '\u{03b7}' => 'n',
+        '\u{0397}' => 'H',
+        '\u{03b9}' => 'i',
+        '\u{0399}' => 'I',
+        '\u{03ba}' => 'k',
+        '\u{039a}' => 'K',
+        '\u{03bc}' => 'm',
+        '\u{039c}' => 'M',
+        '\u{03bd}' => 'n',
+        '\u{039d}' => 'N',
+        '\u{03bf}' => 'o',
+        '\u{039f}' => 'O',
+        '\u{03c1}' => 'p',
+        '\u{03a1}' => 'P',
+        '\u{03c2}' => 's',
+        '\u{03f2}' => 'c',
+        '\u{03f9}' => 'C',
+        '\u{03c4}' => 't',
+        '\u{03a4}' => 'T',
+        '\u{03c5}' => 'u',
+        '\u{03a5}' => 'Y',
+        '\u{03c7}' => 'x',
+        '\u{03a7}' => 'X',
         // Latin confusables not decomposed by NFKD
         '\u{0131}' => 'i',
         '\u{017f}' => 's',
-        '\u{00f8}' => 'o', '\u{00d8}' => 'O',
-        '\u{0111}' => 'd', '\u{0110}' => 'D',
-        '\u{0142}' => 'l', '\u{0141}' => 'L',
+        '\u{00f8}' => 'o',
+        '\u{00d8}' => 'O',
+        '\u{0111}' => 'd',
+        '\u{0110}' => 'D',
+        '\u{0142}' => 'l',
+        '\u{0141}' => 'L',
         '\u{0261}' => 'g',
         other => other,
     }
@@ -2456,13 +2637,22 @@ fn forbidden_term_patterns() -> &'static [(&'static str, Regex)] {
             ("fraud", r"\A(?i)fraud(?:ulently|ulent|sters|ster|s)?\z"),
             ("kickback", r"\A(?i)kickback(?:s)?\z"),
             ("guilty", r"\A(?i)guilty\z"),
-            ("stolen", r"\A(?i)(?:stealing|steals|steal|stolen|stole|thefts|theft)\z"),
+            (
+                "stolen",
+                r"\A(?i)(?:stealing|steals|steal|stolen|stole|thefts|theft)\z",
+            ),
             ("rigged", r"\A(?i)rigg(?:ing|ed)\z"),
             ("crook", r"\A(?i)crook(?:edly|ed|s)?\z"),
             ("loot", r"\A(?i)loot(?:ers|ing|er|ed|s)?\z"),
-            ("embezzl", r"\A(?i)embezzl(?:ements|ement|ers|ing|er|es|ed|e)\z"),
+            (
+                "embezzl",
+                r"\A(?i)embezzl(?:ements|ement|ers|ing|er|es|ed|e)\z",
+            ),
             ("siphon", r"\A(?i)siphon(?:ing|ed)\z"),
-            ("collusion", r"\A(?i)(?:collusively|collusion|collusive|colluding|colluded|colludes|collude)\z"),
+            (
+                "collusion",
+                r"\A(?i)(?:collusively|collusion|collusive|colluding|colluded|colludes|collude)\z",
+            ),
         ]
         .into_iter()
         .map(|(label, pat)| (label, Regex::new(pat).expect("valid forbidden term regex")))
@@ -2644,18 +2834,18 @@ fn non_public_v6_nets() -> &'static [Ipv6Net] {
     static NETS: OnceLock<Vec<Ipv6Net>> = OnceLock::new();
     NETS.get_or_init(|| {
         [
-            "::/128",          // Unspecified
-            "::1/128",         // Loopback
-            "64:ff9b:1::/48",  // Local-use NAT64
-            "100::/64",        // Discard-only
-            "2001:db8::/32",   // Documentation
-            "2001:2::/48",     // Benchmarking
-            "2001:10::/28",    // ORCHID
-            "2001:20::/28",    // ORCHIDv2
-            "fc00::/7",        // Unique local (ULA)
-            "fe80::/10",       // Link-local
-            "fec0::/10",       // Deprecated site-local
-            "ff00::/8",        // Multicast
+            "::/128",         // Unspecified
+            "::1/128",        // Loopback
+            "64:ff9b:1::/48", // Local-use NAT64
+            "100::/64",       // Discard-only
+            "2001:db8::/32",  // Documentation
+            "2001:2::/48",    // Benchmarking
+            "2001:10::/28",   // ORCHID
+            "2001:20::/28",   // ORCHIDv2
+            "fc00::/7",       // Unique local (ULA)
+            "fe80::/10",      // Link-local
+            "fec0::/10",      // Deprecated site-local
+            "ff00::/8",       // Multicast
         ]
         .into_iter()
         .map(|s| s.parse().expect("valid static Ipv6Net"))
@@ -2710,7 +2900,9 @@ pub fn validate_safe_http_url_opts(
         return Err("URL must not be empty.".to_string());
     }
     if cleaned.len() > max_length {
-        return Err(format!("URL exceeds maximum length of {max_length} characters."));
+        return Err(format!(
+            "URL exceeds maximum length of {max_length} characters."
+        ));
     }
     if cleaned
         .chars()
@@ -2747,7 +2939,9 @@ pub fn validate_safe_http_url_opts(
         return Err("URL must not embed username/password credentials.".to_string());
     }
     if raw_authority.contains('%') {
-        return Err("URL must not contain an IPv6 zone identifier or percent-encoded host.".to_string());
+        return Err(
+            "URL must not contain an IPv6 zone identifier or percent-encoded host.".to_string(),
+        );
     }
 
     // Extract raw host string before Url::parse to reject non-canonical IPv4 forms (e.g. 0x08080808, 127.1).
@@ -2765,8 +2959,13 @@ pub fn validate_safe_http_url_opts(
         return Err("URL must include a valid hostname.".to_string());
     }
 
-    if !allow_private && raw_host_trimmed.parse::<IpAddr>().is_err() && non_canonical_ipv4_re().is_match(raw_host_trimmed) {
-        return Err(format!("Non-canonical numeric host rejected: '{raw_host_trimmed}'"));
+    if !allow_private
+        && raw_host_trimmed.parse::<IpAddr>().is_err()
+        && non_canonical_ipv4_re().is_match(raw_host_trimmed)
+    {
+        return Err(format!(
+            "Non-canonical numeric host rejected: '{raw_host_trimmed}'"
+        ));
     }
 
     let parsed = Url::parse(cleaned).map_err(|e| format!("Invalid URL: {e}"))?;
@@ -2810,7 +3009,10 @@ pub fn validate_safe_http_url_opts(
             if labels.len() < 2 || !labels.iter().all(|lbl| dns_label_re().is_match(lbl)) {
                 return Err(format!("Invalid public hostname: '{host}'"));
             }
-            if labels.last().is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())) {
+            if labels
+                .last()
+                .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+            {
                 return Err(format!("Numeric TLD hostname rejected: '{host}'"));
             }
         }
@@ -2876,7 +3078,9 @@ pub fn validate_strict_single_line_text(
     disallow_html: bool,
 ) -> Result<String, String> {
     if text.contains('\r') || text.contains('\n') {
-        return Err(format!("{field} must be a single line (newlines are not allowed)."));
+        return Err(format!(
+            "{field} must be a single line (newlines are not allowed)."
+        ));
     }
     for ch in text.chars() {
         if is_cc_or_cf(ch) {
@@ -2885,7 +3089,9 @@ pub fn validate_strict_single_line_text(
             ));
         }
         if disallow_html && matches!(ch, '<' | '>') {
-            return Err(format!("{field} must not contain HTML angle brackets ('<' or '>')."));
+            return Err(format!(
+                "{field} must not contain HTML angle brackets ('<' or '>')."
+            ));
         }
     }
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3082,7 +3288,8 @@ pub fn verify_token_digest(token: &str, stored_digest: &str) -> bool {
     expected.as_bytes().ct_eq(stored_digest.as_bytes()).into()
 }
 
-const NON_SYBIL_CLIENT_IPS: &[&str] = &["", "unknown", "testclient", "localhost", "127.0.0.1", "::1"];
+const NON_SYBIL_CLIENT_IPS: &[&str] =
+    &["", "unknown", "testclient", "localhost", "127.0.0.1", "::1"];
 
 /// Compute a privacy-preserving 32-hex-char salted hash for a real routable client IP
 /// (or empty string for local/loopback/test clients).
@@ -3321,7 +3528,8 @@ pub fn unseal_registration_token_with_key(
                 },
             )
             .map_err(|_| "Token authentication or decryption failed.".to_string())?;
-        return String::from_utf8(pt).map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
+        return String::from_utf8(pt)
+            .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
     }
 
     if let Some(encoded) = raw.strip_prefix("v2:") {
@@ -3349,7 +3557,8 @@ pub fn unseal_registration_token_with_key(
         }
         let stream = reg_seal_keystream(&enc_key, nonce, ct.len());
         let pt: Vec<u8> = ct.iter().zip(stream.iter()).map(|(a, b)| a ^ b).collect();
-        return String::from_utf8(pt).map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
+        return String::from_utf8(pt)
+            .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
     }
 
     if let Some(encoded) = raw.strip_prefix("v1:") {
@@ -3380,7 +3589,8 @@ pub fn unseal_registration_token_with_key(
         }
         let stream = reg_seal_keystream(&enc_key, nonce, ct.len());
         let pt: Vec<u8> = ct.iter().zip(stream.iter()).map(|(a, b)| a ^ b).collect();
-        return String::from_utf8(pt).map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
+        return String::from_utf8(pt)
+            .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
     }
 
     Err("Unsupported sealed token prefix.".to_string())
@@ -3436,9 +3646,13 @@ mod tests {
         assert!(verhoeff_validate(&dev));
 
         // Unicode No superscripts/subscripts cleanly return false / None (zero panic!)
-        for bad in ["23456789012²", "23456789012₄", "²³⁴⁵⁶⁷⁸⁹⁰¹²⁴", "123¹", ""] {
+        for bad in ["23456789012²", "23456789012₄", "²³⁴⁵⁶⁷⁸⁹⁰¹²⁴", "123¹", ""]
+        {
             assert!(!verhoeff_validate(bad), "should reject {bad:?}");
-            assert!(verhoeff_generate(bad).is_none(), "should return None for {bad:?}");
+            assert!(
+                verhoeff_generate(bad).is_none(),
+                "should return None for {bad:?}"
+            );
         }
     }
 
@@ -3588,7 +3802,10 @@ mod tests {
 
         for sample in safe_samples {
             let (cleaned, tags) = scrub_pii_with_tags(sample);
-            assert_eq!(cleaned, sample, "over-redacted {sample:?} -> {cleaned:?} ({tags:?})");
+            assert_eq!(
+                cleaned, sample,
+                "over-redacted {sample:?} -> {cleaned:?} ({tags:?})"
+            );
             assert!(tags.is_empty());
             assert!(!contains_pii(sample));
         }
@@ -3643,7 +3860,10 @@ mod tests {
             );
             checked += 1;
         }
-        assert!(checked >= 20, "expected active checked-in manifests, checked {checked}");
+        assert!(
+            checked >= 20,
+            "expected active checked-in manifests, checked {checked}"
+        );
     }
 
     #[test]
@@ -3690,7 +3910,10 @@ mod tests {
             "Directorate of Vigilance and Anti-Corruption inquiry status",
         ];
         for s in statutory {
-            assert!(scan_forbidden_terms(s).is_empty(), "false positive on {s:?}");
+            assert!(
+                scan_forbidden_terms(s).is_empty(),
+                "false positive on {s:?}"
+            );
             assert!(lint_neutrality(s).passed);
         }
 
@@ -3747,12 +3970,18 @@ mod tests {
         assert!(!out.contains("98765"));
         assert!(!out.contains("[REDACTED_")); // cleanly cut before token, not bisected
 
-        assert_eq!(sanitize_csv_cell("=cmd|' /C calc'!A0"), "'=cmd|' /C calc'!A0");
+        assert_eq!(
+            sanitize_csv_cell("=cmd|' /C calc'!A0"),
+            "'=cmd|' /C calc'!A0"
+        );
         assert_eq!(sanitize_csv_cell("  +SUM(A1:A2)"), "'  +SUM(A1:A2)");
         assert_eq!(sanitize_csv_cell("-1+1"), "'-1+1");
         assert_eq!(sanitize_csv_cell("@SUM(1,2)"), "'@SUM(1,2)");
         assert_eq!(sanitize_csv_cell("\t=1+1"), "'\t=1+1");
-        assert_eq!(sanitize_csv_cell("Normal Civic Record"), "Normal Civic Record");
+        assert_eq!(
+            sanitize_csv_cell("Normal Civic Record"),
+            "Normal Civic Record"
+        );
     }
 
     #[test]
@@ -3835,7 +4064,10 @@ mod tests {
         env::remove_var("AIWATCHDOGS_ENV");
         env::remove_var("AIWATCHDOGS_IP_HASH_SECRET");
         let fallback_ip_hash = compute_client_ip_hash("203.0.113.10").expect("fallback ip hash");
-        let raw_pepper_mac = hex::encode(hmac_sha256_bytes(pepper.as_bytes(), b"awd-ip-v1:203.0.113.10"));
+        let raw_pepper_mac = hex::encode(hmac_sha256_bytes(
+            pepper.as_bytes(),
+            b"awd-ip-v1:203.0.113.10",
+        ));
         assert_ne!(fallback_ip_hash, &raw_pepper_mac[..32]);
         env::set_var("AIWATCHDOGS_IP_HASH_SECRET", &pepper);
         let explicit_ip_hash = compute_client_ip_hash("203.0.113.10").expect("explicit ip hash");

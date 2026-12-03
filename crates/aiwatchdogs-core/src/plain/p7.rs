@@ -27,7 +27,16 @@ const TITLE_MIN_WORDS: usize = 4;
 const TITLE_MAX: usize = 80;
 
 const NULL_NAMES: &[&str] = &[
-    "nan", "none", "null", "na", "n/a", "unknown", "unspecified", "true", "false", "inf",
+    "nan",
+    "none",
+    "null",
+    "na",
+    "n/a",
+    "unknown",
+    "unspecified",
+    "true",
+    "false",
+    "inf",
 ];
 const UMBRELLA_SEGMENTS: &[&str] = &["municipal bodies"];
 const CODE_LEADS: &[&str] = &["home b"];
@@ -38,9 +47,25 @@ const SHORT_PLAIN_WORDS: &[&str] = &[
     "NEW", "OLD", "OIL", "GAS", "TAX", "LAW", "DAM", "BUS", "AIR", "SEA", "ART", "TEA", "ALL",
 ];
 const TITLE_STARTS: &[&str] = &[
-    "construction", "improvement", "supply", "repair", "restoration", "procurement",
-    "implementation", "establishment", "upgradation", "maintenance", "renovation", "installation",
-    "development", "strengthening", "widening", "execution", "providing", "protection", "extension",
+    "construction",
+    "improvement",
+    "supply",
+    "repair",
+    "restoration",
+    "procurement",
+    "implementation",
+    "establishment",
+    "upgradation",
+    "maintenance",
+    "renovation",
+    "installation",
+    "development",
+    "strengthening",
+    "widening",
+    "execution",
+    "providing",
+    "protection",
+    "extension",
     "replacement",
 ];
 const BODY_NOUNS: &[(&str, &str)] = &[
@@ -174,7 +199,9 @@ fn local_body_re() -> &'static Regex {
 
 fn company_end_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b(?:ltd|limited|llp|inc)\.?\z").expect("valid company_end_re"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:ltd|limited|llp|inc)\.?\z").expect("valid company_end_re")
+    })
 }
 
 fn person_mark_re() -> &'static Regex {
@@ -259,7 +286,9 @@ fn corp_dot_re() -> &'static Regex {
 
 fn rw_unit_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\ARW(CIRCLE|DIVISION)\s*-\s*(.+)\z").expect("valid rw_unit_re"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\ARW(CIRCLE|DIVISION)\s*-\s*(.+)\z").expect("valid rw_unit_re")
+    })
 }
 
 fn divn_re() -> &'static Regex {
@@ -436,11 +465,18 @@ fn smart_title(text: &str) -> String {
 fn dedupe_words(text: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for word in text.split_whitespace() {
-        if out.last().is_none_or(|prev| !prev.eq_ignore_ascii_case(word)) {
+        if out
+            .last()
+            .is_none_or(|prev| !prev.eq_ignore_ascii_case(word))
+        {
             out.push(word);
         }
     }
-    if out.len() > 2 && out.last().is_some_and(|last| last.eq_ignore_ascii_case(out[0])) {
+    if out.len() > 2
+        && out
+            .last()
+            .is_some_and(|last| last.eq_ignore_ascii_case(out[0]))
+    {
         out.pop();
     }
     out.join(" ")
@@ -502,9 +538,7 @@ fn tidy_segment(segment: &str, state: &str) -> (String, bool) {
         text = format!("{b} {a}");
     }
     text = dash_ws_re().replace_all(&text, " ").into_owned();
-    let final_s = clean_str(
-        dedupe_words(&smart_title(&clean_str(&text))).trim_end_matches('.'),
-    );
+    let final_s = clean_str(dedupe_words(&smart_title(&clean_str(&text))).trim_end_matches('.'));
     (final_s, trimmed)
 }
 
@@ -816,7 +850,10 @@ fn short_window(m: &Map<String, Value>) -> Option<i64> {
     if days >= SHORT_WINDOW_DAYS {
         return None;
     }
-    if let (Some(start), Some(end)) = (parse_date(m.get("publish_date")), parse_date(m.get("close_date"))) {
+    if let (Some(start), Some(end)) = (
+        parse_date(m.get("publish_date")),
+        parse_date(m.get("close_date")),
+    ) {
         if ((end - start).num_days() - days).abs() > 1 {
             return None;
         }
@@ -963,7 +1000,13 @@ fn single_valid_wording(m: &Map<String, Value>) -> &'static str {
     }
 }
 
-fn cohort_slot(m: &Map<String, Value>, body: &Body, shown: &str, lead_str: &str, rank: usize) -> Slot {
+fn cohort_slot(
+    m: &Map<String, Value>,
+    body: &Body,
+    shown: &str,
+    lead_str: &str,
+    rank: usize,
+) -> Slot {
     let Some(wins) = wins_opt(m) else {
         return slot(rank, &[]);
     };
@@ -1058,7 +1101,9 @@ fn repeat_winner(
     let mut plain = Vec::new();
     for name in [full.as_str(), auth.as_str()] {
         if !name.is_empty() {
-            plain.push(format!("Same winner name listed on {count} {name} contracts"));
+            plain.push(format!(
+                "Same winner name listed on {count} {name} contracts"
+            ));
         }
     }
     let state_pref = if state.is_empty() {
@@ -1066,7 +1111,8 @@ fn repeat_winner(
     } else {
         format!("{state} ")
     };
-    let fallback = format!("Same winner name listed on {count} contracts from one {state_pref}public body");
+    let fallback =
+        format!("Same winner name listed on {count} contracts from one {state_pref}public body");
     let mut candidates = Vec::new();
     if bid_count_missing {
         for line in &plain {
@@ -1081,7 +1127,9 @@ fn repeat_winner(
                 } else {
                     format!("{count} of {}", fmt_num_f64(tot as f64, 0))
                 };
-                candidates.push(format!("Same winner name listed on {share} {full} contracts"));
+                candidates.push(format!(
+                    "Same winner name listed on {share} {full} contracts"
+                ));
             }
         }
         candidates.extend(plain);
@@ -1128,7 +1176,12 @@ fn repeat_winner(
         )
     } else if notable {
         count_share
-            .map(|cs| format!("That is {} of the awards listed for the {noun}", fmt_pct_f64(cs)))
+            .map(|cs| {
+                format!(
+                    "That is {} of the awards listed for the {noun}",
+                    fmt_pct_f64(cs)
+                )
+            })
             .unwrap_or_default()
     } else {
         String::new()
@@ -1138,7 +1191,10 @@ fn repeat_winner(
     if !share_core.is_empty() {
         if let Some(vs) = value_share {
             if trigs.contains("P7-HIGH-AWARD-VALUE-SHARE") {
-                share_variants.push(format!("{share_core}, and {} of their value.", fmt_pct_f64(vs)));
+                share_variants.push(format!(
+                    "{share_core}, and {} of their value.",
+                    fmt_pct_f64(vs)
+                ));
             }
         }
         share_variants.push(format!("{share_core}."));
@@ -1209,12 +1265,19 @@ fn single_first(
     } else {
         format!("published on {pub_d}")
     };
-    let opening = format!("{} show {} for {subject}", source_label(m, state), bid_phrase(m));
+    let opening = format!(
+        "{} show {} for {subject}",
+        source_label(m, state),
+        bid_phrase(m)
+    );
     let mut variants = Vec::new();
-    let t1: Vec<&str> = [if with_publish { publish.as_str() } else { "" }, val.as_str()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
+    let t1: Vec<&str> = [
+        if with_publish { publish.as_str() } else { "" },
+        val.as_str(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
     let t1_joined = t1.join(" and ");
     variants.push(if t1_joined.is_empty() {
         format!("{opening}.")
@@ -1229,7 +1292,12 @@ fn single_first(
     slot(0, &variants)
 }
 
-fn single_bid(finding: &Value, m: &Map<String, Value>, state: &str, body: &Body) -> (String, String) {
+fn single_bid(
+    finding: &Value,
+    m: &Map<String, Value>,
+    state: &str,
+    body: &Body,
+) -> (String, String) {
     if !is_single(m) {
         return (String::new(), String::new());
     }
@@ -1302,7 +1370,14 @@ fn single_bid(finding: &Value, m: &Map<String, Value>, state: &str, body: &Body)
         String::new()
     };
     let brief = compose(&[
-        single_first(finding, m, state, &brief_name(auth, state, &src), noun, true),
+        single_first(
+            finding,
+            m,
+            state,
+            &brief_name(auth, state, &src),
+            noun,
+            true,
+        ),
         slot(0, &[method_note_text(method_key(m)).to_string()]),
         slot(1, &[window_sentence(short_window(m))]),
         slot(2, &[rate_sentence(m, body)]),
@@ -1385,7 +1460,12 @@ fn combined(finding: &Value, m: &Map<String, Value>, state: &str, body: &Body) -
     (headline, brief)
 }
 
-fn process_gap(finding: &Value, m: &Map<String, Value>, state: &str, body: &Body) -> (String, String) {
+fn process_gap(
+    finding: &Value,
+    m: &Map<String, Value>,
+    state: &str,
+    body: &Body,
+) -> (String, String) {
     let auth = &body.name;
     let (amount, kind) = tender_value(finding, m);
     let full = with_state(auth, state);
@@ -1425,7 +1505,12 @@ fn process_gap(finding: &Value, m: &Map<String, Value>, state: &str, body: &Body
             .collect::<Vec<_>>()
             .join(" ");
         let brief = compose(&[
-            slot(0, &[format!("{src} show bids for {tender} were open for {len_s}.")]),
+            slot(
+                0,
+                &[format!(
+                    "{src} show bids for {tender} were open for {len_s}."
+                )],
+            ),
             slot(1, &[tender_sentence(finding, m, "It")]),
             slot(
                 2,
@@ -1504,19 +1589,18 @@ pub fn render(finding: &Value) -> (String, String) {
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
 
-    let (headline, brief) = if rule == "P7-COMBINED-SB-RW"
-        || category == "single_bidder_repeat_winner"
-    {
-        combined(finding, m, &state, &body)
-    } else if rule == "P7-SINGLE-BID" || category == "unexplained_single_bidder" {
-        single_bid(finding, m, &state, &body)
-    } else if rule == "P7-REPEAT-WINNER" || category == "repeat_winner_concentration" {
-        repeat_winner(finding, m, &state, &body, false)
-    } else if rule == "P7-PROCESS-GAP" || category == "short_window_or_process_gap" {
-        process_gap(finding, m, &state, &body)
-    } else {
-        return (String::new(), String::new());
-    };
+    let (headline, brief) =
+        if rule == "P7-COMBINED-SB-RW" || category == "single_bidder_repeat_winner" {
+            combined(finding, m, &state, &body)
+        } else if rule == "P7-SINGLE-BID" || category == "unexplained_single_bidder" {
+            single_bid(finding, m, &state, &body)
+        } else if rule == "P7-REPEAT-WINNER" || category == "repeat_winner_concentration" {
+            repeat_winner(finding, m, &state, &body, false)
+        } else if rule == "P7-PROCESS-GAP" || category == "short_window_or_process_gap" {
+            process_gap(finding, m, &state, &body)
+        } else {
+            return (String::new(), String::new());
+        };
 
     if !scan_forbidden_terms(&format!("{headline} {brief}")).is_empty() {
         return (String::new(), String::new());

@@ -209,11 +209,13 @@ pub static P7_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub static P8_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\Ap8-(union|state|ut)-[a-z0-9][a-z0-9-]{1,40}-\d{4}\z").expect("valid P8_TASK_ID_RE")
+    Regex::new(r"\Ap8-(union|state|ut)-[a-z0-9][a-z0-9-]{1,40}-\d{4}\z")
+        .expect("valid P8_TASK_ID_RE")
 });
 
 pub static P9_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\Ap9-(union|state|ut)-[a-z0-9][a-z0-9-]{1,40}-\d{4}\z").expect("valid P9_TASK_ID_RE")
+    Regex::new(r"\Ap9-(union|state|ut)-[a-z0-9][a-z0-9-]{1,40}-\d{4}\z")
+        .expect("valid P9_TASK_ID_RE")
 });
 
 pub static P10_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -565,7 +567,12 @@ pub fn filter_completed_ub_payload(
             if lkey.is_empty() {
                 return true;
             }
-            let tuple = (fy.clone(), demand.clone(), lkey, ub_line_stage(ub_obj, lobj));
+            let tuple = (
+                fy.clone(),
+                demand.clone(),
+                lkey,
+                ub_line_stage(ub_obj, lobj),
+            );
             !completed_ub_keys.contains(&tuple)
         })
         .cloned()
@@ -633,10 +640,7 @@ impl<'a> ValidationCaches<'a> {
             let found = scan_terms_fast(text);
             self.terms_cache.insert(text, found);
         }
-        self.terms_cache
-            .get(text)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.terms_cache.get(text).map(Vec::as_slice).unwrap_or(&[])
     }
 }
 
@@ -909,7 +913,9 @@ fn validate_p1_context<'a>(
             _ => None,
         };
         match parts_opt {
-            None => errors.push(format!("{bwhere}.parts must be a list of at most 30 items.")),
+            None => errors.push(format!(
+                "{bwhere}.parts must be a list of at most 30 items."
+            )),
             Some(parts) => {
                 for (pi, part_val) in parts.iter().enumerate() {
                     let pwhere = format!("{bwhere}.parts[{pi}]");
@@ -970,13 +976,13 @@ fn validate_p1_context<'a>(
                     Some(refs) => {
                         for (rname, ref_val) in refs {
                             let Some(r_obj) = ref_val.as_object() else {
-                                errors.push(format!("{bwhere}.references.{rname} must be an object."));
+                                errors.push(format!(
+                                    "{bwhere}.references.{rname} must be an object."
+                                ));
                                 continue;
                             };
                             if let Some(val) = r_obj.get("value") {
-                                if !val.is_null()
-                                    && !val.as_f64().is_some_and(f64::is_finite)
-                                {
+                                if !val.is_null() && !val.as_f64().is_some_and(f64::is_finite) {
                                     errors.push(format!(
                                         "{bwhere}.references.{rname}.value must be a finite number."
                                     ));
@@ -1043,7 +1049,9 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
     }
     let exp_gt = reading.get("expected_grand_total");
     if doc_type == "union_budget_sbe"
-        && !exp_gt.and_then(Value::as_object).is_some_and(|m| !m.is_empty())
+        && !exp_gt
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
     {
         errors.push(format!(
             "{where_}.payload.context.reading.expected_grand_total is required for union_budget_sbe tasks."
@@ -1310,7 +1318,9 @@ fn validate_ub1_rows(rows_val: Option<&Value>, where_: &str, errors: &mut Vec<St
     for (i, loc_val) in rows.iter().enumerate() {
         let rwhere = format!("{where_}[{i}]");
         let Some(loc) = loc_val.as_object() else {
-            errors.push(format!("{rwhere} must be an object with 'number' and 'name'."));
+            errors.push(format!(
+                "{rwhere} must be an object with 'number' and 'name'."
+            ));
             continue;
         };
         match loc.get("number").and_then(Value::as_str) {
@@ -1328,7 +1338,9 @@ fn validate_ub1_rows(rows_val: Option<&Value>, where_: &str, errors: &mut Vec<St
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 600);
         if !name_ok {
-            errors.push(format!("{rwhere}.name must be the printed name of the row."));
+            errors.push(format!(
+                "{rwhere}.name must be the printed name of the row."
+            ));
         }
     }
 }
@@ -1373,7 +1385,9 @@ fn validate_ub1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: 
             .and_then(Value::as_i64)
             .is_some_and(|d| (1..=200).contains(&d));
         if !demand_ok {
-            errors.push(format!("{base}.{doc_key}.demand_no must be the Demand number."));
+            errors.push(format!(
+                "{base}.{doc_key}.demand_no must be the Demand number."
+            ));
         }
     }
     if let Some(y) = year.filter(|_| valid_year) {
@@ -1414,7 +1428,9 @@ fn validate_ub1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: 
         };
         match item.get("key").and_then(Value::as_str) {
             Some(k) if !k.trim().is_empty() && k.chars().count() <= 40 && seen.insert(k) => {}
-            _ => errors.push(format!("{lwhere}.key must be a short key, unique in the task.")),
+            _ => errors.push(format!(
+                "{lwhere}.key must be a short key, unique in the task."
+            )),
         }
         if let Some(lname) = item.get("name") {
             if !lname.is_null() {
@@ -1428,7 +1444,11 @@ fn validate_ub1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: 
                 }
             }
         }
-        validate_ub1_rows(item.get("estimates"), &format!("{lwhere}.estimates"), errors);
+        validate_ub1_rows(
+            item.get("estimates"),
+            &format!("{lwhere}.estimates"),
+            errors,
+        );
         if let Some(actuals) = item.get("actuals") {
             if !actuals.is_null() {
                 validate_ub1_rows(Some(actuals), &format!("{lwhere}.actuals"), errors);
@@ -1546,7 +1566,9 @@ fn validate_or1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: 
                     (None, Some(_)) => false,
                 };
                 if end_invalid {
-                    errors.push(format!("{w_where}.line_end must be an integer > line_start."));
+                    errors.push(format!(
+                        "{w_where}.line_end must be an integer > line_start."
+                    ));
                 }
                 if let (Some(p), Some(ls), Some(le)) = (page, line_start, line_end) {
                     if p >= 1 && ls >= 0 && le > ls {
@@ -1634,7 +1656,9 @@ fn validate_p5_context<'a>(
         .and_then(Value::as_str)
         .is_some_and(|s| P5_KEY_RE.is_match(s));
     if !skey_ok {
-        errors.push(format!("{base}.state_key must match [a-z0-9-] (<= 49 chars)."));
+        errors.push(format!(
+            "{base}.state_key must match [a-z0-9-] (<= 49 chars)."
+        ));
     }
     match spec.get("table_pages").and_then(Value::as_object) {
         None => errors.push(format!("{base}.table_pages must be an object.")),
@@ -1682,10 +1706,7 @@ fn validate_p6_context<'a>(
         ));
         return;
     };
-    let Some(spec) = ctx
-        .get("parliaments_to_do_list")
-        .and_then(Value::as_object)
-    else {
+    let Some(spec) = ctx.get("parliaments_to_do_list").and_then(Value::as_object) else {
         errors.push(format!(
             "{where_}.payload.context.parliaments_to_do_list must be an object."
         ));
@@ -1734,14 +1755,15 @@ fn validate_p6_context<'a>(
             "{base}.ministry_key must match [a-z0-9-] (<= 80 chars)."
         ));
     }
-    let rec_status_ok = spec.get("recorded_status").and_then(Value::as_str).is_some_and(
-        |s| {
+    let rec_status_ok = spec
+        .get("recorded_status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
             matches!(
                 s,
                 "pending" | "fully_implemented" | "partly_implemented" | "dropped"
             )
-        },
-    );
+        });
     if !rec_status_ok {
         errors.push(format!(
             "{base}.recorded_status must be one of ['dropped', 'fully_implemented', 'partly_implemented', 'pending']."
@@ -1753,13 +1775,15 @@ fn validate_p6_context<'a>(
             .and_then(Value::as_str)
             .is_some_and(|s| parse_iso_date(s).is_some())
     {
-        errors.push(format!("{base}.promise_date must be a valid YYYY-MM-DD date."));
+        errors.push(format!(
+            "{base}.promise_date must be a valid YYYY-MM-DD date."
+        ));
     }
     if let Some(sec_role) = spec.get("secondary_role") {
         if !sec_role.is_null() {
-            let ok = sec_role.as_str().is_some_and(|s| {
-                matches!(s, "" | "question_pdf" | "implementation_report_pdf")
-            });
+            let ok = sec_role
+                .as_str()
+                .is_some_and(|s| matches!(s, "" | "question_pdf" | "implementation_report_pdf"));
             if !ok {
                 errors.push(format!(
                     "{base}.secondary_role must be 'question_pdf', 'implementation_report_pdf', or null."
@@ -1817,7 +1841,9 @@ fn validate_p7_context<'a>(
         .and_then(Value::as_str)
         .is_some_and(|s| CASE_KEY_59_RE.is_match(s))
     {
-        errors.push(format!("{base}.case_key must match [a-z0-9-] (<= 59 chars)."));
+        errors.push(format!(
+            "{base}.case_key must match [a-z0-9-] (<= 59 chars)."
+        ));
     }
     if !spec
         .get("audit_mode")
@@ -1867,7 +1893,9 @@ fn validate_p7_context<'a>(
             .and_then(Value::as_str)
             .is_some_and(|s| SLUG_KEY_80_RE.is_match(s))
         {
-            errors.push(format!("{base}.{kname} must match [a-z0-9-] (<= 80 chars)."));
+            errors.push(format!(
+                "{base}.{kname} must match [a-z0-9-] (<= 80 chars)."
+            ));
         }
     }
     if !spec
@@ -1884,7 +1912,9 @@ fn validate_p7_context<'a>(
         .and_then(Value::as_i64)
         .is_some_and(|y| (2015..=2027).contains(&y))
     {
-        errors.push(format!("{base}.year must be an integer between 2015 and 2027."));
+        errors.push(format!(
+            "{base}.year must be an integer between 2015 and 2027."
+        ));
     }
     if !spec
         .get("fiscal_year")
@@ -2008,7 +2038,9 @@ fn validate_p8_context<'a>(
         .and_then(Value::as_str)
         .is_some_and(|s| CASE_KEY_59_RE.is_match(s))
     {
-        errors.push(format!("{base}.case_key must match [a-z0-9-] (<= 59 chars)."));
+        errors.push(format!(
+            "{base}.case_key must match [a-z0-9-] (<= 59 chars)."
+        ));
     }
     if !spec
         .get("scheme_slug")
@@ -2061,7 +2093,9 @@ fn validate_p8_context<'a>(
         }
     } else if let Some(v) = state_or_ut.filter(|v| !v.is_null()) {
         if !v.as_str().is_some_and(|s| s.chars().count() <= 80) {
-            errors.push(format!("{base}.state_or_ut must be null or a short string."));
+            errors.push(format!(
+                "{base}.state_or_ut must be null or a short string."
+            ));
         }
     }
 
@@ -2109,19 +2143,22 @@ fn validate_p8_context<'a>(
         )),
     }
 
-    let scat_ok = spec.get("scheme_category").and_then(Value::as_str).is_some_and(|s| {
-        matches!(
-            s,
-            "sovereign_bonds_small_savings"
-                | "pensions_retirement"
-                | "tax_exempt_instruments"
-                | "cash_transfers_guarantees"
-                | "ev_housing_farm_subsidies"
-                | "scholarships_education"
-                | "industrial_export_incentives"
-                | "welfare_health_public_services"
-        )
-    });
+    let scat_ok = spec
+        .get("scheme_category")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "sovereign_bonds_small_savings"
+                    | "pensions_retirement"
+                    | "tax_exempt_instruments"
+                    | "cash_transfers_guarantees"
+                    | "ev_housing_farm_subsidies"
+                    | "scholarships_education"
+                    | "industrial_export_incentives"
+                    | "welfare_health_public_services"
+            )
+        });
     if !scat_ok {
         errors.push(format!("{base}.scheme_category is invalid."));
     }
@@ -2571,7 +2608,9 @@ fn validate_p9_context<'a>(
         errors.push(format!("{prefix}.disruption_type is invalid."));
     }
 
-    let rcat = spec.get("disruption_reason_category").and_then(Value::as_str);
+    let rcat = spec
+        .get("disruption_reason_category")
+        .and_then(Value::as_str);
     let rcat_ok = rcat.is_some_and(|s| {
         matches!(
             s,
@@ -2830,10 +2869,7 @@ fn validate_p10_context<'a>(
         ));
         return;
     };
-    let Some(spec) = ctx
-        .get("innocent_but_locked_up")
-        .and_then(Value::as_object)
-    else {
+    let Some(spec) = ctx.get("innocent_but_locked_up").and_then(Value::as_object) else {
         errors.push(format!(
             "{where_}.payload.context.innocent_but_locked_up must be an object."
         ));
@@ -3011,7 +3047,9 @@ fn validate_p10_context<'a>(
                         ));
                     }
                 }
-                _ => errors.push(format!("{prefix}.{fname} must be text (<= {max_len} chars).")),
+                _ => errors.push(format!(
+                    "{prefix}.{fname} must be text (<= {max_len} chars)."
+                )),
             }
         }
     }
@@ -3066,23 +3104,24 @@ fn validate_p10_context<'a>(
         ));
     }
 
-    let parse_opt_date = |field: &str, lo: Option<NaiveDate>, errs: &mut Vec<String>| -> Option<NaiveDate> {
-        let raw = spec.get(field);
-        if is_null_or_empty_str(raw) {
-            return None;
-        }
-        let dt = raw.and_then(Value::as_str).and_then(parse_iso_date);
-        let ok = dt
-            .zip(lo)
-            .zip(d_2026)
-            .is_some_and(|((d, min_d), max_d)| d >= min_d && d <= max_d);
-        if !ok {
-            errs.push(format!(
-                "{prefix}.{field} must be null or a valid YYYY-MM-DD date."
-            ));
-        }
-        dt
-    };
+    let parse_opt_date =
+        |field: &str, lo: Option<NaiveDate>, errs: &mut Vec<String>| -> Option<NaiveDate> {
+            let raw = spec.get(field);
+            if is_null_or_empty_str(raw) {
+                return None;
+            }
+            let dt = raw.and_then(Value::as_str).and_then(parse_iso_date);
+            let ok = dt
+                .zip(lo)
+                .zip(d_2026)
+                .is_some_and(|((d, min_d), max_d)| d >= min_d && d <= max_d);
+            if !ok {
+                errs.push(format!(
+                    "{prefix}.{field} must be null or a valid YYYY-MM-DD date."
+                ));
+            }
+            dt
+        };
 
     let acq_dt = parse_opt_date("acquittal_order_date", d_1990, errors);
     let cf_dt = parse_opt_date("contempt_filing_date", d_2000, errors);
@@ -3339,7 +3378,8 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
     let slug_str = slug_val.and_then(Value::as_str);
     if let Some(sv) = slug_val.filter(|v| !v.is_null()) {
         match sv.as_str() {
-            None => errors.push("'slug' must be a string (lowercase words joined by hyphens).".to_string()),
+            None => errors
+                .push("'slug' must be a string (lowercase words joined by hyphens).".to_string()),
             Some(slug) => {
                 if !SLUG_RE.is_match(slug) || slug.chars().count() > 64 {
                     errors.push(
@@ -3369,7 +3409,9 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             !s.contains('\n') && !s.contains('\r') && PROJECT_CODE_RE.is_match(s.trim())
         });
         if !code_ok {
-            errors.push("'project_code' must be a sequential project code like P1, P2, P3.".to_string());
+            errors.push(
+                "'project_code' must be a sequential project code like P1, P2, P3.".to_string(),
+            );
         }
     }
 
@@ -3414,7 +3456,9 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 .as_str()
                 .is_some_and(|s| s.trim().chars().count() >= 10 && s.chars().count() <= limit);
             if !ok {
-                errors.push(format!("'{key}' must be text between 10 and {limit} characters."));
+                errors.push(format!(
+                    "'{key}' must be text between 10 and {limit} characters."
+                ));
             }
         }
     }
@@ -3487,7 +3531,8 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
     if let Some(prio_val) = data.get("priority") {
         let ok = prio_val.as_i64().is_some_and(|p| (1..=10).contains(&p));
         if !ok {
-            errors.push("'priority' must be a whole number from 1 (first) to 10 (last).".to_string());
+            errors
+                .push("'priority' must be a whole number from 1 (first) to 10 (last).".to_string());
         }
     }
 
@@ -3603,7 +3648,10 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             .and_then(Value::as_str)
             .is_some_and(|t| WORK_TYPES.contains(&t));
         if !type_ok {
-            errors.push(format!("{where_}.type must be one of: {}.", WORK_TYPES.join(", ")));
+            errors.push(format!(
+                "{where_}.type must be one of: {}.",
+                WORK_TYPES.join(", ")
+            ));
         }
         validate_estimate(item, &where_, &mut errors);
     }
@@ -3638,7 +3686,12 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 "{where_}.id must be lowercase words joined by hyphens."
             )),
         }
-        for req_k in ["title", "instructions", "dataset_key", "financial_quantity_type"] {
+        for req_k in [
+            "title",
+            "instructions",
+            "dataset_key",
+            "financial_quantity_type",
+        ] {
             let ok = task
                 .get(req_k)
                 .and_then(Value::as_str)
@@ -3812,9 +3865,7 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         "{where_}.payload.{extra_url_key} must be a public https:// link."
                     ));
                 } else if let Some(u) = extra_val.and_then(Value::as_str) {
-                    if let Some(clean_err) =
-                        validate_url_clean(u, extra_url_key == "source_url")
-                    {
+                    if let Some(clean_err) = validate_url_clean(u, extra_url_key == "source_url") {
                         errors.push(format!("{where_}.payload.{extra_url_key} {clean_err}"));
                     }
                     if let Some(gh_err) = caches.github_immutability(u) {

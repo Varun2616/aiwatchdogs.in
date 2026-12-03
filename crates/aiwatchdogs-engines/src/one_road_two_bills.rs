@@ -37,9 +37,8 @@ static REPORT_HEADER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^Report No\.\s*\d+ of 20\d{2}$").expect("valid"));
 static EXECUTIVE_SUMMARY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^Executive Summary\s*:?$").expect("valid"));
-static SUMMARY_REFERENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\(Para(?:graph)?\.?\s+(\d+(?:\.\d+)+)\)$").expect("valid")
-});
+static SUMMARY_REFERENCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\(Para(?:graph)?\.?\s+(\d+(?:\.\d+)+)\)$").expect("valid"));
 static RECOMMENDATION_HEADING_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^Recommendations?(?:\s*:\s*(.*))?$").expect("valid"));
 static NUMBERED_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -181,8 +180,7 @@ static PARAGRAPH_ITEM_RE: LazyLock<Regex> =
 static STANDALONE_ROMAN_ITEM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:i{1,3}|iv|v|vi{1,3}|ix|x)$").expect("valid"));
 
-const LEGAL_ENTITY_PATTERN: &str =
-    r"[A-Z][\w&.’'/-]*(?:\s+(?:[A-Z][\w&.’'/-]*|of|and|for|the)){0,7}\s+(?:Limited|Ltd\.?|Corporation|Authority|Board)";
+const LEGAL_ENTITY_PATTERN: &str = r"[A-Z][\w&.’'/-]*(?:\s+(?:[A-Z][\w&.’'/-]*|of|and|for|the)){0,7}\s+(?:Limited|Ltd\.?|Corporation|Authority|Board)";
 
 static LEGAL_ENTITY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"\b{LEGAL_ENTITY_PATTERN}")).expect("valid LEGAL_ENTITY_RE")
@@ -211,7 +209,8 @@ static PASSIVE_PAYMENT_ACTOR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&pat).expect("valid PASSIVE_PAYMENT_ACTOR_RE")
 });
 static AUDITEE_CONTEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    let pat = format!(r"\b(?i:in the case of|audit of)\s+(?:(?i:the)\s+)?(?P<auditee>{AGENCY_PATTERN})");
+    let pat =
+        format!(r"\b(?i:in the case of|audit of)\s+(?:(?i:the)\s+)?(?P<auditee>{AGENCY_PATTERN})");
     Regex::new(&pat).expect("valid AUDITEE_CONTEXT_RE")
 });
 static ADDITIONAL_PAYMENT_ACTOR_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -239,17 +238,18 @@ static PAYMENT_CLAUSE_BREAK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?P<comma>,)?\s+(?P<conjunction>and|but|whereas|while)\s+|[;—]\s*|,\s+")
         .expect("valid")
 });
-static INDEPENDENT_SUBJECT_EXCL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:the\s+)?(?:resulting|consequent)\s+").expect("valid")
-});
+static INDEPENDENT_SUBJECT_EXCL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:the\s+)?(?:resulting|consequent)\s+").expect("valid"));
 static INDEPENDENT_SUBJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:(?:the|one|a|an|another|each|both|these|those)\s+|audit\s+)(?:(?:[a-z][a-z-]*|Rs\.|[\d,.]+|₹[\d,.]*)\s+){0,8}(?:was|were|had|has|have|paid|billed|claimed|cost|observed|noticed|found)\b")
         .expect("valid")
 });
 static OVERPAYMENT_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     let amt = r"(?:₹|INR|Rs\.?)\s*[\d,]+(?:\.\d+)?\s*(?:crores?|crs?\.?|lakhs?|lacs?|thousands?)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?";
-    Regex::new(&format!(r"(?i)^the\s+overpayment\s+(?:was|amounted\s+to)\s+{amt}\s*[.!?]?$"))
-        .expect("valid")
+    Regex::new(&format!(
+        r"(?i)^the\s+overpayment\s+(?:was|amounted\s+to)\s+{amt}\s*[.!?]?$"
+    ))
+    .expect("valid")
 });
 static FOLLOWUP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:(?:this|that|these)\s+(?:resulted in|led to|accounted for|amounted to)|thus|hence|therefore|consequently)\b")
@@ -673,7 +673,10 @@ fn continues_observation(first: &str, second: &str) -> bool {
     if !FOLLOWUP_CONTEXT_RE.is_match(second) {
         return false;
     }
-    let s1: HashSet<&str> = SCHEME_CODE_RE.find_iter(first).map(|m| m.as_str()).collect();
+    let s1: HashSet<&str> = SCHEME_CODE_RE
+        .find_iter(first)
+        .map(|m| m.as_str())
+        .collect();
     SCHEME_CODE_RE
         .find_iter(second)
         .any(|m| s1.contains(m.as_str()))
@@ -688,11 +691,23 @@ fn has_audit_table_headers(text: &str) -> bool {
 fn chapter_label(caps: &regex::Captures<'_>) -> (String, String) {
     let num = caps
         .get(3)
-        .map(|m| m.as_str().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|m| {
+            m.as_str()
+                .to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .unwrap_or_default();
     let sub = caps
         .get(4)
-        .map(|m| m.as_str().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|m| {
+            m.as_str()
+                .to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .unwrap_or_default();
     (num, sub)
 }
@@ -707,14 +722,11 @@ fn has_consecutive_chapter_pagination(
     prior_lines: &[&str],
     chapter: &(String, String),
 ) -> bool {
-    let prior_chapter = prior_lines
-        .iter()
-        .take(4)
-        .find_map(|raw| {
-            let caps = NUMBERED_HEADING_RE.captures(raw.trim())?;
-            caps.get(3)?;
-            Some(chapter_label(&caps))
-        });
+    let prior_chapter = prior_lines.iter().take(4).find_map(|raw| {
+        let caps = NUMBERED_HEADING_RE.captures(raw.trim())?;
+        caps.get(3)?;
+        Some(chapter_label(&caps))
+    });
     let Some(pch) = prior_chapter else {
         return false;
     };
@@ -792,7 +804,10 @@ fn is_flattened_audit_table(
     let mut table_label: Option<(String, String)> = None;
     for table_page in (1..=page).rev() {
         let cur_text = pages.get(&table_page).map(String::as_str).unwrap_or("");
-        let prior_text = pages.get(&(table_page - 1)).map(String::as_str).unwrap_or("");
+        let prior_text = pages
+            .get(&(table_page - 1))
+            .map(String::as_str)
+            .unwrap_or("");
         let lines: Vec<&str> = cur_text.lines().collect();
         let prior_lines: Vec<&str> = prior_text.lines().collect();
         let anchor = if table_page == page {
@@ -978,10 +993,7 @@ fn payment_actor(sentence: &str, kind: Option<SignalKind>, opener: &str) -> Acto
         }
         let stripped = PARAGRAPH_ITEM_RE.replace(clause.trim(), "");
         if let Some(caps) = PAYMENT_ACTOR_RE.captures(&stripped) {
-            if caps
-                .name("others")
-                .is_some_and(|m| !m.as_str().is_empty())
-            {
+            if caps.name("others").is_some_and(|m| !m.as_str().is_empty()) {
                 return ActorResolution::Unresolved;
             }
             let actor = caps.name("actor").map(|m| m.as_str()).unwrap_or("");
@@ -1070,10 +1082,7 @@ fn section_payment_actor(
         if line.is_empty() || !line.chars().next().is_some_and(char::is_uppercase) {
             continue;
         }
-        let mut continuation = owned_lines
-            .get(index + 1)
-            .map(|s| s.trim())
-            .unwrap_or("");
+        let mut continuation = owned_lines.get(index + 1).map(|s| s.trim()).unwrap_or("");
         if NUMBERED_HEADING_RE.is_match(continuation) {
             continuation = "";
         }
@@ -1133,14 +1142,18 @@ fn is_recommendation_sentence(text: &str) -> bool {
         "noted", "showed", "revealed",
     ];
     for (idx, &word) in words.iter().take(13).enumerate() {
-        let low = word.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+        let low = word
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
         if idx > 0 && matches!(low.as_str(), "may" | "should" | "must" | "shall") {
-            let next = words
-                .get(idx + 1)
-                .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase());
-            let next2 = words
-                .get(idx + 2)
-                .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase());
+            let next = words.get(idx + 1).map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_ascii_lowercase()
+            });
+            let next2 = words.get(idx + 2).map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_ascii_lowercase()
+            });
             if next.as_deref() == Some("have")
                 && !matches!(next2.as_deref(), Some("a" | "an" | "the" | "to"))
             {
@@ -1464,7 +1477,8 @@ fn evaluate_window(
 
     let ctx_before = &page_lines[line_start.saturating_sub(2)..line_start];
     let ctx_after = &page_lines[line_end..(line_end + 2).min(page_lines.len())];
-    let mut scan_parts: Vec<&str> = Vec::with_capacity(ctx_before.len() + core_lines.len() + ctx_after.len());
+    let mut scan_parts: Vec<&str> =
+        Vec::with_capacity(ctx_before.len() + core_lines.len() + ctx_after.len());
     scan_parts.extend_from_slice(ctx_before);
     scan_parts.extend_from_slice(core_lines);
     scan_parts.extend_from_slice(ctx_after);
@@ -1597,7 +1611,8 @@ fn evaluate_window(
             && substantive_sentences[next_idx].paragraph_start == observation.paragraph_start
             && continues_observation(&observation.text, &substantive_sentences[next_idx].text)
         {
-            if let Some(f_amt) = exposure_amount(&substantive_sentences[next_idx].text, signal_kind) {
+            if let Some(f_amt) = exposure_amount(&substantive_sentences[next_idx].text, signal_kind)
+            {
                 obs_idx = next_idx;
                 observation = &substantive_sentences[obs_idx];
                 amount = Some(f_amt);
@@ -1785,7 +1800,10 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     if source_url.is_empty() {
         source_url = "https://cag.gov.in/en/audit-report".to_string();
     }
-    let mut landing_url = safe_url(ctx.get("source_landing_page").or_else(|| ctx.get("source_url")));
+    let mut landing_url = safe_url(
+        ctx.get("source_landing_page")
+            .or_else(|| ctx.get("source_url")),
+    );
     if landing_url.is_empty() {
         landing_url = "https://cag.gov.in/en/audit-report".to_string();
     }
@@ -1815,7 +1833,10 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             .collect();
         let mut meta = Map::new();
         meta.insert("unevaluable_count".into(), json!(uneval));
-        meta.insert("amount_type".into(), Value::String("cag_report_monetary_figures".into()));
+        meta.insert(
+            "amount_type".into(),
+            Value::String("cag_report_monetary_figures".into()),
+        );
         meta.insert("excluded_legitimate_cofunding".into(), json!(0));
         meta.insert("windows".into(), Value::Array(win_list));
         meta.insert(
@@ -1916,7 +1937,10 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 ));
 
                 let mut extra = Map::new();
-                extra.insert("source_landing_page".into(), Value::String(landing_url.clone()));
+                extra.insert(
+                    "source_landing_page".into(),
+                    Value::String(landing_url.clone()),
+                );
                 extra.insert("para_number".into(), Value::String(wl.para_number.clone()));
                 extra.insert("report_no".into(), Value::String(report_no.clone()));
                 let primary_cite = Citation {
@@ -1947,7 +1971,10 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 metrics.insert("page".into(), json!(wl.page));
                 metrics.insert("block_index".into(), json!(wl.block_index));
                 metrics.insert("para_number".into(), Value::String(wl.para_number.clone()));
-                metrics.insert("signal_category".into(), Value::String(wl.signal_category.into()));
+                metrics.insert(
+                    "signal_category".into(),
+                    Value::String(wl.signal_category.into()),
+                );
                 metrics.insert("matched_signals".into(), json!(wl.matched_signals));
                 metrics.insert("agencies_mentioned".into(), json!(wl.agencies_mentioned));
                 metrics.insert("amount_disclosed".into(), json!(wl.amount_disclosed));
@@ -1965,7 +1992,11 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                         .join(" ");
                     let ident = format!(
                         "{}\n{}\n{}\n{:.2}\n{}",
-                        sha256_str, wl.reference_section, wl.signal_category, wl.amount_inr, norm_ev
+                        sha256_str,
+                        wl.reference_section,
+                        wl.signal_category,
+                        wl.amount_inr,
+                        norm_ev
                     );
                     metrics.insert(
                         "exposure_reference_key".into(),
@@ -2036,7 +2067,10 @@ pub fn run_or1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         "amount_type".into(),
         Value::String("cag_report_monetary_figures".into()),
     );
-    meta.insert("excluded_legitimate_cofunding".into(), json!(excluded_cofunding));
+    meta.insert(
+        "excluded_legitimate_cofunding".into(),
+        json!(excluded_cofunding),
+    );
     meta.insert("windows".into(), Value::Array(window_results));
     meta.insert("summary".into(), Value::String(summary));
 

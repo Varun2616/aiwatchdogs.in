@@ -155,11 +155,7 @@ fn is_sbe_section_heading(label: &str) -> bool {
     }
     // Headings prefixed with "A. ", "B. ", "C. ", "Note:" start new document sections.
     let bytes = label.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_uppercase()
-        && bytes[1] == b'.'
-        && bytes[2] == b' '
-    {
+    if bytes.len() >= 3 && bytes[0].is_ascii_uppercase() && bytes[1] == b'.' && bytes[2] == b' ' {
         return true;
     }
     low.starts_with("note:") || low.starts_with("notes:")
@@ -331,9 +327,9 @@ pub fn display_ministry(printed: &str) -> String {
     if words.is_empty() {
         return String::new();
     }
-    let has_shout = words
-        .iter()
-        .any(|w| w.chars().count() > 3 && w.chars().all(|c| !c.is_alphabetic() || c.is_uppercase()));
+    let has_shout = words.iter().any(|w| {
+        w.chars().count() > 3 && w.chars().all(|c| !c.is_alphabetic() || c.is_uppercase())
+    });
     if !has_shout {
         return words.join(" ");
     }
@@ -670,7 +666,8 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
                 }
             }
             let by_major_head = doc.subcolumns == Some(SUBCOLUMNS_OLD);
-            for (seg_idx, (label_tokens, value_tokens)) in split_segments(line).into_iter().enumerate()
+            for (seg_idx, (label_tokens, value_tokens)) in
+                split_segments(line).into_iter().enumerate()
             {
                 let row = row_from_segment(
                     page,
@@ -792,9 +789,9 @@ fn read_line_block(head: &SbeRow, block: &[&SbeRow]) -> Option<LineReading> {
                 let is_indented_continuation = row.indent > head.indent;
                 let is_unindented_continuation = head.indent == 0
                     && row.indent == 0
-                    && name_parts
-                        .last()
-                        .is_some_and(|prev| looks_like_unindented_wrapped_continuation(prev, label));
+                    && name_parts.last().is_some_and(|prev| {
+                        looks_like_unindented_wrapped_continuation(prev, label)
+                    });
                 if head.has_values()
                     && figure_rows.len() == 1
                     && row.page == head.page
@@ -1147,8 +1144,7 @@ fn pair_allocations<'a>(
         if let Some(est_common) = row.values[COL_BUDGET] {
             if est_common > 0.0 {
                 if let Some(idx) = unmatched_actuals.iter().position(|act| {
-                    act.values[COL_BUDGET_PREV]
-                        .is_some_and(|v| (v - est_common).abs() <= 0.01)
+                    act.values[COL_BUDGET_PREV].is_some_and(|v| (v - est_common).abs() <= 0.01)
                 }) {
                     let act = unmatched_actuals.remove(idx);
                     pairs.push((row, act));
@@ -1164,9 +1160,7 @@ fn pair_allocations<'a>(
 /// Funded estimate components whose actuals counterpart prints `'...'` (`None`) without
 /// meeting the METHODOLOGY.md nil-actual criteria (carried into next year in both statements
 /// with matching common figure, and revised estimate already cut to <= 25% of BE).
-fn unevaluable_nil_actual_components(
-    pairs: &[(&LineReading, &LineReading)],
-) -> Vec<String> {
+fn unevaluable_nil_actual_components(pairs: &[(&LineReading, &LineReading)]) -> Vec<String> {
     let mut bad = Vec::new();
     for &(est_row, act_row) in pairs {
         if act_row.values[COL_ACTUAL].is_some() {
@@ -1222,10 +1216,15 @@ fn make_citations(
     rows.iter()
         .map(|row| {
             let mut extra = Map::new();
-            extra.insert("printed_line".into(), Value::String(row.printed.join(" | ")));
+            extra.insert(
+                "printed_line".into(),
+                Value::String(row.printed.join(" | ")),
+            );
             extra.insert(
                 "document".into(),
-                Value::String(format!("Notes on Demands for Grants, Union Budget {budget}")),
+                Value::String(format!(
+                    "Notes on Demands for Grants, Union Budget {budget}"
+                )),
             );
             Citation {
                 source_url: (!url.is_empty()).then(|| url.to_string()),
@@ -1321,10 +1320,7 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 })
             })
             .collect();
-        let summary = format!(
-            "UB1 read 0 of {} budget lines: {reason}.",
-            line_specs.len()
-        );
+        let summary = format!("UB1 read 0 of {} budget lines: {reason}.", line_specs.len());
         let mut meta = Map::new();
         meta.insert("unevaluable_count".into(), json!(uneval));
         meta.insert(
@@ -1695,7 +1691,10 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             );
             let mut metrics = Map::new();
             metrics.insert("line_key".into(), Value::String(key));
-            metrics.insert("compare".into(), Value::String("actual_vs_budget_estimate".into()));
+            metrics.insert(
+                "compare".into(),
+                Value::String("actual_vs_budget_estimate".into()),
+            );
             metrics.insert("budget_estimate".into(), json!(budget_estimate));
             metrics.insert("revised_estimate".into(), json!(revised));
             metrics.insert("actual".into(), json!(actual));
@@ -1791,7 +1790,10 @@ pub fn run_ub1(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         );
         let mut metrics = Map::new();
         metrics.insert("line_key".into(), Value::String(key));
-        metrics.insert("compare".into(), Value::String("revised_vs_budget_estimate".into()));
+        metrics.insert(
+            "compare".into(),
+            Value::String("revised_vs_budget_estimate".into()),
+        );
         metrics.insert("budget_estimate".into(), json!(budget_estimate));
         metrics.insert("revised_estimate".into(), json!(revised));
         metrics.insert("revised_cut".into(), json!(cut));
@@ -1905,7 +1907,11 @@ mod tests {
     fn split_segments_prevents_crit04_column_shift_on_adjacent_subline_number() {
         let line = "12.02 First Scheme 1.00 2.00 3.00 4.00 5.00 6.00 7.00 8.00 9.00 10.00 11.00 12.00 12.03 Second Scheme 13.00 ... 13.00 14.00 ... 14.00 15.00 ... 15.00 16.00 ... 16.00";
         let segs = split_segments(line);
-        assert_eq!(segs.len(), 2, "must split into 2 distinct rows, got {segs:?}");
+        assert_eq!(
+            segs.len(),
+            2,
+            "must split into 2 distinct rows, got {segs:?}"
+        );
         assert_eq!(segs[0].0, vec!["12.02", "First", "Scheme"]);
         let v0 = segs[0].1.as_ref().expect("first row 12 values");
         assert_eq!(v0.len(), 12);
@@ -1967,11 +1973,26 @@ mod tests {
             demand_no: Some(62),
             ..Default::default()
         };
-        assert!(document_matches(&doc, Some(&json!({"budget": "2020-21", "demand_no": 62}))));
-        assert!(document_matches(&doc, Some(&json!({"budget": " 2020-21 ", "demand_no": " 62 "}))));
-        assert!(!document_matches(&doc, Some(&json!({"budget": "2020-21", "demand_no": "63"}))));
-        assert!(!document_matches(&doc, Some(&json!({"budget": "2020-21", "demand_no": true}))));
-        assert!(!document_matches(&doc, Some(&json!({"budget": "2020-21", "demand_no": "bad"}))));
+        assert!(document_matches(
+            &doc,
+            Some(&json!({"budget": "2020-21", "demand_no": 62}))
+        ));
+        assert!(document_matches(
+            &doc,
+            Some(&json!({"budget": " 2020-21 ", "demand_no": " 62 "}))
+        ));
+        assert!(!document_matches(
+            &doc,
+            Some(&json!({"budget": "2020-21", "demand_no": "63"}))
+        ));
+        assert!(!document_matches(
+            &doc,
+            Some(&json!({"budget": "2020-21", "demand_no": true}))
+        ));
+        assert!(!document_matches(
+            &doc,
+            Some(&json!({"budget": "2020-21", "demand_no": "bad"}))
+        ));
 
         // D-40 RE-only stage: exact 10.0% flags UB1-RE-BELOW-BE>=10% per METHODOLOGY.md; <10% clears.
         let est = [
@@ -1987,7 +2008,9 @@ mod tests {
             "Grand Total 160.00 ... 160.00 200.00 ... 200.00 180.01 ... 180.01 200.00 ... 200.00",
         ]
         .join("\n");
-        let rec: Record = serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"})).expect("rec");
+        let rec: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"}))
+                .expect("rec");
         let ctx: Context = serde_json::from_value(json!({
             "retrieval_url": "https://www.indiabudget.gov.in/a.pdf",
             "union_budget": {
@@ -2053,15 +2076,20 @@ mod tests {
 
         // D-40 inclusive `>=` threshold check: exact 45.0% unspent at threshold_pct == 45.0 MUST FLAG!
         let mut ctx_exact = ctx.clone();
-        ctx_exact["union_budget"]["thresholds"] = json!({"unspent_pct": 45.0, "unspent_crore": 1.0});
+        ctx_exact["union_budget"]["thresholds"] =
+            json!({"unspent_pct": 45.0, "unspent_crore": 1.0});
         let out_exact = run_ub1(&[r1.clone(), r2.clone()], &ctx_exact).expect("run_ub1 exact");
         assert_eq!(out_exact.leads.len(), 1);
         assert_eq!(out_exact.cleared_count, 1);
-        assert_eq!(out_exact.leads[0].rule_triggered, "UB1-ACTUAL-BELOW-BE>=45%");
+        assert_eq!(
+            out_exact.leads[0].rule_triggered,
+            "UB1-ACTUAL-BELOW-BE>=45%"
+        );
 
         // Just above 45.0% threshold (45.01%) -> must CLEAR!
         let mut ctx_above = ctx;
-        ctx_above["union_budget"]["thresholds"] = json!({"unspent_pct": 45.01, "unspent_crore": 1.0});
+        ctx_above["union_budget"]["thresholds"] =
+            json!({"unspent_pct": 45.01, "unspent_crore": 1.0});
         let out_above = run_ub1(&[r1, r2], &ctx_above).expect("run_ub1 above");
         assert_eq!(out_above.leads.len(), 0);
         assert_eq!(out_above.cleared_count, 2);
@@ -2194,8 +2222,12 @@ mod tests {
             "Grand Total 1938.70 ... 1938.70 3550.00 ... 3550.00 2610.00 ... 2610.00 3440.00 ... 3440.00",
         ]
         .join("\n");
-        let r1: Record = serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"})).expect("r1");
-        let r2: Record = serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"})).expect("r2");
+        let r1: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"}))
+                .expect("r1");
+        let r2: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"}))
+                .expect("r2");
         let ctx: Context = serde_json::from_value(json!({
             "retrieval_url": "https://www.indiabudget.gov.in/budget2024-25/doc/eb/sbe62.pdf",
             "expected_sha256": "a".repeat(64),
@@ -2279,8 +2311,12 @@ mod tests {
             "Grand Total 190.00 ... 190.00 380.00 ... 380.00 340.00 ... 340.00 420.00 ... 420.00",
         ]
         .join("\n");
-        let r1: Record = serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"})).expect("r1");
-        let r2: Record = serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"})).expect("r2");
+        let r1: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"}))
+                .expect("r1");
+        let r2: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"}))
+                .expect("r2");
         let ctx: Context = serde_json::from_value(json!({
             "retrieval_url": "https://www.indiabudget.gov.in/budget2024-25/doc/eb/sbe62.pdf",
             "expected_sha256": "a".repeat(64),
@@ -2323,8 +2359,15 @@ mod tests {
         .expect("ctx");
 
         let out = run_ub1(&[r1, r2], &ctx).expect("run_ub1");
-        assert_eq!(out.unevaluable_count, 1, "Composite Scheme must be unevaluable");
-        assert_eq!(out.leads.len(), 1, "Only Legitimate Nil Subcomponent (RE cut <= 25% & carried) should evaluate");
+        assert_eq!(
+            out.unevaluable_count, 1,
+            "Composite Scheme must be unevaluable"
+        );
+        assert_eq!(
+            out.leads.len(),
+            1,
+            "Only Legitimate Nil Subcomponent (RE cut <= 25% & carried) should evaluate"
+        );
         assert_eq!(out.leads[0].anomaly_metrics["line_key"], json!("11"));
         assert!((out.monetary_audited_inr - 200.0 * CRORE).abs() < 10.0);
     }
@@ -2363,8 +2406,12 @@ mod tests {
             "Grand Total 134.02 ... 134.02 148.90 ... 148.90 148.90 ... 148.90 148.90 ... 148.90",
         ]
         .join("\n");
-        let r1: Record = serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"})).expect("r1");
-        let r2: Record = serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"})).expect("r2");
+        let r1: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"}))
+                .expect("r1");
+        let r2: Record =
+            serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"}))
+                .expect("r2");
         let ctx: Context = serde_json::from_value(json!({
             "retrieval_url": "https://www.indiabudget.gov.in/budget2020-21/doc/eb/sbe42.pdf",
             "secondary_url": "https://www.indiabudget.gov.in/budget2021-22/doc/eb/sbe44.pdf",

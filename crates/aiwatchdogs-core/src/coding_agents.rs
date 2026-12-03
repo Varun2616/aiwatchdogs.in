@@ -217,7 +217,10 @@ pub fn normalize_coding_agent_model(raw: &str) -> String {
 }
 
 fn env_truthy(name: &str) -> bool {
-    let val = env::var(name).unwrap_or_default().trim().to_ascii_lowercase();
+    let val = env::var(name)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     !val.is_empty() && !matches!(val.as_str(), "0" | "false" | "no" | "off")
 }
 
@@ -413,7 +416,11 @@ mod tests {
         ];
         for s in samples {
             let a1 = normalize_coding_agent(s);
-            assert_eq!(normalize_coding_agent(&a1), a1, "agent not idempotent for {s:?}");
+            assert_eq!(
+                normalize_coding_agent(&a1),
+                a1,
+                "agent not idempotent for {s:?}"
+            );
             let m1 = normalize_coding_agent_model(s);
             assert_eq!(
                 normalize_coding_agent_model(&m1),
@@ -431,10 +438,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect();
             move |key: &str| -> Option<String> {
-                owned
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v.clone())
+                owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
             }
         };
 

@@ -39,7 +39,8 @@ const UNION_GFR_2017_PRE_JUL2024: &[ThresholdRule] = &[
     ThresholdRule {
         amount_inr: 25_000.0,
         label: "INR 25,000",
-        rule_anchor: "GFR 2017 Rule 149(i)/154 (GeM Direct / Without Quotation ceiling, pre-Jul 2024)",
+        rule_anchor:
+            "GFR 2017 Rule 149(i)/154 (GeM Direct / Without Quotation ceiling, pre-Jul 2024)",
     },
     ThresholdRule {
         amount_inr: 250_000.0,
@@ -232,13 +233,9 @@ fn to_float_opt(val: Option<&Value>) -> Option<f64> {
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
         Value::String(s) => {
-            let cleaned = s
-                .trim()
-                .replace([',', '₹'], "")
-                .replace("INR", "");
+            let cleaned = s.trim().replace([',', '₹'], "").replace("INR", "");
             let cleaned = cleaned.trim();
-            if cleaned.is_empty()
-                || matches!(cleaned, "--" | "-" | "NA" | "N/A" | "null" | "None")
+            if cleaned.is_empty() || matches!(cleaned, "--" | "-" | "NA" | "N/A" | "null" | "None")
             {
                 return None;
             }
@@ -421,7 +418,9 @@ fn fy_sort_key(fy_label: &str) -> (i32, String) {
     (yr, fy_label.to_string())
 }
 
-fn extract_fiscal_year_span(rows: &[&Record]) -> (String, Option<String>, Option<String>, Vec<String>) {
+fn extract_fiscal_year_span(
+    rows: &[&Record],
+) -> (String, Option<String>, Option<String>, Vec<String>) {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for rec in rows {
         let fy = norm_str(rec.get("fiscal_year"), "");
@@ -564,7 +563,11 @@ fn is_inactive_award_status(status: &str) -> bool {
 
 fn is_inr_or_empty_currency(val: Option<&Value>) -> bool {
     let s = val_to_clean_str(val).to_ascii_uppercase();
-    s.is_empty() || matches!(s.as_str(), "INR" | "RS" | "RS." | "RUPEES" | "INDIAN RUPEES" | "₹")
+    s.is_empty()
+        || matches!(
+            s.as_str(),
+            "INR" | "RS" | "RS." | "RUPEES" | "INDIAN RUPEES" | "₹"
+        )
 }
 
 /// Inspect OCDS `awards[]` or row-level award status to filter cancelled/unsuccessful awards.
@@ -593,11 +596,7 @@ fn active_awards_override_inr(rec: &Record) -> Option<Option<f64>> {
                     is_inr_or_empty_currency(vobj.get("currency").or_else(|| awd.get("currency"))),
                 ),
                 other => (
-                    to_float_opt(
-                        awd.get("value_inr")
-                            .or(other)
-                            .or_else(|| awd.get("amount")),
-                    ),
+                    to_float_opt(awd.get("value_inr").or(other).or_else(|| awd.get("amount"))),
                     is_inr_or_empty_currency(awd.get("currency")),
                 ),
             };
@@ -619,7 +618,12 @@ fn active_awards_override_inr(rec: &Record) -> Option<Option<f64>> {
 
     let row_status = first_nonempty_str(
         rec,
-        &["award_status", "awards/0/status", "award/status", "Award Status"],
+        &[
+            "award_status",
+            "awards/0/status",
+            "award/status",
+            "Award Status",
+        ],
         "",
     );
     if is_inactive_award_status(&row_status) {
@@ -769,8 +773,11 @@ fn extract_bid_window_days(rec: &Record) -> Option<i64> {
         }
         return Some((e - s).num_days());
     }
-    first_int_opt(rec, &["bid_window_days", "tender/tenderPeriod/durationInDays"])
-        .filter(|&d| d >= 0)
+    first_int_opt(
+        rec,
+        &["bid_window_days", "tender/tenderPeriod/durationInDays"],
+    )
+    .filter(|&d| d >= 0)
 }
 
 fn row_index_for(rec: &Record, idx: usize) -> i64 {
@@ -878,7 +885,9 @@ fn resolve_threshold_schedule(
             if max_dt < cutoff {
                 return ThresholdSchedule {
                     thresholds: UNION_GFR_2017_PRE_JUL2024,
-                    governing_instrument: "Central GFR 2017 (original ceilings prior to 10 Jul 2024 PPD revision)".to_string(),
+                    governing_instrument:
+                        "Central GFR 2017 (original ceilings prior to 10 Jul 2024 PPD revision)"
+                            .to_string(),
                     threshold_scope: "central_union_gfr_pre_2024_07_10",
                     threshold_effective_date: "2017-03-08",
                     statutory_applicability_verified: true,
@@ -902,7 +911,9 @@ fn resolve_threshold_schedule(
             if max_y <= 2023 {
                 return ThresholdSchedule {
                     thresholds: UNION_GFR_2017_PRE_JUL2024,
-                    governing_instrument: "Central GFR 2017 (original ceilings prior to 10 Jul 2024 PPD revision)".to_string(),
+                    governing_instrument:
+                        "Central GFR 2017 (original ceilings prior to 10 Jul 2024 PPD revision)"
+                            .to_string(),
                     threshold_scope: "central_union_gfr_pre_2024_07_10",
                     threshold_effective_date: "2017-03-08",
                     statutory_applicability_verified: false,
@@ -1009,7 +1020,10 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "Unspecified Public Buyer",
         );
         let buyer_key = norm_key_str(&buyer_raw, "unspecified public buyer");
-        by_buyer.entry(buyer_key.clone()).or_default().push((idx, rec));
+        by_buyer
+            .entry(buyer_key.clone())
+            .or_default()
+            .push((idx, rec));
         *buyer_label_counts
             .entry(buyer_key)
             .or_default()
@@ -1151,14 +1165,21 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .map(|(_, r)| extract_typed_value(r))
             .collect();
         let exposure_inr: f64 = typed_single.iter().map(|(v, _)| *v).sum();
-        let lead_amount_type =
-            summarize_amount_type(&typed_single.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
+        let lead_amount_type = summarize_amount_type(
+            &typed_single
+                .iter()
+                .map(|(_, t)| t.clone())
+                .collect::<Vec<_>>(),
+        );
         let all_buyer_recs: Vec<&Record> = indexed_rows.iter().map(|(_, r)| *r).collect();
         let comp_recs: Vec<&Record> = competitive.iter().map(|(_, r)| *r).collect();
         let jurisdiction = resolve_group_jurisdiction(&all_buyer_recs, "Union of India");
         let (fy_display, fy_start, fy_end, fy_list) = extract_fiscal_year_span(&comp_recs);
         let safe_buyer = neutralize_external_text(&buyer);
-        let coverage_pct = round_dp((positive_bid_count as f64 / competitive.len() as f64) * 100.0, 2);
+        let coverage_pct = round_dp(
+            (positive_bid_count as f64 / competitive.len() as f64) * 100.0,
+            2,
+        );
 
         let mut rules_hit: Vec<String> = Vec::new();
         if share_triggered {
@@ -1203,7 +1224,8 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .take(5)
             .map(|&(idx, rec)| {
                 let tid = first_nonempty_str(rec, &["tender_id", "ocid"], "None");
-                let bc = first_int_opt(rec, &["bid_count", "tender/numberOfTenderers"]).unwrap_or(1);
+                let bc =
+                    first_int_opt(rec, &["bid_count", "tender/numberOfTenderers"]).unwrap_or(1);
                 let wd_str = extract_bid_window_days(rec)
                     .map(|d| d.to_string())
                     .unwrap_or_else(|| "None".to_string());
@@ -1262,17 +1284,15 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "repeat_single_bid_vendors".into(),
             Value::Object(repeat_map),
         );
-        metrics.insert(
-            "flagged_value_inr".into(),
-            json!(round_dp(exposure_inr, 2)),
-        );
+        metrics.insert("flagged_value_inr".into(), json!(round_dp(exposure_inr, 2)));
         metrics.insert("amount_type".into(), json!(lead_amount_type));
         metrics.insert("fiscal_year_start".into(), json!(fy_start));
         metrics.insert("fiscal_year_end".into(), json!(fy_end));
         metrics.insert("fiscal_years_observed".into(), json!(fy_list));
 
-        let high_signal =
-            single_share >= 0.50 || !repeat_vendors.is_empty() || short_window_single_rows.len() >= 3;
+        let high_signal = single_share >= 0.50
+            || !repeat_vendors.is_empty()
+            || short_window_single_rows.len() >= 3;
 
         leads.push(AuditLead {
             title: format!(
@@ -1642,10 +1662,7 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     metrics.insert("threshold_inr".into(), json!(threshold_inr));
                     metrics.insert("threshold_label".into(), json!(threshold_label));
                     metrics.insert("cluster_po_count".into(), json!(best_award_cluster.len()));
-                    metrics.insert(
-                        "cluster_sum_inr".into(),
-                        json!(round_dp(best_award_sum, 2)),
-                    );
+                    metrics.insert("cluster_sum_inr".into(), json!(round_dp(best_award_sum, 2)));
                     metrics.insert("span_days".into(), json!(span_days));
                     metrics.insert("date_basis".into(), json!("award_date"));
                     metrics.insert("amount_type".into(), json!("award_value"));
@@ -1665,7 +1682,10 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         "governing_instrument".into(),
                         json!(cluster_sched.governing_instrument),
                     );
-                    metrics.insert("threshold_scope".into(), json!(cluster_sched.threshold_scope));
+                    metrics.insert(
+                        "threshold_scope".into(),
+                        json!(cluster_sched.threshold_scope),
+                    );
                     metrics.insert(
                         "threshold_effective_date".into(),
                         json!(cluster_sched.threshold_effective_date),
@@ -1766,12 +1786,11 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                         running_sum -= dated_tenders[left].val;
                     }
                     if !obs_cluster.is_empty() {
-                        let pub_dates: Vec<NaiveDate> = obs_cluster
-                            .iter()
-                            .filter_map(|x| x.tender_pub_dt)
-                            .collect();
+                        let pub_dates: Vec<NaiveDate> =
+                            obs_cluster.iter().filter_map(|x| x.tender_pub_dt).collect();
                         obs_date_basis = "tender_published_date";
-                        if let (Some(&mn), Some(&mx)) = (pub_dates.iter().min(), pub_dates.iter().max())
+                        if let (Some(&mn), Some(&mx)) =
+                            (pub_dates.iter().min(), pub_dates.iter().max())
                         {
                             if pub_dates.len() >= 2 {
                                 obs_span_days = Some((mx - mn).num_days());
@@ -1818,17 +1837,15 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 );
                 let obs_recs: Vec<&Record> = obs_cluster.iter().map(|x| x.rec).collect();
                 let (fy_display, fy_start, fy_end, _) = extract_fiscal_year_span(&obs_recs);
-                let bid_open_dates: BTreeSet<NaiveDate> = obs_cluster
-                    .iter()
-                    .filter_map(|x| x.bid_open_dt)
-                    .collect();
-                let bid_open_span_days: Option<i64> =
-                    match (bid_open_dates.first().copied(), bid_open_dates.last().copied()) {
-                        (Some(mn), Some(mx)) if bid_open_dates.len() >= 2 => {
-                            Some((mx - mn).num_days())
-                        }
-                        _ => None,
-                    };
+                let bid_open_dates: BTreeSet<NaiveDate> =
+                    obs_cluster.iter().filter_map(|x| x.bid_open_dt).collect();
+                let bid_open_span_days: Option<i64> = match (
+                    bid_open_dates.first().copied(),
+                    bid_open_dates.last().copied(),
+                ) {
+                    (Some(mn), Some(mx)) if bid_open_dates.len() >= 2 => Some((mx - mn).num_days()),
+                    _ => None,
+                };
 
                 let safe_buyer = neutralize_external_text(&buyer);
                 let safe_cat = neutralize_external_text(&category);
@@ -2166,9 +2183,10 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .map(|(vk, amt)| (vk.clone(), *amt / group_value))
             .collect();
         let hhi: f64 = shares.iter().map(|(_, s)| s * s).sum();
-        let Some((top_vendor_key, top_share)) = shares.iter().max_by(|(ka, sa), (kb, sb)| {
-            sa.total_cmp(sb).then_with(|| ka.cmp(kb))
-        }) else {
+        let Some((top_vendor_key, top_share)) = shares
+            .iter()
+            .max_by(|(ka, sa), (kb, sb)| sa.total_cmp(sb).then_with(|| ka.cmp(kb)))
+        else {
             cleared_count += rows.len();
             continue;
         };
@@ -2225,7 +2243,10 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .unwrap_or(&[]);
         let total_group_rows = rows.len() + excluded_rows.len();
         let excluded_row_share_pct = if total_group_rows > 0 {
-            round_dp((excluded_rows.len() as f64 / total_group_rows as f64) * 100.0, 2)
+            round_dp(
+                (excluded_rows.len() as f64 / total_group_rows as f64) * 100.0,
+                2,
+            )
         } else {
             0.0
         };
@@ -2246,10 +2267,7 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let jurisdiction = resolve_group_jurisdiction(&all_recs, "Union of India");
         let (fy_display, fy_start, fy_end, fy_list) = extract_fiscal_year_span(&awarded_recs);
 
-        let top_vendor_total = vendor_totals
-            .get(&top_vendor_key)
-            .copied()
-            .unwrap_or(0.0);
+        let top_vendor_total = vendor_totals.get(&top_vendor_key).copied().unwrap_or(0.0);
         let top_vendor_count = vendor_counts.get(&top_vendor_key).copied().unwrap_or(0);
         let exposure_inr = if hhi_triggered || share_triggered {
             top_vendor_total
@@ -2369,7 +2387,10 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "narrow_spread_ratio_pct".into(),
             json!(round_dp(narrow_ratio * 100.0, 2)),
         );
-        metrics.insert("group_total_value_inr".into(), json!(round_dp(group_value, 2)));
+        metrics.insert(
+            "group_total_value_inr".into(),
+            json!(round_dp(group_value, 2)),
+        );
         metrics.insert("amount_type".into(), json!("award_value"));
         metrics.insert("fiscal_year_start".into(), json!(fy_start));
         metrics.insert("fiscal_year_end".into(), json!(fy_end));
@@ -2614,8 +2635,10 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         let check_4a_evaluable = price_ref_basis.is_some();
         let check_4b_evaluable = has_final_val && has_explicit_award && awarded > 0.0;
-        let check_4c_evaluable =
-            has_explicit_award && awarded > 0.0 && tender_est > 0.0 && tender_est >= min_tender_estimate_inr;
+        let check_4c_evaluable = has_explicit_award
+            && awarded > 0.0
+            && tender_est > 0.0
+            && tender_est >= min_tender_estimate_inr;
         let row_evaluable = check_4a_evaluable || check_4b_evaluable || check_4c_evaluable;
 
         // Check 4B: Post-award cost variation (requires explicit award value!)
@@ -2676,11 +2699,8 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let jurisdiction = norm_str(rec.get("jurisdiction"), "Union of India");
         let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
         let fallback_tid = format!("BOQ-{}", idx + 1);
-        let tender_id = first_nonempty_str(
-            rec,
-            &["tender_id", "ocid", "contract_id"],
-            &fallback_tid,
-        );
+        let tender_id =
+            first_nonempty_str(rec, &["tender_id", "ocid", "contract_id"], &fallback_tid);
         let exposure_inr = excess_price_inr.max(escalation_inr).max(0.0);
         let safe_buyer = neutralize_external_text(&buyer);
         let safe_cat = neutralize_external_text(&cat_display);
@@ -2966,19 +2986,41 @@ mod tests {
     #[test]
     fn m1_excludes_direct_proprietary_and_unknown_methods_from_competitive_denominator() {
         let records = vec![
-            rec(json!({"buyer_name": "Dept A", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 500000})),
-            rec(json!({"buyer_name": "Dept A", "procurement_method": "proprietary", "bid_count": 1, "award_value_inr": 500000})),
-            rec(json!({"buyer_name": "Dept A", "procurement_method": "direct_exempt", "bid_count": 1, "award_value_inr": 500000})),
-            rec(json!({"buyer_name": "Dept A", "procurement_method": "custom_weird_method", "bid_count": 1, "award_value_inr": 500000})),
-            rec(json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 3, "award_value_inr": 500000})),
-            rec(json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 4, "award_value_inr": 500000})),
-            rec(json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 2, "award_value_inr": 500000})),
-            rec(json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 1, "award_value_inr": 500000})),
+            rec(
+                json!({"buyer_name": "Dept A", "procurement_method": "direct", "bid_count": 1, "award_value_inr": 500000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept A", "procurement_method": "proprietary", "bid_count": 1, "award_value_inr": 500000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept A", "procurement_method": "direct_exempt", "bid_count": 1, "award_value_inr": 500000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept A", "procurement_method": "custom_weird_method", "bid_count": 1, "award_value_inr": 500000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 3, "award_value_inr": 500000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 4, "award_value_inr": 500000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 2, "award_value_inr": 500000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept A", "procurement_method": "open", "bid_count": 1, "award_value_inr": 500000}),
+            ),
         ];
         let out = run_m1(&records, &Context::new()).expect("m1");
         assert!(out.leads.is_empty(), "single-bid share is 1/4 = 25% <= 35%");
-        assert_eq!(out.unevaluable_count, 1, "unknown method row counted unevaluable");
-        assert_eq!(out.cleared_count, 7, "4 competitive + 3 exempt non-competitive cleared");
+        assert_eq!(
+            out.unevaluable_count, 1,
+            "unknown method row counted unevaluable"
+        );
+        assert_eq!(
+            out.cleared_count, 7,
+            "4 competitive + 3 exempt non-competitive cleared"
+        );
     }
 
     #[test]
@@ -3007,9 +3049,15 @@ mod tests {
     fn m2_pre_and_post_july_2024_gfr_thresholds_and_track_b_undated_guard() {
         // 1) Pre-Jul 2024: INR 2.5L ceiling (85%-99.9% = 212,500..249,750)
         let pre_rows = vec![
-            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 240000, "award_date": "2024-05-01"})),
-            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 235000, "award_date": "2024-05-10"})),
-            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 245000, "award_date": "2024-05-20"})),
+            rec(
+                json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 240000, "award_date": "2024-05-01"}),
+            ),
+            rec(
+                json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 235000, "award_date": "2024-05-10"}),
+            ),
+            rec(
+                json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 245000, "award_date": "2024-05-20"}),
+            ),
         ];
         let pre_out = run_m2(&pre_rows, &Context::new()).expect("m2 pre");
         assert_eq!(pre_out.leads.len(), 1);
@@ -3024,9 +3072,15 @@ mod tests {
 
         // 2) Post-Jul 2024: INR 5L ceiling (85%-99.9% = 425,000..499,500)
         let post_rows = vec![
-            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 480000, "award_date": "2024-08-01"})),
-            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 475000, "award_date": "2024-08-10"})),
-            rec(json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 490000, "award_date": "2024-08-20"})),
+            rec(
+                json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 480000, "award_date": "2024-08-01"}),
+            ),
+            rec(
+                json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 475000, "award_date": "2024-08-10"}),
+            ),
+            rec(
+                json!({"buyer_name": "Union Ministry", "item_category": "IT", "award_value_inr": 490000, "award_date": "2024-08-20"}),
+            ),
         ];
         let post_out = run_m2(&post_rows, &Context::new()).expect("m2 post");
         assert_eq!(post_out.leads.len(), 1);
@@ -3041,9 +3095,15 @@ mod tests {
 
         // 3) Track B undated fallback MUST NOT sweep spaced dated tender estimates into date_basis="unrecorded"
         let spaced_estimates = vec![
-            rec(json!({"buyer_name": "Union Ministry", "item_category": "Furniture", "tender_estimate_inr": 480000, "tender_published_date": "2024-08-01"})),
-            rec(json!({"buyer_name": "Union Ministry", "item_category": "Furniture", "tender_estimate_inr": 475000, "tender_published_date": "2024-11-15"})),
-            rec(json!({"buyer_name": "Union Ministry", "item_category": "Furniture", "tender_estimate_inr": 490000, "tender_published_date": "2025-03-01"})),
+            rec(
+                json!({"buyer_name": "Union Ministry", "item_category": "Furniture", "tender_estimate_inr": 480000, "tender_published_date": "2024-08-01"}),
+            ),
+            rec(
+                json!({"buyer_name": "Union Ministry", "item_category": "Furniture", "tender_estimate_inr": 475000, "tender_published_date": "2024-11-15"}),
+            ),
+            rec(
+                json!({"buyer_name": "Union Ministry", "item_category": "Furniture", "tender_estimate_inr": 490000, "tender_published_date": "2025-03-01"}),
+            ),
         ];
         let spaced_out = run_m2(&spaced_estimates, &Context::new()).expect("m2 spaced");
         assert!(
@@ -3055,10 +3115,18 @@ mod tests {
     #[test]
     fn m3_narrow_spread_zero_pct_and_case_insensitive_grouping_and_null_l1() {
         let records = vec![
-            rec(json!({"buyer_name": "PWD Assam", "item_category": "Roads", "vendor_name": "Alpha Infra", "award_amount_inr": 1000000, "l1_bid_inr": null, "l2_bid_inr": 1000000})),
-            rec(json!({"buyer_name": "pwd assam", "item_category": "roads", "vendor_name": "BETA INFRA", "awarded_value_inr": 1000000, "l1_bid_inr": 1000000, "l2_bid_inr": 1010000})),
-            rec(json!({"buyer_name": "PWD Assam", "item_category": "Roads", "vendor_name": "Gamma Infra", "contract_value_inr": 1000000, "bid_spread_pct": 0.0})),
-            rec(json!({"buyer_name": "PWD Assam", "item_category": "Roads", "vendor_name": "Delta Infra", "award_amount_inr": 1000000, "l1_bid_inr": 1000000, "l2_bid_inr": 1020000})),
+            rec(
+                json!({"buyer_name": "PWD Assam", "item_category": "Roads", "vendor_name": "Alpha Infra", "award_amount_inr": 1000000, "l1_bid_inr": null, "l2_bid_inr": 1000000}),
+            ),
+            rec(
+                json!({"buyer_name": "pwd assam", "item_category": "roads", "vendor_name": "BETA INFRA", "awarded_value_inr": 1000000, "l1_bid_inr": 1000000, "l2_bid_inr": 1010000}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD Assam", "item_category": "Roads", "vendor_name": "Gamma Infra", "contract_value_inr": 1000000, "bid_spread_pct": 0.0}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD Assam", "item_category": "Roads", "vendor_name": "Delta Infra", "award_amount_inr": 1000000, "l1_bid_inr": 1000000, "l2_bid_inr": 1020000}),
+            ),
         ];
         let out = run_m3(&records, &Context::new()).expect("m3");
         assert_eq!(out.leads.len(), 1);
@@ -3073,9 +3141,15 @@ mod tests {
         // Only 3 items in peer group -> peer_n < 4 so falls back to benchmark, mad_multiple must be 0.0
         // Also has final_value_inr without explicit award_value -> MUST NOT trigger synthetic Check 4B escalation!
         let records = vec![
-            rec(json!({"buyer_name": "Health Dept", "item_category": "Gloves", "unit": "box", "unit_price_inr": 100.0, "quantity": 10})),
-            rec(json!({"buyer_name": "Health Dept", "item_category": "Gloves", "unit": "box", "unit_price_inr": 105.0, "quantity": 10})),
-            rec(json!({"buyer_name": "Health Dept", "item_category": "Gloves", "unit": "box", "unit_price_inr": 250.0, "quantity": 10, "benchmark_unit_price_inr": 100.0, "final_value_inr": 4000.0})),
+            rec(
+                json!({"buyer_name": "Health Dept", "item_category": "Gloves", "unit": "box", "unit_price_inr": 100.0, "quantity": 10}),
+            ),
+            rec(
+                json!({"buyer_name": "Health Dept", "item_category": "Gloves", "unit": "box", "unit_price_inr": 105.0, "quantity": 10}),
+            ),
+            rec(
+                json!({"buyer_name": "Health Dept", "item_category": "Gloves", "unit": "box", "unit_price_inr": 250.0, "quantity": 10, "benchmark_unit_price_inr": 100.0, "final_value_inr": 4000.0}),
+            ),
         ];
         let out = run_m4(&records, &Context::new()).expect("m4");
         assert_eq!(out.leads.len(), 1);
@@ -3088,7 +3162,10 @@ mod tests {
             metrics.get("price_reference_basis"),
             Some(&json!("external_benchmark"))
         );
-        assert_eq!(metrics.get("peer_median_unit_price_inr"), Some(&Value::Null));
+        assert_eq!(
+            metrics.get("peer_median_unit_price_inr"),
+            Some(&Value::Null)
+        );
         assert_eq!(metrics.get("peer_mad_inr"), Some(&Value::Null));
         assert_eq!(metrics.get("median_ratio"), Some(&Value::Null));
         assert_eq!(
@@ -3102,7 +3179,9 @@ mod tests {
             out.leads[0].summary
         );
         assert!(
-            out.leads[0].summary.contains("external_benchmark=INR 100.00"),
+            out.leads[0]
+                .summary
+                .contains("external_benchmark=INR 100.00"),
             "summary must label external_benchmark clearly: {}",
             out.leads[0].summary
         );
@@ -3114,16 +3193,32 @@ mod tests {
     #[test]
     fn m1_does_not_clear_unknown_or_zero_bid_count_tenders_d36() {
         let records = vec![
-            rec(json!({"buyer_name": "Dept B", "procurement_method": "open", "bid_count": 3, "award_value_inr": 500000})),
-            rec(json!({"buyer_name": "Dept B", "procurement_method": "open", "bid_count": 4, "award_value_inr": 600000})),
-            rec(json!({"buyer_name": "Dept B", "procurement_method": "open", "award_value_inr": 700000})), // missing bid_count
-            rec(json!({"buyer_name": "Dept B", "procurement_method": "open", "bid_count": -1, "award_value_inr": 800000})), // negative bid_count
-            rec(json!({"buyer_name": "Dept B", "procurement_method": "open", "bid_count": 0, "award_value_inr": 900000})), // zero bid_count
+            rec(
+                json!({"buyer_name": "Dept B", "procurement_method": "open", "bid_count": 3, "award_value_inr": 500000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept B", "procurement_method": "open", "bid_count": 4, "award_value_inr": 600000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept B", "procurement_method": "open", "award_value_inr": 700000}),
+            ), // missing bid_count
+            rec(
+                json!({"buyer_name": "Dept B", "procurement_method": "open", "bid_count": -1, "award_value_inr": 800000}),
+            ), // negative bid_count
+            rec(
+                json!({"buyer_name": "Dept B", "procurement_method": "open", "bid_count": 0, "award_value_inr": 900000}),
+            ), // zero bid_count
         ];
         let out = run_m1(&records, &Context::new()).expect("m1");
         assert!(out.leads.is_empty());
-        assert_eq!(out.cleared_count, 2, "only the 2 tenders with positive bid counts may be cleared");
-        assert_eq!(out.unevaluable_count, 3, "missing/negative/zero bid_count rows must be unevaluable");
+        assert_eq!(
+            out.cleared_count, 2,
+            "only the 2 tenders with positive bid counts may be cleared"
+        );
+        assert_eq!(
+            out.unevaluable_count, 3,
+            "missing/negative/zero bid_count rows must be unevaluable"
+        );
         assert_eq!(out.engine_meta.get("unevaluable_count"), Some(&json!(3)));
     }
 
@@ -3161,10 +3256,18 @@ mod tests {
                 "closing_date": "2024-07-01",
                 "award_value_inr": 1_000_000
             })),
-            rec(json!({"buyer_name": "Dept C", "procurement_method": "open", "bid_count": 3, "award_value_inr": 1_000_000})),
-            rec(json!({"buyer_name": "Dept C", "procurement_method": "open", "bid_count": 4, "award_value_inr": 1_000_000})),
-            rec(json!({"buyer_name": "Dept C", "procurement_method": "open", "bid_count": 3, "award_value_inr": 1_000_000})),
-            rec(json!({"buyer_name": "Dept C", "procurement_method": "open", "bid_count": 5, "award_value_inr": 1_000_000})),
+            rec(
+                json!({"buyer_name": "Dept C", "procurement_method": "open", "bid_count": 3, "award_value_inr": 1_000_000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept C", "procurement_method": "open", "bid_count": 4, "award_value_inr": 1_000_000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept C", "procurement_method": "open", "bid_count": 3, "award_value_inr": 1_000_000}),
+            ),
+            rec(
+                json!({"buyer_name": "Dept C", "procurement_method": "open", "bid_count": 5, "award_value_inr": 1_000_000}),
+            ),
         ];
         let out = run_m1(&records, &Context::new()).expect("m1 inverted windows");
         assert!(
@@ -3179,11 +3282,17 @@ mod tests {
             // Completely blank / missing price, benchmark, award, estimate, final
             rec(json!({"buyer_name": "PWD", "item_category": "Pipes"})),
             // Has unit_price but peer_n < 4 and no benchmark/award/estimate
-            rec(json!({"buyer_name": "PWD", "item_category": "Valves", "unit": "unit", "unit_price_inr": 500.0})),
+            rec(
+                json!({"buyer_name": "PWD", "item_category": "Valves", "unit": "unit", "unit_price_inr": 500.0}),
+            ),
             // Truly evaluable and cleared via external benchmark within threshold
-            rec(json!({"buyer_name": "PWD", "item_category": "Pumps", "unit": "unit", "unit_price_inr": 105.0, "benchmark_unit_price_inr": 100.0})),
+            rec(
+                json!({"buyer_name": "PWD", "item_category": "Pumps", "unit": "unit", "unit_price_inr": 105.0, "benchmark_unit_price_inr": 100.0}),
+            ),
             // Truly evaluable and cleared via award vs estimate within threshold
-            rec(json!({"buyer_name": "PWD", "item_category": "Road", "award_value_inr": 500_000.0, "tender_estimate_inr": 520_000.0})),
+            rec(
+                json!({"buyer_name": "PWD", "item_category": "Road", "award_value_inr": 500_000.0, "tender_estimate_inr": 520_000.0}),
+            ),
         ];
         let out = run_m4(&records, &Context::new()).expect("m4");
         assert!(out.leads.is_empty());
@@ -3202,7 +3311,10 @@ mod tests {
                 {"id": "A2", "status": "active", "value": {"amount": 400_000.0, "currency": "INR"}}
             ]
         }));
-        assert_eq!(extract_typed_value(&row), (400_000.0, "award_value".to_string()));
+        assert_eq!(
+            extract_typed_value(&row),
+            (400_000.0, "award_value".to_string())
+        );
         assert_eq!(extract_m3_award_value(&row), 400_000.0);
 
         let all_cancelled = rec(json!({

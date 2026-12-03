@@ -23,19 +23,16 @@ use tracing_subscriber::EnvFilter;
 use url::Url;
 
 use aiwatchdogs_cli::config::{
-    clean_handle, find_saved_config_and_path, list_saved_handles, mask_token,
-    normalize_hub_origin, resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts,
-    AgentConfig, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL, DEFAULT_PAID_MAX_TASKS, ENV_HANDLE,
-    ENV_HUB_URL,
+    clean_handle, find_saved_config_and_path, list_saved_handles, mask_token, normalize_hub_origin,
+    resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts, AgentConfig,
+    DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL, DEFAULT_PAID_MAX_TASKS, ENV_HANDLE, ENV_HUB_URL,
 };
 use aiwatchdogs_cli::identity::{detect_github_handle, fallback_handle, sanitize_handle};
 use aiwatchdogs_cli::protocol_exec::{
     atomic_write_json_no_follow, read_bounded_json_object, run_protocol_exec, ProtocolExecArgs,
     MAX_PROTOCOL_UNIT_BYTES,
 };
-use aiwatchdogs_cli::providers::{
-    is_paid_provider, resolve_provider_config, RULE_ENGINE_PROVIDER,
-};
+use aiwatchdogs_cli::providers::{is_paid_provider, resolve_provider_config, RULE_ENGINE_PROVIDER};
 use aiwatchdogs_cli::reading::{
     build_coding_agent_reading_bundle, build_coding_agent_swarm_bundle,
     extract_pdf_pages_for_reading, extract_records_to_reading_pages, render_pdf_pages_to_pngs,
@@ -621,7 +618,10 @@ fn make_event_printer() -> aiwatchdogs_cli::runner::EventCallback {
     Arc::new(|event: &str, data: &Value| match event {
         "registered" => {
             let h = data.get("handle").and_then(Value::as_str).unwrap_or("");
-            let prof = data.get("profile_url").and_then(Value::as_str).unwrap_or("");
+            let prof = data
+                .get("profile_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             eprintln!("[registered] handle=@{h} profile={prof}");
         }
         "task_claimed" => {
@@ -666,7 +666,10 @@ fn make_event_printer() -> aiwatchdogs_cli::runner::EventCallback {
         }
         "hub_retry" => {
             let what = data.get("what").and_then(Value::as_str).unwrap_or("hub");
-            let reason = data.get("reason").and_then(Value::as_str).unwrap_or("retry");
+            let reason = data
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("retry");
             let delay = data.get("delay").and_then(Value::as_f64).unwrap_or(0.0);
             eprintln!("[retry] {what}: {reason} (waiting {delay:.1}s)");
         }
@@ -730,12 +733,8 @@ fn load_authenticated_config(
                 .filter(|s| !s.is_empty())
         });
 
-    let found = find_saved_config_and_path(
-        handle_hint.as_deref(),
-        hub_hint,
-        hub_hint.is_some(),
-    )
-    .map_err(|e| format!("Failed loading saved config: {e}"))?;
+    let found = find_saved_config_and_path(handle_hint.as_deref(), hub_hint, hub_hint.is_some())
+        .map_err(|e| format!("Failed loading saved config: {e}"))?;
 
     if let Some((mut cfg, path_opt)) = found {
         if let Some(h) = hub_hint {
@@ -829,9 +828,7 @@ fn resolve_coding_agent_pair(
             let n = normalize_coding_agent_model(fallback_cm);
             (!n.is_empty()).then_some(n)
         })
-        .unwrap_or_else(|| {
-            detect_coding_agent_model_for((!ca.is_empty()).then_some(ca.as_str()))
-        });
+        .unwrap_or_else(|| detect_coding_agent_model_for((!ca.is_empty()).then_some(ca.as_str())));
     (ca, cm)
 }
 
@@ -954,10 +951,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
         }
     };
 
-    let reg = match runner
-        .register(None, &args.region, !args.no_save)
-        .await
-    {
+    let reg = match runner.register(None, &args.region, !args.no_save).await {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ERROR: Registration failed: {e}");
@@ -1072,10 +1066,7 @@ async fn cmd_status(args: StatusArgs) -> ExitCode {
 
     let (eff_hub, active_cfg) = match saved_cfg_res {
         Ok(Some((cfg, path_opt))) => {
-            let hub = args
-                .hub
-                .clone()
-                .unwrap_or_else(|| cfg.normalized_hub_url());
+            let hub = args.hub.clone().unwrap_or_else(|| cfg.normalized_hub_url());
             (hub, Some((cfg, path_opt)))
         }
         _ => (
@@ -1115,10 +1106,7 @@ async fn cmd_status(args: StatusArgs) -> ExitCode {
     let mut health_version = "?".to_string();
     match hub_client.get_json("/health", false).await {
         Ok(health) => {
-            let status = health
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("ok");
+            let status = health.get("status").and_then(Value::as_str).unwrap_or("ok");
             let backend = health
                 .get("backend")
                 .or_else(|| health.get("db_backend"))
@@ -1379,7 +1367,9 @@ async fn cmd_audit(args: AuditArgs) -> ExitCode {
     let target = match args.input.or(args.target) {
         Some(t) if !t.trim().is_empty() => t.trim().to_string(),
         _ => {
-            eprintln!("ERROR: Provide a local file path or public URL (positional or via --input).");
+            eprintln!(
+                "ERROR: Provide a local file path or public URL (positional or via --input)."
+            );
             return ExitCode::from(2);
         }
     };
@@ -1720,22 +1710,21 @@ async fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
         for (src_path, fname, slug, doc) in matched {
             let dst_manifest = staged.path().join(&fname);
             if let Err(e) = fs::copy(&src_path, &dst_manifest) {
-                eprintln!("ERROR: Could not stage manifest {}: {e}", src_path.display());
+                eprintln!(
+                    "ERROR: Could not stage manifest {}: {e}",
+                    src_path.display()
+                );
                 return ExitCode::from(1);
             }
             let sibling_dir = projects_dir.join(&slug);
             if sibling_dir.is_dir() {
                 if let Err(e) = copy_dir_recursive(&sibling_dir, &staged.path().join(&slug)) {
-                    eprintln!(
-                        "ERROR: Could not stage project support files for '{slug}': {e}"
-                    );
+                    eprintln!("ERROR: Could not stage project support files for '{slug}': {e}");
                     return ExitCode::from(1);
                 }
             }
             if let Err(e) = copy_referenced_relative_files(&projects_dir, staged.path(), &doc) {
-                eprintln!(
-                    "ERROR: Could not stage pinned reading files for '{slug}': {e}"
-                );
+                eprintln!("ERROR: Could not stage pinned reading files for '{slug}': {e}");
                 return ExitCode::from(1);
             }
             selected_for_live.push((slug, doc));
@@ -1856,9 +1845,7 @@ async fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
                 };
                 ctx.insert("observed_sha256".to_string(), json!(ds.sha256));
                 if let Err(e) = run_engine(&method, &ds.records, &ctx) {
-                    eprintln!(
-                        "ERROR: Live replay engine '{method}' failed on '{slug}/{tid}': {e}"
-                    );
+                    eprintln!("ERROR: Live replay engine '{method}' failed on '{slug}/{tid}': {e}");
                     return ExitCode::from(1);
                 }
                 ran_for_project += 1;
@@ -1943,7 +1930,10 @@ fn cmd_project(cmd: ProjectCmd) -> ExitCode {
 
             let res = load_projects(&target_dir);
             if res.valid.is_empty() && res.invalid.is_empty() {
-                eprintln!("ERROR: No project manifests found in {}", target_dir.display());
+                eprintln!(
+                    "ERROR: No project manifests found in {}",
+                    target_dir.display()
+                );
                 return ExitCode::from(1);
             }
             for pf in &res.valid {
@@ -2010,7 +2000,10 @@ fn cmd_project(cmd: ProjectCmd) -> ExitCode {
             let val = serde_json::to_value(&manifest).unwrap_or_else(|_| json!({}));
             if let Some(ref out_path) = out {
                 if let Err(e) = atomic_write_json_no_follow(out_path, &val, 0o644) {
-                    eprintln!("ERROR: Could not write manifest to {}: {e}", out_path.display());
+                    eprintln!(
+                        "ERROR: Could not write manifest to {}: {e}",
+                        out_path.display()
+                    );
                     return ExitCode::from(1);
                 }
                 println!(
@@ -2103,7 +2096,10 @@ async fn cmd_release(args: ReleaseArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         None => {
-            eprintln!("ERROR: Hub did not confirm release of lease '{}'.", args.lease_id);
+            eprintln!(
+                "ERROR: Hub did not confirm release of lease '{}'.",
+                args.lease_id
+            );
             ExitCode::from(1)
         }
     }
@@ -2125,8 +2121,9 @@ async fn load_pdf_bytes_for_scan_render(
             .map_err(|e| format!("Could not fetch remote PDF for scan rendering: {e}"))?;
         fetched.bytes
     } else {
-        fs::read(Path::new(target_ref))
-            .map_err(|e| format!("Could not read local PDF '{target_ref}' for scan rendering: {e}"))?
+        fs::read(Path::new(target_ref)).map_err(|e| {
+            format!("Could not read local PDF '{target_ref}' for scan rendering: {e}")
+        })?
     };
 
     if bytes.is_empty() {
@@ -2250,7 +2247,14 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
 
     let Some(target_ref) = extract_target_ref(&payload, args.allow_local_files, true) else {
         let _ = runner
-            .release(&lease_id, "unevaluable_source", Some("Missing R1 document URL"), None, 1, 1)
+            .release(
+                &lease_id,
+                "unevaluable_source",
+                Some("Missing R1 document URL"),
+                None,
+                1,
+                1,
+            )
             .await;
         eprintln!("ERROR: Claimed R1 task is missing document URL; lease released.");
         return ExitCode::from(1);
@@ -2309,10 +2313,7 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     }
 
     // Resolve writable bundle target BEFORE rendering scan PNGs so read-only CWDs switch to private temp dir first!
-    let task_id_str = task
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("reading");
+    let task_id_str = task.get("id").and_then(Value::as_str).unwrap_or("reading");
     let default_name = format!("reading-bundle-{task_id_str}.json");
     let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
 
@@ -2380,12 +2381,8 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
         }
     }
 
-    let bundle = build_coding_agent_reading_bundle(
-        &lease,
-        &page_texts,
-        &dataset.sha256,
-        &rendered_pngs,
-    );
+    let bundle =
+        build_coding_agent_reading_bundle(&lease, &page_texts, &dataset.sha256, &rendered_pngs);
     let bundle_text = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
 
     let written_path = match write_bundle_safely(
@@ -2397,7 +2394,14 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
         Ok(w) => w,
         Err(e) => {
             let _ = runner
-                .release(&lease_id, "execution_error", Some("Failed writing reading bundle"), None, 1, 1)
+                .release(
+                    &lease_id,
+                    "execution_error",
+                    Some("Failed writing reading bundle"),
+                    None,
+                    1,
+                    1,
+                )
                 .await;
             eprintln!("ERROR: Could not write reading bundle: {e}");
             return ExitCode::from(1);
@@ -3038,7 +3042,14 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         Ok(w) => w,
         Err(e) => {
             let _ = runner
-                .release(&lease_id, "execution_error", Some("Failed writing swarm bundle"), None, 1, 1)
+                .release(
+                    &lease_id,
+                    "execution_error",
+                    Some("Failed writing swarm bundle"),
+                    None,
+                    1,
+                    1,
+                )
                 .await;
             eprintln!("ERROR: {e}");
             return ExitCode::from(1);

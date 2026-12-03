@@ -76,10 +76,7 @@ impl ProjectFile {
     }
 
     pub fn slug(&self) -> &str {
-        self.data
-            .get("slug")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+        self.data.get("slug").and_then(Value::as_str).unwrap_or("")
     }
 
     pub fn project_code(&self) -> Option<String> {
@@ -101,10 +98,7 @@ impl ProjectFile {
     }
 
     pub fn title(&self) -> &str {
-        self.data
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+        self.data.get("title").and_then(Value::as_str).unwrap_or("")
     }
 
     pub fn pillar(&self) -> &str {
@@ -461,10 +455,7 @@ fn load_projects_from_paths(paths: Vec<PathBuf>) -> CatalogLoadResult {
         if owners.len() > 1 {
             for &idx in owners {
                 let others = format_other_filenames(owners, idx, &names);
-                pending_errors.push((
-                    idx,
-                    format!("Task id '{tid}' is already used by {others}."),
-                ));
+                pending_errors.push((idx, format!("Task id '{tid}' is already used by {others}.")));
             }
         }
     }
@@ -483,10 +474,8 @@ fn load_projects_from_paths(paths: Vec<PathBuf>) -> CatalogLoadResult {
             if let Some(owners) = slug_owners.get(slug) {
                 let others = format_other_filenames(owners, idx, &names);
                 if !others.is_empty() {
-                    pending_errors.push((
-                        idx,
-                        format!("Slug '{slug}' is already used by {others}."),
-                    ));
+                    pending_errors
+                        .push((idx, format!("Slug '{slug}' is already used by {others}.")));
                 }
             }
         }
@@ -841,7 +830,9 @@ fn sanitize_csc_unit_id(raw_id: &str, index: usize, suffix: &str) -> String {
     if base.len() < 3 {
         let fallback = format!("unit-{:04}", index + 1);
         let lim = fallback.len().min(max_base);
-        base = fallback[..lim].trim_end_matches(['-', '.', '_']).to_string();
+        base = fallback[..lim]
+            .trim_end_matches(['-', '.', '_'])
+            .to_string();
     }
     if !suffix.is_empty() {
         base = format!("{base}{suffix}")
@@ -888,7 +879,10 @@ fn extract_csc_unit_inputs(task_payload: &Map<String, Value>, hub_url: &str) -> 
     let origin = hub_url.trim().trim_end_matches('/');
     let origin_host = Url::parse(origin)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase()))
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+        })
         .unwrap_or_default();
     let allow_local =
         !is_strict_production_env() && LOCAL_ORIGIN_HOSTS.contains(&origin_host.as_str());
@@ -980,10 +974,15 @@ pub fn export_csc_manifest_with_limit(
             && validate_safe_http_url(hub_clean, true).is_ok()
             && Url::parse(hub_clean)
                 .ok()
-                .and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase()))
+                .and_then(|u| {
+                    u.host_str()
+                        .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+                })
                 .is_some_and(|h| LOCAL_ORIGIN_HOSTS.contains(&h.trim_end_matches('.'))));
     if !hub_ok {
-        return Err(format!("hub_url must be a valid public https:// URL (got '{hub_clean}')."));
+        return Err(format!(
+            "hub_url must be a valid public https:// URL (got '{hub_clean}')."
+        ));
     }
 
     let slug = data
@@ -996,10 +995,7 @@ pub fn export_csc_manifest_with_limit(
         return Err("Project manifest is missing a valid 'slug'.".to_string());
     }
 
-    let raw_title = data
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or(&slug);
+    let raw_title = data.get("title").and_then(Value::as_str).unwrap_or(&slug);
     let mut title = truncate_utf8_bytes(&collapse_whitespace(raw_title), 140);
     if title.len() < 5 {
         title = truncate_utf8_bytes(&format!("Audit {slug}"), 140);
@@ -1158,7 +1154,10 @@ pub fn export_csc_manifest_with_limit(
         let inputs = extract_csc_unit_inputs(t_payload, hub_clean);
 
         let mut unit_payload = t_payload.clone();
-        unit_payload.insert("methodology_code".to_string(), Value::String(t_method.clone()));
+        unit_payload.insert(
+            "methodology_code".to_string(),
+            Value::String(t_method.clone()),
+        );
         unit_payload.insert("engine".to_string(), Value::String(t_method.clone()));
 
         let estimated_tokens = t

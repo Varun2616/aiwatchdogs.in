@@ -18,7 +18,8 @@ use crate::ConnectorError;
 
 /// Identifies the project honestly. Bare domain contact avoids WAFs (e.g. indiabudget.gov.in)
 /// that reject `https://` embedded inside User-Agent strings.
-pub const USER_AGENT: &str = "AIWatchdogs-India-OpenAudit/0.1 (aiwatchdogs.in; lawful-public-audit)";
+pub const USER_AGENT: &str =
+    "AIWatchdogs-India-OpenAudit/0.1 (aiwatchdogs.in; lawful-public-audit)";
 
 /// Default maximum remote download size (100 MiB).
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 100 * 1024 * 1024;
@@ -134,7 +135,9 @@ pub async fn resolve_and_validate_url(
         .to_ascii_lowercase();
     let host_nodot = host_clean.trim_end_matches('.').to_string();
     if host_nodot.is_empty() {
-        return Err(ConnectorError::InvalidUrl("URL missing hostname".to_string()));
+        return Err(ConnectorError::InvalidUrl(
+            "URL missing hostname".to_string(),
+        ));
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
 
@@ -339,7 +342,8 @@ impl RobotsRules {
                 if agent == "*" {
                     has_wildcard = true;
                 } else if !agent.is_empty()
-                    && (ua_lower.contains(agent.as_str()) || product_token.starts_with(agent.as_str()))
+                    && (ua_lower.contains(agent.as_str())
+                        || product_token.starts_with(agent.as_str()))
                 {
                     group_best = group_best.max(agent.len());
                 }
@@ -493,7 +497,10 @@ where
             .port()
             .map(|p| format!(":{p}"))
             .unwrap_or_default();
-        let mut current_robots = format!("{}://{host_raw}{port_part}/robots.txt", parsed_target.scheme());
+        let mut current_robots = format!(
+            "{}://{host_raw}{port_part}/robots.txt",
+            parsed_target.scheme()
+        );
         let mut body = String::new();
         let mut fetched_ok = false;
 
@@ -524,7 +531,8 @@ where
                     "robots.txt fetch for '{host_key}' exceeded wall-clock deadline."
                 )));
             }
-            let client = build_pinned_client(&parsed_r, &host_r, &addrs_r, &opts.user_agent, remaining)?;
+            let client =
+                build_pinned_client(&parsed_r, &host_r, &addrs_r, &opts.user_agent, remaining)?;
             let resp = tokio::time::timeout_at(
                 tokio_deadline,
                 client
@@ -912,8 +920,11 @@ where
                     _ => false,
                 };
                 if retryable && attempt + 1 < max_attempts && Instant::now() < deadline {
-                    let backoff_secs = (1.5_f64 * (1u32 << attempt.min(4)) as f64)
-                        .min(deadline.saturating_duration_since(Instant::now()).as_secs_f64());
+                    let backoff_secs = (1.5_f64 * (1u32 << attempt.min(4)) as f64).min(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_secs_f64(),
+                    );
                     if backoff_secs > 0.0 {
                         tracing::debug!(
                             url,
@@ -1218,14 +1229,17 @@ mod tests {
         };
 
         // 1. Custom validator blocks redirect hop BEFORE connecting to /evil
-        let err_redir = fetch_url_with_validator(&format!("http://{addr}/redir-evil"), &opts, |u| {
-            if u.contains("/evil") {
-                return Err(ConnectorError::SsrfBlocked("off-host redirect blocked".into()));
-            }
-            Ok(())
-        })
-        .await
-        .expect_err("redirect to /evil must be blocked");
+        let err_redir =
+            fetch_url_with_validator(&format!("http://{addr}/redir-evil"), &opts, |u| {
+                if u.contains("/evil") {
+                    return Err(ConnectorError::SsrfBlocked(
+                        "off-host redirect blocked".into(),
+                    ));
+                }
+                Ok(())
+            })
+            .await
+            .expect_err("redirect to /evil must be blocked");
         assert!(matches!(err_redir, ConnectorError::SsrfBlocked(_)));
         assert!(!hit_forbidden_target.load(std::sync::atomic::Ordering::SeqCst));
 
@@ -1249,7 +1263,10 @@ mod tests {
     #[tokio::test]
     async fn fetch_options_default_enforces_robots_and_polite_spacing_d52() {
         let def = FetchOptions::default();
-        assert!(def.respect_robots, "FetchOptions::default() must enforce robots.txt");
+        assert!(
+            def.respect_robots,
+            "FetchOptions::default() must enforce robots.txt"
+        );
         assert_eq!(
             def.min_request_interval,
             Duration::from_secs_f64(DEFAULT_POLITE_INTERVAL_SECS),

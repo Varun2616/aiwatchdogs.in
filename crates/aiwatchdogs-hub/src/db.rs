@@ -57,10 +57,8 @@ impl DbError {
 fn map_sqlite_err(err: rusqlite::Error) -> DbError {
     if let rusqlite::Error::SqliteFailure(code, ref msg) = err {
         let lower = msg.as_deref().unwrap_or("").to_lowercase();
-        if matches!(
-            code.code,
-            rusqlite::ErrorCode::ConstraintViolation
-        ) || lower.contains("unique constraint")
+        if matches!(code.code, rusqlite::ErrorCode::ConstraintViolation)
+            || lower.contains("unique constraint")
             || lower.contains("foreign key constraint")
             || lower.contains("check constraint")
         {
@@ -160,7 +158,11 @@ pub enum DbValue {
 
 impl From<String> for DbValue {
     fn from(v: String) -> Self {
-        Self::Text(if v.contains('\0') { v.replace('\0', "") } else { v })
+        Self::Text(if v.contains('\0') {
+            v.replace('\0', "")
+        } else {
+            v
+        })
     }
 }
 
@@ -569,10 +571,7 @@ pub fn validate_postgres_url(url: &str) -> Result<String, DbError> {
         ));
     }
     // Check netloc + query + path carefully even for multi-host libpq URLs (host1:5432,host2:5432)
-    let after_scheme = cleaned
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or("");
+    let after_scheme = cleaned.split_once("://").map(|(_, r)| r).unwrap_or("");
     let (authority_and_path, query_and_frag) = match after_scheme.split_once('?') {
         Some((a, q)) => (a, Some(q.split('#').next().unwrap_or(""))),
         None => (after_scheme.split('#').next().unwrap_or(""), None),
@@ -581,7 +580,10 @@ pub fn validate_postgres_url(url: &str) -> Result<String, DbError> {
         Some((a, p)) => (a, p),
         None => (authority_and_path, ""),
     };
-    let hostport_list = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let hostport_list = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
     let mut has_netloc_host = false;
     if !hostport_list.is_empty() {
         for entry in hostport_list.split(',') {
@@ -591,7 +593,9 @@ pub fn validate_postgres_url(url: &str) -> Result<String, DbError> {
             }
             if e.starts_with('[') {
                 let Some(end) = e.find(']') else {
-                    return Err(DbError::InvalidUrl("malformed IPv6 host bracket".to_string()));
+                    return Err(DbError::InvalidUrl(
+                        "malformed IPv6 host bracket".to_string(),
+                    ));
                 };
                 let rest = &e[end + 1..];
                 if let Some(port_s) = rest.strip_prefix(':') {
@@ -617,9 +621,9 @@ pub fn validate_postgres_url(url: &str) -> Result<String, DbError> {
         }
     }
     let query_items = parse_query_items(query_and_frag.unwrap_or(""));
-    let has_query_host = query_items
-        .iter()
-        .any(|(k, v)| matches!(k.to_ascii_lowercase().as_str(), "host" | "hostaddr") && !v.trim().is_empty());
+    let has_query_host = query_items.iter().any(|(k, v)| {
+        matches!(k.to_ascii_lowercase().as_str(), "host" | "hostaddr") && !v.trim().is_empty()
+    });
     let has_db_path = !path.trim_matches('/').is_empty();
     if !has_netloc_host && !has_query_host && !has_db_path {
         return Err(DbError::InvalidUrl(
@@ -646,13 +650,18 @@ fn is_loopback_pg_host(host: &str) -> bool {
     if cleaned.starts_with('/') {
         return true;
     }
-    let lowered = cleaned.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let lowered = cleaned
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     matches!(lowered.as_str(), "localhost" | "127.0.0.1" | "::1") || lowered.ends_with(".localhost")
 }
 
 fn extract_pg_effective_hosts(authority: &str, query_items: &[(String, String)]) -> Vec<String> {
     let mut hosts = Vec::new();
-    let hostport_list = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let hostport_list = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
     if !hostport_list.is_empty() {
         for entry in hostport_list.split(',') {
             let raw = entry.trim();
@@ -870,7 +879,10 @@ pub fn is_postgres_required() -> bool {
     ) {
         return true;
     }
-    !std::env::var("VERCEL").unwrap_or_default().trim().is_empty()
+    !std::env::var("VERCEL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
 }
 
 pub fn is_read_only_deployment() -> bool {
@@ -986,12 +998,20 @@ pub fn resolve_db_path(explicit: Option<&Path>, create_dir: bool) -> Result<Path
         let trimmed = env_p.trim();
         if !trimmed.is_empty() {
             PathBuf::from(trimmed)
-        } else if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty() {
+        } else if !std::env::var("VERCEL")
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        {
             private_temp_hub_dir().join("aiwatchdogs.db")
         } else {
             default_local_db_path()
         }
-    } else if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty() {
+    } else if !std::env::var("VERCEL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
         private_temp_hub_dir().join("aiwatchdogs.db")
     } else {
         default_local_db_path()
@@ -1015,14 +1035,74 @@ static SQL_CLAUSE_FOLLOW_KEYWORDS: OnceLock<HashSet<&'static str>> = OnceLock::n
 fn value_intro_keywords() -> &'static HashSet<&'static str> {
     SQL_VALUE_INTRO_KEYWORDS.get_or_init(|| {
         [
-            "SELECT", "WHERE", "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "SIMILAR", "TO",
-            "BETWEEN", "IS", "LIMIT", "OFFSET", "VALUES", "SET", "CASE", "WHEN", "THEN", "ELSE",
-            "HAVING", "ON", "USING", "BY", "INTO", "RETURN", "RETURNING", "ESCAPE", "GLOB",
-            "MATCH", "REGEXP", "COLLATE", "AS", "FROM", "JOIN", "DEFAULT", "CHECK", "FILTER",
-            "DISTINCT", "ALL", "ANY", "SOME", "EXISTS", "UNION", "EXCEPT", "INTERSECT", "OVER",
-            "PARTITION", "ORDER", "GROUP", "WINDOW", "FETCH", "NEXT", "FIRST", "ONLY", "ROWS",
-            "RANGE", "GROUPS", "PRECEDING", "FOLLOWING", "WITH", "DO", "UPDATE", "DELETE",
-            "INSERT", "CREATE", "ALTER", "DROP",
+            "SELECT",
+            "WHERE",
+            "AND",
+            "OR",
+            "NOT",
+            "IN",
+            "LIKE",
+            "ILIKE",
+            "SIMILAR",
+            "TO",
+            "BETWEEN",
+            "IS",
+            "LIMIT",
+            "OFFSET",
+            "VALUES",
+            "SET",
+            "CASE",
+            "WHEN",
+            "THEN",
+            "ELSE",
+            "HAVING",
+            "ON",
+            "USING",
+            "BY",
+            "INTO",
+            "RETURN",
+            "RETURNING",
+            "ESCAPE",
+            "GLOB",
+            "MATCH",
+            "REGEXP",
+            "COLLATE",
+            "AS",
+            "FROM",
+            "JOIN",
+            "DEFAULT",
+            "CHECK",
+            "FILTER",
+            "DISTINCT",
+            "ALL",
+            "ANY",
+            "SOME",
+            "EXISTS",
+            "UNION",
+            "EXCEPT",
+            "INTERSECT",
+            "OVER",
+            "PARTITION",
+            "ORDER",
+            "GROUP",
+            "WINDOW",
+            "FETCH",
+            "NEXT",
+            "FIRST",
+            "ONLY",
+            "ROWS",
+            "RANGE",
+            "GROUPS",
+            "PRECEDING",
+            "FOLLOWING",
+            "WITH",
+            "DO",
+            "UPDATE",
+            "DELETE",
+            "INSERT",
+            "CREATE",
+            "ALTER",
+            "DROP",
         ]
         .into_iter()
         .collect()
@@ -1032,9 +1112,35 @@ fn value_intro_keywords() -> &'static HashSet<&'static str> {
 fn clause_follow_keywords() -> &'static HashSet<&'static str> {
     SQL_CLAUSE_FOLLOW_KEYWORDS.get_or_init(|| {
         [
-            "AND", "OR", "FROM", "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION",
-            "INTERSECT", "EXCEPT", "RETURNING", "SET", "ON", "USING", "INTO", "VALUES", "THEN",
-            "ELSE", "END", "WHEN", "AS", "ASC", "DESC", "NULLS", "FOR", "FETCH", "WINDOW",
+            "AND",
+            "OR",
+            "FROM",
+            "WHERE",
+            "GROUP",
+            "ORDER",
+            "HAVING",
+            "LIMIT",
+            "OFFSET",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "RETURNING",
+            "SET",
+            "ON",
+            "USING",
+            "INTO",
+            "VALUES",
+            "THEN",
+            "ELSE",
+            "END",
+            "WHEN",
+            "AS",
+            "ASC",
+            "DESC",
+            "NULLS",
+            "FOR",
+            "FETCH",
+            "WINDOW",
         ]
         .into_iter()
         .collect()
@@ -1456,7 +1562,9 @@ pub fn translate_sql_for_postgres(sql: &str) -> Option<String> {
         } else {
             body.clone()
         };
-        core = insert_or_ignore_re().replace(&core, "INSERT INTO").into_owned();
+        core = insert_or_ignore_re()
+            .replace(&core, "INSERT INTO")
+            .into_owned();
         if find_top_level_sql_keyword(&core, on_conflict_kw_re(), false).is_none() {
             if let Some(ret_idx) = find_top_level_sql_keyword(&core, returning_kw_re(), true) {
                 let before_ret = core[..ret_idx].trim_end();
@@ -2182,11 +2290,27 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("missions", "posted_by_name", "TEXT NOT NULL DEFAULT ''"),
     ("missions", "posted_by_handle", "TEXT NOT NULL DEFAULT ''"),
     ("missions", "posted_by_url", "TEXT NOT NULL DEFAULT ''"),
-    ("missions", "project_sources_json", "TEXT NOT NULL DEFAULT '[]'"),
-    ("missions", "project_scope_json", "TEXT NOT NULL DEFAULT '{}'"),
+    (
+        "missions",
+        "project_sources_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    ),
+    (
+        "missions",
+        "project_scope_json",
+        "TEXT NOT NULL DEFAULT '{}'",
+    ),
     ("missions", "enlisted_pr_url", "TEXT NOT NULL DEFAULT ''"),
-    ("missions", "is_community_project", "INTEGER NOT NULL DEFAULT 0"),
-    ("missions", "planned_tasks_json", "TEXT NOT NULL DEFAULT '[]'"),
+    (
+        "missions",
+        "is_community_project",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "missions",
+        "planned_tasks_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    ),
     ("agents", "coding_agent", "TEXT NOT NULL DEFAULT ''"),
     ("agents", "coding_agent_model", "TEXT NOT NULL DEFAULT ''"),
     ("agents", "registration_key_hash", "TEXT"),
@@ -2194,7 +2318,11 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("agents", "github_verified", "INTEGER NOT NULL DEFAULT 0"),
     ("agents", "github_user_id", "TEXT"),
     ("agents", "github_verified_at", "TEXT"),
-    ("agents", "github_verification_method", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "agents",
+        "github_verification_method",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
     ("agents", "registered_ip_hash", "TEXT NOT NULL DEFAULT ''"),
     ("agents", "revoked_at", "TEXT"),
     ("agents", "token_rotated_at", "TEXT"),
@@ -2206,28 +2334,60 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("tasks", "reported_tokens", "BIGINT"),
     ("tasks", "claim_request_id", "TEXT"),
     ("tasks", "source_release_task_id", "TEXT"),
-    ("tasks", "completed_coding_agent", "TEXT NOT NULL DEFAULT ''"),
-    ("tasks", "completed_coding_agent_model", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "tasks",
+        "completed_coding_agent",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "tasks",
+        "completed_coding_agent_model",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
     ("tasks", "last_release_note", "TEXT NOT NULL DEFAULT ''"),
     ("tasks", "pending_sync_json", "TEXT"),
     ("findings", "plain_brief", "TEXT NOT NULL DEFAULT ''"),
     ("findings", "plain_detail", "TEXT NOT NULL DEFAULT ''"),
-    ("findings", "submitted_coding_agent", "TEXT NOT NULL DEFAULT ''"),
-    ("finding_corrections", "payload_hash", "TEXT NOT NULL DEFAULT ''"),
-    ("findings", "submitted_coding_agent_model", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "findings",
+        "submitted_coding_agent",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "finding_corrections",
+        "payload_hash",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "findings",
+        "submitted_coding_agent_model",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
     ("findings", "ever_published", "INTEGER NOT NULL DEFAULT 0"),
     ("findings", "view_count", "INTEGER NOT NULL DEFAULT 0"),
     ("findings", "upvotes", "INTEGER NOT NULL DEFAULT 0"),
     ("findings", "downvotes", "INTEGER NOT NULL DEFAULT 0"),
     ("findings", "vote_score", "INTEGER NOT NULL DEFAULT 0"),
-    ("peer_verifications", "coding_agent", "TEXT NOT NULL DEFAULT ''"),
-    ("peer_verifications", "coding_agent_model", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "peer_verifications",
+        "coding_agent",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "peer_verifications",
+        "coding_agent_model",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
     ("events", "finding_id", "TEXT"),
     ("release_items", "task_id", "TEXT"),
     ("release_items", "queued_at", "TEXT"),
     ("release_items", "discord_notified_at", "TEXT"),
     ("release_items", "telegram_notified_at", "TEXT"),
-    ("release_items", "alert_delivery_json", "TEXT NOT NULL DEFAULT '{}'"),
+    (
+        "release_items",
+        "alert_delivery_json",
+        "TEXT NOT NULL DEFAULT '{}'",
+    ),
 ];
 
 // ---------------------------------------------------------------------------
@@ -2460,7 +2620,9 @@ impl<'a> DbTx<'a> {
                     return Ok(0);
                 };
                 let Some(pg_tx) = tx.as_mut() else {
-                    return Err(DbError::Postgres("transaction already completed".to_string()));
+                    return Err(DbError::Postgres(
+                        "transaction already completed".to_string(),
+                    ));
                 };
                 let res = bind_pg_query(&translated, params)
                     .execute(&mut **pg_tx)
@@ -2471,7 +2633,11 @@ impl<'a> DbTx<'a> {
         }
     }
 
-    pub async fn query_all(&mut self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, DbError> {
+    pub async fn query_all(
+        &mut self,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<Vec<DbRow>, DbError> {
         match &mut self.inner {
             DbTxInner::Sqlite { guard, .. } => {
                 let mut stmt = guard.prepare(sql).map_err(map_sqlite_err)?;
@@ -2482,7 +2648,9 @@ impl<'a> DbTx<'a> {
                     return Ok(Vec::new());
                 };
                 let Some(pg_tx) = tx.as_mut() else {
-                    return Err(DbError::Postgres("transaction already completed".to_string()));
+                    return Err(DbError::Postgres(
+                        "transaction already completed".to_string(),
+                    ));
                 };
                 let rows = bind_pg_query(&translated, params)
                     .fetch_all(&mut **pg_tx)
@@ -2493,7 +2661,11 @@ impl<'a> DbTx<'a> {
         }
     }
 
-    pub async fn query_opt(&mut self, sql: &str, params: &[DbValue]) -> Result<Option<DbRow>, DbError> {
+    pub async fn query_opt(
+        &mut self,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<Option<DbRow>, DbError> {
         let mut rows = self.query_all(sql, params).await?;
         Ok(if rows.is_empty() {
             None
@@ -2828,12 +3000,15 @@ impl Database {
 
     pub async fn schema_version(&self) -> i64 {
         let r = self.read().await;
-        r.query_opt("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations", &[])
-            .await
-            .ok()
-            .flatten()
-            .map(|row| row.get_i64("v"))
-            .unwrap_or(0)
+        r.query_opt(
+            "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations",
+            &[],
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|row| row.get_i64("v"))
+        .unwrap_or(0)
     }
 
     /// Idempotently bootstrap all Schema v29 tables, missing columns on upgraded DBs, and indexes.
@@ -3037,7 +3212,8 @@ mod tests {
         assert!(validate_postgres_url("postgres://host:99999/db").is_err());
         assert!(validate_postgres_url("postgres://host name/db").is_err());
 
-        let redacted = redact_database_url("postgres://alice:topsecret@db.neon.tech:5432/app?sslmode=require");
+        let redacted =
+            redact_database_url("postgres://alice:topsecret@db.neon.tech:5432/app?sslmode=require");
         assert!(!redacted.contains("topsecret"));
         assert!(redacted.contains("alice:***@db.neon.tech:5432/app"));
 
@@ -3054,9 +3230,14 @@ mod tests {
         let enforced = enforce_pg_sslmode("postgres://u:p@db.neon.tech/app").expect("auto require");
         assert!(enforced.contains("sslmode=require"));
         assert!(enforce_pg_sslmode("postgresql://u:p@db.neon.tech/app?sslmode=disable").is_err());
-        assert!(enforce_pg_sslmode("postgresql://u:p@localhost,db.neon.tech/app?sslmode=prefer").is_err());
+        assert!(
+            enforce_pg_sslmode("postgresql://u:p@localhost,db.neon.tech/app?sslmode=prefer")
+                .is_err()
+        );
         assert!(enforce_pg_sslmode("postgresql:///app?host=db.neon.tech&sslmode=allow").is_err());
-        assert!(enforce_pg_sslmode("postgresql://u:p@db.neon.tech/app?sslmode=verify-full").is_ok());
+        assert!(
+            enforce_pg_sslmode("postgresql://u:p@db.neon.tech/app?sslmode=verify-full").is_ok()
+        );
         assert!(enforce_pg_sslmode("postgresql://u:p@127.0.0.1:5432/app?sslmode=disable").is_ok());
     }
 
@@ -3094,7 +3275,11 @@ mod tests {
         let mut tx = db.tx().await.expect("tx");
         tx.execute(
             "INSERT INTO site_counters (counter_key, value, updated_at) VALUES (?, ?, ?)",
-            &[DbValue::from("visits"), DbValue::Int(1), DbValue::from(utc_now_iso())],
+            &[
+                DbValue::from("visits"),
+                DbValue::Int(1),
+                DbValue::from(utc_now_iso()),
+            ],
         )
         .await
         .expect("insert");

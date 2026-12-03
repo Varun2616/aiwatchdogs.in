@@ -22,27 +22,169 @@ const BRIEF_SOFT: usize = 255;
 const SMALL_WORDS: &[&str] = &["of", "at", "and", "for", "the", "in"];
 
 const TITLE_WORDS: &[&str] = &[
-    "access", "action", "administration", "administrative", "aid", "among", "and", "annual",
-    "assistance", "audit", "awareness", "bail", "campaign", "cases", "children", "clinics",
-    "committee", "compliance", "connected", "constitutional", "correctional", "country", "courts",
-    "custodial", "custody", "days", "death", "deaths", "decisions", "delay", "demands",
-    "detention", "different", "due", "fast", "filing", "for", "free", "full", "functioning",
-    "grants", "handbook", "illegal", "implementation", "in", "increase", "inquiry", "intensive",
-    "jail", "jails", "judicial", "languishing", "legal", "lodged", "marginalised", "mission",
-    "mode", "notices", "of", "on", "outreach", "overcrowded", "overcrowding", "oversight",
-    "overview", "parole", "pending", "police", "premature", "prison", "prisoners", "prisons",
-    "procedure", "project", "recommendation", "release", "releases", "report", "research",
-    "review", "rights", "schemes", "sections", "solicitation", "standard", "statistical", "the",
-    "through", "timely", "to", "torture", "track", "trial", "trials", "under", "undertrial",
-    "undertrials", "unlawful", "verdicts", "violence", "visits", "with", "women", "writs",
-    "across", "applications", "arrest", "communities", "compensation", "counsel", "counsels",
-    "criminal", "defense", "despite", "encounters", "evaluation", "executive", "fake", "female",
-    "framework", "from", "grant", "homes", "human", "incidents", "increasing", "inmates",
-    "inspect", "law", "manual", "matters", "mechanism", "minority", "model", "modified",
-    "monitoring", "need", "new", "not", "operating", "or", "persons", "phase", "procedures",
-    "programme", "programmes", "protection", "rape", "reform", "reforms", "regulation", "released",
-    "remand", "representation", "safeguards", "scheme", "status", "strengthening", "summary",
-    "support", "system", "taken", "their",
+    "access",
+    "action",
+    "administration",
+    "administrative",
+    "aid",
+    "among",
+    "and",
+    "annual",
+    "assistance",
+    "audit",
+    "awareness",
+    "bail",
+    "campaign",
+    "cases",
+    "children",
+    "clinics",
+    "committee",
+    "compliance",
+    "connected",
+    "constitutional",
+    "correctional",
+    "country",
+    "courts",
+    "custodial",
+    "custody",
+    "days",
+    "death",
+    "deaths",
+    "decisions",
+    "delay",
+    "demands",
+    "detention",
+    "different",
+    "due",
+    "fast",
+    "filing",
+    "for",
+    "free",
+    "full",
+    "functioning",
+    "grants",
+    "handbook",
+    "illegal",
+    "implementation",
+    "in",
+    "increase",
+    "inquiry",
+    "intensive",
+    "jail",
+    "jails",
+    "judicial",
+    "languishing",
+    "legal",
+    "lodged",
+    "marginalised",
+    "mission",
+    "mode",
+    "notices",
+    "of",
+    "on",
+    "outreach",
+    "overcrowded",
+    "overcrowding",
+    "oversight",
+    "overview",
+    "parole",
+    "pending",
+    "police",
+    "premature",
+    "prison",
+    "prisoners",
+    "prisons",
+    "procedure",
+    "project",
+    "recommendation",
+    "release",
+    "releases",
+    "report",
+    "research",
+    "review",
+    "rights",
+    "schemes",
+    "sections",
+    "solicitation",
+    "standard",
+    "statistical",
+    "the",
+    "through",
+    "timely",
+    "to",
+    "torture",
+    "track",
+    "trial",
+    "trials",
+    "under",
+    "undertrial",
+    "undertrials",
+    "unlawful",
+    "verdicts",
+    "violence",
+    "visits",
+    "with",
+    "women",
+    "writs",
+    "across",
+    "applications",
+    "arrest",
+    "communities",
+    "compensation",
+    "counsel",
+    "counsels",
+    "criminal",
+    "defense",
+    "despite",
+    "encounters",
+    "evaluation",
+    "executive",
+    "fake",
+    "female",
+    "framework",
+    "from",
+    "grant",
+    "homes",
+    "human",
+    "incidents",
+    "increasing",
+    "inmates",
+    "inspect",
+    "law",
+    "manual",
+    "matters",
+    "mechanism",
+    "minority",
+    "model",
+    "modified",
+    "monitoring",
+    "need",
+    "new",
+    "not",
+    "operating",
+    "or",
+    "persons",
+    "phase",
+    "procedures",
+    "programme",
+    "programmes",
+    "protection",
+    "rape",
+    "reform",
+    "reforms",
+    "regulation",
+    "released",
+    "remand",
+    "representation",
+    "safeguards",
+    "scheme",
+    "status",
+    "strengthening",
+    "summary",
+    "support",
+    "system",
+    "taken",
+    "their",
 ];
 
 fn paren_re() -> &'static Regex {
@@ -53,8 +195,10 @@ fn paren_re() -> &'static Regex {
 fn generic_prison_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\A(?:prison\s*/|correctional institutions|prison / correctional authority)")
-            .expect("valid generic_prison_re")
+        Regex::new(
+            r"(?i)\A(?:prison\s*/|correctional institutions|prison / correctional authority)",
+        )
+        .expect("valid generic_prison_re")
     })
 }
 
@@ -107,7 +251,8 @@ fn prison_debris_re() -> &'static Regex {
 fn prison_district_debris_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)([A-Za-z0-9_])[,\s-]+district\b.*\z").expect("valid prison_district_debris_re")
+        Regex::new(r"(?i)([A-Za-z0-9_])[,\s-]+district\b.*\z")
+            .expect("valid prison_district_debris_re")
     })
 }
 
@@ -140,7 +285,10 @@ fn case_kinds() -> &'static [(Regex, &'static str)] {
                 r"(?i)\A(?:W\.?P\.?\s*\(?CRL?\.?\)?|WPCR|WPCRL|CRWP|CRLWP|CR\.?WJC)",
                 "criminal writ petition",
             ),
-            (r"(?i)\A(?:CRL\.?\s*A|CRA|CRIMINAL APPEAL)", "criminal appeal"),
+            (
+                r"(?i)\A(?:CRL\.?\s*A|CRA|CRIMINAL APPEAL)",
+                "criminal appeal",
+            ),
             (r"(?i)\A(?:MCRC|BA|CRM)\b", "criminal application"),
         ]
         .into_iter()
@@ -197,9 +345,7 @@ fn vol_paren_re() -> &'static Regex {
 
 fn abbr_doc_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\A.+? \(([A-Z&]{3,8})\),? (.+)\z").expect("valid abbr_doc_re")
-    })
+    RE.get_or_init(|| Regex::new(r"\A.+? \(([A-Z&]{3,8})\),? (.+)\z").expect("valid abbr_doc_re"))
 }
 
 fn title_word_re() -> &'static Regex {
@@ -436,7 +582,10 @@ fn render_document(m: &Map<String, Value>, finding: &Value, rule: &str) -> (Stri
         let h = caps.get(1).map(|x| x.as_str()).unwrap_or("");
         let topic = lower_title(&tidy(caps.get(2).map(|x| x.as_str()).unwrap_or("")));
         let no_paren = paren_re().replace_all(&topic, "").into_owned();
-        headline = fit(&[format!("{h} reply on {topic}"), format!("{h} reply on {no_paren}")]);
+        headline = fit(&[
+            format!("{h} reply on {topic}"),
+            format!("{h} reply on {no_paren}"),
+        ]);
     } else if !title.is_empty() {
         let month = month_re()
             .captures(&title)
@@ -542,7 +691,9 @@ fn render_overrun(
             format!("{c} order")
         };
         if !comp.is_empty() {
-            heads.push(format!("{who} records {span} of extra custody{after}, {comp} compensation"));
+            heads.push(format!(
+                "{who} records {span} of extra custody{after}, {comp} compensation"
+            ));
         }
         heads.push(format!("{who} records {span} of extra custody{after}"));
     }
@@ -572,7 +723,9 @@ fn render_overrun(
         String::new()
     };
 
-    let mut parts = vec![format!("{source} records {span} of extra custody{where_s}{anchor}.")];
+    let mut parts = vec![format!(
+        "{source} records {span} of extra custody{where_s}{anchor}."
+    )];
     if !release.is_empty()
         && release != doc_date
         && m.get("release_verified").and_then(Value::as_bool) == Some(true)
@@ -732,45 +885,73 @@ fn render_order(
     for c in &courts {
         let mut heads = Vec::new();
         let base: Vec<String> = if !comp.is_empty() {
-            vec![format!("{c} ordered {comp} compensation in a custody case{in_state}")]
+            vec![format!(
+                "{c} ordered {comp} compensation in a custody case{in_state}"
+            )]
         } else if order_type == "detention_quashed" && verified {
             let mut b = Vec::new();
             if liberty && !prison.is_empty() {
-                heads.push(format!("{c} struck down a detention order and directed release from {prison}"));
+                heads.push(format!(
+                    "{c} struck down a detention order and directed release from {prison}"
+                ));
             }
             if !prison.is_empty() {
-                heads.push(format!("{c} struck down a detention order for a person held at {prison}"));
+                heads.push(format!(
+                    "{c} struck down a detention order for a person held at {prison}"
+                ));
             }
             if liberty {
-                b.push(format!("{c} struck down a detention order and directed the detainee's release"));
+                b.push(format!(
+                    "{c} struck down a detention order and directed the detainee's release"
+                ));
             }
             b.push(format!("{c} struck down a detention order{in_state}"));
             b
         } else if order_type == "detention_quashed" {
             if !prison.is_empty() {
-                heads.push(format!("{c} ruled on a challenge to a detention order at {prison}"));
+                heads.push(format!(
+                    "{c} ruled on a challenge to a detention order at {prison}"
+                ));
             }
-            vec![format!("{c} ruled on a challenge to a detention order{in_state}")]
+            vec![format!(
+                "{c} ruled on a challenge to a detention order{in_state}"
+            )]
         } else if order_type == "acquittal" {
             if !prison.is_empty() {
-                heads.push(format!("{c} order refers to an acquittal in a custody case at {prison}"));
+                heads.push(format!(
+                    "{c} order refers to an acquittal in a custody case at {prison}"
+                ));
             }
-            vec![format!("{c} order refers to an acquittal in a custody case{in_state}")]
+            vec![format!(
+                "{c} order refers to an acquittal in a custody case{in_state}"
+            )]
         } else if order_type == "conviction_set_aside" {
-            vec![format!("{c} order on custody after a conviction was set aside{in_state}")]
+            vec![format!(
+                "{c} order on custody after a conviction was set aside{in_state}"
+            )]
         } else if contempt {
             if !prison.is_empty() {
-                heads.push(format!("{c} heard a contempt plea over a release order in a case from {prison}"));
+                heads.push(format!(
+                    "{c} heard a contempt plea over a release order in a case from {prison}"
+                ));
             }
-            vec![format!("{c} heard a contempt plea over a release order{in_state}")]
+            vec![format!(
+                "{c} heard a contempt plea over a release order{in_state}"
+            )]
         } else if liberty {
             if !prison.is_empty() {
-                heads.push(format!("{c} directed the release of a person held at {prison}"));
+                heads.push(format!(
+                    "{c} directed the release of a person held at {prison}"
+                ));
             }
-            vec![format!("{c} directed a person's release in a custody case{in_state}")]
+            vec![format!(
+                "{c} directed a person's release in a custody case{in_state}"
+            )]
         } else {
             if !prison.is_empty() {
-                heads.push(format!("{c} ruled on a bail or release plea from a prisoner at {prison}"));
+                heads.push(format!(
+                    "{c} ruled on a bail or release plea from a prisoner at {prison}"
+                ));
             }
             vec![format!("{c} ruled on a bail or release plea{in_state}")]
         };
@@ -875,9 +1056,7 @@ pub fn render(finding: &Value) -> (String, String) {
     let stage_2_verified = m
         .get("stage_2_continued_detention_verified")
         .and_then(Value::as_bool);
-    let overrun_days_verified = m
-        .get("overrun_days_verified")
-        .and_then(Value::as_bool);
+    let overrun_days_verified = m.get("overrun_days_verified").and_then(Value::as_bool);
     let days = if stage_2_verified == Some(true) && overrun_days_verified != Some(false) {
         days_opt(m.get("overrun_days"))
     } else {
@@ -980,8 +1159,14 @@ mod tests {
             }
         });
         let (v_head, v_brief) = render(&verified_contempt);
-        assert!(v_head.to_ascii_lowercase().contains("contempt"), "got {v_head:?}");
-        assert!(v_brief.to_ascii_lowercase().contains("contempt petition"), "got {v_brief:?}");
+        assert!(
+            v_head.to_ascii_lowercase().contains("contempt"),
+            "got {v_head:?}"
+        );
+        assert!(
+            v_brief.to_ascii_lowercase().contains("contempt petition"),
+            "got {v_brief:?}"
+        );
     }
 
     #[test]
@@ -1005,8 +1190,14 @@ mod tests {
         });
         let (h1, b1) = render(&unverified_s2);
         let c1 = format!("{h1} {b1}").to_ascii_lowercase();
-        assert!(!c1.contains("208"), "must not state unverified 208 days: {h1:?} / {b1:?}");
-        assert!(!c1.contains("extra custody"), "must not state extra custody: {h1:?} / {b1:?}");
+        assert!(
+            !c1.contains("208"),
+            "must not state unverified 208 days: {h1:?} / {b1:?}"
+        );
+        assert!(
+            !c1.contains("extra custody"),
+            "must not state extra custody: {h1:?} / {b1:?}"
+        );
         assert!(
             b1.contains("No verified count of extra days in custody is on record."),
             "got {b1:?}"
@@ -1052,7 +1243,10 @@ mod tests {
         });
         let (h3, b3) = render(&verified);
         assert!(h3.contains("98 days of extra custody"), "got {h3:?}");
-        assert!(b3.contains("Release is recorded on 3 Apr 2024."), "got {b3:?}");
+        assert!(
+            b3.contains("Release is recorded on 3 Apr 2024."),
+            "got {b3:?}"
+        );
     }
 
     #[test]

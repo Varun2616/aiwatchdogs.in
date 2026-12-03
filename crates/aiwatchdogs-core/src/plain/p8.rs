@@ -35,28 +35,140 @@ const TEXT_FIELDS: &[&str] = &[
 ];
 
 const LOWER_OK: &[&str] = &[
-    "actual", "actuals", "ad-valorem", "annual", "automatic", "broad", "capped", "cashless",
-    "central", "claim", "collateral-free", "completion", "conditional", "continuous", "current",
-    "cut", "deadline", "declined", "dedicated", "defined-benefit", "delayed", "discontinued",
-    "exclusion", "fell", "flat", "full", "funding-pattern", "general", "held", "high",
-    "inflation-adjusted", "interest", "large", "mandatory", "mission", "multi-year", "nationwide",
-    "no", "ongoing", "open-ended", "original", "original-subscriber-only", "parity", "pending",
-    "phased", "placement-linked", "pre-2022", "predictable", "quarterly", "recovery", "recurring",
-    "reduced", "regular", "repeated", "replaced", "restricted", "sanction", "secondary-market",
-    "state", "statutory", "stayed", "successive", "suspended", "sustained", "tax-exempt", "timely",
-    "transparent", "unconditional", "unfunded", "uniform", "uninterrupted", "universal",
-    "unlimited", "up", "zero",
+    "actual",
+    "actuals",
+    "ad-valorem",
+    "annual",
+    "automatic",
+    "broad",
+    "capped",
+    "cashless",
+    "central",
+    "claim",
+    "collateral-free",
+    "completion",
+    "conditional",
+    "continuous",
+    "current",
+    "cut",
+    "deadline",
+    "declined",
+    "dedicated",
+    "defined-benefit",
+    "delayed",
+    "discontinued",
+    "exclusion",
+    "fell",
+    "flat",
+    "full",
+    "funding-pattern",
+    "general",
+    "held",
+    "high",
+    "inflation-adjusted",
+    "interest",
+    "large",
+    "mandatory",
+    "mission",
+    "multi-year",
+    "nationwide",
+    "no",
+    "ongoing",
+    "open-ended",
+    "original",
+    "original-subscriber-only",
+    "parity",
+    "pending",
+    "phased",
+    "placement-linked",
+    "pre-2022",
+    "predictable",
+    "quarterly",
+    "recovery",
+    "recurring",
+    "reduced",
+    "regular",
+    "repeated",
+    "replaced",
+    "restricted",
+    "sanction",
+    "secondary-market",
+    "state",
+    "statutory",
+    "stayed",
+    "successive",
+    "suspended",
+    "sustained",
+    "tax-exempt",
+    "timely",
+    "transparent",
+    "unconditional",
+    "unfunded",
+    "uniform",
+    "uninterrupted",
+    "universal",
+    "unlimited",
+    "up",
+    "zero",
 ];
 
 const GROUP_LOWER_OK: &[&str] = &[
-    "adult", "battery", "bereaved", "citizens", "commuters", "constituency", "crisis-affected",
-    "cultivating", "domestic", "drought-affected", "educated", "elderly", "electric",
-    "electricity", "eligible", "enrolled", "existing", "farmers", "formal", "government",
-    "households", "indebted", "individual", "industrial", "insured", "intellectually",
-    "irrigating", "island", "leveraged", "low-consumption", "merchandise", "minority", "notified",
-    "nutrition", "old-age", "post-2004", "private", "public", "residents", "retail", "rural",
-    "salaried", "schoolchildren", "secondary-market", "senior", "small", "smallholder", "state",
-    "targeted", "taxpayers", "traditional", "university", "urban", "vehicle", "women", "youth",
+    "adult",
+    "battery",
+    "bereaved",
+    "citizens",
+    "commuters",
+    "constituency",
+    "crisis-affected",
+    "cultivating",
+    "domestic",
+    "drought-affected",
+    "educated",
+    "elderly",
+    "electric",
+    "electricity",
+    "eligible",
+    "enrolled",
+    "existing",
+    "farmers",
+    "formal",
+    "government",
+    "households",
+    "indebted",
+    "individual",
+    "industrial",
+    "insured",
+    "intellectually",
+    "irrigating",
+    "island",
+    "leveraged",
+    "low-consumption",
+    "merchandise",
+    "minority",
+    "notified",
+    "nutrition",
+    "old-age",
+    "post-2004",
+    "private",
+    "public",
+    "residents",
+    "retail",
+    "rural",
+    "salaried",
+    "schoolchildren",
+    "secondary-market",
+    "senior",
+    "small",
+    "smallholder",
+    "state",
+    "targeted",
+    "taxpayers",
+    "traditional",
+    "university",
+    "urban",
+    "vehicle",
+    "women",
+    "youth",
 ];
 
 const CLAUSE_BREAKS: &[&str] = &[
@@ -75,8 +187,23 @@ const CLAUSE_BREAKS: &[&str] = &[
 ];
 
 const CAG_DANGLING: &[&str] = &[
-    "rural", "national", "child", "integrated", "of", "the", "and", "for", "through", "including",
-    "on", "in", "to", "year", "period", "ended", "building",
+    "rural",
+    "national",
+    "child",
+    "integrated",
+    "of",
+    "the",
+    "and",
+    "for",
+    "through",
+    "including",
+    "on",
+    "in",
+    "to",
+    "year",
+    "period",
+    "ended",
+    "building",
 ];
 
 fn flag_phrases(rule: &str) -> (&'static str, &'static str) {
@@ -86,7 +213,9 @@ fn flag_phrases(rule: &str) -> (&'static str, &'static str) {
         "P8-PREMATURE-DISCONTINUATION" => ("a scheme or benefit ended early", "early closure"),
         "P8-ELIGIBILITY-NARROWING" => ("tighter eligibility rules", "tighter eligibility"),
         "P8-LOCKIN-OR-EXIT-RESTRICTION" => ("changed lock-in or exit terms", "changed exit terms"),
-        "P8-RETROACTIVE-TAX-REVERSAL" => ("a tax benefit changed after launch", "changed tax terms"),
+        "P8-RETROACTIVE-TAX-REVERSAL" => {
+            ("a tax benefit changed after launch", "changed tax terms")
+        }
         _ => ("a changed scheme commitment", "a changed commitment"),
     }
 }
@@ -129,7 +258,9 @@ fn paren_any_re() -> &'static Regex {
 
 fn dotted_date_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b").expect("valid dotted_date_re"))
+    RE.get_or_init(|| {
+        Regex::new(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b").expect("valid dotted_date_re")
+    })
 }
 
 fn big_int_re() -> &'static Regex {
@@ -195,8 +326,10 @@ fn quote_avoid_re() -> &'static Regex {
 fn quote_lead_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\A(?:However|Further|Thus|Also|Moreover|Besides|Similarly|Hence|Therefore),?\s+")
-            .expect("valid quote_lead_re")
+        Regex::new(
+            r"\A(?:However|Further|Thus|Also|Moreover|Besides|Similarly|Hence|Therefore),?\s+",
+        )
+        .expect("valid quote_lead_re")
     })
 }
 
@@ -513,7 +646,9 @@ fn tidy_opts(raw: &str, keep_parens: bool) -> String {
 
     static PARL_Q_RE: OnceLock<Regex> = OnceLock::new();
     text = PARL_Q_RE
-        .get_or_init(|| Regex::new(r"\s*\b(?:reported |cited )?in (?:RS|LS) Q\s?\d+\b").expect("valid"))
+        .get_or_init(|| {
+            Regex::new(r"\s*\b(?:reported |cited )?in (?:RS|LS) Q\s?\d+\b").expect("valid")
+        })
         .replace_all(&text, "")
         .into_owned();
 
@@ -983,7 +1118,11 @@ fn family_cag(finding: &Value, m: &Map<String, Value>) -> Option<(String, String
     let subject = cag_subject(m, &state);
     let rev = clean_val(m.get("revised_metric"));
     let amount = if let Some(caps) = rupee_lakh_crore_re().captures(&rev) {
-        let fig_raw = caps.get(1).map(|x| x.as_str()).unwrap_or("").replace(',', "");
+        let fig_raw = caps
+            .get(1)
+            .map(|x| x.as_str())
+            .unwrap_or("")
+            .replace(',', "");
         if let Ok(v) = fig_raw.parse::<f64>() {
             if v.is_finite() && v != 0.0 {
                 let unit_raw = caps.get(2).map(|x| x.as_str()).unwrap_or("");
@@ -1035,7 +1174,8 @@ fn family_cag(finding: &Value, m: &Map<String, Value>) -> Option<(String, String
     };
     let quote = cag_quote(m);
     if !quote.is_empty() {
-        let brief = format!("From {where_s}a CAG audit report{on_state}. The report says: '{quote}'.");
+        let brief =
+            format!("From {where_s}a CAG audit report{on_state}. The report says: '{quote}'.");
         if char_len(&brief) <= 255 {
             return Some((headline, brief));
         }
@@ -1086,7 +1226,10 @@ fn family_nsap_cap(finding: &Value, m: &Map<String, Value>) -> Option<(String, S
     Some((headline, brief))
 }
 
-fn family_minority_scholarship(finding: &Value, m: &Map<String, Value>) -> Option<(String, String)> {
+fn family_minority_scholarship(
+    finding: &Value,
+    m: &Map<String, Value>,
+) -> Option<(String, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let tr = clean_val(m.get("tranche_or_phase"));
     let caps = RE
@@ -1199,7 +1342,9 @@ fn family_mgnrega_delay(finding: &Value, m: &Map<String, Value>) -> Option<(Stri
     }
     let claims = if logged == "1" { "claim" } else { "claims" };
     let headline = pick_headline(&[
-        format!("{state}: {logged} MGNREGA late-wage {claims} logged, {done} processed or rejected"),
+        format!(
+            "{state}: {logged} MGNREGA late-wage {claims} logged, {done} processed or rejected"
+        ),
         format!("{state}: {logged} MGNREGA late-wage {claims} logged"),
     ]);
     let promised = clean_val(m.get("promised_metric"));
@@ -1287,7 +1432,9 @@ fn family_pm_kusum(finding: &Value, m: &Map<String, Value>) -> Option<(String, S
         return None;
     }
     let headline = pick_headline(&[
-        format!("{state}: {installed} of {total} sanctioned PM-KUSUM solar pumps and feeders installed"),
+        format!(
+            "{state}: {installed} of {total} sanctioned PM-KUSUM solar pumps and feeders installed"
+        ),
         format!("{state}: {installed} of {total} PM-KUSUM solar units installed"),
     ]);
     let brief = join_sentences(
@@ -1357,10 +1504,7 @@ fn family_pm_kisan(finding: &Value, m: &Map<String, Value>) -> Option<(String, S
     if before.is_empty() || after.is_empty() {
         return None;
     }
-    let farmers = caps
-        .get(3)
-        .map(|f| int_str(f.as_str()))
-        .unwrap_or_default();
+    let farmers = caps.get(3).map(|f| int_str(f.as_str())).unwrap_or_default();
     let headline = pick_headline(&[
         format!("PM-KISAN payout per instalment in {state} fell from {before} to {after}"),
         format!("PM-KISAN instalment payout in {state} fell to {after}"),
@@ -1566,7 +1710,11 @@ fn already_stated(rupees: Option<&Value>, text: &str) -> bool {
         .get_or_init(|| Regex::new(r"₹([\d,]+(?:\.\d+)?) (lakh crore|crore|lakh)").expect("valid"))
         .captures_iter(text)
     {
-        let fig = caps.get(1).map(|x| x.as_str()).unwrap_or("").replace(',', "");
+        let fig = caps
+            .get(1)
+            .map(|x| x.as_str())
+            .unwrap_or("")
+            .replace(',', "");
         let unit = caps.get(2).map(|x| x.as_str()).unwrap_or("");
         let scale = match unit {
             "lakh crore" => 1e12,
@@ -1642,7 +1790,9 @@ fn family_bucket(finding: &Value, m: &Map<String, Value>) -> Option<(String, Str
                 fallback.push(format!("{house} reply on {name} flagged for {short_flag}"));
             }
         }
-        fallback.push(format!("{house} reply on a central scheme flagged for {short_flag}"));
+        fallback.push(format!(
+            "{house} reply on a central scheme flagged for {short_flag}"
+        ));
         headline = pick_headline(&fallback);
     }
 
@@ -1694,7 +1844,10 @@ fn family_bucket(finding: &Value, m: &Map<String, Value>) -> Option<(String, Str
         };
         return Some((
             headline,
-            join_sentences(vec![format!("{named} record now notes: {later}."), tail], 255),
+            join_sentences(
+                vec![format!("{named} record now notes: {later}."), tail],
+                255,
+            ),
         ));
     }
     let promised = fit_source(promised_raw, 150);
@@ -1767,9 +1920,8 @@ fn family_generic(finding: &Value, m: &Map<String, Value>) -> Option<(String, St
     options.push(format!("{name}: flagged for {long_flag}"));
     options.push(format!("{name}: flagged for {short_flag}"));
     let headline = pick_headline(&options);
-    let in_headline = !carried.is_empty()
-        && !headline.ends_with(long_flag)
-        && !headline.ends_with(short_flag);
+    let in_headline =
+        !carried.is_empty() && !headline.ends_with(long_flag) && !headline.ends_with(short_flag);
     let full_in_headline = in_headline && carried == whole;
 
     let year = launch_year(m);

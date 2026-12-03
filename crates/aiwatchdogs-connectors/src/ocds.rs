@@ -143,8 +143,7 @@ pub fn to_int_opt(value: Option<&Value>) -> Option<i64> {
         }
         Value::String(s) => {
             let trimmed = s.trim();
-            if trimmed.is_empty()
-                || matches!(trimmed, "--" | "-" | "NA" | "N/A" | "null" | "None")
+            if trimmed.is_empty() || matches!(trimmed, "--" | "-" | "NA" | "N/A" | "null" | "None")
             {
                 return None;
             }
@@ -272,13 +271,7 @@ pub fn parse_datetime_flex(value: &str) -> Option<NaiveDateTime> {
 
     // 4. Date-only formats
     const DATE_FORMATS: &[&str] = &[
-        "%d-%b-%Y",
-        "%d/%b/%Y",
-        "%Y-%m-%d",
-        "%Y/%m/%d",
-        "%Y-%d-%m",
-        "%d-%m-%Y",
-        "%d/%m/%Y",
+        "%d-%b-%Y", "%d/%b/%Y", "%Y-%m-%d", "%Y/%m/%d", "%Y-%d-%m", "%d-%m-%Y", "%d/%m/%Y",
     ];
     for fmt in DATE_FORMATS {
         if let Ok(d) = NaiveDate::parse_from_str(raw, fmt) {
@@ -672,7 +665,10 @@ pub fn flatten_ocds_release(
     ]);
     let release_date = val_to_str(release.get("date"));
 
-    let inverted_window = match (parse_datetime_flex(&start_date), parse_datetime_flex(&end_date)) {
+    let inverted_window = match (
+        parse_datetime_flex(&start_date),
+        parse_datetime_flex(&end_date),
+    ) {
         (Some(s), Some(e)) => e < s,
         _ => false,
     };
@@ -842,9 +838,7 @@ pub fn flatten_ocds_release(
     let first_winner_name = first_supplier
         .map(|(_, name)| name.clone())
         .unwrap_or_default();
-    let first_vendor_id = first_supplier
-        .map(|(id, _)| id.clone())
-        .unwrap_or_default();
+    let first_vendor_id = first_supplier.map(|(id, _)| id.clone()).unwrap_or_default();
     let ocid = val_to_str(release.get("ocid"));
     let tender_id = first_non_empty([
         val_to_str(tender.get("id")).as_str(),
@@ -859,24 +853,37 @@ pub fn flatten_ocds_release(
         val_to_str(buyer.get("id")).as_str(),
         val_to_str(procuring_entity.get("id")).as_str(),
     ]);
-    let procurement_method = first_non_empty([
-        val_to_str(tender.get("procurementMethod")).as_str(),
-        "open",
-    ]);
+    let procurement_method =
+        first_non_empty([val_to_str(tender.get("procurementMethod")).as_str(), "open"]);
 
     let mut out = Map::new();
     out.insert("ocid".into(), Value::String(ocid));
     out.insert("tender_id".into(), Value::String(tender_id));
-    out.insert("tender_title".into(), Value::String(val_to_str(tender.get("title"))));
+    out.insert(
+        "tender_title".into(),
+        Value::String(val_to_str(tender.get("title"))),
+    );
     out.insert("buyer_name".into(), Value::String(buyer_name));
     out.insert("buyer_id".into(), Value::String(buyer_id));
-    out.insert("procurement_method".into(), Value::String(procurement_method));
-    out.insert("procurement_method_details".into(), Value::String(procurement_method_details));
+    out.insert(
+        "procurement_method".into(),
+        Value::String(procurement_method),
+    );
+    out.insert(
+        "procurement_method_details".into(),
+        Value::String(procurement_method_details),
+    );
     out.insert("exemption_reason".into(), Value::String(exemption_reason));
     out.insert("bid_count".into(), opt_i64_to_value(bid_count));
-    out.insert("qualified_bid_count".into(), opt_i64_to_value(qualified_bid_count));
+    out.insert(
+        "qualified_bid_count".into(),
+        opt_i64_to_value(qualified_bid_count),
+    );
     out.insert("release_date".into(), Value::String(release_date));
-    out.insert("tender_published_date".into(), Value::String(tender_published_date));
+    out.insert(
+        "tender_published_date".into(),
+        Value::String(tender_published_date),
+    );
     out.insert("tender_start_date".into(), Value::String(start_date));
     out.insert("tender_end_date".into(), Value::String(end_date));
     out.insert("bid_opening_date".into(), Value::String(bid_opening_date));
@@ -890,14 +897,23 @@ pub fn flatten_ocds_release(
     out.insert("currency".into(), Value::String(currency));
     out.insert("estimate_currency".into(), Value::String(estimate_currency));
     out.insert("award_currency".into(), Value::String(award_currency));
-    out.insert("tender_estimate_inr".into(), opt_f64_to_value(tender_value_inr));
-    out.insert("tender_value_inr".into(), opt_f64_to_value(tender_value_inr));
+    out.insert(
+        "tender_estimate_inr".into(),
+        opt_f64_to_value(tender_value_inr),
+    );
+    out.insert(
+        "tender_value_inr".into(),
+        opt_f64_to_value(tender_value_inr),
+    );
     out.insert(
         "tender_estimate_original".into(),
         opt_f64_to_value(tender_estimate_original),
     );
     out.insert("award_value_inr".into(), opt_f64_to_value(award_amount_inr));
-    out.insert("award_amount_inr".into(), opt_f64_to_value(award_amount_inr));
+    out.insert(
+        "award_amount_inr".into(),
+        opt_f64_to_value(award_amount_inr),
+    );
     out.insert(
         "award_value_original".into(),
         opt_f64_to_value(award_value_original),
@@ -910,21 +926,30 @@ pub fn flatten_ocds_release(
         "awards".into(),
         Value::Array(parsed_awards.iter().map(ParsedAward::to_value).collect()),
     );
-    out.insert("award_count".into(), Value::Number((parsed_awards.len() as u64).into()));
+    out.insert(
+        "award_count".into(),
+        Value::Number((parsed_awards.len() as u64).into()),
+    );
     out.insert("suppliers".into(), suppliers_to_value(&all_supplier_dicts));
     out.insert(
         "all_suppliers".into(),
         Value::Array(all_supplier_names.into_iter().map(Value::String).collect()),
     );
     out.insert("amount_type".into(), Value::String(amount_type.to_string()));
-    out.insert("vendor_name".into(), Value::String(first_winner_name.clone()));
+    out.insert(
+        "vendor_name".into(),
+        Value::String(first_winner_name.clone()),
+    );
     out.insert("winner_name".into(), Value::String(first_winner_name));
     out.insert("vendor_id".into(), Value::String(first_vendor_id));
     out.insert("item_category".into(), Value::String(item_category));
     out.insert("jurisdiction".into(), Value::String(jurisdiction));
     out.insert("fiscal_year".into(), Value::String(fiscal_year));
     out.insert("source_url".into(), Value::String(source_url));
-    out.insert("source_row_index".into(), Value::Number((row_index as u64).into()));
+    out.insert(
+        "source_row_index".into(),
+        Value::Number((row_index as u64).into()),
+    );
     out
 }
 
@@ -1186,13 +1211,17 @@ pub fn normalize_ocds_flat_row(
     let end_date = val_to_str(row.get("tender/tenderPeriod/endDate"));
     let bid_opening_date = extract_bid_opening_date_from_row(row);
 
-    let inverted_window = match (parse_datetime_flex(&start_date), parse_datetime_flex(&end_date)) {
+    let inverted_window = match (
+        parse_datetime_flex(&start_date),
+        parse_datetime_flex(&end_date),
+    ) {
         (Some(s), Some(e)) => e < s,
         _ => false,
     };
     let mut bid_window_days = parse_iso_days(&start_date, &end_date);
     if bid_window_days.is_none() && !inverted_window {
-        bid_window_days = to_int_opt(row.get("tender/tenderPeriod/durationInDays")).filter(|&d| d >= 0);
+        bid_window_days =
+            to_int_opt(row.get("tender/tenderPeriod/durationInDays")).filter(|&d| d >= 0);
     }
 
     let bid_count = to_int_opt(row.get("tender/numberOfTenderers"));
@@ -1270,7 +1299,11 @@ pub fn normalize_ocds_flat_row(
     out.entry("ocid".to_string())
         .or_insert_with(|| Value::String(ocid));
     set_if_empty(&mut out, "tender_id", tender_id);
-    set_if_empty(&mut out, "tender_title", val_to_str(row.get("tender/title")));
+    set_if_empty(
+        &mut out,
+        "tender_title",
+        val_to_str(row.get("tender/title")),
+    );
     set_if_empty(&mut out, "buyer_name", buyer_name);
     set_if_empty(&mut out, "buyer_id", buyer_id);
     set_if_empty(
@@ -1312,7 +1345,11 @@ pub fn normalize_ocds_flat_row(
         );
     }
     set_if_empty(&mut out, "release_date", release_date);
-    set_if_empty(&mut out, "tender_published_date", tender_published_date.clone());
+    set_if_empty(
+        &mut out,
+        "tender_published_date",
+        tender_published_date.clone(),
+    );
     set_if_empty(&mut out, "tender_start_date", start_date.clone());
     set_if_empty(&mut out, "tender_end_date", end_date);
     set_if_empty(&mut out, "bid_opening_date", bid_opening_date.clone());
@@ -1342,7 +1379,10 @@ pub fn normalize_ocds_flat_row(
         "tender_estimate_original".into(),
         opt_f64_to_value(tender_estimate_original),
     );
-    out.insert("award_amount_inr".into(), opt_f64_to_value(award_amount_inr));
+    out.insert(
+        "award_amount_inr".into(),
+        opt_f64_to_value(award_amount_inr),
+    );
     out.insert("award_value_inr".into(), opt_f64_to_value(award_amount_inr));
     out.insert(
         "award_value_original".into(),
@@ -1520,7 +1560,10 @@ mod tests {
             rec.get("all_suppliers"),
             Some(&json!(["Alpha Infra", "Beta Roads", "Gamma Civil"]))
         );
-        let awards = rec.get("awards").and_then(Value::as_array).expect("awards array");
+        let awards = rec
+            .get("awards")
+            .and_then(Value::as_array)
+            .expect("awards array");
         assert_eq!(awards.len(), 2);
         assert_eq!(awards[0].get("id"), Some(&json!("AW-1")));
         assert_eq!(awards[1].get("id"), Some(&json!("AW-2")));
@@ -1601,7 +1644,10 @@ mod tests {
             }
         }));
         let rec = flatten_ocds_release(&rel, &Map::new(), 1);
-        assert_eq!(rec.get("release_date"), Some(&json!("2025-01-10T00:00:00Z")));
+        assert_eq!(
+            rec.get("release_date"),
+            Some(&json!("2025-01-10T00:00:00Z"))
+        );
         assert_eq!(
             rec.get("tender_published_date"),
             Some(&json!("2024-09-01T00:00:00Z"))
@@ -1693,9 +1739,15 @@ mod tests {
         let rec_all_canc = flatten_ocds_release(&rel_all_canc, &Map::new(), 2);
         assert_eq!(rec_all_canc.get("has_award"), Some(&json!(false)));
         assert_eq!(rec_all_canc.get("award_count"), Some(&json!(0)));
-        assert_eq!(rec_all_canc.get("total_award_value_inr"), Some(&Value::Null));
+        assert_eq!(
+            rec_all_canc.get("total_award_value_inr"),
+            Some(&Value::Null)
+        );
         assert_eq!(rec_all_canc.get("award_value_inr"), Some(&Value::Null));
-        assert_eq!(rec_all_canc.get("amount_type"), Some(&json!("tender_estimate")));
+        assert_eq!(
+            rec_all_canc.get("amount_type"),
+            Some(&json!("tender_estimate"))
+        );
         assert_eq!(rec_all_canc.get("winner_name"), Some(&json!("")));
 
         // 3. Flat OCDS row with awards/0 cancelled and awards/1 active

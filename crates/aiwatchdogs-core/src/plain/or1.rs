@@ -24,7 +24,16 @@ const CAVEAT_OVERLAP: &str =
     "This is a match on wording, not a finding about any one project or payment.";
 
 const NOT_TEXT: &[&str] = &[
-    "none", "nan", "null", "inf", "true", "false", "n/a", "na", "unknown", "unspecified",
+    "none",
+    "nan",
+    "null",
+    "inf",
+    "true",
+    "false",
+    "n/a",
+    "na",
+    "unknown",
+    "unspecified",
 ];
 const GENERIC_SECTIONS: &[&str] = &[
     "summing up",
@@ -88,9 +97,7 @@ fn sector_ok_re() -> &'static Regex {
 
 fn trailing_joiner_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\s+(?:and|of|for|the)\z").expect("valid trailing_joiner_re")
-    })
+    RE.get_or_init(|| Regex::new(r"(?i)\s+(?:and|of|for|the)\z").expect("valid trailing_joiner_re"))
 }
 
 fn comma_ws_re() -> &'static Regex {

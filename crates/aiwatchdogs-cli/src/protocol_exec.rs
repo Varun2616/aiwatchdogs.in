@@ -68,13 +68,13 @@ pub fn read_bounded_json_object(
     let sym_meta =
         fs::symlink_metadata(path).map_err(|e| format!("Could not stat {label}: {e}"))?;
     if sym_meta.file_type().is_symlink() {
-        return Err(format!(
-            "Refusing symlink {label}: {}",
-            path.display()
-        ));
+        return Err(format!("Refusing symlink {label}: {}", path.display()));
     }
     if !sym_meta.is_file() {
-        return Err(format!("{label} must be a regular file: {}", path.display()));
+        return Err(format!(
+            "{label} must be a regular file: {}",
+            path.display()
+        ));
     }
     if sym_meta.len() > max_bytes as u64 {
         return Err(format!(
@@ -104,8 +104,8 @@ pub fn read_bounded_json_object(
         ));
     }
 
-    let parsed: Value = serde_json::from_slice(&buf)
-        .map_err(|e| format!("Invalid JSON in {label}: {e}"))?;
+    let parsed: Value =
+        serde_json::from_slice(&buf).map_err(|e| format!("Invalid JSON in {label}: {e}"))?;
     parsed
         .as_object()
         .cloned()
@@ -146,8 +146,12 @@ pub fn atomic_write_json_no_follow(
             ));
         }
     } else {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create parent directory {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Could not create parent directory {}: {e}",
+                parent.display()
+            )
+        })?;
     }
 
     let encoded = serde_json::to_string_pretty(data)
@@ -185,8 +189,13 @@ pub fn atomic_write_json_no_follow(
         }
     }
 
-    tmp.persist(target_path)
-        .map_err(|e| format!("Failed renaming output file to {}: {}", target_path.display(), e.error))?;
+    tmp.persist(target_path).map_err(|e| {
+        format!(
+            "Failed renaming output file to {}: {}",
+            target_path.display(),
+            e.error
+        )
+    })?;
     Ok(target_path.to_path_buf())
 }
 
@@ -304,7 +313,12 @@ pub fn scrub_local_paths_in_value(
         ),
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .map(|(k, v)| (k, scrub_local_paths_in_value(v, local_prefixes, replacement)))
+                .map(|(k, v)| {
+                    (
+                        k,
+                        scrub_local_paths_in_value(v, local_prefixes, replacement),
+                    )
+                })
                 .collect(),
         ),
         other => other,
@@ -348,12 +362,8 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
     let eff_hub = validate_hub_url_opts(raw_hub, args.allow_insecure_http)
         .map_err(ProtocolExecError::InvalidArgs)?;
 
-    let envelope = read_bounded_json_object(
-        &args.unit_path,
-        MAX_PROTOCOL_UNIT_BYTES,
-        "unit JSON",
-    )
-    .map_err(ProtocolExecError::InvalidArgs)?;
+    let envelope = read_bounded_json_object(&args.unit_path, MAX_PROTOCOL_UNIT_BYTES, "unit JSON")
+        .map_err(ProtocolExecError::InvalidArgs)?;
 
     let lease_obj = envelope
         .get("lease")
@@ -366,71 +376,71 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
         .cloned()
         .unwrap_or_default();
 
-    let task_obj: Map<String, Value> = if let Some(t) = envelope.get("task").and_then(Value::as_object)
-    {
-        t.clone()
-    } else {
-        let u_payload = unit_obj
-            .get("payload")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let unit_kind = unit_obj.get("kind").and_then(Value::as_str).unwrap_or("");
-        let task_type = u_payload
-            .get("task_type")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                if matches!(unit_kind, "verify" | "adjudicate") {
-                    "peer_verify".to_string()
-                } else {
-                    "anomaly_scan".to_string()
-                }
-            });
-        let method = u_payload
-            .get("methodology_code")
-            .and_then(Value::as_str)
-            .or_else(|| unit_obj.get("stage").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
-        let id = unit_obj
-            .get("id")
-            .and_then(Value::as_str)
-            .or_else(|| lease_obj.get("unit_id").and_then(Value::as_str))
-            .unwrap_or("unit")
-            .to_string();
-        let mut t = Map::new();
-        t.insert("id".to_string(), json!(id));
-        t.insert("task_type".to_string(), json!(task_type));
-        t.insert(
-            "mission_slug".to_string(),
-            unit_obj
-                .get("project")
+    let task_obj: Map<String, Value> =
+        if let Some(t) = envelope.get("task").and_then(Value::as_object) {
+            t.clone()
+        } else {
+            let u_payload = unit_obj
+                .get("payload")
+                .and_then(Value::as_object)
                 .cloned()
-                .unwrap_or_else(|| json!("")),
-        );
-        t.insert("methodology_code".to_string(), json!(method));
-        t.insert(
-            "title".to_string(),
-            unit_obj.get("title").cloned().unwrap_or_else(|| json!("")),
-        );
-        t.insert(
-            "instructions".to_string(),
-            unit_obj
-                .get("instructions")
-                .cloned()
-                .unwrap_or_else(|| json!("")),
-        );
-        t.insert(
-            "target_finding_id".to_string(),
-            u_payload
-                .get("target_finding_id")
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
-        t.insert("payload".to_string(), Value::Object(u_payload));
-        t
-    };
+                .unwrap_or_default();
+            let unit_kind = unit_obj.get("kind").and_then(Value::as_str).unwrap_or("");
+            let task_type = u_payload
+                .get("task_type")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    if matches!(unit_kind, "verify" | "adjudicate") {
+                        "peer_verify".to_string()
+                    } else {
+                        "anomaly_scan".to_string()
+                    }
+                });
+            let method = u_payload
+                .get("methodology_code")
+                .and_then(Value::as_str)
+                .or_else(|| unit_obj.get("stage").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let id = unit_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| lease_obj.get("unit_id").and_then(Value::as_str))
+                .unwrap_or("unit")
+                .to_string();
+            let mut t = Map::new();
+            t.insert("id".to_string(), json!(id));
+            t.insert("task_type".to_string(), json!(task_type));
+            t.insert(
+                "mission_slug".to_string(),
+                unit_obj
+                    .get("project")
+                    .cloned()
+                    .unwrap_or_else(|| json!("")),
+            );
+            t.insert("methodology_code".to_string(), json!(method));
+            t.insert(
+                "title".to_string(),
+                unit_obj.get("title").cloned().unwrap_or_else(|| json!("")),
+            );
+            t.insert(
+                "instructions".to_string(),
+                unit_obj
+                    .get("instructions")
+                    .cloned()
+                    .unwrap_or_else(|| json!("")),
+            );
+            t.insert(
+                "target_finding_id".to_string(),
+                u_payload
+                    .get("target_finding_id")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            t.insert("payload".to_string(), Value::Object(u_payload));
+            t
+        };
 
     let method_code = task_obj
         .get("methodology_code")
@@ -578,10 +588,13 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                     }
                     if dir_sym.map(|m| m.is_dir()).unwrap_or(false) {
                         if let Some(ref exp_sha) = expected_sha {
-                            let base_inputs = fs::canonicalize(in_dir).map_err(ConnectorError::Io)?;
-                            if let Some(resolved_primary) =
-                                resolve_verified_staged_file(&base_inputs, "primary-source", exp_sha)?
-                            {
+                            let base_inputs =
+                                fs::canonicalize(in_dir).map_err(ConnectorError::Io)?;
+                            if let Some(resolved_primary) = resolve_verified_staged_file(
+                                &base_inputs,
+                                "primary-source",
+                                exp_sha,
+                            )? {
                                 let mut local_ctx = build_task_context(
                                     &payload,
                                     false,
@@ -596,11 +609,8 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
 
                                 // Preserve canonical public URL hint so extensionless staged primary-source
                                 // sniffs CSV/XLSX/JSON/PDF and preserves OCDS state jurisdictions.
-                                let canonical_ref = extract_target_ref(
-                                    &payload,
-                                    false,
-                                    allow_finding_fallback,
-                                );
+                                let canonical_ref =
+                                    extract_target_ref(&payload, false, allow_finding_fallback);
                                 if let Some(ref cref) = canonical_ref {
                                     if is_http_url(cref) {
                                         local_ctx
@@ -627,21 +637,15 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                 }
                                 for sec_key in ["secondary_url", "secondary_dataset_url"] {
                                     if let Some(raw_sec) = local_ctx.get(sec_key) {
-                                        let ok = raw_sec
-                                            .as_str()
-                                            .map(is_http_url)
-                                            .unwrap_or(false);
+                                        let ok = raw_sec.as_str().map(is_http_url).unwrap_or(false);
                                         if !ok {
                                             local_ctx.remove(sec_key);
                                         }
                                     }
                                 }
 
-                                let canonical_sec_url = extract_secondary_url(
-                                    &payload,
-                                    false,
-                                    allow_finding_fallback,
-                                );
+                                let canonical_sec_url =
+                                    extract_secondary_url(&payload, false, allow_finding_fallback);
                                 let mut staged_paths = vec![
                                     resolved_primary.to_string_lossy().to_string(),
                                     in_dir.join("primary-source").to_string_lossy().to_string(),
@@ -672,9 +676,8 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                         opts_sec_url =
                                             Some(resolved_sec.to_string_lossy().to_string());
                                         used_staged_secondary = true;
-                                        staged_paths.push(
-                                            resolved_sec.to_string_lossy().to_string(),
-                                        );
+                                        staged_paths
+                                            .push(resolved_sec.to_string_lossy().to_string());
                                         staged_paths.push(
                                             in_dir
                                                 .join("secondary-source")
@@ -725,11 +728,9 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                     ..LoadDatasetOptions::default()
                                 };
 
-                                let mut ds = load_dataset(
-                                    &resolved_primary.to_string_lossy(),
-                                    &load_opts,
-                                )
-                                .await?;
+                                let mut ds =
+                                    load_dataset(&resolved_primary.to_string_lossy(), &load_opts)
+                                        .await?;
 
                                 // Rewrite local staged paths back to canonical public URLs immediately.
                                 if let Some(ref cref) = canonical_ref {
@@ -906,11 +907,7 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
             usage,
         }) => {
             let scrubbed_artifact = if !local_prefixes.is_empty() {
-                scrub_local_paths_in_value(
-                    Value::Object(artifact),
-                    &local_prefixes,
-                    &replacement,
-                )
+                scrub_local_paths_in_value(Value::Object(artifact), &local_prefixes, &replacement)
             } else {
                 Value::Object(artifact)
             };
@@ -929,14 +926,10 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                 MAX_WHISPER_CHARS,
             );
             let scrubbed_notes = if !local_prefixes.is_empty() {
-                scrub_local_paths_in_value(
-                    Value::String(safe_notes),
-                    &local_prefixes,
-                    &replacement,
-                )
-                .as_str()
-                .unwrap_or("Released by deterministic executor.")
-                .to_string()
+                scrub_local_paths_in_value(Value::String(safe_notes), &local_prefixes, &replacement)
+                    .as_str()
+                    .unwrap_or("Released by deterministic executor.")
+                    .to_string()
             } else {
                 safe_notes
             };
@@ -963,8 +956,14 @@ mod tests {
 
     #[test]
     fn maps_unknown_release_reasons_to_other() {
-        assert_eq!(map_protocol_release_reason("digest_mismatch"), "source_integrity_failed");
-        assert_eq!(map_protocol_release_reason("unsupported_methodology"), "ruleset_mismatch");
+        assert_eq!(
+            map_protocol_release_reason("digest_mismatch"),
+            "source_integrity_failed"
+        );
+        assert_eq!(
+            map_protocol_release_reason("unsupported_methodology"),
+            "ruleset_mismatch"
+        );
         assert_eq!(map_protocol_release_reason("execution_error"), "other");
         assert_eq!(map_protocol_release_reason("totally_unknown"), "other");
     }

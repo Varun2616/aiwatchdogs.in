@@ -102,10 +102,7 @@ fn to_float_opt(val: Option<&Value>) -> Option<f64> {
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
         Value::String(s) => {
-            let cleaned = s
-                .trim()
-                .replace([',', '₹'], "")
-                .replace("INR", "");
+            let cleaned = s.trim().replace([',', '₹'], "").replace("INR", "");
             let cleaned = cleaned.trim();
             let low = cleaned.to_lowercase();
             if cleaned.is_empty()
@@ -449,8 +446,7 @@ fn run_electoral_bond_csr_disclosure(
 
     for (idx, rec) in eb_rows.iter().enumerate() {
         let amt = first_num(rec, &["amount", "Denominations"], 0.0);
-        let purchaser =
-            first_nonempty_str(rec, &["purchaser_name", "Name of the Purchaser"], "");
+        let purchaser = first_nonempty_str(rec, &["purchaser_name", "Name of the Purchaser"], "");
         let party = first_nonempty_str(
             rec,
             &["political_party_name", "Name of the Political Party"],
@@ -603,8 +599,12 @@ fn run_electoral_bond_csr_disclosure(
             matched_csr_company_name: csr_name.clone(),
             csr_total_inr,
             csr_rank,
-            join_basis: join_basis.clone().unwrap_or_else(|| "unmatched".to_string()),
-            join_match_tier: join_match_tier.clone().unwrap_or_else(|| "none".to_string()),
+            join_basis: join_basis
+                .clone()
+                .unwrap_or_else(|| "unmatched".to_string()),
+            join_match_tier: join_match_tier
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
             exact_identifier_verified: exact_verified,
             join_ambiguous,
             join_candidate_cins: BTreeSet::new(),
@@ -735,19 +735,21 @@ fn run_electoral_bond_csr_disclosure(
             0.0
         };
 
-        let (date_span, fy_start, fy_end) =
-            match (entry.dates.iter().min().copied(), entry.dates.iter().max().copied()) {
-                (Some(mn), Some(mx)) => (
-                    format!("{} to {}", mn.format("%Y-%m-%d"), mx.format("%Y-%m-%d")),
-                    indian_fy_label(mn),
-                    indian_fy_label(mx),
-                ),
-                _ => (
-                    "2019-2024".to_string(),
-                    "FY 2019-20".to_string(),
-                    "FY 2023-24".to_string(),
-                ),
-            };
+        let (date_span, fy_start, fy_end) = match (
+            entry.dates.iter().min().copied(),
+            entry.dates.iter().max().copied(),
+        ) {
+            (Some(mn), Some(mx)) => (
+                format!("{} to {}", mn.format("%Y-%m-%d"), mx.format("%Y-%m-%d")),
+                indian_fy_label(mn),
+                indian_fy_label(mx),
+            ),
+            _ => (
+                "2019-2024".to_string(),
+                "FY 2019-20".to_string(),
+                "FY 2023-24".to_string(),
+            ),
+        };
         let fy_span = if fy_start != fy_end {
             format!("{fy_start} to {fy_end}")
         } else {
@@ -1133,23 +1135,21 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
         if has_overlap {
             let raw_aw = first_num(rec, &["award_value_inr", "value_inr"], 0.0).max(0.0);
-            let v_key = first_nonempty_str(rec, &["vendor_name", "supplier_name"], "").to_lowercase();
+            let v_key =
+                first_nonempty_str(rec, &["vendor_name", "supplier_name"], "").to_lowercase();
             let c_key = norm_str(rec.get("cin"), "").to_uppercase();
-            let b_key =
-                first_nonempty_str(rec, &["buyer_name", "entity_name", "department"], "")
-                    .to_lowercase();
+            let b_key = first_nonempty_str(rec, &["buyer_name", "entity_name", "department"], "")
+                .to_lowercase();
             let rank_key: RankKey = (-raw_aw, v_key, c_key, b_key);
             let replace = match canonical_overlap_winner.get(&tid) {
                 None => true,
-                Some((prev, _)) => {
-                    rank_key
-                        .0
-                        .total_cmp(&prev.0)
-                        .then_with(|| rank_key.1.cmp(&prev.1))
-                        .then_with(|| rank_key.2.cmp(&prev.2))
-                        .then_with(|| rank_key.3.cmp(&prev.3))
-                        .is_lt()
-                }
+                Some((prev, _)) => rank_key
+                    .0
+                    .total_cmp(&prev.0)
+                    .then_with(|| rank_key.1.cmp(&prev.1))
+                    .then_with(|| rank_key.2.cmp(&prev.2))
+                    .then_with(|| rank_key.3.cmp(&prev.3))
+                    .is_lt(),
             };
             if replace {
                 canonical_overlap_winner.insert(tid, (rank_key, idx));
@@ -1212,8 +1212,12 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 .get(&tender_id)
                 .is_some_and(|&(_, winner_idx)| winner_idx == idx);
 
-        let electoral_inr =
-            first_num(rec, &["electoral_bond_inr", "political_disclosure_inr"], 0.0).max(0.0);
+        let electoral_inr = first_num(
+            rec,
+            &["electoral_bond_inr", "political_disclosure_inr"],
+            0.0,
+        )
+        .max(0.0);
         let disc_dt = parse_date(
             rec.get("disclosure_date")
                 .or_else(|| rec.get("bond_purchase_date")),
@@ -1324,10 +1328,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "electoral_disclosure_inr".into(),
             json!(round_dp(electoral_inr, 2)),
         );
-        metrics.insert(
-            "days_between_disclosure_and_award".into(),
-            json!(days_gap),
-        );
+        metrics.insert("days_between_disclosure_and_award".into(), json!(days_gap));
         metrics.insert("disclosure_only".into(), json!(true));
 
         let mut cit_extra = Map::new();
@@ -1462,25 +1463,48 @@ mod tests {
             })),
         ];
         let out = run_m8(&records, &Context::new()).expect("m8");
-        assert!(out.leads.is_empty(), "none of these 3 rows should emit a lead");
-        assert_eq!(out.unevaluable_count, 2, "negative age + unmeasured electoral gap");
-        assert_eq!(out.cleared_count, 1, "NA age without other triggers cleared");
-        assert_eq!(out.engine_meta.get("incompatible_date_count"), Some(&json!(1)));
+        assert!(
+            out.leads.is_empty(),
+            "none of these 3 rows should emit a lead"
+        );
+        assert_eq!(
+            out.unevaluable_count, 2,
+            "negative age + unmeasured electoral gap"
+        );
+        assert_eq!(
+            out.cleared_count, 1,
+            "NA age without other triggers cleared"
+        );
+        assert_eq!(
+            out.engine_meta.get("incompatible_date_count"),
+            Some(&json!(1))
+        );
     }
 
     #[test]
     fn case_insensitive_vendor_no_self_overlap_and_order_independent_dedup() {
         // Same vendor with different casing must NOT self-overlap
         let self_recs = vec![
-            rec(json!({"tender_id": "T-SELF", "vendor_name": "ABC Ltd", "director_dins": "00112233", "award_value_inr": 10_000_000.0})),
-            rec(json!({"tender_id": "T-SELF", "vendor_name": "abc  ltd", "director_dins": "00112233", "award_value_inr": 10_000_000.0})),
+            rec(
+                json!({"tender_id": "T-SELF", "vendor_name": "ABC Ltd", "director_dins": "00112233", "award_value_inr": 10_000_000.0}),
+            ),
+            rec(
+                json!({"tender_id": "T-SELF", "vendor_name": "abc  ltd", "director_dins": "00112233", "award_value_inr": 10_000_000.0}),
+            ),
         ];
         let self_out = run_m8(&self_recs, &Context::new()).expect("m8 self");
-        assert!(self_out.leads.is_empty(), "same vendor in different casing must not self-overlap");
+        assert!(
+            self_out.leads.is_empty(),
+            "same vendor in different casing must not self-overlap"
+        );
 
         // Distinct vendors sharing DIN -> single canonical lead independent of row order
-        let row_small = rec(json!({"tender_id": "T-OVL", "buyer_name": "PWD", "vendor_name": "Bidder Small", "director_dins": "00998877", "award_value_inr": 5_000_000.0}));
-        let row_big = rec(json!({"tender_id": "T-OVL", "buyer_name": "PWD", "vendor_name": "Bidder Big", "director_dins": "00998877", "award_value_inr": 25_000_000.0}));
+        let row_small = rec(
+            json!({"tender_id": "T-OVL", "buyer_name": "PWD", "vendor_name": "Bidder Small", "director_dins": "00998877", "award_value_inr": 5_000_000.0}),
+        );
+        let row_big = rec(
+            json!({"tender_id": "T-OVL", "buyer_name": "PWD", "vendor_name": "Bidder Big", "director_dins": "00998877", "award_value_inr": 25_000_000.0}),
+        );
 
         let out_ab = run_m8(&[row_small.clone(), row_big.clone()], &Context::new()).expect("ab");
         let out_ba = run_m8(&[row_big, row_small], &Context::new()).expect("ba");

@@ -270,11 +270,7 @@ fn stat_regular_file_size(path: &Path) -> Option<u64> {
     Some(meta.len())
 }
 
-fn read_regular_file_bounded(
-    path: &Path,
-    max_bytes: usize,
-    allow_empty: bool,
-) -> Option<Vec<u8>> {
+fn read_regular_file_bounded(path: &Path, max_bytes: usize, allow_empty: bool) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
@@ -508,7 +504,8 @@ pub(crate) fn read_validated_disk_cache(
         )));
     }
 
-    let Some(cached_bytes) = read_regular_file_bounded(&data_cache, max_download_bytes, false) else {
+    let Some(cached_bytes) = read_regular_file_bounded(&data_cache, max_download_bytes, false)
+    else {
         unlink_quiet(&data_cache);
         unlink_quiet(&meta_cache);
         return Ok(None);
@@ -592,7 +589,12 @@ pub(crate) fn persist_raw_cache_if_clean(
         fetched_at: fetched_at.to_string(),
     };
     if let Ok(meta_payload) = serde_json::to_vec(&meta) {
-        let _ = atomic_write_private(&meta_cache, &meta_payload, &format!("{url_hash}_meta_"), cdir);
+        let _ = atomic_write_private(
+            &meta_cache,
+            &meta_payload,
+            &format!("{url_hash}_meta_"),
+            cdir,
+        );
     }
 }
 
@@ -809,11 +811,8 @@ fn inspect_raw_payload_for_pii(
         }
         "html" | "xml" => scan_text_bytes_for_pii(payload_bytes, true),
         "xlsx" | "zip" => {
-            let mut scan_budget = DecompressionBudget::new(
-                payload_bytes.len(),
-                scan_limit,
-                max_compression_ratio,
-            );
+            let mut scan_budget =
+                DecompressionBudget::new(payload_bytes.len(), scan_limit, max_compression_ratio);
             let Ok(mut archive) = ZipArchive::new(Cursor::new(payload_bytes)) else {
                 return (false, false);
             };
@@ -1032,62 +1031,61 @@ fn parse_archive_member_bytes(
     allow_pdftotext_fallback: Option<bool>,
 ) -> Result<ParsedArchiveMember, ConnectorError> {
     let lower_m = member_name.to_ascii_lowercase();
-    let (mut recs, preview, payload, fmt) = if lower_m.ends_with(".pdf")
-        || inner.starts_with(b"%PDF-")
-    {
-        let (r, p, _) = parse_pdf_bytes(
-            inner,
-            source_ref,
-            max_pdf_pages,
-            max_pdf_chars,
-            allow_pdftotext_fallback,
-        )?;
-        (r, p, None, "pdf".to_string())
-    } else if lower_m.ends_with(".json") {
-        let pj = parse_json_bytes(inner, source_ref, max_parse_rows)?;
-        (pj.records, pj.preview, pj.payload, pj.format)
-    } else if lower_m.ends_with(".jsonl") || lower_m.ends_with(".ndjson") {
-        let (r, p, f) = parse_jsonl_bytes(inner, source_ref, max_parse_rows)?;
-        (r, p, None, f)
-    } else if lower_m.ends_with(".csv") {
-        let (r, p) = parse_csv_bytes(inner, source_ref, max_parse_rows)?;
-        (r, p, None, "csv".to_string())
-    } else if lower_m.ends_with(".html") || lower_m.ends_with(".htm") {
-        if extract_html_text {
-            let visible = extract_html_visible_text(inner, max_pdf_chars);
-            let mut rec = Map::new();
-            rec.insert("page".into(), Value::Number(1u64.into()));
-            rec.insert("raw_text".into(), Value::String(visible.clone()));
-            rec.insert("source_ref".into(), Value::String(source_ref.to_string()));
-            rec.insert(
-                "source_url".into(),
-                Value::String(if is_http_url(source_ref) {
-                    source_ref.to_string()
-                } else {
-                    String::new()
-                }),
-            );
-            rec.insert("source_format".into(), Value::String("html".into()));
-            rec.insert(
-                "jurisdiction".into(),
-                Value::String(infer_ocds_jurisdiction(source_ref, None)),
-            );
-            let prev = truncate_chars(&visible, 65_536);
-            (vec![rec], prev, None, "html".to_string())
-        } else {
-            let (r, p, f) = parse_html_bytes(inner, source_ref, max_parse_rows)?;
+    let (mut recs, preview, payload, fmt) =
+        if lower_m.ends_with(".pdf") || inner.starts_with(b"%PDF-") {
+            let (r, p, _) = parse_pdf_bytes(
+                inner,
+                source_ref,
+                max_pdf_pages,
+                max_pdf_chars,
+                allow_pdftotext_fallback,
+            )?;
+            (r, p, None, "pdf".to_string())
+        } else if lower_m.ends_with(".json") {
+            let pj = parse_json_bytes(inner, source_ref, max_parse_rows)?;
+            (pj.records, pj.preview, pj.payload, pj.format)
+        } else if lower_m.ends_with(".jsonl") || lower_m.ends_with(".ndjson") {
+            let (r, p, f) = parse_jsonl_bytes(inner, source_ref, max_parse_rows)?;
             (r, p, None, f)
-        }
-    } else {
-        let raw_txt = decode_utf8_sig_lossy(inner);
-        let prev = truncate_chars(&raw_txt, 65_536);
-        let mut rec = Map::new();
-        rec.insert("raw_text".into(), Value::String(raw_txt));
-        rec.insert("page".into(), Value::Number(1u64.into()));
-        rec.insert("source_ref".into(), Value::String(source_ref.to_string()));
-        rec.insert("source_format".into(), Value::String("txt".into()));
-        (vec![rec], prev, None, "txt".to_string())
-    };
+        } else if lower_m.ends_with(".csv") {
+            let (r, p) = parse_csv_bytes(inner, source_ref, max_parse_rows)?;
+            (r, p, None, "csv".to_string())
+        } else if lower_m.ends_with(".html") || lower_m.ends_with(".htm") {
+            if extract_html_text {
+                let visible = extract_html_visible_text(inner, max_pdf_chars);
+                let mut rec = Map::new();
+                rec.insert("page".into(), Value::Number(1u64.into()));
+                rec.insert("raw_text".into(), Value::String(visible.clone()));
+                rec.insert("source_ref".into(), Value::String(source_ref.to_string()));
+                rec.insert(
+                    "source_url".into(),
+                    Value::String(if is_http_url(source_ref) {
+                        source_ref.to_string()
+                    } else {
+                        String::new()
+                    }),
+                );
+                rec.insert("source_format".into(), Value::String("html".into()));
+                rec.insert(
+                    "jurisdiction".into(),
+                    Value::String(infer_ocds_jurisdiction(source_ref, None)),
+                );
+                let prev = truncate_chars(&visible, 65_536);
+                (vec![rec], prev, None, "html".to_string())
+            } else {
+                let (r, p, f) = parse_html_bytes(inner, source_ref, max_parse_rows)?;
+                (r, p, None, f)
+            }
+        } else {
+            let raw_txt = decode_utf8_sig_lossy(inner);
+            let prev = truncate_chars(&raw_txt, 65_536);
+            let mut rec = Map::new();
+            rec.insert("raw_text".into(), Value::String(raw_txt));
+            rec.insert("page".into(), Value::Number(1u64.into()));
+            rec.insert("source_ref".into(), Value::String(source_ref.to_string()));
+            rec.insert("source_format".into(), Value::String("txt".into()));
+            (vec![rec], prev, None, "txt".to_string())
+        };
 
     for r in &mut recs {
         r.entry("archive_member".to_string())
@@ -2018,10 +2016,13 @@ fn resolve_provenance(
     let mut inferred_mirror: Option<String> = None;
 
     if is_github && path_lower.starts_with("/civicdatalab/assam-tenders-data/") {
-        inferred_publisher = Some("Finance Department, Government of Assam (assamtenders.gov.in)".into());
+        inferred_publisher =
+            Some("Finance Department, Government of Assam (assamtenders.gov.in)".into());
         inferred_landing = Some("https://assam.open-contracting.in/datasets".into());
         inferred_mirror = Some("CivicDataLab GitHub Mirror".into());
-    } else if is_github && path_lower.starts_with("/civicdatalab/himachal-pradesh-health-procurement-ocds/") {
+    } else if is_github
+        && path_lower.starts_with("/civicdatalab/himachal-pradesh-health-procurement-ocds/")
+    {
         inferred_publisher = Some("Government of Himachal Pradesh (hptenders.gov.in)".into());
         inferred_landing = Some("https://hptenders.gov.in".into());
         inferred_mirror = Some("CivicDataLab GitHub Mirror".into());
@@ -2043,7 +2044,8 @@ fn resolve_provenance(
         inferred_publisher = Some("Controller General of Accounts, Ministry of Finance".into());
         inferred_landing = Some(source_ref.to_string());
     } else if is_github && path_lower.starts_with("/saisantoshv3/electoral_bonds/") {
-        inferred_publisher = Some("Election Commission of India / State Bank of India (SC WP(C) 880/2017)".into());
+        inferred_publisher =
+            Some("Election Commission of India / State Bank of India (SC WP(C) 880/2017)".into());
         inferred_landing = Some("https://www.eci.gov.in".into());
         inferred_mirror = Some("GitHub Mirror (saisantoshv3/electoral_bonds)".into());
     } else if is_github && path_lower.starts_with("/spfrantz/mca-csr-scraper/") {
@@ -2051,7 +2053,9 @@ fn resolve_provenance(
         inferred_landing = Some("https://www.csr.gov.in".into());
         inferred_mirror = Some("GitHub Mirror (spfrantz/MCA-CSR-Scraper)".into());
     } else if is_github && path_lower.starts_with("/aditya-kr86/pmgsy_multiclass_ml/") {
-        inferred_publisher = Some("National Rural Infrastructure Development Agency (PMGSY OMMAS / data.gov.in)".into());
+        inferred_publisher = Some(
+            "National Rural Infrastructure Development Agency (PMGSY OMMAS / data.gov.in)".into(),
+        );
         inferred_landing = Some("https://ommas.nic.in".into());
         inferred_mirror = Some("GitHub Mirror (aditya-kr86/PMGSY_Multiclass_ML)".into());
     } else if is_github && path_lower.starts_with("/arpita-deb/nrega-data-analysis/") {
@@ -2059,11 +2063,13 @@ fn resolve_provenance(
         inferred_landing = Some("https://nrega.nic.in".into());
         inferred_mirror = Some("GitHub Mirror (Arpita-deb/NREGA-Data-Analysis)".into());
     } else if is_github && path_lower.starts_with("/vonter/india-mplads-works/") {
-        inferred_publisher = Some("Ministry of Statistics & Programme Implementation (MPLADS)".into());
+        inferred_publisher =
+            Some("Ministry of Statistics & Programme Implementation (MPLADS)".into());
         inferred_landing = Some("https://mplads.mospi.gov.in".into());
         inferred_mirror = Some("GitHub Mirror (Vonter/india-mplads-works)".into());
     } else if is_github && path_lower.starts_with("/varnasr/policystack/") {
-        inferred_publisher = Some("Union Budget / Ministry of Finance (unverified third-party mirror)".into());
+        inferred_publisher =
+            Some("Union Budget / Ministry of Finance (unverified third-party mirror)".into());
         inferred_landing = Some("https://indiabudget.gov.in".into());
         inferred_mirror = Some("GitHub Mirror (Varnasr/PolicyStack)".into());
     } else if host_matches(&host, "sansad.in") || host_matches(&host, "rajyasabha.digital") {
@@ -2079,7 +2085,8 @@ fn resolve_provenance(
         inferred_publisher = Some("Staff Selection Commission (SSC), Government of India".into());
         inferred_landing = Some(source_ref.to_string());
     } else if host_matches(&host, "natboard.edu.in") {
-        inferred_publisher = Some("National Board of Examinations in Medical Sciences (NBEMS)".into());
+        inferred_publisher =
+            Some("National Board of Examinations in Medical Sciences (NBEMS)".into());
         inferred_landing = Some(source_ref.to_string());
     } else if host_matches(&host, "cbse.gov.in") {
         inferred_publisher = Some("Central Board of Secondary Education (CBSE)".into());
@@ -2091,11 +2098,13 @@ fn resolve_provenance(
         inferred_publisher = Some("PRS Legislative Research (Parliamentary Records)".into());
         inferred_landing = Some(source_ref.to_string());
     } else if host == "indian-supreme-court-judgments.s3.amazonaws.com" {
-        inferred_publisher = Some("Supreme Court of India (eSCR Official Judgments Archive)".into());
+        inferred_publisher =
+            Some("Supreme Court of India (eSCR Official Judgments Archive)".into());
         inferred_landing = Some("https://judgments.ecourts.gov.in/".into());
         inferred_mirror = Some("AWS Open Data Registry (indian-supreme-court-judgments)".into());
     } else if host == "indian-high-court-judgments.s3.amazonaws.com" {
-        inferred_publisher = Some("High Courts of India (eCourts Official Judgments Archive)".into());
+        inferred_publisher =
+            Some("High Courts of India (eCourts Official Judgments Archive)".into());
         inferred_landing = Some("https://judgments.ecourts.gov.in/".into());
         inferred_mirror = Some("AWS Open Data Registry (indian-high-court-judgments)".into());
     } else if host_matches(&host, "sci.gov.in") {
@@ -2108,16 +2117,20 @@ fn resolve_provenance(
         inferred_publisher = Some("National Legal Services Authority (NALSA)".into());
         inferred_landing = Some("https://nalsa.gov.in/".into());
     } else if host == "cdnbbsr.s3waas.gov.in" {
-        inferred_publisher = Some("National Informatics Centre (S3WaaS Official Government Document Repository)".into());
+        inferred_publisher = Some(
+            "National Informatics Centre (S3WaaS Official Government Document Repository)".into(),
+        );
         inferred_landing = Some(source_ref.to_string());
     } else if host_matches(&host, "mha.gov.in") {
         inferred_publisher = Some("Ministry of Home Affairs, Government of India".into());
         inferred_landing = Some("https://www.mha.gov.in/".into());
     } else if host_matches(&host, "doj.gov.in") {
-        inferred_publisher = Some("Department of Justice, Ministry of Law and Justice, Government of India".into());
+        inferred_publisher =
+            Some("Department of Justice, Ministry of Law and Justice, Government of India".into());
         inferred_landing = Some("https://doj.gov.in/".into());
     } else if host_matches(&host, "eprisons.nic.in") {
-        inferred_publisher = Some("ePrisons National Portal, NIC / Ministry of Home Affairs".into());
+        inferred_publisher =
+            Some("ePrisons National Portal, NIC / Ministry of Home Affairs".into());
         inferred_landing = Some("https://eprisons.nic.in/".into());
     } else if host_matches(&host, "rbi.org.in") {
         inferred_publisher = Some("Reserve Bank of India".into());
@@ -2137,17 +2150,20 @@ fn resolve_provenance(
         inferred_landing = Some("https://data.open-contracting.org".into());
         inferred_mirror = Some("Open Contracting Partnership Data Registry".into());
     } else if is_github && path_lower.starts_with("/civicdatalab/flood-data-ecosystem-") {
-        inferred_publisher = Some("State e-Procurement Portal (CivicDataLab IDS-DRR Open Data)".into());
+        inferred_publisher =
+            Some("State e-Procurement Portal (CivicDataLab IDS-DRR Open Data)".into());
         inferred_landing = Some("https://github.com/CivicDataLab".into());
         inferred_mirror = Some("GitHub Mirror (CivicDataLab IDS-DRR)".into());
     } else if host_matches(&host, "data.gov.in") {
         inferred_publisher = Some("Open Government Data (OGD) Platform India, NIC".into());
         inferred_landing = Some("https://data.gov.in".into());
     } else if host_matches(&host, "gem.gov.in") {
-        inferred_publisher = Some("Government e-Marketplace (GeM), Ministry of Commerce & Industry".into());
+        inferred_publisher =
+            Some("Government e-Marketplace (GeM), Ministry of Commerce & Industry".into());
         inferred_landing = Some("https://gem.gov.in".into());
     } else if host_matches(&host, "eprocure.gov.in") || host_matches(&host, "etenders.gov.in") {
-        inferred_publisher = Some("Central Public Procurement Portal (CPPP), NIC / Ministry of Finance".into());
+        inferred_publisher =
+            Some("Central Public Procurement Portal (CPPP), NIC / Ministry of Finance".into());
         inferred_landing = Some(format!("https://{host}"));
     } else if host_matches(&host, "worldbank.org") {
         inferred_publisher = Some("Indian Government (World Bank–assisted projects)".into());
@@ -2231,7 +2247,10 @@ fn resolve_provenance(
     );
     prov.insert(
         "mirror_name".into(),
-        mirror_name.clone().map(Value::String).unwrap_or(Value::Null),
+        mirror_name
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
     );
     prov.insert(
         "retrieval_url".into(),
@@ -2302,11 +2321,13 @@ fn process_primary_bytes(
     let ctx = &opts.context;
     let max_decompressed_bytes = clamp_usize_cap(
         ctx.get("max_decompressed_bytes"),
-        opts.max_decompressed_bytes.min(DEFAULT_MAX_DECOMPRESSED_BYTES),
+        opts.max_decompressed_bytes
+            .min(DEFAULT_MAX_DECOMPRESSED_BYTES),
     );
     let max_compression_ratio = clamp_f64_cap(
         ctx.get("max_compression_ratio"),
-        opts.max_compression_ratio.min(DEFAULT_MAX_COMPRESSION_RATIO),
+        opts.max_compression_ratio
+            .min(DEFAULT_MAX_COMPRESSION_RATIO),
     );
     let max_zip_members = clamp_usize_cap(
         ctx.get("max_zip_members"),
@@ -2364,7 +2385,12 @@ fn process_primary_bytes(
                 canonical_url_hint = final_url.to_string();
             }
         } else {
-            for hint_key in ["retrieval_url", "source_url", "dataset_url", "source_landing_page"] {
+            for hint_key in [
+                "retrieval_url",
+                "source_url",
+                "dataset_url",
+                "source_landing_page",
+            ] {
                 let cand = val_to_str(ctx.get(hint_key));
                 if !cand.is_empty() && is_http_url(&cand) {
                     canonical_url_hint = cand;
@@ -2406,9 +2432,7 @@ fn process_primary_bytes(
                 .filter(|s| !s.is_empty())
         }
     };
-    let wants_html_visible_text = ctx
-        .get("sovereign_lies")
-        .is_some_and(Value::is_object)
+    let wants_html_visible_text = ctx.get("sovereign_lies").is_some_and(Value::is_object)
         || ctx
             .get("auditing_government_exams")
             .is_some_and(Value::is_object)
@@ -2450,13 +2474,8 @@ fn process_primary_bytes(
                 String::new()
             }
         });
-        let mut inner_fmt = infer_format_with_override(
-            &decompressed,
-            &inner_ref,
-            None,
-            "",
-            &inner_hint,
-        );
+        let mut inner_fmt =
+            infer_format_with_override(&decompressed, &inner_ref, None, "", &inner_hint);
         if inner_fmt == "gzip" {
             let head = decode_utf8_sig_lossy(&decompressed[..decompressed.len().min(2048)]);
             let trimmed = head.trim_start();
@@ -2553,7 +2572,10 @@ pub fn load_dataset_from_bytes(
     )?;
 
     let scrubbed_records = apply_context_filters(processed.records, &opts.context);
-    let is_demo = detect_demo_sample(&processed.raw_text_unscrubbed, processed.parsed_json.as_ref());
+    let is_demo = detect_demo_sample(
+        &processed.raw_text_unscrubbed,
+        processed.parsed_json.as_ref(),
+    );
     let prov_ref = if !is_remote && !processed.canonical_url_hint.is_empty() {
         processed.parse_source_ref.as_str()
     } else {
@@ -2616,9 +2638,13 @@ where
     let source_ref = source.trim();
     let ctx = &opts.context;
 
-    let env_cache = std::env::var("AIWATCHDOGS_ENABLE_RAW_CACHE").ok().as_deref() == Some("1");
+    let env_cache = std::env::var("AIWATCHDOGS_ENABLE_RAW_CACHE")
+        .ok()
+        .as_deref()
+        == Some("1");
     let ctx_use_cache = ctx.get("use_cache") == Some(&Value::Bool(true));
-    let resolved_use_cache = opts.use_cache || env_cache || (opts.allow_local_files && ctx_use_cache);
+    let resolved_use_cache =
+        opts.use_cache || env_cache || (opts.allow_local_files && ctx_use_cache);
     let cache_enabled = resolved_use_cache && !cache_disabled_by_env();
     let cdir = resolve_cache_dir(opts.cache_dir.as_deref());
 
@@ -2628,11 +2654,13 @@ where
     );
     let max_decompressed_bytes = clamp_usize_cap(
         ctx.get("max_decompressed_bytes"),
-        opts.max_decompressed_bytes.min(DEFAULT_MAX_DECOMPRESSED_BYTES),
+        opts.max_decompressed_bytes
+            .min(DEFAULT_MAX_DECOMPRESSED_BYTES),
     );
     let max_compression_ratio = clamp_f64_cap(
         ctx.get("max_compression_ratio"),
-        opts.max_compression_ratio.min(DEFAULT_MAX_COMPRESSION_RATIO),
+        opts.max_compression_ratio
+            .min(DEFAULT_MAX_COMPRESSION_RATIO),
     );
     let max_zip_members = clamp_usize_cap(
         ctx.get("max_zip_members"),
@@ -2698,9 +2726,11 @@ where
 
         let mut cached_hit: Option<CachedArtifact> = None;
         if cache_enabled {
-            if let Some(hit) =
-                read_pinned_mem_cache(source_ref, resolved_expected_sha.as_deref(), max_download_bytes)?
-            {
+            if let Some(hit) = read_pinned_mem_cache(
+                source_ref,
+                resolved_expected_sha.as_deref(),
+                max_download_bytes,
+            )? {
                 cached_hit = Some(hit);
             } else if let Some(hit) = read_validated_disk_cache(
                 source_ref,
@@ -3021,7 +3051,10 @@ where
             }
             for mut r in sec_ds.records {
                 r.insert("document".into(), Value::String("secondary".into()));
-                r.insert("secondary_sha256".into(), Value::String(sec_ds.sha256.clone()));
+                r.insert(
+                    "secondary_sha256".into(),
+                    Value::String(sec_ds.sha256.clone()),
+                );
                 records.push(r);
             }
         } else if ctx.get("sovereign_lies").is_some_and(Value::is_object)
@@ -3035,22 +3068,27 @@ where
             }
             for mut r in sec_ds.records {
                 r.insert("document".into(), Value::String("secondary".into()));
-                r.insert("secondary_sha256".into(), Value::String(sec_ds.sha256.clone()));
-                r.insert("secondary_format".into(), Value::String(sec_ds.format.clone()));
+                r.insert(
+                    "secondary_sha256".into(),
+                    Value::String(sec_ds.sha256.clone()),
+                );
+                r.insert(
+                    "secondary_format".into(),
+                    Value::String(sec_ds.format.clone()),
+                );
                 records.push(r);
             }
         } else {
-            records = join_secondary_records(
-                records,
-                &sec_ds.records,
-                &secondary_ref,
-                &sec_ds.sha256,
-            );
+            records =
+                join_secondary_records(records, &sec_ds.records, &secondary_ref, &sec_ds.sha256);
         }
     }
 
     let scrubbed_records = apply_context_filters(records, ctx);
-    let is_demo = detect_demo_sample(&processed.raw_text_unscrubbed, processed.parsed_json.as_ref());
+    let is_demo = detect_demo_sample(
+        &processed.raw_text_unscrubbed,
+        processed.parsed_json.as_ref(),
+    );
 
     let mut combined_redactions = Vec::new();
     let mut seen_tags: HashSet<String> = HashSet::new();
@@ -3276,16 +3314,16 @@ mod tests {
 
         let mut ctx = Map::new();
         ctx.insert("max_rows".into(), json!(1));
-            let opts = LoadDatasetOptions {
-                expected_sha256: Some(digest.clone()),
-                use_cache: true,
-                cache_dir: Some(cdir.clone()),
-                context: ctx,
-                allow_private_urls: true,
-                require_https: false,
-                min_request_interval: Duration::ZERO,
-                ..Default::default()
-            };
+        let opts = LoadDatasetOptions {
+            expected_sha256: Some(digest.clone()),
+            use_cache: true,
+            cache_dir: Some(cdir.clone()),
+            context: ctx,
+            allow_private_urls: true,
+            require_https: false,
+            min_request_interval: Duration::ZERO,
+            ..Default::default()
+        };
 
         let ds = load_dataset(&url, &opts).await.expect("load ok");
         assert_eq!(ds.records.len(), 1);
@@ -3408,8 +3446,18 @@ mod tests {
         let redir_url = "https://other.example.org/final.csv";
         let now = utc_now_iso();
 
-        persist_raw_cache_if_clean(orig_url, body, "text/csv", &digest, &now, false, redir_url, &cdir);
-        store_pinned_mem_cache(orig_url, Some(&digest), body, "text/csv", &now, false, redir_url);
+        persist_raw_cache_if_clean(
+            orig_url, body, "text/csv", &digest, &now, false, redir_url, &cdir,
+        );
+        store_pinned_mem_cache(
+            orig_url,
+            Some(&digest),
+            body,
+            "text/csv",
+            &now,
+            false,
+            redir_url,
+        );
 
         // 1. Revalidates final_url on cache hit!
         let opts_val = LoadDatasetOptions {
@@ -3432,8 +3480,8 @@ mod tests {
         let err_disk = read_validated_disk_cache(orig_url, Some(&digest), 10, &cdir)
             .expect_err("smaller cap must error");
         assert!(matches!(err_disk, ConnectorError::SizeLimitExceeded(_)));
-        let err_mem = read_pinned_mem_cache(orig_url, Some(&digest), 10)
-            .expect_err("smaller cap must error");
+        let err_mem =
+            read_pinned_mem_cache(orig_url, Some(&digest), 10).expect_err("smaller cap must error");
         assert!(matches!(err_mem, ConnectorError::SizeLimitExceeded(_)));
 
         let url_hash = compute_sha256(orig_url.as_bytes());
@@ -3458,7 +3506,8 @@ mod tests {
         let mut zcur = Cursor::new(Vec::new());
         {
             let mut zw = zip::ZipWriter::new(&mut zcur);
-            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
             zw.start_file("data.csv", opts).unwrap();
             zw.write_all(inner.as_bytes()).unwrap();
             zw.finish().unwrap();
@@ -3619,7 +3668,10 @@ mod tests {
         assert_eq!(ds.secondary_digest_verified, Some(true));
         assert_eq!(ds.records.len(), 3);
         // Row 0: unambiguous normalized name match (never copies CSR CIN into primary `cin`)
-        assert_eq!(ds.records[0].get("join_basis"), Some(&json!("normalized_name")));
+        assert_eq!(
+            ds.records[0].get("join_basis"),
+            Some(&json!("normalized_name"))
+        );
         assert_eq!(ds.records[0].get("join_ambiguous"), Some(&json!(false)));
         assert_eq!(
             ds.records[0].get("matched_csr_cin"),
@@ -3627,7 +3679,10 @@ mod tests {
         );
         // Row 1: exact CIN match
         assert_eq!(ds.records[1].get("join_basis"), Some(&json!("exact_cin")));
-        assert_eq!(ds.records[1].get("exact_identifier_verified"), Some(&json!(true)));
+        assert_eq!(
+            ds.records[1].get("exact_identifier_verified"),
+            Some(&json!(true))
+        );
         // Row 2: ambiguous normalized name preserved explicitly
         assert_eq!(ds.records[2].get("join_ambiguous"), Some(&json!(true)));
         assert_eq!(ds.records[2].get("join_candidate_count"), Some(&json!(2)));
@@ -3709,16 +3764,16 @@ mod tests {
             );
 
             // SHA-256-pinned read intentionally bypasses TTL
-            let pinned_hit = read_validated_disk_cache(&url, Some(&sha), 10_000, &cdir)
-                .expect("pinned read ok");
+            let pinned_hit =
+                read_validated_disk_cache(&url, Some(&sha), 10_000, &cdir).expect("pinned read ok");
             assert!(
                 pinned_hit.is_some(),
                 "pinned entry should still hit for {label}"
             );
 
             // Unpinned read MUST fail closed and evict both files!
-            let unpinned = read_validated_disk_cache(&url, None, 10_000, &cdir)
-                .expect("unpinned read ok");
+            let unpinned =
+                read_validated_disk_cache(&url, None, 10_000, &cdir).expect("unpinned read ok");
             assert!(
                 unpinned.is_none(),
                 "unpinned entry with {label} fetched_at MUST fail closed"

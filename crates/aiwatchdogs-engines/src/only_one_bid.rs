@@ -41,8 +41,9 @@ pub const EXEMPT_OVERRIDE_SHARE_PCT: f64 = 40.0;
 pub const PROCESS_GAP_MIN_VALUE_INR: f64 = 2_500_000.0;
 pub const PROCESS_GAP_14D_MIN_VALUE_INR: f64 = 5_000_000.0;
 
-static FY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:FY)?(20\d{2})(?:-(\d{2}))?$").expect("valid static regex"));
+static FY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:FY)?(20\d{2})(?:-(\d{2}))?$").expect("valid static regex")
+});
 static FY_FULL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:FY)?(20\d{2})[-/](20\d{2})$").expect("valid static regex")
 });
@@ -298,7 +299,13 @@ fn default_field_fallbacks(logical_key: &str) -> &'static [&'static str] {
             "tenderclassification/description",
             "tender/classification/description",
         ],
-        "status" => &["Status", "status", "Bid Status", "bid_status", "tender_status"],
+        "status" => &[
+            "Status",
+            "status",
+            "Bid Status",
+            "bid_status",
+            "tender_status",
+        ],
         "record_url" => &["record_url", "tender_url", "award_url", "source_url", "url"],
         "fiscal_year" => &["fiscal_year", "fy", "financial_year"],
         "jurisdiction" => &["jurisdiction", "state", "region"],
@@ -479,7 +486,14 @@ pub fn normalize_entity_name(name: &str) -> String {
     if raw.is_empty()
         || matches!(
             raw.as_str(),
-            "na" | "n/a" | "none" | "null" | "--" | "-" | "unspecified" | "unknown" | "unspecified vendor"
+            "na" | "n/a"
+                | "none"
+                | "null"
+                | "--"
+                | "-"
+                | "unspecified"
+                | "unknown"
+                | "unspecified vendor"
         )
     {
         return String::new();
@@ -774,9 +788,7 @@ fn inspect_raw_bids_qualification(rec: &Record) -> (Option<i64>, bool) {
             .get("status")
             .or_else(|| obj.get("qualification_status"))
             .or_else(|| obj.get("evaluation_status"));
-        let status = clean_text(status_raw, 40)
-            .to_lowercase()
-            .replace(' ', "_");
+        let status = clean_text(status_raw, 40).to_lowercase().replace(' ', "_");
         if QUALIFIED_BID_STATUSES.contains(&status.as_str()) {
             qualified += 1;
         } else if DISQUALIFIED_BID_STATUSES.contains(&status.as_str()) {
@@ -873,10 +885,7 @@ fn extract_award_entries_and_suppliers(
                 continue;
             };
             saw_raw_awards += 1;
-            let awd_status = clean_text(
-                awd.get("status").or_else(|| awd.get("award_status")),
-                80,
-            );
+            let awd_status = clean_text(awd.get("status").or_else(|| awd.get("award_status")), 80);
             if is_inactive_award_status(&awd_status) {
                 excluded_inactive_awards += 1;
                 continue;
@@ -899,9 +908,8 @@ fn extract_award_entries_and_suppliers(
             let (awd_amt, awd_curr) = match awd.get("value") {
                 Some(Value::Object(vobj)) => {
                     let amt = parse_float_opt(vobj.get("amount"));
-                    let curr = normalize_currency(
-                        vobj.get("currency").or_else(|| awd.get("currency")),
-                    );
+                    let curr =
+                        normalize_currency(vobj.get("currency").or_else(|| awd.get("currency")));
                     let curr = if curr.is_empty() {
                         fallback_award_currency.to_string()
                     } else {
@@ -1185,15 +1193,21 @@ fn extract_row(
     let est_non_inr = is_non_inr_currency(&estimate_currency);
     let est_val = if est_non_inr { None } else { raw_est_val };
 
-    let (awards_list, all_suppliers, supplier_values_inr, award_val, award_non_inr, awards_filtered) =
-        extract_award_entries_and_suppliers(
-            rec,
-            &winner_name,
-            raw_award_val,
-            &award_currency,
-            row_index,
-            &lot_id,
-        );
+    let (
+        awards_list,
+        all_suppliers,
+        supplier_values_inr,
+        award_val,
+        award_non_inr,
+        awards_filtered,
+    ) = extract_award_entries_and_suppliers(
+        rec,
+        &winner_name,
+        raw_award_val,
+        &award_currency,
+        row_index,
+        &lot_id,
+    );
     let non_inr_excluded = (award_non_inr && raw_award_val.is_some())
         || (est_non_inr && raw_est_val.is_some())
         || (award_non_inr && award_val.is_none());
@@ -1218,8 +1232,8 @@ fn extract_row(
     let close_dt = parse_date(get_field(rec, "close_date", field_map));
     let award_dt = parse_date(get_field(rec, "award_date", field_map));
 
-    let raw_window = parse_int_strict(get_field(rec, "bid_window_days", field_map))
-        .filter(|&d| d >= 0);
+    let raw_window =
+        parse_int_strict(get_field(rec, "bid_window_days", field_map)).filter(|&d| d >= 0);
     let bid_window_days = if let (Some(p), Some(c)) = (pub_dt, close_dt) {
         if c < p {
             None
@@ -1359,10 +1373,7 @@ fn detect_exemption(row: &ExtractedRow) -> (&'static str, String) {
             "PAC/OEM exemption"
         };
         let neut = neutralize_external_text(basis);
-        return (
-            "documented_pac_oem",
-            neut.chars().take(160).collect(),
-        );
+        return ("documented_pac_oem", neut.chars().take(160).collect());
     }
 
     if DIRECT_METHOD_RE.is_match(&row.procurement_method)
@@ -1516,7 +1527,9 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
         av
     };
 
-    let est_val = primary.tender_estimate_inr.or(secondary.tender_estimate_inr);
+    let est_val = primary
+        .tender_estimate_inr
+        .or(secondary.tender_estimate_inr);
     let (value_inr, amount_type) = if let Some(av) = award_val {
         (Some(av), "award_value".to_string())
     } else if let Some(ev) = est_val {
@@ -1704,7 +1717,8 @@ fn locate_target_row<'a>(
         false
     };
 
-    let primary_rows: Vec<&ExtractedRow> = rows.iter().filter(|r| r.doc_role != "secondary").collect();
+    let primary_rows: Vec<&ExtractedRow> =
+        rows.iter().filter(|r| r.doc_role != "secondary").collect();
     let secondary_rows: Vec<&ExtractedRow> =
         rows.iter().filter(|r| r.doc_role == "secondary").collect();
 
@@ -1745,8 +1759,16 @@ fn compute_consecutive_streak(stream_rows: &[&ExtractedRow], winner_key: &str) -
     let far_future = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap_or(NaiveDate::MAX);
     let mut ordered = stream_rows.to_vec();
     ordered.sort_by(|a, b| {
-        let da = a.award_date.or(a.publish_date).or(a.close_date).unwrap_or(far_future);
-        let db = b.award_date.or(b.publish_date).or(b.close_date).unwrap_or(far_future);
+        let da = a
+            .award_date
+            .or(a.publish_date)
+            .or(a.close_date)
+            .unwrap_or(far_future);
+        let db = b
+            .award_date
+            .or(b.publish_date)
+            .or(b.close_date)
+            .unwrap_or(far_future);
         da.cmp(&db)
             .then_with(|| a.row_index.cmp(&b.row_index))
             .then_with(|| a.dedup_key.cmp(&b.dedup_key))
@@ -1884,7 +1906,10 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let spec_authority = clean_text(spec.get("authority"), 200);
     let authority_key = clean_text(spec.get("authority_key"), 80);
-    let spec_fy = normalize_fy(spec.get("fiscal_year").or_else(|| ctx.get("fiscal_year")), None);
+    let spec_fy = normalize_fy(
+        spec.get("fiscal_year").or_else(|| ctx.get("fiscal_year")),
+        None,
+    );
     let empty_map = Map::new();
     let selector = spec
         .get("record_selector")
@@ -1894,7 +1919,9 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .get("cohort_filter")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let status_equals = val_to_str(cohort_filter.get("status_equals")).trim().to_string();
+    let status_equals = val_to_str(cohort_filter.get("status_equals"))
+        .trim()
+        .to_string();
 
     let mut field_map: HashMap<String, Option<String>> = HashMap::new();
     if let Some(raw_fmap) = spec.get("field_map").and_then(Value::as_object) {
@@ -1963,10 +1990,8 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         }
 
-        let suppress_bids = is_gepnic_doc
-            && field_map
-                .get("bid_count")
-                .is_none_or(|opt| opt.is_none());
+        let suppress_bids =
+            is_gepnic_doc && field_map.get("bid_count").is_none_or(|opt| opt.is_none());
 
         extracted.push(extract_row(
             rec,
@@ -1980,9 +2005,8 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     // Deduplicate and cross-enrich primary + secondary shards (and aggregate same-shard multi-lots).
     // Never merge two rows that carry distinct non-empty global OCIDs even when local tender_id matches.
-    let ocids_conflict = |a: &str, b: &str| -> bool {
-        !a.is_empty() && !b.is_empty() && !a.eq_ignore_ascii_case(b)
-    };
+    let ocids_conflict =
+        |a: &str, b: &str| -> bool { !a.is_empty() && !b.is_empty() && !a.eq_ignore_ascii_case(b) };
     let mut deduped_order: Vec<String> = Vec::new();
     let mut deduped_by_key: HashMap<String, ExtractedRow> = HashMap::new();
     let mut ocid_to_key: HashMap<String, String> = HashMap::new();
@@ -2115,7 +2139,9 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let resolved_authority_raw = if !target.buyer_name.is_empty() {
         target.buyer_name.clone()
     } else {
-        let bv = val_to_str(cohort_filter.get("buyer_value")).trim().to_string();
+        let bv = val_to_str(cohort_filter.get("buyer_value"))
+            .trim()
+            .to_string();
         if !bv.is_empty() {
             bv
         } else {
@@ -2474,7 +2500,10 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         } else {
             triggered_rules.push("P7-SINGLE-BID-RECEIVED");
         }
-        if target.bid_window_days.is_some_and(|d| d < SHORT_WINDOW_DAYS) {
+        if target
+            .bid_window_days
+            .is_some_and(|d| d < SHORT_WINDOW_DAYS)
+        {
             triggered_rules.push("P7-SHORT-BID-WINDOW");
         }
         if evaluable_bid_rows.len() >= AUTHORITY_MIN_EVALUABLE_TENDERS
@@ -2543,7 +2572,10 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         } else {
             triggered_rules.push("P7-SINGLE-BID-RECEIVED");
         }
-        if target.bid_window_days.is_some_and(|d| d < SHORT_WINDOW_DAYS) {
+        if target
+            .bid_window_days
+            .is_some_and(|d| d < SHORT_WINDOW_DAYS)
+        {
             triggered_rules.push("P7-SHORT-BID-WINDOW");
         }
         if evaluable_bid_rows.len() >= AUTHORITY_MIN_EVALUABLE_TENDERS
@@ -2560,7 +2592,9 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         {
             Severity::Critical
         } else if target_value >= 10_000_000.0
-            || target.bid_window_days.is_some_and(|d| d < SHORT_WINDOW_DAYS)
+            || target
+                .bid_window_days
+                .is_some_and(|d| d < SHORT_WINDOW_DAYS)
             || (single_bid_mechanism == "single_qualified_after_rejection"
                 && target.bids_received.unwrap_or(0) >= 3)
         {
@@ -2623,7 +2657,9 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     .is_some_and(|d| d < CRITICAL_SHORT_WINDOW_DAYS)
                 && low_competition_for_process_gap)
                 || (target_value >= PROCESS_GAP_14D_MIN_VALUE_INR
-                    && target.bid_window_days.is_some_and(|d| d < SHORT_WINDOW_DAYS)
+                    && target
+                        .bid_window_days
+                        .is_some_and(|d| d < SHORT_WINDOW_DAYS)
                     && low_competition_for_process_gap)))
             || (check_repeat_winner
                 && target.effective_bids.is_none()
@@ -2634,7 +2670,10 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         rule_triggered = "P7-PROCESS-GAP";
         verdict = "flagged_process_gap";
         triggered_rules.push("P7-PROCESS-GAP");
-        if target.bid_window_days.is_some_and(|d| d < SHORT_WINDOW_DAYS) {
+        if target
+            .bid_window_days
+            .is_some_and(|d| d < SHORT_WINDOW_DAYS)
+        {
             triggered_rules.push("P7-SHORT-BID-WINDOW");
         }
         if target.effective_bids.is_none() && winner_total_wins >= REPEAT_WINNER_MIN_WINS {
@@ -2729,7 +2768,10 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     .chars()
     .take(100)
     .collect();
-    let safe_portal: String = neutralize_external_text(&portal).chars().take(100).collect();
+    let safe_portal: String = neutralize_external_text(&portal)
+        .chars()
+        .take(100)
+        .collect();
 
     let is_generic_jur = |j: &str| {
         matches!(
@@ -2860,7 +2902,9 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let mut share_bits: Vec<String> = Vec::new();
     if let Some(sc) = winner_share_by_count_pct {
-        share_bits.push(format!("{sc:.1}% of {authority_awarded_tenders} authority awards"));
+        share_bits.push(format!(
+            "{sc:.1}% of {authority_awarded_tenders} authority awards"
+        ));
     }
     if let Some(sv) = winner_share_by_value_pct {
         share_bits.push(format!("{sv:.1}% by value"));
@@ -3066,7 +3110,9 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     metrics.insert("bid_window_days".into(), json!(target.bid_window_days));
     metrics.insert(
         "publish_date".into(),
-        json!(target.publish_date.map(|d| d.format("%Y-%m-%d").to_string())),
+        json!(target
+            .publish_date
+            .map(|d| d.format("%Y-%m-%d").to_string())),
     );
     metrics.insert(
         "close_date".into(),
@@ -3113,7 +3159,10 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         "winner_share_by_value_pct".into(),
         json!(winner_share_by_value_pct),
     );
-    metrics.insert("consecutive_win_streak".into(), json!(consecutive_win_streak));
+    metrics.insert(
+        "consecutive_win_streak".into(),
+        json!(consecutive_win_streak),
+    );
     metrics.insert(
         "authority_cohort_tenders".into(),
         json!(authority_cohort_tenders),
@@ -3197,7 +3246,8 @@ mod tests {
     }
 
     #[test]
-    fn unknown_bidder_qualification_never_emits_single_bidder_lead_and_zero_qualified_is_unevaluable() {
+    fn unknown_bidder_qualification_never_emits_single_bidder_lead_and_zero_qualified_is_unevaluable(
+    ) {
         // 1) Raw OCDS bids array with 1 valid + 1 unjudged ("submitted") -> qualified_bids=None -> falls back to bids_received=2 -> cleared_competitive!
         let recs_unjudged = vec![rec(json!({
             "tender_id": "T-UNJ",
@@ -3234,7 +3284,10 @@ mod tests {
         assert!(out_zero.leads.is_empty());
         assert_eq!(out_zero.unevaluable_count, 1);
         assert_eq!(out_zero.cleared_count, 0);
-        assert_eq!(out_zero.engine_meta.get("reason"), Some(&json!("zero_qualified_bids")));
+        assert_eq!(
+            out_zero.engine_meta.get("reason"),
+            Some(&json!("zero_qualified_bids"))
+        );
     }
 
     #[test]
@@ -3306,7 +3359,8 @@ mod tests {
     }
 
     #[test]
-    fn cross_shard_exemption_preserved_blank_field_map_no_fallthrough_and_repeat_winner_respects_pac() {
+    fn cross_shard_exemption_preserved_blank_field_map_no_fallthrough_and_repeat_winner_respects_pac(
+    ) {
         // Primary lacks procurement_method (must NOT default to "open" before merge), secondary supplies "direct_exempt" + PAC rationale
         let records = vec![
             rec(json!({
@@ -3332,9 +3386,15 @@ mod tests {
                 "record_selector": {"match_field": "tender_id", "match_value": "T-EX"}
             }));
             let out = run_p7(&records, &ctx).expect("p7 exempt");
-            assert!(out.leads.is_empty(), "mode={mode} should clear PAC/OEM exemption");
+            assert!(
+                out.leads.is_empty(),
+                "mode={mode} should clear PAC/OEM exemption"
+            );
             assert_eq!(out.cleared_count, 1);
-            assert_eq!(out.engine_meta.get("verdict"), Some(&json!("cleared_exempt")));
+            assert_eq!(
+                out.engine_meta.get("verdict"),
+                Some(&json!("cleared_exempt"))
+            );
         }
 
         // Blank field_map column MUST NOT fall through to default bid_count column
@@ -3434,7 +3494,9 @@ mod tests {
             "must NOT sum award_value_inr from a different OCID sharing local tender_id"
         );
         assert_eq!(
-            out_first.leads[0].anomaly_metrics.get("authority_cohort_tenders"),
+            out_first.leads[0]
+                .anomaly_metrics
+                .get("authority_cohort_tenders"),
             Some(&json!(3)),
             "both distinct OCIDs plus NIT-UNIQUE must count as 3 separate tenders"
         );

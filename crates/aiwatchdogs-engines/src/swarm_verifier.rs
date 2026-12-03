@@ -29,7 +29,8 @@ pub const MAX_SOURCE_BYTES: i64 = 100 * 1024 * 1024;
 static SHA256_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").expect("valid SHA256_RE"));
 static HTML_ENTITY_IN_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);").expect("valid HTML_ENTITY_IN_URL_RE")
+    Regex::new(r"&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);")
+        .expect("valid HTML_ENTITY_IN_URL_RE")
 });
 static PINNED_RAW_GHUSER_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^/[^/]+/[^/]+/[0-9a-f]{40}/.+").expect("valid PINNED_RAW_GHUSER_PATH_RE")
@@ -179,7 +180,13 @@ const POLARITY_FLIP_WORDS: &[&str] = &[
     "zero",
 ];
 
-const X1_METRIC_SKIP_KEYS: &[&str] = &["page", "pages", "fiscal_year_start", "fiscal_year_end", "year"];
+const X1_METRIC_SKIP_KEYS: &[&str] = &[
+    "page",
+    "pages",
+    "fiscal_year_start",
+    "fiscal_year_end",
+    "year",
+];
 const X1_QUOTE_SKIP_KEYS: &[&str] = &["evidence_quotes", "citations", "verbatim_quote"];
 const X1_ALLOWED_FINDING_FIELDS: &[&str] = &[
     "title",
@@ -301,7 +308,9 @@ fn canonical_github_host(host: &str) -> String {
 fn decode_url_path(path: &str) -> String {
     let mut decoded = path.to_string();
     for _ in 0..3 {
-        let unq = percent_decode_str(&decoded).decode_utf8_lossy().into_owned();
+        let unq = percent_decode_str(&decoded)
+            .decode_utf8_lossy()
+            .into_owned();
         if unq == decoded {
             break;
         }
@@ -311,11 +320,11 @@ fn decode_url_path(path: &str) -> String {
 }
 
 fn extract_raw_path_and_query(raw: &str) -> (String, String) {
-    let after_scheme = raw
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(raw);
-    let no_frag = after_scheme.split_once('#').map(|(a, _)| a).unwrap_or(after_scheme);
+    let after_scheme = raw.split_once("://").map(|(_, r)| r).unwrap_or(raw);
+    let no_frag = after_scheme
+        .split_once('#')
+        .map(|(a, _)| a)
+        .unwrap_or(after_scheme);
     let (auth_and_path, query) = no_frag.split_once('?').unwrap_or((no_frag, ""));
     let path = auth_and_path
         .find('/')
@@ -374,7 +383,10 @@ fn normalize_domain(raw: &str) -> String {
     if s.contains("://") {
         Url::parse(&s)
             .ok()
-            .and_then(|u| u.host_str().map(|h| h.trim().trim_end_matches('.').to_string()))
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim().trim_end_matches('.').to_string())
+            })
             .unwrap_or_default()
     } else {
         s.split('/')
@@ -504,7 +516,8 @@ pub fn check_official_public_record_url(
     }
     if host == "raw.github.com" {
         return Err(
-            "Use immutable commit-pinned raw.githubusercontent.com URLs, not raw.github.com.".into(),
+            "Use immutable commit-pinned raw.githubusercontent.com URLs, not raw.github.com."
+                .into(),
         );
     }
     if host == "raw.githubusercontent.com"
@@ -518,7 +531,9 @@ pub fn check_official_public_record_url(
     if host == "github.com" || host == "www.github.com" {
         let is_raw_query = raw_query.split('&').any(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            let kd = percent_decode_str(k).decode_utf8_lossy().to_ascii_lowercase();
+            let kd = percent_decode_str(k)
+                .decode_utf8_lossy()
+                .to_ascii_lowercase();
             let vd = percent_decode_str(v)
                 .decode_utf8_lossy()
                 .trim()
@@ -802,7 +817,10 @@ pub fn verify_generalized_reading_agreement(
 
     let row_key = |row: &Map<String, Value>| -> (String, String) {
         let lbl = row.get("label").and_then(Value::as_str).unwrap_or("");
-        let q = row.get("verbatim_quote").and_then(Value::as_str).unwrap_or("");
+        let q = row
+            .get("verbatim_quote")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         (norm_text(lbl), norm_text(q))
     };
 
@@ -962,10 +980,8 @@ pub fn verify_generalized_reading_agreement(
         }
 
         // Compare shared string/null fields
-        let shared_str_keys: BTreeSet<&String> = row1
-            .keys()
-            .filter(|k| row2.contains_key(*k))
-            .collect();
+        let shared_str_keys: BTreeSet<&String> =
+            row1.keys().filter(|k| row2.contains_key(*k)).collect();
         for sk in shared_str_keys {
             if META_SKIP_KEYS.contains(&sk.as_str())
                 || nums1.contains_key(sk)
@@ -975,9 +991,8 @@ pub fn verify_generalized_reading_agreement(
             }
             let v1 = row1.get(sk);
             let v2 = row2.get(sk);
-            let is_str_or_null = |v: Option<&Value>| {
-                matches!(v, None | Some(Value::Null) | Some(Value::String(_)))
-            };
+            let is_str_or_null =
+                |v: Option<&Value>| matches!(v, None | Some(Value::Null) | Some(Value::String(_)));
             if is_str_or_null(v1) && is_str_or_null(v2) {
                 if v1.is_none_or(Value::is_null) && v2.is_none_or(Value::is_null) {
                     continue;
@@ -1032,7 +1047,14 @@ pub fn verify_generalized_reading_agreement(
     );
     checks.insert(
         "field_consistency".into(),
-        Value::String(if consistent_ratio >= 0.75 { "pass" } else { "fail" }.into()),
+        Value::String(
+            if consistent_ratio >= 0.75 {
+                "pass"
+            } else {
+                "fail"
+            }
+            .into(),
+        ),
     );
 
     let mut meta = Map::new();
@@ -1068,7 +1090,11 @@ pub fn verify_generalized_reading_agreement(
     meta.insert("shared_numeric_columns".into(), json!(shared_num_cols));
     meta.insert(
         "row_field_mismatches".into(),
-        json!(row_field_mismatches.iter().take(5).cloned().collect::<Vec<_>>()),
+        json!(row_field_mismatches
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()),
     );
     meta.insert("mismatches".into(), json!(mismatches));
 
@@ -1232,9 +1258,9 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
         }
 
         bounds_checked = true;
-        let byte_len_opt = item
-            .get("byte_length")
-            .and_then(|v| if v.is_boolean() { None } else { v.as_i64() });
+        let byte_len_opt =
+            item.get("byte_length")
+                .and_then(|v| if v.is_boolean() { None } else { v.as_i64() });
         let Some(byte_len) =
             byte_len_opt.filter(|&b| (MIN_SOURCE_BYTES..=MAX_SOURCE_BYTES).contains(&b))
         else {
@@ -1321,7 +1347,8 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
             .map(str::trim)
             .unwrap_or("");
         let landing = if !landing_raw.is_empty() {
-            if let Err(land_reason) = check_official_public_record_url(landing_raw, &allowed_domains)
+            if let Err(land_reason) =
+                check_official_public_record_url(landing_raw, &allowed_domains)
             {
                 domain_failed = true;
                 errors.push(format!(
@@ -1413,7 +1440,11 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
                 safety_failed = true;
                 errors.push(format!(
                     "{where_str}.extraction_goal violates neutral wording: {}.",
-                    goal_terms.into_iter().take(3).collect::<Vec<_>>().join(", ")
+                    goal_terms
+                        .into_iter()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
                 continue;
             }
@@ -1524,11 +1555,26 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
             .into(),
         )
     };
-    checks.insert("official_domains".into(), check_state(domain_checked, domain_failed));
-    checks.insert("sha256_fingerprints".into(), check_state(sha_checked, sha_failed));
-    checks.insert("content_bounds".into(), check_state(bounds_checked, bounds_failed));
-    checks.insert("neutrality_privacy".into(), check_state(safety_checked, safety_failed));
-    checks.insert("metadata_schema".into(), check_state(schema_checked, schema_failed));
+    checks.insert(
+        "official_domains".into(),
+        check_state(domain_checked, domain_failed),
+    );
+    checks.insert(
+        "sha256_fingerprints".into(),
+        check_state(sha_checked, sha_failed),
+    );
+    checks.insert(
+        "content_bounds".into(),
+        check_state(bounds_checked, bounds_failed),
+    );
+    checks.insert(
+        "neutrality_privacy".into(),
+        check_state(safety_checked, safety_failed),
+    );
+    checks.insert(
+        "metadata_schema".into(),
+        check_state(schema_checked, schema_failed),
+    );
 
     if errors.is_empty() && verified.is_empty() {
         checks.insert("deduplication".into(), Value::String("fail".into()));
@@ -1670,10 +1716,7 @@ pub fn verify_source_discovery(submission: &Value, context: &Value) -> Verificat
 
 fn ensure_not_all_pass_when_rejected(accepted: bool, checks: &mut Map<String, Value>) {
     if !accepted {
-        let all_pass = !checks.is_empty()
-            && checks
-                .values()
-                .all(|v| v.as_str() == Some("pass"));
+        let all_pass = !checks.is_empty() && checks.values().all(|v| v.as_str() == Some("pass"));
         if all_pass {
             checks.insert("schema_fields".into(), Value::String("fail".into()));
         }
@@ -1922,7 +1965,9 @@ fn row_matches_entity(entity_name: &str, row: &Map<String, Value>) -> bool {
     let combined = norm_text(&format!(
         "{} {}",
         row.get("label").and_then(Value::as_str).unwrap_or(""),
-        row.get("verbatim_quote").and_then(Value::as_str).unwrap_or("")
+        row.get("verbatim_quote")
+            .and_then(Value::as_str)
+            .unwrap_or("")
     ));
     if combined.is_empty() {
         return false;
@@ -1934,7 +1979,12 @@ fn row_matches_entity(entity_name: &str, row: &Map<String, Value>) -> bool {
     !ent_toks.is_empty() && ent_toks.iter().all(|tok| combined.contains(tok))
 }
 
-fn scan_forbidden_terms_in_val(val: &Value, skip_keys: &[&str], depth: usize, hits: &mut Vec<String>) {
+fn scan_forbidden_terms_in_val(
+    val: &Value,
+    skip_keys: &[&str],
+    depth: usize,
+    hits: &mut Vec<String>,
+) {
     if depth > 16 {
         return;
     }
@@ -2155,7 +2205,9 @@ fn derive_grounded_metric_pools(matched_rows: &[&Map<String, Value>]) -> (Vec<f6
             row_inr_totals.push(primary_inr);
         }
         let mut q_toks = extract_numeric_tokens(
-            row.get("verbatim_quote").and_then(Value::as_str).unwrap_or(""),
+            row.get("verbatim_quote")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
         );
         q_toks.sort_by(f64::total_cmp);
         general_pool.extend(q_toks);
@@ -2377,7 +2429,10 @@ pub fn verify_cross_check_submission(
             warnings: Vec::new(),
             checks,
             sanitized: Value::Null,
-            meta: json!({"outcome": clean_outcome}).as_object().cloned().unwrap_or_default(),
+            meta: json!({"outcome": clean_outcome})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
         };
     }
 
@@ -2401,7 +2456,10 @@ pub fn verify_cross_check_submission(
                 warnings: Vec::new(),
                 checks,
                 sanitized: Value::Null,
-                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+                meta: json!({"outcome": "cleared"})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
             };
         }
         let summary_str = clean_metrics
@@ -2440,7 +2498,10 @@ pub fn verify_cross_check_submission(
                 warnings: Vec::new(),
                 checks,
                 sanitized: Value::Null,
-                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+                meta: json!({"outcome": "cleared"})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
             };
         }
         let cited_raw = clean_metrics
@@ -2477,7 +2538,10 @@ pub fn verify_cross_check_submission(
                 warnings: Vec::new(),
                 checks,
                 sanitized: Value::Null,
-                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+                meta: json!({"outcome": "cleared"})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
             };
         }
         let unknown: Vec<&str> = cited
@@ -2491,12 +2555,20 @@ pub fn verify_cross_check_submission(
                 accepted: false,
                 errors: vec![format!(
                     "Unknown or unverified reading_task_id(s): {}.",
-                    unknown.iter().take(5).copied().collect::<Vec<_>>().join(", ")
+                    unknown
+                        .iter()
+                        .take(5)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )],
                 warnings: Vec::new(),
                 checks,
                 sanitized: Value::Null,
-                meta: json!({"outcome": "cleared"}).as_object().cloned().unwrap_or_default(),
+                meta: json!({"outcome": "cleared"})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
             };
         }
         if !required_reading_id.is_empty() && !cited.iter().any(|x| x == required_reading_id) {
@@ -2550,7 +2622,10 @@ pub fn verify_cross_check_submission(
             warnings: Vec::new(),
             checks,
             sanitized: Value::Null,
-            meta: json!({"outcome": clean_outcome}).as_object().cloned().unwrap_or_default(),
+            meta: json!({"outcome": clean_outcome})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
         };
     }
 
@@ -2566,7 +2641,10 @@ pub fn verify_cross_check_submission(
             warnings: Vec::new(),
             checks,
             sanitized: Value::Null,
-            meta: json!({"outcome": "finding"}).as_object().cloned().unwrap_or_default(),
+            meta: json!({"outcome": "finding"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
         };
     };
     if findings_list.len() > 10 {
@@ -2577,7 +2655,10 @@ pub fn verify_cross_check_submission(
             warnings: Vec::new(),
             checks,
             sanitized: Value::Null,
-            meta: json!({"outcome": "finding"}).as_object().cloned().unwrap_or_default(),
+            meta: json!({"outcome": "finding"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
         };
     }
 
@@ -2675,7 +2756,10 @@ pub fn verify_cross_check_submission(
             ));
         }
 
-        if let Some(raw_ed) = fobj.get("editorial_interpretation").filter(|v| !v.is_null()) {
+        if let Some(raw_ed) = fobj
+            .get("editorial_interpretation")
+            .filter(|v| !v.is_null())
+        {
             match raw_ed.as_str() {
                 None => {
                     schema_failed = true;
@@ -2883,7 +2967,10 @@ pub fn verify_cross_check_submission(
                 "document_sha256".into(),
                 Value::String(r_entry.document_sha256.clone()),
             );
-            cq.insert("source_url".into(), Value::String(r_entry.source_url.clone()));
+            cq.insert(
+                "source_url".into(),
+                Value::String(r_entry.source_url.clone()),
+            );
             cq.insert("page".into(), json!(q_page));
             cq.insert("verbatim_quote".into(), Value::String(vq.to_string()));
             clean_quotes.push(cq);
@@ -3192,7 +3279,9 @@ mod tests {
         ));
         // Iterative %2e%2e traversal rejected!
         assert!(!is_official_public_record_url(
-            &format!("https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/%252e%252e/main/x.csv"),
+            &format!(
+                "https://raw.githubusercontent.com/orgA/repoA/{COMMIT_40}/%252e%252e/main/x.csv"
+            ),
             &allowed
         ));
         // Official .gov.in passes
@@ -3228,15 +3317,32 @@ mod tests {
         });
         // 3 of 4 consistent (0.75) -> accepted with divergent "partially recovered" vs "recovered" row quarantined!
         let res = verify_generalized_reading_agreement(&r1, &r2, &ctx);
-        assert!(res.accepted, "3/4 consistent = 0.75 passes, errors={:?}", res.errors);
+        assert!(
+            res.accepted,
+            "3/4 consistent = 0.75 passes, errors={:?}",
+            res.errors
+        );
         assert_eq!(res.meta["consistent_rows"], json!(3));
-        assert_eq!(res.meta["uncorroborated_rows_r1"].as_array().map(Vec::len), Some(1));
-        assert_eq!(res.meta["uncorroborated_rows_r2"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            res.meta["uncorroborated_rows_r1"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            res.meta["uncorroborated_rows_r2"].as_array().map(Vec::len),
+            Some(1)
+        );
         // Blank vs non-blank status diverges too
         let r1_blank = json!({"rows": [{"page": 1, "label": "Single Scheme Row", "status": "", "verbatim_quote": "Single Scheme Row 100"}]});
         let r2_nonblank = json!({"rows": [{"page": 1, "label": "Single Scheme Row", "status": "pending", "verbatim_quote": "Single Scheme Row 100"}]});
-        let res_blank = verify_generalized_reading_agreement(&r1_blank, &r2_nonblank, &json!({"document_type": "audit_report"}));
-        assert!(!res_blank.accepted, "blank vs non-blank string must fail agreement");
+        let res_blank = verify_generalized_reading_agreement(
+            &r1_blank,
+            &r2_nonblank,
+            &json!({"document_type": "audit_report"}),
+        );
+        assert!(
+            !res_blank.accepted,
+            "blank vs non-blank string must fail agreement"
+        );
     }
 
     #[test]
@@ -3282,15 +3388,23 @@ mod tests {
                 }]
             }]
         });
-        let bad_res = verify_cross_check_submission(&bad_sub, std::slice::from_ref(&reading), &json!({}));
+        let bad_res =
+            verify_cross_check_submission(&bad_sub, std::slice::from_ref(&reading), &json!({}));
         assert!(!bad_res.accepted, "unscaled string '40' must be rejected");
 
         // Properly scaled 400_000_000.0 (derived from (be - actual) * crore) ACCEPTED and negated recovery NOT treated as recovered!
         let mut good_sub = bad_sub;
         good_sub["findings"][0]["monetary_exposure_inr"] = json!("400,000,000");
         let good_res = verify_cross_check_submission(&good_sub, &[reading], &json!({}));
-        assert!(good_res.accepted, "CRIT-05 scaled budget diff + negated recovery must pass: {:?}", good_res.errors);
-        assert_eq!(good_res.sanitized[0]["monetary_exposure_inr"], json!(400_000_000.0));
+        assert!(
+            good_res.accepted,
+            "CRIT-05 scaled budget diff + negated recovery must pass: {:?}",
+            good_res.errors
+        );
+        assert_eq!(
+            good_res.sanitized[0]["monetary_exposure_inr"],
+            json!(400_000_000.0)
+        );
     }
 
     #[test]
@@ -3335,8 +3449,16 @@ mod tests {
         });
         let res = verify_cross_check_submission(&sub, &[reading], &json!({}));
         assert!(!res.accepted);
-        assert_eq!(res.checks.get("benign_explanations").and_then(Value::as_str), Some("fail"));
-        assert_eq!(res.checks.get("schema_fields").and_then(Value::as_str), Some("fail"));
+        assert_eq!(
+            res.checks
+                .get("benign_explanations")
+                .and_then(Value::as_str),
+            Some("fail")
+        );
+        assert_eq!(
+            res.checks.get("schema_fields").and_then(Value::as_str),
+            Some("fail")
+        );
 
         // S1 source discovery: short title must fail metadata_schema and never emit all "pass"
         let s1_bad = verify_source_discovery(
@@ -3352,7 +3474,10 @@ mod tests {
             &json!({}),
         );
         assert!(!s1_bad.accepted);
-        assert_eq!(s1_bad.checks.get("metadata_schema").and_then(Value::as_str), Some("fail"));
+        assert_eq!(
+            s1_bad.checks.get("metadata_schema").and_then(Value::as_str),
+            Some("fail")
+        );
         assert!(!s1_bad.checks.values().all(|v| v.as_str() == Some("pass")));
 
         // Negated recovery phrasings are never classified as purely recovered
@@ -3371,19 +3496,24 @@ mod tests {
                 .as_object()
                 .cloned()
                 .expect("obj");
-            assert!(!row_is_purely_recovered(&row), "falsely marked recovered: {phrase}");
+            assert!(
+                !row_is_purely_recovered(&row),
+                "falsely marked recovered: {phrase}"
+            );
         }
-        let rec_row = json!({"status_text": "Recovered at the instance of audit", "label": "Para 1"})
-            .as_object()
-            .cloned()
-            .expect("obj");
+        let rec_row =
+            json!({"status_text": "Recovered at the instance of audit", "label": "Para 1"})
+                .as_object()
+                .cloned()
+                .expect("obj");
         assert!(row_is_purely_recovered(&rec_row));
 
         // Bare dashes must not inject 0.0 into numeric pools
-        let dash_row = json!({"unit": "crore", "be": 50.0, "remarks": "-", "notes": "—", "status": ""})
-            .as_object()
-            .cloned()
-            .expect("obj");
+        let dash_row =
+            json!({"unit": "crore", "be": 50.0, "remarks": "-", "notes": "—", "status": ""})
+                .as_object()
+                .cloned()
+                .expect("obj");
         let (g_dash, i_dash) = derive_grounded_metric_pools(&[&dash_row]);
         assert!(!i_dash.contains(&0.0));
         assert!(!g_dash.contains(&0.0));

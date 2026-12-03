@@ -19,9 +19,7 @@ use aiwatchdogs_core::models::LoadedDataset;
 use aiwatchdogs_core::safety::validate_safe_http_url_opts;
 
 use crate::formats::collapse_ws;
-use crate::http::{
-    fetch_url_with_validator, FetchOptions, DEFAULT_POLITE_INTERVAL_SECS,
-};
+use crate::http::{fetch_url_with_validator, FetchOptions, DEFAULT_POLITE_INTERVAL_SECS};
 use crate::loader::{load_dataset_with_validator, LoadDatasetOptions};
 use crate::ConnectorError;
 
@@ -38,8 +36,9 @@ static DATE_ISO_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(20\d{2})-(\d{2})-(\d{2})\b").expect("valid static regex"));
 static DATE_DMY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(\d{2})-(\d{2})-(20\d{2})\b").expect("valid static regex"));
-static FY_CANDIDATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(20\d{2})\s*[-–]\s*(20\d{2}|\d{2})").expect("valid static regex"));
+static FY_CANDIDATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(20\d{2})\s*[-–]\s*(20\d{2}|\d{2})").expect("valid static regex")
+});
 static TRAILING_ISO_DAY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*[-–]\s*\d{2}").expect("valid static regex"));
 static DISPLAY_NONE_RE: LazyLock<Regex> =
@@ -111,7 +110,10 @@ impl PortalDocument {
     /// Return a provenance-friendly JSON record map for downstream dataset pipelines.
     pub fn as_record(&self) -> Map<String, Value> {
         let mut m = Map::new();
-        m.insert("record_type".into(), Value::String(self.record_type.clone()));
+        m.insert(
+            "record_type".into(),
+            Value::String(self.record_type.clone()),
+        );
         m.insert("doc_id".into(), Value::String(self.doc_id.clone()));
         m.insert("title".into(), Value::String(self.title.clone()));
         m.insert(
@@ -144,12 +146,17 @@ impl PortalDocument {
             "jurisdiction".into(),
             Value::String(self.jurisdiction.clone()),
         );
-        m.insert("source_url".into(), Value::String(self.download_url.clone()));
+        m.insert(
+            "source_url".into(),
+            Value::String(self.download_url.clone()),
+        );
         m
     }
 }
 
-fn validate_config_tokens(cfg: &PortalIndexConfig) -> Result<(Regex, Option<Regex>), ConnectorError> {
+fn validate_config_tokens(
+    cfg: &PortalIndexConfig,
+) -> Result<(Regex, Option<Regex>), ConnectorError> {
     let param = cfg.doc_id_query_param.trim();
     if !IDENT_TOKEN_RE.is_match(param) {
         return Err(ConnectorError::InvalidUrl(format!(
@@ -193,8 +200,8 @@ pub fn validate_portal_url(url: &str, cfg: &PortalIndexConfig) -> Result<String,
             "PortalIndexConfig.allowed_hosts must not be empty.".to_string(),
         ));
     }
-    let cleaned = validate_safe_http_url_opts(url, true, false, 2048)
-        .map_err(ConnectorError::SsrfBlocked)?;
+    let cleaned =
+        validate_safe_http_url_opts(url, true, false, 2048).map_err(ConnectorError::SsrfBlocked)?;
     let parsed = Url::parse(&cleaned).map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?;
     let host = parsed
         .host_str()
@@ -536,10 +543,16 @@ pub async fn load_portal_document(
     let url = resolve_portal_download_url(doc_id, cfg, Some(&base))?;
 
     let mut ctx = Map::new();
-    ctx.insert("official_publisher".into(), Value::String(cfg.publisher.clone()));
+    ctx.insert(
+        "official_publisher".into(),
+        Value::String(cfg.publisher.clone()),
+    );
     ctx.insert("source_landing_page".into(), Value::String(base));
     ctx.insert("retrieval_url".into(), Value::String(url.clone()));
-    ctx.insert("jurisdiction".into(), Value::String(cfg.jurisdiction.clone()));
+    ctx.insert(
+        "jurisdiction".into(),
+        Value::String(cfg.jurisdiction.clone()),
+    );
 
     let opts = LoadDatasetOptions {
         expected_sha256: expected_sha256.map(str::to_string),
@@ -719,7 +732,8 @@ mod tests {
                     } else if req.starts_with("GET /pdf.jsp ") {
                         b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 5\r\nConnection: close\r\n\r\n%PDF-".to_vec()
                     } else {
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
                     };
                     let _ = sock.write_all(&resp).await;
                     let _ = sock.shutdown().await;
@@ -762,14 +776,10 @@ mod tests {
         assert_eq!(docs[0].doc_id, "abc12345");
         assert_eq!(docs[0].fiscal_year.as_deref(), Some("2025-26"));
 
-        let err_ct = fetch_portal_documents_from_url(
-            &format!("http://{addr}/pdf.jsp"),
-            &cfg,
-            &opts,
-            false,
-        )
-        .await
-        .expect_err("non-HTML index must fail");
+        let err_ct =
+            fetch_portal_documents_from_url(&format!("http://{addr}/pdf.jsp"), &cfg, &opts, false)
+                .await
+                .expect_err("non-HTML index must fail");
         assert!(matches!(err_ct, ConnectorError::Parse(_)));
     }
 }

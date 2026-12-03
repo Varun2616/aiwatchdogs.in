@@ -735,7 +735,10 @@ fn canonical_cases() -> BTreeMap<&'static str, (Vec<Record>, Context)> {
 fn run_w1_canonical() -> Value {
     let host = "reproduce.gov.in";
     let home = format!("https://{host}/");
-    let hdr = vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())];
+    let hdr = vec![(
+        "content-type".to_string(),
+        "text/html; charset=utf-8".to_string(),
+    )];
     let pages = vec![
         (
             home.clone(),
@@ -875,7 +878,10 @@ fn verify_pinned_reading_bundles(
 
     for pf in active_projects {
         let slug = pf.slug();
-        let proj_method = pf.methodology_code().unwrap_or_default().to_ascii_uppercase();
+        let proj_method = pf
+            .methodology_code()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
         let Some(tasks) = pf.data.get("tasks").and_then(Value::as_array) else {
             continue;
         };
@@ -894,8 +900,12 @@ fn verify_pinned_reading_bundles(
             }
             let tid = tobj.get("id").and_then(Value::as_str).unwrap_or("");
             let payload = tobj.get("payload").and_then(Value::as_object);
-            let ctx = payload.and_then(|p| p.get("context")).and_then(Value::as_object);
-            let rc = ctx.and_then(|c| c.get("reading")).and_then(Value::as_object);
+            let ctx = payload
+                .and_then(|p| p.get("context"))
+                .and_then(Value::as_object);
+            let rc = ctx
+                .and_then(|c| c.get("reading"))
+                .and_then(Value::as_object);
             let rel_path = rc
                 .and_then(|r| r.get("page_texts_path"))
                 .and_then(Value::as_str)
@@ -1009,12 +1019,12 @@ fn verify_pinned_reading_bundles(
                 let mut fake_row = Map::new();
                 fake_row.insert("page".into(), json!(first_page));
                 if let Some(gt_map) = expected_gt {
-                    fake_row.insert("label".into(), Value::String("Invented single-row summary".into()));
-                    let gt_vals: Vec<String> = gt_map
-                        .values()
-                        .take(3)
-                        .map(|v| v.to_string())
-                        .collect();
+                    fake_row.insert(
+                        "label".into(),
+                        Value::String("Invented single-row summary".into()),
+                    );
+                    let gt_vals: Vec<String> =
+                        gt_map.values().take(3).map(|v| v.to_string()).collect();
                     fake_row.insert(
                         "verbatim_quote".into(),
                         Value::String(format!("Grand Total {}", gt_vals.join(" "))),
@@ -1023,7 +1033,10 @@ fn verify_pinned_reading_bundles(
                         fake_row.insert(k.clone(), v.clone());
                     }
                 } else {
-                    fake_row.insert("label".into(), Value::String("Invented fabricated entry".into()));
+                    fake_row.insert(
+                        "label".into(),
+                        Value::String("Invented fabricated entry".into()),
+                    );
                     fake_row.insert("amount_printed".into(), json!(999999.99));
                     fake_row.insert(
                         "verbatim_quote".into(),
@@ -1032,16 +1045,18 @@ fn verify_pinned_reading_bundles(
                     if let Some(nfs) = num_fields.as_ref().and_then(Value::as_array) {
                         for nf in nfs {
                             if let Some(s) = nf.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                                fake_row.entry(s.to_string()).or_insert_with(|| json!(999999.99));
+                                fake_row
+                                    .entry(s.to_string())
+                                    .or_insert_with(|| json!(999999.99));
                             }
                         }
                     }
                     if let Some(rfs) = req_fields.as_ref().and_then(Value::as_array) {
                         for rf in rfs {
                             if let Some(s) = rf.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                                fake_row
-                                    .entry(s.to_string())
-                                    .or_insert_with(|| Value::String("Invented fabricated value".into()));
+                                fake_row.entry(s.to_string()).or_insert_with(|| {
+                                    Value::String("Invented fabricated value".into())
+                                });
                             }
                         }
                     }
@@ -1049,7 +1064,10 @@ fn verify_pinned_reading_bundles(
 
                 let pages_list: Vec<usize> = page_texts.keys().copied().collect();
                 let mut fake_sub = Map::new();
-                fake_sub.insert("document_sha256".into(), Value::String(expected_pdf_sha.clone()));
+                fake_sub.insert(
+                    "document_sha256".into(),
+                    Value::String(expected_pdf_sha.clone()),
+                );
                 fake_sub.insert("page".into(), json!(first_page));
                 fake_sub.insert("pages".into(), json!(pages_list));
                 fake_sub.insert("rows".into(), Value::Array(vec![Value::Object(fake_row)]));
@@ -1215,7 +1233,11 @@ pub fn run_reproduce_suite(projects_dir: &Path) -> Result<ReproduceReport, Engin
                 if SHA256_HEX64_RE.is_match(primary_pin) {
                     proj_pinned += 1;
                 }
-                for key in ["expected_sha256", "secondary_sha256", "secondary_expected_sha256"] {
+                for key in [
+                    "expected_sha256",
+                    "secondary_sha256",
+                    "secondary_expected_sha256",
+                ] {
                     if let Some(h) = payload.get(key).and_then(Value::as_str) {
                         let clean = h.trim().to_ascii_lowercase();
                         if !clean.is_empty() {
@@ -1353,12 +1375,18 @@ mod tests {
 
         assert_eq!(r1.engines_executed, 19);
         assert_eq!(r1.active_projects, 29);
-        assert!(r1.bundles_verified >= 1, "expected pinned R1 reading bundles to be verified");
+        assert!(
+            r1.bundles_verified >= 1,
+            "expected pinned R1 reading bundles to be verified"
+        );
         assert!(r1.total_tasks > 0);
         assert!(r1.pinned_tasks <= r1.total_tasks);
         assert_eq!(r1.release_hash.len(), 64);
         assert_eq!(r1.engine_outputs_hash.len(), 64);
-        assert_eq!(r1.release_hash, r2.release_hash, "release_hash must be deterministic");
+        assert_eq!(
+            r1.release_hash, r2.release_hash,
+            "release_hash must be deterministic"
+        );
         assert_eq!(
             r1.engine_outputs_hash, r2.engine_outputs_hash,
             "engine_outputs_hash must be deterministic"

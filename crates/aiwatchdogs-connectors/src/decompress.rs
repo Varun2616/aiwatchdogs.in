@@ -50,7 +50,8 @@ impl DecompressionBudget {
     /// Remaining cumulative byte budget before hitting `max_total_bytes`.
     #[inline]
     pub fn remaining_bytes(&self) -> usize {
-        self.max_total_bytes.saturating_sub(self.decompressed_so_far)
+        self.max_total_bytes
+            .saturating_sub(self.decompressed_so_far)
     }
 
     /// Reject an archive member whose declared uncompressed size already exceeds remaining budget.
@@ -466,7 +467,8 @@ mod tests {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zw = zip::ZipWriter::new(&mut cursor);
-            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
             for (name, content) in entries {
                 zw.start_file(*name, opts).expect("start zip file");
                 zw.write_all(content).expect("write zip content");
@@ -485,9 +487,13 @@ mod tests {
         }
         let zip_bytes = make_zip(&[("data.csv", inner.as_bytes())]);
         let zip_gz = gzip_compress(&zip_bytes);
-        assert!(zip_gz.len() < 2000, "outer compressed payload should be tiny");
+        assert!(
+            zip_gz.len() < 2000,
+            "outer compressed payload should be tiny"
+        );
 
-        let mut budget = DecompressionBudget::new(zip_gz.len(), DEFAULT_MAX_DECOMPRESSED_BYTES, 50.0);
+        let mut budget =
+            DecompressionBudget::new(zip_gz.len(), DEFAULT_MAX_DECOMPRESSED_BYTES, 50.0);
         let decompressed_zip = decompress_gzip_bounded(
             &zip_gz,
             "bomb.zip.gz",
@@ -544,7 +550,10 @@ mod tests {
 
         let err_ratio = decompress_gzip_bounded(&gz, "ratio.gz", 1_000_000, 20.0, None)
             .expect_err("ratio cap must trigger");
-        assert!(matches!(err_ratio, ConnectorError::CompressionRatioExceeded(_)));
+        assert!(matches!(
+            err_ratio,
+            ConnectorError::CompressionRatioExceeded(_)
+        ));
     }
 
     #[test]
@@ -556,7 +565,9 @@ mod tests {
             let mut header = tar::Header::new_gnu();
             header.set_size(data.len() as u64);
             header.set_cksum();
-            builder.append_data(&mut header, "dir/ok.txt", &data[..]).expect("append ok");
+            builder
+                .append_data(&mut header, "dir/ok.txt", &data[..])
+                .expect("append ok");
             builder.finish().expect("finish tar");
         }
         let members = inspect_tar_members(&tar_buf, 10, "ok.tar").expect("inspect");
@@ -567,7 +578,8 @@ mod tests {
         assert!(matches!(err_cap, ConnectorError::SizeLimitExceeded(_)));
 
         // Unsupported bz2 magic rejected
-        let err_bz2 = inspect_tar_members(b"BZh91AY&SY", 10, "bad.tar.bz2").expect_err("bz2 rejected");
+        let err_bz2 =
+            inspect_tar_members(b"BZh91AY&SY", 10, "bad.tar.bz2").expect_err("bz2 rejected");
         assert!(matches!(err_bz2, ConnectorError::Parse(_)));
     }
 }

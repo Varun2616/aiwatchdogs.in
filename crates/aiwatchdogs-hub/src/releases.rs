@@ -207,14 +207,18 @@ pub fn redact_release_secrets(raw: &str, extra_secrets: &[&str]) -> String {
             out = out.replace(s, "[REDACTED]");
         }
     }
-    out = secret_query_re().replace_all(&out, "${1}[REDACTED]").into_owned();
+    out = secret_query_re()
+        .replace_all(&out, "${1}[REDACTED]")
+        .into_owned();
     out = telegram_bot_path_re()
         .replace_all(&out, "${1}[REDACTED]")
         .into_owned();
     out = discord_webhook_re()
         .replace_all(&out, "${1}[REDACTED]")
         .into_owned();
-    out = url_userinfo_re().replace_all(&out, "${1}[REDACTED]@").into_owned();
+    out = url_userinfo_re()
+        .replace_all(&out, "${1}[REDACTED]@")
+        .into_owned();
     let trimmed = out.trim();
     if trimmed.chars().count() > 400 {
         let mut cut: String = trimmed.chars().take(399).collect();
@@ -257,8 +261,10 @@ fn bracketed_re() -> &'static Regex {
 }
 fn cag_anchor_re() -> &'static Regex {
     CAG_ANCHOR_RE.get_or_init(|| {
-        Regex::new(r#"(?is)<a\s+[^>]*href=["']([^"']+/audit-report/details/\d+[^"']*)["'][^>]*>(.*?)</a>"#)
-            .expect("regex")
+        Regex::new(
+            r#"(?is)<a\s+[^>]*href=["']([^"']+/audit-report/details/\d+[^"']*)["'][^>]*>(.*?)</a>"#,
+        )
+        .expect("regex")
     })
 }
 
@@ -273,7 +279,12 @@ fn clean_text(raw: &str) -> String {
         .replace("&#39;", "'")
         .replace("&nbsp;", " ");
     let scrubbed = scrub_pii(unescaped.trim());
-    scrubbed.chars().take(MAX_TITLE_CHARS).collect::<String>().trim().to_string()
+    scrubbed
+        .chars()
+        .take(MAX_TITLE_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn script_word_counts(text: &str) -> (usize, usize) {
@@ -298,7 +309,11 @@ fn script_word_counts(text: &str) -> (usize, usize) {
     for ch in text.chars() {
         if ch.is_alphabetic() {
             word.push(ch);
-        } else if !word.is_empty() && !ch.is_whitespace() && !ch.is_ascii_punctuation() && !ch.is_numeric() {
+        } else if !word.is_empty()
+            && !ch.is_whitespace()
+            && !ch.is_ascii_punctuation()
+            && !ch.is_numeric()
+        {
             // Combining marks (e.g. Indic matras) stay attached to the current word
             word.push(ch);
         } else {
@@ -348,7 +363,10 @@ fn clean_link(raw: &str, base: &str, feed: &ReleaseFeed) -> Option<String> {
     }
     let safe = validate_safe_http_url_opts(&url_str, true, false, 2048).ok()?;
     let parsed = Url::parse(&safe).ok()?;
-    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if !feed.hosts.iter().any(|h| *h == host) {
         return None;
     }
@@ -454,7 +472,9 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                                 None
                             } else {
                                 chrono::DateTime::parse_from_rfc2822(pub_date.trim())
-                                    .or_else(|_| chrono::DateTime::parse_from_rfc3339(pub_date.trim()))
+                                    .or_else(|_| {
+                                        chrono::DateTime::parse_from_rfc3339(pub_date.trim())
+                                    })
                                     .ok()
                                     .map(|dt| {
                                         dt.with_timezone(&chrono::Utc)
@@ -523,7 +543,8 @@ fn parse_cag_html(body: &[u8], feed: &ReleaseFeed) -> Vec<ReleaseItem> {
 }
 
 fn parse_datagovin(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, String> {
-    let parsed: Value = serde_json::from_slice(body).map_err(|e| format!("JSON parse error: {e}"))?;
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|e| format!("JSON parse error: {e}"))?;
     let records = parsed
         .get("records")
         .or_else(|| parsed.get("data"))
@@ -573,8 +594,12 @@ async fn resolve_and_validate_url(
 ) -> Result<(Url, String, Vec<SocketAddr>), String> {
     let cleaned = validate_safe_http_url_opts(raw_url, require_https, allow_private, 2048)
         .map_err(|e| format!("SSRF blocked: {}", redact_release_secrets(&e, secrets)))?;
-    let parsed = Url::parse(&cleaned)
-        .map_err(|e| format!("Invalid URL: {}", redact_release_secrets(&e.to_string(), secrets)))?;
+    let parsed = Url::parse(&cleaned).map_err(|e| {
+        format!(
+            "Invalid URL: {}",
+            redact_release_secrets(&e.to_string(), secrets)
+        )
+    })?;
     let host_raw = parsed
         .host_str()
         .ok_or_else(|| "Invalid URL: missing hostname".to_string())?;
@@ -591,7 +616,9 @@ async fn resolve_and_validate_url(
 
     if let Ok(ip) = host_nodot.parse::<IpAddr>() {
         if !allow_private && !is_public_ip(ip) {
-            return Err(format!("SSRF blocked: refused non-public IP address '{ip}'."));
+            return Err(format!(
+                "SSRF blocked: refused non-public IP address '{ip}'."
+            ));
         }
         return Ok((parsed, host_nodot, vec![SocketAddr::new(ip, port)]));
     }
@@ -613,7 +640,9 @@ async fn resolve_and_validate_url(
         }
     }
     if addrs.is_empty() {
-        return Err(format!("DNS resolution returned no addresses for '{host_nodot}'."));
+        return Err(format!(
+            "DNS resolution returned no addresses for '{host_nodot}'."
+        ));
     }
     addrs.sort_by_key(|a| a.is_ipv6());
     Ok((parsed, host_nodot, addrs))
@@ -1353,8 +1382,10 @@ async fn send_or_retry_alerts_with_config(
                 let d_state = parse_channel_state(&delivery, "discord");
                 let t_state = parse_channel_state(&delivery, "telegram");
 
-                let d_eligible = has_discord && is_channel_eligible(d_notified.as_deref(), &d_state, now);
-                let t_eligible = has_telegram && is_channel_eligible(t_notified.as_deref(), &t_state, now);
+                let d_eligible =
+                    has_discord && is_channel_eligible(d_notified.as_deref(), &d_state, now);
+                let t_eligible =
+                    has_telegram && is_channel_eligible(t_notified.as_deref(), &t_state, now);
 
                 if has_discord && d_notified.is_none() && !d_eligible {
                     if d_state.dead_letter || d_state.attempts >= MAX_ALERT_ATTEMPTS {
@@ -1417,8 +1448,7 @@ async fn send_or_retry_alerts_with_config(
                 .then_with(|| ca.first_seen_at.cmp(&cb.first_seen_at))
                 .then_with(|| ca.id.cmp(&cb.id))
         });
-        let discord_selected: HashSet<usize> =
-            discord_order.into_iter().take(batch_cap).collect();
+        let discord_selected: HashSet<usize> = discord_order.into_iter().take(batch_cap).collect();
 
         let mut telegram_order: Vec<usize> = candidates
             .iter()
@@ -1519,7 +1549,8 @@ async fn send_or_retry_alerts_with_config(
         };
 
         let telegram_outcome: Option<Result<u16, String>> = if item.claim_telegram {
-            if let (Some(ref tg_url), Some(ref tg_chat)) = (&cfg.telegram_url, &cfg.telegram_chat_id)
+            if let (Some(ref tg_url), Some(ref tg_chat)) =
+                (&cfg.telegram_url, &cfg.telegram_chat_id)
             {
                 let mut secrets: Vec<&str> = vec![tg_url.as_str()];
                 if let Some(ref tok) = cfg.telegram_secret {
@@ -1570,11 +1601,13 @@ async fn send_or_retry_alerts_with_config(
 
         let existing_d_at = fresh.get_opt_str("discord_notified_at");
         let existing_t_at = fresh.get_opt_str("telegram_notified_at");
-        let mut delivery =
-            loads_json(fresh.get_opt_str("alert_delivery_json").as_deref(), json!({}))
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
+        let mut delivery = loads_json(
+            fresh.get_opt_str("alert_delivery_json").as_deref(),
+            json!({}),
+        )
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
 
         let mut set_discord_at: Option<String> = None;
         let mut set_telegram_at: Option<String> = None;
@@ -1839,7 +1872,10 @@ pub async fn feed_statuses(db: &Database, sanitize_errors: bool) -> Result<Vec<V
         .into_iter()
         .map(|r| {
             let mut m = Map::new();
-            m.insert("last_checked_at".into(), json!(r.get_opt_str("last_checked_at")));
+            m.insert(
+                "last_checked_at".into(),
+                json!(r.get_opt_str("last_checked_at")),
+            );
             m.insert("last_ok_at".into(), json!(r.get_opt_str("last_ok_at")));
             let err = r.get_opt_str("last_error").map(|e| {
                 if sanitize_errors {
@@ -1883,7 +1919,10 @@ pub async fn atom_entries(db: &Database, limit: usize) -> Result<Vec<FeedEntry>,
             "SELECT id, category, title, url, publisher, published_at, first_seen_at \
              FROM release_items WHERE status != ? \
              ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC LIMIT ?",
-            &[DbValue::from(NON_ENGLISH_STATUS), DbValue::Int(limit.clamp(1, 200) as i64)],
+            &[
+                DbValue::from(NON_ENGLISH_STATUS),
+                DbValue::Int(limit.clamp(1, 200) as i64),
+            ],
         )
         .await?;
     Ok(rows
@@ -1910,7 +1949,9 @@ mod tests {
     #[test]
     fn word_based_english_classifier_matches_v27() {
         assert!(is_english_title("Union Budget 2026-27 Demand for Grants"));
-        assert!(is_english_title("Launch of the PM-KISAN (पीएम-किसान) portal for farmers"));
+        assert!(is_english_title(
+            "Launch of the PM-KISAN (पीएम-किसान) portal for farmers"
+        ));
         assert!(!is_english_title("PM-KISAN (पीएम किसान की किस्त जारी)"));
         assert!(!is_english_title("प्रेस विज्ञप्ति: नई योजना की घोषणा"));
     }
@@ -1929,15 +1970,31 @@ mod tests {
         };
 
         // 0-item scan must NOT consume bootstrap baseline
-        let r0 = store_results(&db, &[FeedScanResult { feed_id: "cag".into(), items: vec![], error: None, skipped: false }])
-            .await
-            .expect("0-item");
+        let r0 = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                items: vec![],
+                error: None,
+                skipped: false,
+            }],
+        )
+        .await
+        .expect("0-item");
         assert_eq!(r0["new_count"], json!(0));
 
         // First real scan is baseline -> 0 alerts / new_items
-        let r1 = store_results(&db, &[FeedScanResult { feed_id: "cag".into(), items: vec![item], error: None, skipped: false }])
-            .await
-            .expect("baseline");
+        let r1 = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                items: vec![item],
+                error: None,
+                skipped: false,
+            }],
+        )
+        .await
+        .expect("baseline");
         assert_eq!(r1["new_count"], json!(0));
 
         // Second scan with a new item -> recorded as 'new'
@@ -1950,9 +2007,17 @@ mod tests {
             publisher: "CAG".into(),
             published_at: Some("2026-11-21T00:00:00Z".into()),
         };
-        let r2 = store_results(&db, &[FeedScanResult { feed_id: "cag".into(), items: vec![item2], error: None, skipped: false }])
-            .await
-            .expect("second");
+        let r2 = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "cag".into(),
+                items: vec![item2],
+                error: None,
+                skipped: false,
+            }],
+        )
+        .await
+        .expect("second");
         assert_eq!(r2["new_count"], json!(1));
 
         let listed = list_releases(&db, None, None, 20, 0).await.expect("list");
@@ -1963,16 +2028,27 @@ mod tests {
     fn d31_bsec2_redacts_feed_discord_and_telegram_credentials() {
         let feed_err = "error sending request for url (https://api.data.gov.in/lists?format=json&api-key=SUPERSECRETKEY999): timed out";
         let scrubbed_feed = redact_release_secrets(feed_err, &["SUPERSECRETKEY999"]);
-        assert!(!scrubbed_feed.contains("SUPERSECRETKEY999"), "got {scrubbed_feed}");
+        assert!(
+            !scrubbed_feed.contains("SUPERSECRETKEY999"),
+            "got {scrubbed_feed}"
+        );
         assert!(scrubbed_feed.contains("[REDACTED]"));
 
-        let discord_err = "POST https://discord.com/api/webhooks/1234567890/AbCdEfGhIjKlMnOpQrStUvWxYz failed";
+        let discord_err =
+            "POST https://discord.com/api/webhooks/1234567890/AbCdEfGhIjKlMnOpQrStUvWxYz failed";
         let scrubbed_discord = redact_release_secrets(discord_err, &[]);
-        assert!(!scrubbed_discord.contains("AbCdEfGhIjKlMnOpQrStUvWxYz"), "got {scrubbed_discord}");
+        assert!(
+            !scrubbed_discord.contains("AbCdEfGhIjKlMnOpQrStUvWxYz"),
+            "got {scrubbed_discord}"
+        );
 
-        let tg_err = "POST https://api.telegram.org/bot123456789:AAHsecretToken_9999999/sendMessage refused";
+        let tg_err =
+            "POST https://api.telegram.org/bot123456789:AAHsecretToken_9999999/sendMessage refused";
         let scrubbed_tg = redact_release_secrets(tg_err, &[]);
-        assert!(!scrubbed_tg.contains("AAHsecretToken_9999999"), "got {scrubbed_tg}");
+        assert!(
+            !scrubbed_tg.contains("AAHsecretToken_9999999"),
+            "got {scrubbed_tg}"
+        );
     }
 
     #[tokio::test]
@@ -1983,18 +2059,27 @@ mod tests {
             &[FeedScanResult {
                 feed_id: "data-gov-in".into(),
                 items: vec![],
-                error: Some("Fetch failed: https://api.data.gov.in/lists?format=json&api-key=TOPSECRET1234".into()),
+                error: Some(
+                    "Fetch failed: https://api.data.gov.in/lists?format=json&api-key=TOPSECRET1234"
+                        .into(),
+                ),
                 skipped: false,
             }],
         )
         .await
         .expect("store");
         let sum_str = summary.to_string();
-        assert!(!sum_str.contains("TOPSECRET1234"), "summary leaked key: {sum_str}");
+        assert!(
+            !sum_str.contains("TOPSECRET1234"),
+            "summary leaked key: {sum_str}"
+        );
 
         let statuses = feed_statuses(&db, false).await.expect("statuses");
         let st_str = json!(statuses).to_string();
-        assert!(!st_str.contains("TOPSECRET1234"), "DB status leaked key: {st_str}");
+        assert!(
+            !st_str.contains("TOPSECRET1234"),
+            "DB status leaked key: {st_str}"
+        );
     }
 
     #[tokio::test]
@@ -2010,7 +2095,11 @@ mod tests {
         )
         .await
         .expect_err("must block loopback");
-        assert!(err_loopback.to_ascii_lowercase().contains("ssrf") || err_loopback.to_ascii_lowercase().contains("private") || err_loopback.to_ascii_lowercase().contains("public"));
+        assert!(
+            err_loopback.to_ascii_lowercase().contains("ssrf")
+                || err_loopback.to_ascii_lowercase().contains("private")
+                || err_loopback.to_ascii_lowercase().contains("public")
+        );
 
         let err_meta = fetch_url_ssrf_safe_bounded(
             "https://169.254.169.254/latest/meta-data/",
@@ -2249,7 +2338,9 @@ mod tests {
 
         let cfg1 = AlertDeliveryConfig {
             discord_url: Some(format!("http://{d_addr}/discord")),
-            telegram_url: Some(format!("http://{t_addr}/bot123456:SECRETTOKEN999999/sendMessage")),
+            telegram_url: Some(format!(
+                "http://{t_addr}/bot123456:SECRETTOKEN999999/sendMessage"
+            )),
             telegram_chat_id: Some("chat-1".into()),
             telegram_secret: Some("123456:SECRETTOKEN999999".into()),
             require_https: false,
@@ -2267,15 +2358,21 @@ mod tests {
         );
         let r1 = r1.expect("r1");
         let r2 = r2.expect("r2");
-        let total_tg = r1["telegram_sent"].as_u64().unwrap_or(0)
-            + r2["telegram_sent"].as_u64().unwrap_or(0);
-        let total_dc = r1["discord_sent"].as_u64().unwrap_or(0)
-            + r2["discord_sent"].as_u64().unwrap_or(0);
-        assert_eq!(total_tg, 12, "all 12 Telegram alerts delivered with zero duplicates");
+        let total_tg =
+            r1["telegram_sent"].as_u64().unwrap_or(0) + r2["telegram_sent"].as_u64().unwrap_or(0);
+        let total_dc =
+            r1["discord_sent"].as_u64().unwrap_or(0) + r2["discord_sent"].as_u64().unwrap_or(0);
+        assert_eq!(
+            total_tg, 12,
+            "all 12 Telegram alerts delivered with zero duplicates"
+        );
         assert_eq!(telegram_hits.load(Ordering::SeqCst), 12);
         // Because the 10 failing Discord items (00..09) get backed off immediately on scan 1,
         // the remaining 2 healthy items (10..11) are NOT starved and succeed on Discord!
-        assert_eq!(total_dc, 2, "healthy Discord items must not be starved by 10 failing items");
+        assert_eq!(
+            total_dc, 2,
+            "healthy Discord items must not be starved by 10 failing items"
+        );
 
         // Verify committed timestamp is preserved and cannot be overwritten on subsequent scans
         let saved_ts = {
@@ -2326,6 +2423,9 @@ mod tests {
         assert_eq!(dl_json["discord"]["dead_letter"], json!(true));
         assert_eq!(dl_json["discord"]["attempts"], json!(MAX_ALERT_ATTEMPTS));
         assert!(!check_row.0.contains("SECRETTOKEN999999"));
-        assert_eq!(check_row.1, saved_ts, "committed timestamp must never change");
+        assert_eq!(
+            check_row.1, saved_ts,
+            "committed timestamp must never change"
+        );
     }
 }

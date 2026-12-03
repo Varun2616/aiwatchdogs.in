@@ -134,16 +134,17 @@ static MULTI_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("valid static regex"));
 static DASH_VARIANTS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\u{2010}-\u{2015}\u{2212}]").expect("valid static regex"));
-static QUOTE_SINGLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\u{2018}\u{2019}\u{201a}\u{201b}]").expect("valid static regex"));
-static QUOTE_DOUBLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\u{201c}\u{201d}\u{201e}\u{201f}]").expect("valid static regex"));
+static QUOTE_SINGLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\u{2018}\u{2019}\u{201a}\u{201b}]").expect("valid static regex")
+});
+static QUOTE_DOUBLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\u{201c}\u{201d}\u{201e}\u{201f}]").expect("valid static regex")
+});
 
 static NOT_GUILTY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)not[\s_-]+guilty").expect("valid static regex"));
 static HELD_GUILTY_CONTEMPT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:held|found)[\s_]+guilty[\s_]+of[\s_]+contempt")
-        .expect("valid static regex")
+    Regex::new(r"(?i)(?:held|found)[\s_]+guilty[\s_]+of[\s_]+contempt").expect("valid static regex")
 });
 static ACB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\banti[\s-]+corruption\b").expect("valid static regex"));
@@ -246,9 +247,8 @@ static PARENTHETICAL_INTERJECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid PARENTHETICAL_INTERJECTION_RE")
 });
 
-static DOC_DATE_ISO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").expect("valid DOC_DATE_ISO_RE")
-});
+static DOC_DATE_ISO_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").expect("valid DOC_DATE_ISO_RE"));
 
 static DOC_DATE_DMY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b").expect("valid DOC_DATE_DMY_RE")
@@ -574,7 +574,8 @@ fn number_near_unit(norm_text: &str, number_str: &str, units: &[&str]) -> bool {
     }
     let mut offset = 0usize;
     while offset < norm_text.len() {
-        let Some((rel_start, rel_end)) = match_token_in_norm(number_str, &norm_text[offset..]) else {
+        let Some((rel_start, rel_end)) = match_token_in_norm(number_str, &norm_text[offset..])
+        else {
             break;
         };
         let end = offset + rel_end;
@@ -585,7 +586,10 @@ fn number_near_unit(norm_text: &str, number_str: &str, units: &[&str]) -> bool {
             .map(|(i, _)| i)
             .unwrap_or(tail.len());
         let after = &tail[..win_end];
-        if units.iter().any(|u| match_token_in_norm(u, after).is_some()) {
+        if units
+            .iter()
+            .any(|u| match_token_in_norm(u, after).is_some())
+        {
             return true;
         }
         let step = norm_text[offset + rel_start..]
@@ -631,7 +635,8 @@ fn verify_overrun_days_in_segments(days: i64, segments: &[TextSegment]) -> bool 
         let yr_units = ["year", "years"];
         let yrs_s = yrs.to_string();
         if number_near_unit(&combined_norm, &yrs_s, &yr_units)
-            || small_number_word(yrs).is_some_and(|w| number_near_unit(&combined_norm, w, &yr_units))
+            || small_number_word(yrs)
+                .is_some_and(|w| number_near_unit(&combined_norm, w, &yr_units))
         {
             return true;
         }
@@ -1169,7 +1174,8 @@ fn is_page_text_record(rec: &Record) -> bool {
     if !rec.contains_key("page") || (!rec.contains_key("raw_text") && !rec.contains_key("text")) {
         return false;
     }
-    rec.keys().all(|k| PAGE_RECORD_META_KEYS.contains(&k.as_str()))
+    rec.keys()
+        .all(|k| PAGE_RECORD_META_KEYS.contains(&k.as_str()))
 }
 
 fn flatten_value_text(val: &Value, depth: usize) -> String {
@@ -1537,10 +1543,7 @@ fn verify_evidence_tokens(
                 seg_hit_count += 1;
             }
         }
-        let bonus = if preferred_page.is_some()
-            && seg.page == preferred_page
-            && seg_hit_count > 0
-        {
+        let bonus = if preferred_page.is_some() && seg.page == preferred_page && seg_hit_count > 0 {
             1
         } else {
             0
@@ -1577,7 +1580,15 @@ fn evaluate_custody_overrun_rule(
     overrun_days: Option<i64>,
     compensation_inr: Option<f64>,
     is_anchor_case: bool,
-) -> (bool, &'static str, &'static str, Vec<String>, Severity, usize, &'static str) {
+) -> (
+    bool,
+    &'static str,
+    &'static str,
+    Vec<String>,
+    Severity,
+    usize,
+    &'static str,
+) {
     let stages_verified_count = [
         stage_1_acquittal_verified,
         stage_2_continued_detention_verified,
@@ -1782,7 +1793,8 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         .and_then(|v| v.as_object())
         .unwrap_or(&empty_map);
 
-    let as_of_dt = parse_iso_date(ctx.get("as_of_date")).or_else(|| parse_iso_date(spec.get("as_of_date")));
+    let as_of_dt =
+        parse_iso_date(ctx.get("as_of_date")).or_else(|| parse_iso_date(spec.get("as_of_date")));
     let as_of_iso = as_of_dt.map(|d| d.format("%Y-%m-%d").to_string());
 
     let mut meta = Map::new();
@@ -1814,10 +1826,10 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         ));
     }
 
-    let expected_sha_early = value_as_nonempty_str(ctx.get("expected_sha256"))
-        .map(|s| s.to_ascii_lowercase());
-    let observed_sha_early = value_as_nonempty_str(ctx.get("observed_sha256"))
-        .map(|s| s.to_ascii_lowercase());
+    let expected_sha_early =
+        value_as_nonempty_str(ctx.get("expected_sha256")).map(|s| s.to_ascii_lowercase());
+    let observed_sha_early =
+        value_as_nonempty_str(ctx.get("observed_sha256")).map(|s| s.to_ascii_lowercase());
     if let (Some(exp), Some(obs)) = (&expected_sha_early, &observed_sha_early) {
         if exp != obs {
             let label = if case_key.is_empty() {
@@ -1917,7 +1929,9 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             return Ok(make_unevaluable(
                 meta,
                 "chronology_inconsistent",
-                format!("P10 unevaluable ({case_key}): release_date precedes acquittal_order_date."),
+                format!(
+                    "P10 unevaluable ({case_key}): release_date precedes acquittal_order_date."
+                ),
                 &case_key,
             ));
         }
@@ -1978,9 +1992,7 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                     return Ok(make_unevaluable(
                         meta,
                         "primary_sha256_mismatch",
-                        format!(
-                            "P10 unevaluable ({case_key}): primary document SHA-256 mismatch."
-                        ),
+                        format!("P10 unevaluable ({case_key}): primary document SHA-256 mismatch."),
                         &case_key,
                     ));
                 }
@@ -1988,8 +2000,8 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         }
     }
 
-    let expected_sec_sha_early = value_as_nonempty_str(ctx.get("secondary_expected_sha256"))
-        .map(|s| s.to_ascii_lowercase());
+    let expected_sec_sha_early =
+        value_as_nonempty_str(ctx.get("secondary_expected_sha256")).map(|s| s.to_ascii_lowercase());
     if let Some(exp_sec) = &expected_sec_sha_early {
         let mut observed_sec_candidates: Vec<String> = Vec::new();
         for k in [
@@ -2134,14 +2146,8 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     let mv_raw = selector.get("match_value");
     let mf_nonempty_raw = matches!(mf_raw, Some(v) if !v.is_null() && v.as_str() != Some(""));
     let mv_nonempty_raw = matches!(mv_raw, Some(v) if !v.is_null() && v.as_str() != Some(""));
-    let mf_clean = mf_raw
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let mv_clean = mv_raw
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
+    let mf_clean = mf_raw.and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    let mv_clean = mv_raw.and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
 
     if (mf_nonempty_raw != mv_nonempty_raw)
         || ((mf_nonempty_raw || mv_nonempty_raw) && (mf_clean.is_empty() || mv_clean.is_empty()))
@@ -2416,18 +2422,19 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     // grounded in document bytes and the claimed duration is itself grounded in verified bytes.
     // Note: checking `explicit_overrun_days` (not `spec.get("overrun_days").is_none()`) also
     // fixes the JSON `null` bug where `"overrun_days": null` bypassed the guard.
-    let (overrun_days, overrun_days_verified, unverified_overrun_days_claimed) = match explicit_overrun_days {
-        Some(0) => (Some(0), true, None),
-        Some(d) if stage_2 => {
-            if verify_overrun_days_in_segments(d, &all_stage_segments) {
-                (Some(d), true, None)
-            } else {
-                (None, false, Some(d))
+    let (overrun_days, overrun_days_verified, unverified_overrun_days_claimed) =
+        match explicit_overrun_days {
+            Some(0) => (Some(0), true, None),
+            Some(d) if stage_2 => {
+                if verify_overrun_days_in_segments(d, &all_stage_segments) {
+                    (Some(d), true, None)
+                } else {
+                    (None, false, Some(d))
+                }
             }
-        }
-        Some(d) => (None, false, Some(d)),
-        None => (None, false, None),
-    };
+            Some(d) => (None, false, Some(d)),
+            None => (None, false, None),
+        };
 
     // Clean & neutralize metadata fields.
     let case_title = {
@@ -2666,7 +2673,10 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 json!(unverified_claimed_stages),
             );
             meta.insert("stage_1_acquittal_verified".into(), json!(stage_1));
-            meta.insert("stage_2_continued_detention_verified".into(), json!(stage_2));
+            meta.insert(
+                "stage_2_continued_detention_verified".into(),
+                json!(stage_2),
+            );
             meta.insert("stage_3_contempt_verified".into(), json!(stage_3));
             meta.insert("stage_4_release_verified".into(), json!(stage_4));
             meta.insert("release_verified".into(), json!(release_verified));
@@ -2794,7 +2804,9 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         _ => String::new(),
     };
     let lead_title = clean_custody_str(
-        &format!("Custody Release Compliance Observation ({mech_label}){overrun_tag}: {case_title}"),
+        &format!(
+            "Custody Release Compliance Observation ({mech_label}){overrun_tag}: {case_title}"
+        ),
         Some(195),
     );
 
@@ -2828,7 +2840,9 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         let c_quote = contempt_quote
             .as_deref()
             .unwrap_or(&judicial_direction_summary);
-        format!(" Stage 3 (Contempt/Action): {c_court} ({c_case}, order {c_order_date}) — {c_quote}")
+        format!(
+            " Stage 3 (Contempt/Action): {c_court} ({c_case}, order {c_order_date}) — {c_quote}"
+        )
     } else {
         String::new()
     };
@@ -2867,11 +2881,17 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     }
 
     let fy_primary = indian_fy_from_date(
-        doc_dt.or(contempt_order_dt).or(effective_release_dt).or(acq_dt),
+        doc_dt
+            .or(contempt_order_dt)
+            .or(effective_release_dt)
+            .or(acq_dt),
         Some(year),
     );
     let fy_start = indian_fy_from_date(acq_dt.or(doc_dt), Some(year));
-    let fy_end = indian_fy_from_date(effective_release_dt.or(contempt_order_dt).or(doc_dt), Some(year));
+    let fy_end = indian_fy_from_date(
+        effective_release_dt.or(contempt_order_dt).or(doc_dt),
+        Some(year),
+    );
 
     let custody_cit = build_citation(
         "acquittal_and_custody_order",
@@ -2971,7 +2991,10 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         json!(unverified_claimed_stages),
     );
     anomaly_metrics.insert("stage_1_acquittal_verified".into(), json!(stage_1));
-    anomaly_metrics.insert("acquittal_order_date".into(), json!(acquittal_order_date_iso));
+    anomaly_metrics.insert(
+        "acquittal_order_date".into(),
+        json!(acquittal_order_date_iso),
+    );
     anomaly_metrics.insert("acquittal_court".into(), json!(acquittal_court));
     anomaly_metrics.insert("acquittal_case_number".into(), json!(acquittal_case_number));
     anomaly_metrics.insert("acquittal_order_type".into(), json!(acquittal_order_type));
@@ -2992,7 +3015,10 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
     anomaly_metrics.insert("stage_3_contempt_verified".into(), json!(stage_3));
     anomaly_metrics.insert("contempt_case_number".into(), json!(contempt_case_number));
     anomaly_metrics.insert("contempt_court".into(), json!(contempt_court));
-    anomaly_metrics.insert("contempt_filing_date".into(), json!(contempt_filing_date_iso));
+    anomaly_metrics.insert(
+        "contempt_filing_date".into(),
+        json!(contempt_filing_date_iso),
+    );
     anomaly_metrics.insert("contempt_order_date".into(), json!(contempt_order_date_iso));
     anomaly_metrics.insert("contempt_quote".into(), json!(contempt_quote));
     anomaly_metrics.insert("stage_4_release_verified".into(), json!(stage_4));
@@ -3118,7 +3144,10 @@ mod tests {
     fn base_spec(mech: &str) -> Map<String, Value> {
         let mut spec = Map::new();
         spec.insert("case_key".into(), json!("sc-aftab-ghaziabad-2025"));
-        spec.insert("case_title".into(), json!("Aftab v. State of Uttar Pradesh"));
+        spec.insert(
+            "case_title".into(),
+            json!("Aftab v. State of Uttar Pradesh"),
+        );
         spec.insert("portal_category".into(), json!("court_portal"));
         spec.insert("court_tier".into(), json!("supreme_court"));
         spec.insert("overrun_mechanism".into(), json!(mech));
@@ -3126,7 +3155,10 @@ mod tests {
         spec.insert("state_ut".into(), json!("Uttar Pradesh"));
         spec.insert("year".into(), json!(2025));
         spec.insert("document_date".into(), json!("2025-06-25"));
-        spec.insert("document_ref".into(), json!("Contempt Petition (Crl) 44/2025"));
+        spec.insert(
+            "document_ref".into(),
+            json!("Contempt Petition (Crl) 44/2025"),
+        );
         spec.insert("acquittal_order_date".into(), json!("2025-05-27"));
         spec.insert("acquittal_court".into(), json!("Supreme Court of India"));
         spec.insert("acquittal_case_number".into(), json!("Crl.A. 1234/2025"));
@@ -3145,8 +3177,14 @@ mod tests {
             json!("Sub-section citation typographical mismatch in release order."),
         );
         spec.insert("overrun_days".into(), json!(28));
-        spec.insert("overrun_window".into(), json!("2025-05-27 to 2025-06-24 (28 days)"));
-        spec.insert("contempt_case_number".into(), json!("Contempt Petition 44/2025"));
+        spec.insert(
+            "overrun_window".into(),
+            json!("2025-05-27 to 2025-06-24 (28 days)"),
+        );
+        spec.insert(
+            "contempt_case_number".into(),
+            json!("Contempt Petition 44/2025"),
+        );
         spec.insert("contempt_court".into(), json!("Supreme Court of India"));
         spec.insert("contempt_filing_date".into(), json!("2025-06-18"));
         spec.insert("contempt_order_date".into(), json!("2025-06-25"));
@@ -3177,7 +3215,12 @@ mod tests {
         spec
     }
 
-    fn make_rec(doc: &str, text: &str, archive_member: Option<&str>, sha: Option<(&str, &str)>) -> Record {
+    fn make_rec(
+        doc: &str,
+        text: &str,
+        archive_member: Option<&str>,
+        sha: Option<(&str, &str)>,
+    ) -> Record {
         let mut r = Map::new();
         r.insert("page".into(), json!(1));
         r.insert("raw_text".into(), json!(text));
@@ -3223,10 +3266,7 @@ mod tests {
             lead.anomaly_metrics.get("stages_verified_count"),
             Some(&json!(4))
         );
-        assert_eq!(
-            lead.anomaly_metrics.get("overrun_days"),
-            Some(&json!(28))
-        );
+        assert_eq!(lead.anomaly_metrics.get("overrun_days"), Some(&json!(28)));
         assert_eq!(
             lead.anomaly_metrics.get("overrun_days_verified"),
             Some(&json!(true))
@@ -3435,10 +3475,7 @@ mod tests {
         ];
 
         let mut ctx_pri = Map::new();
-        ctx_pri.insert(
-            "innocent_but_locked_up".into(),
-            Value::Object(spec.clone()),
-        );
+        ctx_pri.insert("innocent_but_locked_up".into(), Value::Object(spec.clone()));
         ctx_pri.insert("expected_sha256".into(), json!("good_pri"));
         let out_pri = run_p10(&records, &ctx_pri).expect("run_p10 succeeds");
         assert_eq!(out_pri.unevaluable_count, 1);
@@ -3488,10 +3525,19 @@ mod tests {
             spec.insert("overrun_days".into(), Value::Null);
             spec.insert("compensation_inr".into(), Value::Null);
             spec.insert("stage_3_contempt_verified".into(), json!(false));
-            spec.insert("custody_order_evidence_tokens".into(), json!(["Crl.A. 1234/2025", "Ghaziabad"]));
-            spec.insert("contempt_or_outcome_evidence_tokens".into(), json!(["Ghaziabad", "detention"]));
+            spec.insert(
+                "custody_order_evidence_tokens".into(),
+                json!(["Crl.A. 1234/2025", "Ghaziabad"]),
+            );
+            spec.insert(
+                "contempt_or_outcome_evidence_tokens".into(),
+                json!(["Ghaziabad", "detention"]),
+            );
             if text.contains("continued incarceration") {
-                spec.insert("contempt_or_outcome_evidence_tokens".into(), json!(["Ghaziabad", "incarceration"]));
+                spec.insert(
+                    "contempt_or_outcome_evidence_tokens".into(),
+                    json!(["Ghaziabad", "incarceration"]),
+                );
             }
             let mut ctx = Map::new();
             ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
@@ -3529,8 +3575,14 @@ mod tests {
         spec_pos.insert("overrun_days".into(), Value::Null);
         spec_pos.insert("compensation_inr".into(), Value::Null);
         spec_pos.insert("release_date".into(), json!("2025-06-24"));
-        spec_pos.insert("custody_order_evidence_tokens".into(), json!(["Crl.A. 1234/2025", "released forthwith"]));
-        spec_pos.insert("contempt_or_outcome_evidence_tokens".into(), json!(["Ghaziabad", "contempt"]));
+        spec_pos.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Crl.A. 1234/2025", "released forthwith"]),
+        );
+        spec_pos.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["Ghaziabad", "contempt"]),
+        );
         let mut ctx_pos = Map::new();
         ctx_pos.insert("innocent_but_locked_up".into(), Value::Object(spec_pos));
         let rec_pos = vec![make_rec(
@@ -3542,7 +3594,9 @@ mod tests {
         let out_pos = run_p10(&rec_pos, &ctx_pos).expect("run_p10 succeeds");
         assert_eq!(out_pos.leads.len(), 1);
         assert_eq!(
-            out_pos.leads[0].anomaly_metrics.get("stage_4_release_verified"),
+            out_pos.leads[0]
+                .anomaly_metrics
+                .get("stage_4_release_verified"),
             Some(&json!(true))
         );
         assert_eq!(
@@ -3567,8 +3621,14 @@ mod tests {
         spec.insert("overrun_days".into(), Value::Null);
         spec.insert("compensation_inr".into(), Value::Null);
         spec.insert("stage_3_contempt_verified".into(), json!(false));
-        spec.insert("custody_order_evidence_tokens".into(), json!(["Detention Order", "set aside"]));
-        spec.insert("contempt_or_outcome_evidence_tokens".into(), json!(["released on bail", "27.05.2025"]));
+        spec.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Detention Order", "set aside"]),
+        );
+        spec.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["released on bail", "27.05.2025"]),
+        );
         let mut ctx = Map::new();
         ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
         let records = vec![make_rec(
@@ -3583,8 +3643,14 @@ mod tests {
         assert_eq!(m.get("release_verified"), Some(&json!(true)));
         assert_eq!(m.get("release_date"), Some(&Value::Null));
         assert_eq!(m.get("release_date_verified"), Some(&json!(false)));
-        assert_eq!(m.get("unverified_release_date_claimed"), Some(&json!("2025-11-17")));
-        assert_eq!(m.get("observed_release_dates_in_doc"), Some(&json!(["2025-05-27"])));
+        assert_eq!(
+            m.get("unverified_release_date_claimed"),
+            Some(&json!("2025-11-17"))
+        );
+        assert_eq!(
+            m.get("observed_release_dates_in_doc"),
+            Some(&json!(["2025-05-27"]))
+        );
 
         // When spec.release_date matches the text ("12th December, 2025"), it verifies cleanly.
         let mut spec_ok = base_spec("bail_or_release_order_contempt");
@@ -3596,8 +3662,14 @@ mod tests {
         spec_ok.insert("compensation_inr".into(), Value::Null);
         spec_ok.insert("stage_1_acquittal_verified".into(), json!(false));
         spec_ok.insert("stage_3_contempt_verified".into(), json!(false));
-        spec_ok.insert("custody_order_evidence_tokens".into(), json!(["Sub-Jail", "Soro"]));
-        spec_ok.insert("contempt_or_outcome_evidence_tokens".into(), json!(["released on 12th December, 2025", "Jail"]));
+        spec_ok.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Sub-Jail", "Soro"]),
+        );
+        spec_ok.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["released on 12th December, 2025", "Jail"]),
+        );
         let mut ctx_ok = Map::new();
         ctx_ok.insert("innocent_but_locked_up".into(), Value::Object(spec_ok));
         let rec_ok = vec![make_rec(
@@ -3614,15 +3686,22 @@ mod tests {
     }
 
     #[test]
-    fn d6_contempt_mechanisms_require_grounded_stage_2_or_stage_3_and_suppress_unverified_stage_3() {
+    fn d6_contempt_mechanisms_require_grounded_stage_2_or_stage_3_and_suppress_unverified_stage_3()
+    {
         // Case A: Only Stage 1 verifies (no Stage 2 continued detention and no Stage 3 contempt)
         // -> contempt/overrun mechanism must fail closed as unevaluable.
         let mut spec_s1_only = base_spec("post_acquittal_contempt_overrun");
         spec_s1_only.insert("is_anchor_case".into(), json!(false));
         spec_s1_only.insert("overrun_days".into(), Value::Null);
         spec_s1_only.insert("compensation_inr".into(), Value::Null);
-        spec_s1_only.insert("custody_order_evidence_tokens".into(), json!(["Crl.A. 1234/2025", "acquitted"]));
-        spec_s1_only.insert("contempt_or_outcome_evidence_tokens".into(), json!(["Ghaziabad", "disposed of"]));
+        spec_s1_only.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Crl.A. 1234/2025", "acquitted"]),
+        );
+        spec_s1_only.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["Ghaziabad", "disposed of"]),
+        );
         let mut ctx_a = Map::new();
         ctx_a.insert("innocent_but_locked_up".into(), Value::Object(spec_s1_only));
         let rec_a = vec![make_rec(
@@ -3648,8 +3727,14 @@ mod tests {
         spec_s2.insert("stage_3_contempt_verified".into(), json!(false));
         spec_s2.insert("stage_4_release_verified".into(), json!(false));
         spec_s2.insert("release_verified".into(), json!(false));
-        spec_s2.insert("custody_order_evidence_tokens".into(), json!(["Crl.A. 1234/2025", "bail order"]));
-        spec_s2.insert("contempt_or_outcome_evidence_tokens".into(), json!(["Ghaziabad", "continued detention"]));
+        spec_s2.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Crl.A. 1234/2025", "bail order"]),
+        );
+        spec_s2.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["Ghaziabad", "continued detention"]),
+        );
         let mut ctx_b = Map::new();
         ctx_b.insert("innocent_but_locked_up".into(), Value::Object(spec_s2));
         let rec_b = vec![make_rec(
@@ -3675,8 +3760,14 @@ mod tests {
         spec_inst.insert("release_verified".into(), json!(false));
         spec_inst.insert("overrun_days".into(), Value::Null);
         spec_inst.insert("compensation_inr".into(), Value::Null);
-        spec_inst.insert("custody_order_evidence_tokens".into(), json!(["undertrial", "Ministry of Home Affairs"]));
-        spec_inst.insert("contempt_or_outcome_evidence_tokens".into(), json!(["e-Prisons", "State Governments"]));
+        spec_inst.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["undertrial", "Ministry of Home Affairs"]),
+        );
+        spec_inst.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["e-Prisons", "State Governments"]),
+        );
         let mut ctx_c = Map::new();
         ctx_c.insert("innocent_but_locked_up".into(), Value::Object(spec_inst));
         let rec_c = vec![make_rec(
@@ -3687,7 +3778,10 @@ mod tests {
         )];
         let out_c = run_p10(&rec_c, &ctx_c).expect("run_p10 succeeds");
         assert_eq!(out_c.leads.len(), 1);
-        assert_eq!(out_c.leads[0].rule_triggered, "P10-INSTITUTIONAL-COMPLIANCE-GAP");
+        assert_eq!(
+            out_c.leads[0].rule_triggered,
+            "P10-INSTITUTIONAL-COMPLIANCE-GAP"
+        );
     }
 
     #[test]
@@ -3700,8 +3794,14 @@ mod tests {
         spec_a.insert("release_date".into(), json!("2024-06-26"));
         spec_a.insert("overrun_days".into(), Value::Null);
         spec_a.insert("compensation_inr".into(), Value::Null);
-        spec_a.insert("custody_order_evidence_tokens".into(), json!(["remission register", "Nashik"]));
-        spec_a.insert("contempt_or_outcome_evidence_tokens".into(), json!(["Contempt Petition", "disposed of"]));
+        spec_a.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["remission register", "Nashik"]),
+        );
+        spec_a.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["Contempt Petition", "disposed of"]),
+        );
         let mut ctx_a = Map::new();
         ctx_a.insert("innocent_but_locked_up".into(), Value::Object(spec_a));
         let rec_a = vec![make_rec(
@@ -3712,23 +3812,48 @@ mod tests {
         )];
         let out_a = run_p10(&rec_a, &ctx_a).expect("run_p10 succeeds");
         assert_eq!(out_a.leads.len(), 1);
-        assert_eq!(out_a.leads[0].anomaly_metrics.get("stage_2_continued_detention_verified"), Some(&json!(false)));
-        assert_eq!(out_a.leads[0].anomaly_metrics.get("overrun_days"), Some(&Value::Null));
-        assert_eq!(out_a.leads[0].anomaly_metrics.get("overrun_days_verified"), Some(&json!(false)));
+        assert_eq!(
+            out_a.leads[0]
+                .anomaly_metrics
+                .get("stage_2_continued_detention_verified"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            out_a.leads[0].anomaly_metrics.get("overrun_days"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            out_a.leads[0].anomaly_metrics.get("overrun_days_verified"),
+            Some(&json!(false))
+        );
 
         // Case B: Explicit overrun_days=98 when stage_2=false -> suppressed.
         let mut spec_b = base_spec("bail_or_release_order_contempt");
         spec_b.insert("is_anchor_case".into(), json!(false));
         spec_b.insert("overrun_days".into(), json!(98));
         spec_b.insert("compensation_inr".into(), Value::Null);
-        spec_b.insert("custody_order_evidence_tokens".into(), json!(["remission register", "Nashik"]));
-        spec_b.insert("contempt_or_outcome_evidence_tokens".into(), json!(["Contempt Petition", "disposed of"]));
+        spec_b.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["remission register", "Nashik"]),
+        );
+        spec_b.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["Contempt Petition", "disposed of"]),
+        );
         let mut ctx_b = Map::new();
         ctx_b.insert("innocent_but_locked_up".into(), Value::Object(spec_b));
         let out_b = run_p10(&rec_a, &ctx_b).expect("run_p10 succeeds");
         assert_eq!(out_b.leads.len(), 1);
-        assert_eq!(out_b.leads[0].anomaly_metrics.get("overrun_days"), Some(&Value::Null));
-        assert_eq!(out_b.leads[0].anomaly_metrics.get("unverified_overrun_days_claimed"), Some(&json!(98)));
+        assert_eq!(
+            out_b.leads[0].anomaly_metrics.get("overrun_days"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            out_b.leads[0]
+                .anomaly_metrics
+                .get("unverified_overrun_days_claimed"),
+            Some(&json!(98))
+        );
 
         // Case C: Explicit overrun_days=999 when stage_2=true, but neither 999 nor matching dates
         // appear in the document bytes -> suppressed (overrun_days_verified=false).
@@ -3736,8 +3861,14 @@ mod tests {
         spec_c.insert("is_anchor_case".into(), json!(false));
         spec_c.insert("overrun_days".into(), json!(999));
         spec_c.insert("compensation_inr".into(), Value::Null);
-        spec_c.insert("custody_order_evidence_tokens".into(), json!(["Crl.A. 1234/2025", "released forthwith"]));
-        spec_c.insert("contempt_or_outcome_evidence_tokens".into(), json!(["Ghaziabad", "delayed release"]));
+        spec_c.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["Crl.A. 1234/2025", "released forthwith"]),
+        );
+        spec_c.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["Ghaziabad", "delayed release"]),
+        );
         let mut ctx_c = Map::new();
         ctx_c.insert("innocent_but_locked_up".into(), Value::Object(spec_c));
         let rec_c = vec![make_rec(
@@ -3748,10 +3879,26 @@ mod tests {
         )];
         let out_c = run_p10(&rec_c, &ctx_c).expect("run_p10 succeeds");
         assert_eq!(out_c.leads.len(), 1);
-        assert_eq!(out_c.leads[0].anomaly_metrics.get("stage_2_continued_detention_verified"), Some(&json!(true)));
-        assert_eq!(out_c.leads[0].anomaly_metrics.get("overrun_days"), Some(&Value::Null));
-        assert_eq!(out_c.leads[0].anomaly_metrics.get("overrun_days_verified"), Some(&json!(false)));
-        assert_eq!(out_c.leads[0].anomaly_metrics.get("unverified_overrun_days_claimed"), Some(&json!(999)));
+        assert_eq!(
+            out_c.leads[0]
+                .anomaly_metrics
+                .get("stage_2_continued_detention_verified"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            out_c.leads[0].anomaly_metrics.get("overrun_days"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            out_c.leads[0].anomaly_metrics.get("overrun_days_verified"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            out_c.leads[0]
+                .anomaly_metrics
+                .get("unverified_overrun_days_claimed"),
+            Some(&json!(999))
+        );
 
         // Case D: Explicit overrun_days=98 grounded via date pair 26.12.2023 .. 03.04.2024 in text
         // -> verified cleanly.
@@ -3759,8 +3906,14 @@ mod tests {
         spec_d.insert("is_anchor_case".into(), json!(false));
         spec_d.insert("overrun_days".into(), json!(98));
         spec_d.insert("compensation_inr".into(), Value::Null);
-        spec_d.insert("custody_order_evidence_tokens".into(), json!(["26.12.2023", "released forthwith"]));
-        spec_d.insert("contempt_or_outcome_evidence_tokens".into(), json!(["03.04.2024", "illegal confinement"]));
+        spec_d.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["26.12.2023", "released forthwith"]),
+        );
+        spec_d.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["03.04.2024", "illegal confinement"]),
+        );
         let mut ctx_d = Map::new();
         ctx_d.insert("innocent_but_locked_up".into(), Value::Object(spec_d));
         let rec_d = vec![make_rec(
@@ -3771,8 +3924,14 @@ mod tests {
         )];
         let out_d = run_p10(&rec_d, &ctx_d).expect("run_p10 succeeds");
         assert_eq!(out_d.leads.len(), 1);
-        assert_eq!(out_d.leads[0].anomaly_metrics.get("overrun_days"), Some(&json!(98)));
-        assert_eq!(out_d.leads[0].anomaly_metrics.get("overrun_days_verified"), Some(&json!(true)));
+        assert_eq!(
+            out_d.leads[0].anomaly_metrics.get("overrun_days"),
+            Some(&json!(98))
+        );
+        assert_eq!(
+            out_d.leads[0].anomaly_metrics.get("overrun_days_verified"),
+            Some(&json!(true))
+        );
     }
 
     #[test]
@@ -3789,8 +3948,14 @@ mod tests {
             spec.insert("overrun_days".into(), Value::Null);
             spec.insert("compensation_inr".into(), Value::Null);
             spec.insert("stage_3_contempt_verified".into(), json!(false));
-            spec.insert("custody_order_evidence_tokens".into(), json!(["detention order", "quashed"]));
-            spec.insert("contempt_or_outcome_evidence_tokens".into(), json!(["continued detention", "detention"]));
+            spec.insert(
+                "custody_order_evidence_tokens".into(),
+                json!(["detention order", "quashed"]),
+            );
+            spec.insert(
+                "contempt_or_outcome_evidence_tokens".into(),
+                json!(["continued detention", "detention"]),
+            );
             let mut ctx = Map::new();
             ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
             let records = vec![make_rec("primary", text, None, None)];
@@ -3819,8 +3984,14 @@ mod tests {
         spec_ok.insert("stage_3_contempt_verified".into(), json!(false));
         spec_ok.insert("stage_4_release_verified".into(), json!(false));
         spec_ok.insert("release_verified".into(), json!(false));
-        spec_ok.insert("custody_order_evidence_tokens".into(), json!(["detention order", "quashed"]));
-        spec_ok.insert("contempt_or_outcome_evidence_tokens".into(), json!(["released forthwith", "detenu"]));
+        spec_ok.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["detention order", "quashed"]),
+        );
+        spec_ok.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["released forthwith", "detenu"]),
+        );
         let mut ctx_ok = Map::new();
         ctx_ok.insert("innocent_but_locked_up".into(), Value::Object(spec_ok));
         let rec_ok = vec![make_rec(
@@ -3832,7 +4003,9 @@ mod tests {
         let out_ok = run_p10(&rec_ok, &ctx_ok).expect("run_p10 succeeds");
         assert_eq!(out_ok.leads.len(), 1);
         assert_eq!(
-            out_ok.leads[0].anomaly_metrics.get("stage_1_acquittal_verified"),
+            out_ok.leads[0]
+                .anomaly_metrics
+                .get("stage_1_acquittal_verified"),
             Some(&json!(true))
         );
     }
@@ -3842,8 +4015,9 @@ mod tests {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..");
-        let manifest_raw = std::fs::read_to_string(root.join("projects/innocent-but-locked-up.json"))
-            .expect("read P10 manifest");
+        let manifest_raw =
+            std::fs::read_to_string(root.join("projects/innocent-but-locked-up.json"))
+                .expect("read P10 manifest");
         let coverage_raw =
             std::fs::read_to_string(root.join("projects/innocent-but-locked-up/coverage.json"))
                 .expect("read P10 coverage.json");
@@ -3877,7 +4051,10 @@ mod tests {
             let s3 = s.get("stage_3_contempt_verified") == Some(&Value::Bool(true));
             let s4 = s.get("stage_4_release_verified") == Some(&Value::Bool(true));
             let rv = s.get("release_verified") == Some(&Value::Bool(true));
-            let mech = s.get("overrun_mechanism").and_then(Value::as_str).unwrap_or("");
+            let mech = s
+                .get("overrun_mechanism")
+                .and_then(Value::as_str)
+                .unwrap_or("");
 
             if rv {
                 rel_verified += 1;
@@ -3934,7 +4111,9 @@ mod tests {
         assert_eq!(varalakshmi_comp, Some(200_000.0));
         assert_eq!(comp_total, 1_225_000.0);
         assert_eq!(
-            coverage.get("total_compensation_ordered_inr").and_then(Value::as_f64),
+            coverage
+                .get("total_compensation_ordered_inr")
+                .and_then(Value::as_f64),
             Some(1_225_000.0)
         );
         let states_comp: f64 = coverage
@@ -3951,7 +4130,9 @@ mod tests {
         // D-82: Manifest, coverage.json, and METHODOLOGY.md counts must agree exactly.
         assert_eq!(rel_verified, s4_verified);
         assert_eq!(
-            coverage.get("verified_release_tasks").and_then(Value::as_u64),
+            coverage
+                .get("verified_release_tasks")
+                .and_then(Value::as_u64),
             Some(rel_verified as u64)
         );
         assert_eq!(

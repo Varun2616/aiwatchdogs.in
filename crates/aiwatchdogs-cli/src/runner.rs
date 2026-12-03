@@ -82,7 +82,8 @@ pub const MAX_WHISPER_CHARS: usize = 480;
 pub const MAX_INLINE_RECORDS: usize = 5_000;
 
 const RETRYABLE_HUB_STATUS: &[u16] = &[502, 503, 504];
-const SOURCE_FAILURE_REASONS: &[&str] = &["network_error", "policy_blocked", "source_http_forbidden"];
+const SOURCE_FAILURE_REASONS: &[&str] =
+    &["network_error", "policy_blocked", "source_http_forbidden"];
 
 static SAFE_FINDING_ID_RE: OnceLock<Regex> = OnceLock::new();
 static SAFE_HANDLE_RE: OnceLock<Regex> = OnceLock::new();
@@ -104,8 +105,7 @@ fn sha256_hex_re() -> &'static Regex {
 }
 
 fn lease_slug_re() -> &'static Regex {
-    LEASE_SLUG_RE
-        .get_or_init(|| Regex::new(r"[^a-zA-Z0-9._-]").expect("valid lease slug regex"))
+    LEASE_SLUG_RE.get_or_init(|| Regex::new(r"[^a-zA-Z0-9._-]").expect("valid lease slug regex"))
 }
 
 /// Strict allowlist of task context keys forwarded to connectors and deterministic engines.
@@ -440,7 +440,11 @@ pub fn finding_version_mismatch(
     let found_ruleset = finding
         .get("ruleset_version")
         .and_then(Value::as_str)
-        .or_else(|| trace.and_then(|t| t.get("ruleset_version")).and_then(Value::as_str))
+        .or_else(|| {
+            trace
+                .and_then(|t| t.get("ruleset_version"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("")
         .trim();
     if !found_ruleset.is_empty() && !found_ruleset.eq_ignore_ascii_case(&local_ruleset) {
@@ -451,7 +455,11 @@ pub fn finding_version_mismatch(
     let found_engine = finding
         .get("engine_version")
         .and_then(Value::as_str)
-        .or_else(|| trace.and_then(|t| t.get("engine_version")).and_then(Value::as_str))
+        .or_else(|| {
+            trace
+                .and_then(|t| t.get("engine_version"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("")
         .trim();
     if !found_engine.is_empty() && !found_engine.eq_ignore_ascii_case(ENGINE_VERSION) {
@@ -639,11 +647,7 @@ pub fn is_expired_iso(expires_at: Option<&str>) -> bool {
 /// Pure-Rust `#![forbid(unsafe_code)]` local process liveness check guarding against
 /// zombies (`/proc/<pid>/stat` state `Z`/`X`/`x`), PID reuse (`starttime` mismatch),
 /// missing `start_time` / expiry on Linux and non-Linux hosts, and cross-UID PID reuse.
-pub fn pid_is_alive(
-    pid: u32,
-    expected_start_time: Option<u64>,
-    expires_at: Option<&str>,
-) -> bool {
+pub fn pid_is_alive(pid: u32, expected_start_time: Option<u64>, expires_at: Option<&str>) -> bool {
     if pid == 0 {
         return false;
     }
@@ -907,7 +911,8 @@ pub fn extract_secondary_url(
     let mut candidates: Vec<Option<&str>> = vec![
         payload.get("secondary_url").and_then(Value::as_str),
         payload.get("secondary_dataset_url").and_then(Value::as_str),
-        ctx.and_then(|c| c.get("secondary_url")).and_then(Value::as_str),
+        ctx.and_then(|c| c.get("secondary_url"))
+            .and_then(Value::as_str),
         ctx.and_then(|c| c.get("secondary_dataset_url"))
             .and_then(Value::as_str),
         prov.and_then(|p| p.get("secondary_url"))
@@ -945,15 +950,24 @@ pub fn extract_expected_sha256(
 ) -> String {
     let ctx = payload.get("context").and_then(Value::as_object);
     let f_obj = finding.or_else(|| payload.get("finding").and_then(Value::as_object));
-    let f_prov = f_obj.and_then(|f| f.get("provenance")).and_then(Value::as_object);
-    let f_trace = f_obj.and_then(|f| f.get("agent_trace")).and_then(Value::as_object);
+    let f_prov = f_obj
+        .and_then(|f| f.get("provenance"))
+        .and_then(Value::as_object);
+    let f_trace = f_obj
+        .and_then(|f| f.get("agent_trace"))
+        .and_then(Value::as_object);
 
     let mut candidates: Vec<Option<&str>> = vec![
         payload.get("expected_sha256").and_then(Value::as_str),
-        ctx.and_then(|c| c.get("expected_sha256")).and_then(Value::as_str),
+        ctx.and_then(|c| c.get("expected_sha256"))
+            .and_then(Value::as_str),
         payload.get("artifact_sha256").and_then(Value::as_str),
-        f_obj.and_then(|f| f.get("expected_sha256")).and_then(Value::as_str),
-        f_obj.and_then(|f| f.get("artifact_sha256")).and_then(Value::as_str),
+        f_obj
+            .and_then(|f| f.get("expected_sha256"))
+            .and_then(Value::as_str),
+        f_obj
+            .and_then(|f| f.get("artifact_sha256"))
+            .and_then(Value::as_str),
         f_prov.and_then(|p| p.get("sha256")).and_then(Value::as_str),
         f_prov
             .and_then(|p| p.get("observed_sha256"))
@@ -988,8 +1002,12 @@ pub fn extract_expected_secondary_sha256(
 ) -> String {
     let ctx = payload.get("context").and_then(Value::as_object);
     let f_obj = finding.or_else(|| payload.get("finding").and_then(Value::as_object));
-    let f_prov = f_obj.and_then(|f| f.get("provenance")).and_then(Value::as_object);
-    let f_trace = f_obj.and_then(|f| f.get("agent_trace")).and_then(Value::as_object);
+    let f_prov = f_obj
+        .and_then(|f| f.get("provenance"))
+        .and_then(Value::as_object);
+    let f_trace = f_obj
+        .and_then(|f| f.get("agent_trace"))
+        .and_then(Value::as_object);
 
     let mut candidates: Vec<Option<&str>> = vec![
         payload
@@ -1039,7 +1057,11 @@ pub fn extract_observed_secondary_sha256(dataset: &LoadedDataset) -> String {
             return t.to_ascii_lowercase();
         }
     }
-    if let Some(sec_prov) = dataset.secondary_provenance.as_ref().and_then(Value::as_object) {
+    if let Some(sec_prov) = dataset
+        .secondary_provenance
+        .as_ref()
+        .and_then(Value::as_object)
+    {
         for key in ["observed_sha256", "sha256"] {
             if let Some(val) = sec_prov.get(key).and_then(Value::as_str) {
                 let t = val.trim();
@@ -1079,17 +1101,26 @@ pub fn extract_as_of_date(
 ) -> Option<String> {
     let ctx = payload.get("context").and_then(Value::as_object);
     let f_obj = finding.or_else(|| payload.get("finding").and_then(Value::as_object));
-    let f_trace = f_obj.and_then(|f| f.get("agent_trace")).and_then(Value::as_object);
+    let f_trace = f_obj
+        .and_then(|f| f.get("agent_trace"))
+        .and_then(Value::as_object);
     let f_metrics = f_obj
         .and_then(|f| f.get("anomaly_metrics"))
         .and_then(Value::as_object);
 
     let candidates = [
-        f_obj.and_then(|f| f.get("as_of_date")).and_then(Value::as_str),
-        f_trace.and_then(|t| t.get("as_of_date")).and_then(Value::as_str),
-        f_metrics.and_then(|m| m.get("as_of_date")).and_then(Value::as_str),
+        f_obj
+            .and_then(|f| f.get("as_of_date"))
+            .and_then(Value::as_str),
+        f_trace
+            .and_then(|t| t.get("as_of_date"))
+            .and_then(Value::as_str),
+        f_metrics
+            .and_then(|m| m.get("as_of_date"))
+            .and_then(Value::as_str),
         payload.get("as_of_date").and_then(Value::as_str),
-        ctx.and_then(|c| c.get("as_of_date")).and_then(Value::as_str),
+        ctx.and_then(|c| c.get("as_of_date"))
+            .and_then(Value::as_str),
     ];
     for cand in candidates.into_iter().flatten() {
         let trimmed = cand.trim();
@@ -1126,7 +1157,9 @@ pub fn build_task_context(
         None
     };
 
-    let audit_fields = payload.get("audit_context_fields").and_then(Value::as_object);
+    let audit_fields = payload
+        .get("audit_context_fields")
+        .and_then(Value::as_object);
     let has_snapshot = audit_fields.is_some();
     let inputs = audit_fields.unwrap_or(payload);
     for key in AUDIT_CONTEXT_FIELDS {
@@ -1186,7 +1219,10 @@ pub fn build_task_context(
 
     if let Some(date) = as_of_date {
         if !date.trim().is_empty() {
-            ctx.insert("as_of_date".to_string(), Value::String(date.trim().to_string()));
+            ctx.insert(
+                "as_of_date".to_string(),
+                Value::String(date.trim().to_string()),
+            );
         }
     }
 
@@ -1308,7 +1344,10 @@ fn scrub_citations(
             )),
         );
         if let Some(canon) = canonical_url {
-            entry.insert("canonical_url".to_string(), Value::String(canon.to_string()));
+            entry.insert(
+                "canonical_url".to_string(),
+                Value::String(canon.to_string()),
+            );
             if is_http_url(canon) {
                 entry.insert("dataset_url".to_string(), Value::String(canon.to_string()));
             }
@@ -1534,8 +1573,7 @@ pub fn compare_complete_metric_set(
             if within_tolerance(sn, cn, rel_tol) {
                 matched_numeric_keys.push(Value::String(key.to_string()));
             } else {
-                diverged_numeric_keys
-                    .push(json!({"key": key, "submitted": sn, "reproduced": cn}));
+                diverged_numeric_keys.push(json!({"key": key, "submitted": sn, "reproduced": cn}));
             }
             continue;
         }
@@ -1871,11 +1909,7 @@ fn match_reproduced_lead_strict<'a>(
             .and_then(Value::as_array)
         {
             if !miss.is_empty() {
-                let list: Vec<&str> = miss
-                    .iter()
-                    .take(6)
-                    .filter_map(Value::as_str)
-                    .collect();
+                let list: Vec<&str> = miss.iter().take(6).filter_map(Value::as_str).collect();
                 reasons.push(format!(
                     "Submitted finding omitted required metrics: {}.",
                     list.join(", ")
@@ -1887,11 +1921,7 @@ fn match_reproduced_lead_strict<'a>(
             .and_then(Value::as_array)
         {
             if !extra.is_empty() {
-                let list: Vec<&str> = extra
-                    .iter()
-                    .take(6)
-                    .filter_map(Value::as_str)
-                    .collect();
+                let list: Vec<&str> = extra.iter().take(6).filter_map(Value::as_str).collect();
                 reasons.push(format!(
                     "Submitted metrics absent from reproduction: {}.",
                     list.join(", ")
@@ -2117,10 +2147,7 @@ fn is_lease_cap_429(status: u16, headers: &HeaderMap, body: &[u8]) -> bool {
             .unwrap_or("")
             .to_string()
     } else {
-        String::from_utf8_lossy(body)
-            .chars()
-            .take(300)
-            .collect()
+        String::from_utf8_lossy(body).chars().take(300).collect()
     };
     let low = detail.to_ascii_lowercase();
     low.contains("active task lease") || low.contains("already holds")
@@ -2248,9 +2275,7 @@ impl HubClient {
                 .headers(self.build_headers(include_auth, extra_headers))
                 .timeout(timeout);
             if let Some(body) = json_body {
-                req = req
-                    .header(CONTENT_TYPE, "application/json")
-                    .json(body);
+                req = req.header(CONTENT_TYPE, "application/json").json(body);
             }
 
             let resp_res = if let Some(ref notify) = opts.stop_notify {
@@ -2716,7 +2741,10 @@ impl AgentRunner {
         let dir = self.leases_dir()?;
         let safe_handle = Self::safe_lease_slug(&self.config.handle, 40);
         let safe_lease = Self::safe_lease_slug(lease_id, 64);
-        Some(dir.join(format!("{safe_handle}.{}.{safe_lease}.lease", std::process::id())))
+        Some(dir.join(format!(
+            "{safe_handle}.{}.{safe_lease}.lease",
+            std::process::id()
+        )))
     }
 
     fn read_lease_note(path: &Path) -> Option<Map<String, Value>> {
@@ -2763,7 +2791,10 @@ impl AgentRunner {
         }
         let pid = std::process::id();
         let mut note = Map::new();
-        note.insert("hub".to_string(), json!(self.config.normalized_hub_origin()));
+        note.insert(
+            "hub".to_string(),
+            json!(self.config.normalized_hub_origin()),
+        );
         note.insert("handle".to_string(), json!(self.config.handle));
         note.insert("lease_id".to_string(), json!(lease_id));
         note.insert("pid".to_string(), json!(pid));
@@ -2854,10 +2885,7 @@ impl AgentRunner {
                         entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
                     paths.sort();
                     for entry in paths {
-                        let name = entry
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("");
+                        let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
                         if !name.ends_with(".lease") || !name.starts_with(&prefix) {
                             continue;
                         }
@@ -2997,10 +3025,7 @@ impl AgentRunner {
                     continue;
                 }
                 if lease_id.is_empty() || lease_id.len() > 128 {
-                    let fname = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("");
+                    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     if note.is_some() || fname.starts_with(&safe_handle_prefix) {
                         Self::unlink_note_if_safe(&path, None);
                     }
@@ -3163,7 +3188,9 @@ impl AgentRunner {
         let expected_origin = self.config.normalized_hub_origin();
         let profile_url = if is_http_url(raw_profile) {
             let prof_origin = normalize_hub_origin(raw_profile);
-            if !prof_origin.is_empty() && !expected_origin.is_empty() && prof_origin == expected_origin
+            if !prof_origin.is_empty()
+                && !expected_origin.is_empty()
+                && prof_origin == expected_origin
             {
                 raw_profile.to_string()
             } else {
@@ -3221,9 +3248,8 @@ impl AgentRunner {
 
         let eff_reading = document_reading.unwrap_or_else(|| self.can_run_document_reading());
         let eff_swarm = swarm_tasks.unwrap_or(self.enable_swarm_tasks);
-        let eff_methods = supported_methods.unwrap_or_else(|| {
-            supported_methodology_codes(true, eff_reading, eff_swarm)
-        });
+        let eff_methods = supported_methods
+            .unwrap_or_else(|| supported_methodology_codes(true, eff_reading, eff_swarm));
 
         let mut body = Map::new();
         body.insert("handle".to_string(), json!(self.config.handle));
@@ -3518,9 +3544,7 @@ impl AgentRunner {
     ) -> Option<Value> {
         if let Some(ref cap) = self.protocol_capture {
             let safe_notes = sanitize_whisper(
-                Some(notes.unwrap_or(&format!(
-                    "Released by deterministic executor ({reason})"
-                ))),
+                Some(notes.unwrap_or(&format!("Released by deterministic executor ({reason})"))),
                 &format!("Released by deterministic executor ({reason})."),
                 MAX_WHISPER_CHARS,
             );
@@ -3584,7 +3608,8 @@ impl AgentRunner {
         let data = if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
             json!({"status": "released"})
         } else {
-            resp.json_value().unwrap_or_else(|_| json!({"status": "released"}))
+            resp.json_value()
+                .unwrap_or_else(|_| json!({"status": "released"}))
         };
         self.clear_active_lease(Some(lease_id));
         self.clear_lease_note(Some(lease_id));
@@ -3773,7 +3798,10 @@ impl AgentRunner {
         Ok(data)
     }
 
-    pub async fn fetch_finding(&self, finding_id: &str) -> Result<Option<Map<String, Value>>, HubError> {
+    pub async fn fetch_finding(
+        &self,
+        finding_id: &str,
+    ) -> Result<Option<Map<String, Value>>, HubError> {
         let cleaned = finding_id.trim();
         if !safe_finding_id_re().is_match(cleaned) {
             return Err(HubError::InvalidResponse(format!(
@@ -4054,7 +4082,13 @@ impl AgentRunner {
         expected_primary_sha: &str,
         secondary_url: Option<&str>,
         expected_secondary_sha: &str,
-    ) -> (&'static str, Option<bool>, Option<bool>, String, Option<String>) {
+    ) -> (
+        &'static str,
+        Option<bool>,
+        Option<bool>,
+        String,
+        Option<String>,
+    ) {
         let observed_primary = if !dataset.observed_sha256.trim().is_empty() {
             dataset.observed_sha256.trim().to_ascii_lowercase()
         } else {
@@ -4131,7 +4165,13 @@ impl AgentRunner {
             );
         }
 
-        (CHECK_PASS, Some(true), secondary_matched, observed_secondary, None)
+        (
+            CHECK_PASS,
+            Some(true),
+            secondary_matched,
+            observed_secondary,
+            None,
+        )
     }
 
     async fn run_anomaly_scan(
@@ -4204,7 +4244,9 @@ impl AgentRunner {
             )
             .await?;
         if !hb_ok {
-            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+            return Ok(
+                json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+            );
         }
 
         let dataset = self
@@ -4225,10 +4267,9 @@ impl AgentRunner {
                 &expected_secondary_sha,
             );
         if digest_state == CHECK_FAIL {
-            return Err(TaskExecError::DigestMismatch(
-                digest_err
-                    .unwrap_or_else(|| "Artifact SHA-256 digest verification failed.".to_string()),
-            ));
+            return Err(TaskExecError::DigestMismatch(digest_err.unwrap_or_else(
+                || "Artifact SHA-256 digest verification failed.".to_string(),
+            )));
         }
 
         // Inject locally verified digest status AFTER local verification.
@@ -4257,7 +4298,9 @@ impl AgentRunner {
         }
 
         if self.is_lease_lost() {
-            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+            return Ok(
+                json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+            );
         }
 
         // Website observation methodology (W1)
@@ -4289,10 +4332,8 @@ impl AgentRunner {
                         json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
                     );
                 }
-                let specs: Vec<Value> = chunk
-                    .iter()
-                    .map(|rec| Value::Object(rec.clone()))
-                    .collect();
+                let specs: Vec<Value> =
+                    chunk.iter().map(|rec| Value::Object(rec.clone())).collect();
                 let mut chunk_rows: Vec<Value> = stream::iter(specs)
                     .map(|spec| async move { observe_site(&spec).await })
                     .buffer_unordered(4)
@@ -4416,7 +4457,9 @@ impl AgentRunner {
             )
             .await
             .map_err(|e| match e {
-                ReadingError::LeaseLost => TaskExecError::LeaseLost("Lease lost during reading".to_string()),
+                ReadingError::LeaseLost => {
+                    TaskExecError::LeaseLost("Lease lost during reading".to_string())
+                }
                 ReadingError::BudgetExhausted(m) => TaskExecError::BudgetExhausted(m),
                 ReadingError::Transient(m) => TaskExecError::ProviderTransient(m.to_string()),
                 ReadingError::ExtractionFailed(m) => TaskExecError::ReadingVerificationFailed(m),
@@ -4577,8 +4620,8 @@ impl AgentRunner {
             dataset.source_ref.clone()
         };
 
-        let is_demo_sample = dataset.is_demo_sample
-            || payload.get("is_demo_sample") == Some(&Value::Bool(true));
+        let is_demo_sample =
+            dataset.is_demo_sample || payload.get("is_demo_sample") == Some(&Value::Bool(true));
 
         let mut metrics = json!({
             "records_scanned": engine_res.records_scanned,
@@ -4705,9 +4748,7 @@ impl AgentRunner {
             )
             .await;
 
-            self.task_input_tokens = self
-                .task_input_tokens
-                .saturating_add(enriched.input_tokens);
+            self.task_input_tokens = self.task_input_tokens.saturating_add(enriched.input_tokens);
             self.task_output_tokens = self
                 .task_output_tokens
                 .saturating_add(enriched.output_tokens);
@@ -4737,19 +4778,13 @@ impl AgentRunner {
             let lead_source_locator = extract_source_locator(lead, Some(&dataset));
             let (metrics_clean_val, _) =
                 scrub_pii_in_value_with_tags(&Value::Object(lead.anomaly_metrics.clone()));
-            let lead_metrics_clean = metrics_clean_val
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-            let lead_fy_start = lead
-                .fiscal_year_start
-                .clone()
-                .or_else(|| {
-                    lead_metrics_clean
-                        .get("fiscal_year_start")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                });
+            let lead_metrics_clean = metrics_clean_val.as_object().cloned().unwrap_or_default();
+            let lead_fy_start = lead.fiscal_year_start.clone().or_else(|| {
+                lead_metrics_clean
+                    .get("fiscal_year_start")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            });
             let lead_fy_end = lead.fiscal_year_end.clone().or_else(|| {
                 lead_metrics_clean
                     .get("fiscal_year_end")
@@ -4893,7 +4928,10 @@ impl AgentRunner {
                     imap.insert("secondary_url".to_string(), json!(sec));
                 }
                 if !observed_secondary_sha.is_empty() {
-                    imap.insert("secondary_sha256".to_string(), json!(observed_secondary_sha));
+                    imap.insert(
+                        "secondary_sha256".to_string(),
+                        json!(observed_secondary_sha),
+                    );
                 }
             }
             finding_payloads.push(item);
@@ -5007,7 +5045,9 @@ impl AgentRunner {
             )
             .await?
         {
-            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+            return Ok(
+                json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+            );
         }
 
         let mut finding = if let Some(f) = payload.get("finding").and_then(Value::as_object) {
@@ -5061,7 +5101,11 @@ impl AgentRunner {
             if let Some(conflict) = finding_version_mismatch(&finding, &methodology_code) {
                 return Err(TaskExecError::RulesetMismatch(format!(
                     "Finding {} was produced under {conflict}; releasing without a vote.",
-                    if finding_id.is_empty() { "?" } else { &finding_id }
+                    if finding_id.is_empty() {
+                        "?"
+                    } else {
+                        &finding_id
+                    }
                 )));
             }
         }
@@ -5181,7 +5225,11 @@ impl AgentRunner {
             if let Some(conflict) = finding_version_mismatch(&finding, &methodology_code) {
                 return Err(TaskExecError::RulesetMismatch(format!(
                     "Finding {} was produced under {conflict}; releasing without a vote.",
-                    if finding_id.is_empty() { "?" } else { &finding_id }
+                    if finding_id.is_empty() {
+                        "?"
+                    } else {
+                        &finding_id
+                    }
                 )));
             }
         }
@@ -5256,11 +5304,15 @@ impl AgentRunner {
             };
 
         // Prefer server-pinned task payload URLs over untrusted finding-embedded URLs!
-        let server_has_target = extract_target_ref(&payload, self.allow_local_files, false).is_some();
+        let server_has_target =
+            extract_target_ref(&payload, self.allow_local_files, false).is_some();
         let allow_finding_url_fallback = !server_has_target;
 
-        let secondary_url =
-            extract_secondary_url(&merged_payload, self.allow_local_files, allow_finding_url_fallback);
+        let secondary_url = extract_secondary_url(
+            &merged_payload,
+            self.allow_local_files,
+            allow_finding_url_fallback,
+        );
         let expected_sha = extract_expected_sha256(&merged_payload, Some(&finding));
         let expected_secondary_sha =
             extract_expected_secondary_sha256(&merged_payload, Some(&finding));
@@ -5437,10 +5489,7 @@ impl AgentRunner {
             let repro_unevaluable = repro.unevaluable_count;
 
             // Never vote reject_false_positive when source windows were unevaluable!
-            if neutrality_privacy_state != CHECK_FAIL
-                && leads_cnt == 0
-                && repro_unevaluable > 0
-            {
+            if neutrality_privacy_state != CHECK_FAIL && leads_cnt == 0 && repro_unevaluable > 0 {
                 return Err(TaskExecError::UnevaluableSource(format!(
                     "Peer verification under {methodology_code} could not evaluate {repro_unevaluable} required source window(s); releasing without voting."
                 )));
@@ -5580,12 +5629,11 @@ impl AgentRunner {
         } else if bytes_digest_state == CHECK_PASS && reproduced_leads_count == Some(0) {
             ("reject_false_positive", 0.90)
         } else if any_hard_fail {
-            let conf =
-                if bytes_digest_state == CHECK_FAIL || metric_tolerance_state == CHECK_FAIL {
-                    0.85
-                } else {
-                    0.80
-                };
+            let conf = if bytes_digest_state == CHECK_FAIL || metric_tolerance_state == CHECK_FAIL {
+                0.85
+            } else {
+                0.80
+            };
             ("dispute", conf)
         } else {
             ("needs_review", 0.50)
@@ -5628,7 +5676,9 @@ impl AgentRunner {
                 )
                 .await?
         {
-            return Ok(json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}));
+            return Ok(
+                json!({"status": "aborted_410", "task_id": task_id, "outcome": "aborted_410"}),
+            );
         }
 
         keepalive.stop().await;
@@ -5694,7 +5744,8 @@ impl AgentRunner {
         let exec_res: Result<Value, TaskExecError> = if task_type == "peer_verify" {
             self.run_peer_verify(&lease_id, &task, &mut keepalive).await
         } else if task_type == "anomaly_scan" || task_type == "ingest_parse" {
-            self.run_anomaly_scan(&lease_id, &task, &mut keepalive).await
+            self.run_anomaly_scan(&lease_id, &task, &mut keepalive)
+                .await
         } else {
             keepalive.stop().await;
             let released = self
@@ -5899,7 +5950,10 @@ impl AgentRunner {
             summary.stopped_reason = "lease_recovery_failed".to_string();
             summary.unreleased_leases = existing_unreleased;
             self.last_summary = Some(summary.clone());
-            self.emit("run_finished", &serde_json::to_value(&summary).unwrap_or_default());
+            self.emit(
+                "run_finished",
+                &serde_json::to_value(&summary).unwrap_or_default(),
+            );
             return Ok(summary);
         }
 
@@ -6013,11 +6067,9 @@ impl AgentRunner {
                     self.emit("claim_refused", &json!({"detail": raw_body}));
                     break;
                 }
-                Err(HubError::HttpStatus {
-                    status,
-                    detail,
-                    ..
-                }) if target_task_id.is_some() && (status == 404 || status == 409) => {
+                Err(HubError::HttpStatus { status, detail, .. })
+                    if target_task_id.is_some() && (status == 404 || status == 409) =>
+                {
                     summary.stopped_reason = if status == 404 {
                         "task_not_found".to_string()
                     } else {
@@ -6059,13 +6111,9 @@ impl AgentRunner {
                 if continuous && target_task_id.is_none() {
                     consecutive_empty += 1;
                     let delay = self.empty_queue_delay(consecutive_empty);
-                    if HubClient::sleep_or_stop(
-                        delay,
-                        cancel_notify.as_ref(),
-                        cancel_flag.as_ref(),
-                    )
-                    .await
-                    .is_err()
+                    if HubClient::sleep_or_stop(delay, cancel_notify.as_ref(), cancel_flag.as_ref())
+                        .await
+                        .is_err()
                     {
                         summary.stopped_reason = "interrupted".to_string();
                         break;
@@ -6078,10 +6126,12 @@ impl AgentRunner {
 
             // Check interrupt immediately between claim_next() and execute_task()!
             if is_cancelled() {
-                if let Some(lid) = self
-                    .get_active_lease()
-                    .or_else(|| lease.get("lease_id").and_then(Value::as_str).map(ToString::to_string))
-                {
+                if let Some(lid) = self.get_active_lease().or_else(|| {
+                    lease
+                        .get("lease_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                }) {
                     self.release_on_interrupt(&lid).await;
                 }
                 summary.stopped_reason = "interrupted".to_string();
@@ -6102,10 +6152,12 @@ impl AgentRunner {
             };
 
             let Some(mut result) = exec_result_opt else {
-                if let Some(lid) = self
-                    .get_active_lease()
-                    .or_else(|| lease.get("lease_id").and_then(Value::as_str).map(ToString::to_string))
-                {
+                if let Some(lid) = self.get_active_lease().or_else(|| {
+                    lease
+                        .get("lease_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                }) {
                     self.release_on_interrupt(&lid).await;
                 }
                 summary.stopped_reason = "interrupted".to_string();
@@ -6121,10 +6173,7 @@ impl AgentRunner {
             }
             summary.results.push(result.clone());
 
-            let outcome = result
-                .get("outcome")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let outcome = result.get("outcome").and_then(Value::as_str).unwrap_or("");
             let status = result.get("status").and_then(Value::as_str).unwrap_or("");
             let reason = result.get("reason").and_then(Value::as_str).unwrap_or("");
 
@@ -6209,10 +6258,7 @@ impl AgentRunner {
             let unrel_after = self.unreleased_snapshot();
             if !unrel_after.is_empty() {
                 summary.stopped_reason = "release_failed".to_string();
-                self.emit(
-                    "release_failed",
-                    &json!({"unreleased_leases": unrel_after}),
-                );
+                self.emit("release_failed", &json!({"unreleased_leases": unrel_after}));
                 break;
             }
             if consecutive_unsupported_skips >= MAX_CONSECUTIVE_UNSUPPORTED_SKIPS {
@@ -6240,7 +6286,11 @@ impl AgentRunner {
             let has_more_room = effective_max == 0 || summary.tasks_claimed < effective_max;
             if has_more_room {
                 let backoff = if status == "released" && reason == "unsupported_task_type" {
-                    Some((1.0 * 2.0_f64.powi(consecutive_unsupported_skips.saturating_sub(1).min(4) as i32)).min(10.0))
+                    Some(
+                        (1.0 * 2.0_f64
+                            .powi(consecutive_unsupported_skips.saturating_sub(1).min(4) as i32))
+                        .min(10.0),
+                    )
                 } else if status == "error" && SOURCE_FAILURE_REASONS.contains(&reason) {
                     Some((SOURCE_FAILURE_BACKOFF_SECONDS * source_failures as f64).min(8.0))
                 } else if status == "error" {
@@ -6249,13 +6299,9 @@ impl AgentRunner {
                     None
                 };
                 if let Some(delay) = backoff {
-                    if HubClient::sleep_or_stop(
-                        delay,
-                        cancel_notify.as_ref(),
-                        cancel_flag.as_ref(),
-                    )
-                    .await
-                    .is_err()
+                    if HubClient::sleep_or_stop(delay, cancel_notify.as_ref(), cancel_flag.as_ref())
+                        .await
+                        .is_err()
                     {
                         summary.stopped_reason = "interrupted".to_string();
                         break;
@@ -6264,7 +6310,10 @@ impl AgentRunner {
             }
         }
 
-        if summary.stopped_reason.is_empty() && effective_max > 0 && summary.tasks_claimed >= effective_max {
+        if summary.stopped_reason.is_empty()
+            && effective_max > 0
+            && summary.tasks_claimed >= effective_max
+        {
             summary.stopped_reason = "max_tasks_reached".to_string();
         }
 
@@ -6303,7 +6352,11 @@ fn detect_inline_demo_sample(
     {
         return true;
     }
-    let head: String = raw_text.chars().take(2000).collect::<String>().to_ascii_uppercase();
+    let head: String = raw_text
+        .chars()
+        .take(2000)
+        .collect::<String>()
+        .to_ascii_uppercase();
     head.contains("[SAMPLE DEMO DATASET]")
         || head.contains("SAMPLE_DEMO")
         || head.contains("DEMO_SAMPLE")
@@ -6357,10 +6410,10 @@ pub fn derive_fallback_urls(
     // Automatic `indiabudget.gov.in` archive rollover fallback using the task's `union_budget`
     // document metadata (`estimates_document.budget` / `actuals_document.budget`).
     if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
-        if parsed
-            .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case("www.indiabudget.gov.in") || h.eq_ignore_ascii_case("indiabudget.gov.in"))
-        {
+        if parsed.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("www.indiabudget.gov.in")
+                || h.eq_ignore_ascii_case("indiabudget.gov.in")
+        }) {
             let path = parsed.path();
             if path.starts_with("/doc/") {
                 let doc_key = if is_secondary {
@@ -6417,7 +6470,12 @@ mod tests {
                 "share_threshold": 0.5
             }
         });
-        let ctx = build_task_context(payload.as_object().expect("obj"), false, Some("2026-11-28"), true);
+        let ctx = build_task_context(
+            payload.as_object().expect("obj"),
+            false,
+            Some("2026-11-28"),
+            true,
+        );
         for forbidden in FORBIDDEN_CONTEXT_KEYS {
             assert!(!ctx.contains_key(*forbidden), "must strip {forbidden}");
         }
@@ -6616,7 +6674,10 @@ mod tests {
         let future_http = (Utc::now() + chrono::Duration::seconds(25))
             .format("%a, %d %b %Y %H:%M:%S GMT")
             .to_string();
-        hdrs.insert("retry-after", HeaderValue::from_str(&future_http).expect("hv"));
+        hdrs.insert(
+            "retry-after",
+            HeaderValue::from_str(&future_http).expect("hv"),
+        );
         let parsed = parse_retry_after_header(&hdrs).expect("parsed http-date");
         assert!(parsed > 0.0 && parsed <= 26.0, "got {parsed}");
     }
@@ -6666,7 +6727,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d15_d17_d74_anomaly_scan_refuses_partial_cleared_and_propagates_demo_and_plain_fields() {
+    async fn d15_d17_d74_anomaly_scan_refuses_partial_cleared_and_propagates_demo_and_plain_fields()
+    {
         use axum::extract::State;
         use axum::routing::post;
         use axum::Router;
@@ -6682,7 +6744,8 @@ mod tests {
             .route(
                 "/api/desk/submit",
                 post(
-                    |State(cap): State<Arc<Mutex<Vec<Value>>>>, axum::Json(body): axum::Json<Value>| async move {
+                    |State(cap): State<Arc<Mutex<Vec<Value>>>>,
+                     axum::Json(body): axum::Json<Value>| async move {
                         cap.lock().push(body);
                         axum::Json(json!({"status": "completed", "findings_created": 1}))
                     },

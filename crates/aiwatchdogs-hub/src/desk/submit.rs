@@ -321,9 +321,15 @@ impl DeskService {
         let exposure = finding_row.get_f64("monetary_exposure_inr");
         let authority = finding_row.get_str("suggested_authority");
         let source_url = finding_row.get_str("source_url");
-        let metrics = loads_json(finding_row.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
+        let metrics = loads_json(
+            finding_row.get_opt_str("anomaly_metrics_json").as_deref(),
+            json!({}),
+        );
 
-        let citations = loads_json(finding_row.get_opt_str("citations_json").as_deref(), json!([]));
+        let citations = loads_json(
+            finding_row.get_opt_str("citations_json").as_deref(),
+            json!([]),
+        );
         let finding_val = json!({
             "id": fid,
             "title": title,
@@ -342,7 +348,11 @@ impl DeskService {
 
         let draft = match generate_rti_draft(
             &finding_val,
-            if authority.is_empty() { None } else { Some(authority.as_str()) },
+            if authority.is_empty() {
+                None
+            } else {
+                Some(authority.as_str())
+            },
         ) {
             Ok(d) => d,
             Err(_) => return Ok(None),
@@ -446,7 +456,9 @@ impl DeskService {
                     return Ok(cached);
                 }
             }
-            return Err(HubError::gone(format!("Lease '{lease_id}' no longer exists.")));
+            return Err(HubError::gone(format!(
+                "Lease '{lease_id}' no longer exists."
+            )));
         };
 
         if task.get_str("claimed_by_agent_id") != aid {
@@ -464,7 +476,9 @@ impl DeskService {
                     return Ok(cached);
                 }
             }
-            return Err(HubError::gone(format!("Lease '{lease_id}' already settled.")));
+            return Err(HubError::gone(format!(
+                "Lease '{lease_id}' already settled."
+            )));
         }
         if task_status != "claimed" {
             return Err(HubError::gone(format!(
@@ -498,14 +512,18 @@ impl DeskService {
         let method = task.get_str("methodology_code");
         let method_up = method.trim().to_ascii_uppercase();
         let task_type_low = task.get_str("task_type").to_ascii_lowercase();
-        let parent_task_payload = loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
+        let parent_task_payload =
+            loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
         let parent_dataset_key = task.get_str("dataset_key");
         let parent_fq_type = task.get_str("financial_quantity_type");
         let parent_source_rel = task
             .get_opt_str("source_release_task_id")
             .or_else(|| (mslug == "just-released").then(|| tid.clone()));
         let mission_row = tx
-            .query_opt("SELECT * FROM missions WHERE id = ?", &[DbValue::from(mid.as_str())])
+            .query_opt(
+                "SELECT * FROM missions WHERE id = ?",
+                &[DbValue::from(mid.as_str())],
+            )
             .await?;
         let pillar = mission_row
             .as_ref()
@@ -635,10 +653,7 @@ impl DeskService {
                         .get("ruleset_version")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let source_url = rf
-                        .get("source_url")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let source_url = rf.get("source_url").and_then(Value::as_str).unwrap_or("");
                     let artifact_sha = rf
                         .get("artifact_sha256")
                         .and_then(Value::as_str)
@@ -654,7 +669,11 @@ impl DeskService {
                     let is_demo = rf
                         .get("is_demo_sample")
                         .and_then(Value::as_bool)
-                        .or_else(|| payload.pointer("/metrics/is_demo_sample").and_then(Value::as_bool))
+                        .or_else(|| {
+                            payload
+                                .pointer("/metrics/is_demo_sample")
+                                .and_then(Value::as_bool)
+                        })
                         .unwrap_or(false);
                     let plain_brief_str = rf
                         .get("plain_brief")
@@ -673,18 +692,12 @@ impl DeskService {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
-                    let citations = rf
-                        .get("citations")
-                        .cloned()
-                        .unwrap_or_else(|| json!([]));
+                    let citations = rf.get("citations").cloned().unwrap_or_else(|| json!([]));
                     let suggested_auth = rf
                         .get("suggested_authority")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let provenance = rf
-                        .get("provenance")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
+                    let provenance = rf.get("provenance").cloned().unwrap_or_else(|| json!({}));
                     let source_locator = rf
                         .get("source_locator")
                         .cloned()
@@ -993,7 +1006,13 @@ impl DeskService {
                 ev_map.insert("title".into(), json!(cleared_title));
                 if let Ok(env) = self
                     .broker
-                    .persist_event(&mut tx, "audit_cleared", ev_map, Some(&now), Some(&cleared_fid))
+                    .persist_event(
+                        &mut tx,
+                        "audit_cleared",
+                        ev_map,
+                        Some(&now),
+                        Some(&cleared_fid),
+                    )
                     .await
                 {
                     envelopes.push(env);
@@ -1056,7 +1075,10 @@ impl DeskService {
                         "outcome='reading_extraction' is only valid for primary R1 document reading tasks (got task_type='{task_type_low}', methodology='{method}')."
                     )));
                 }
-                let ext = payload.get("extraction").cloned().unwrap_or_else(|| json!({}));
+                let ext = payload
+                    .get("extraction")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 validate_submission_neutrality_and_pii(&ext, "extraction")?;
                 self.validate_r1_extraction_completeness(&parent_task_payload, &ext, payload)?;
                 let pts = Self::record_score_event(
@@ -1127,18 +1149,15 @@ impl DeskService {
                     .or_else(|| parent_task_payload.pointer("/context/source_discovery"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let verify_out = swarm_verifier::verify_source_discovery(disc_submission, &disc_ctx);
+                let verify_out =
+                    swarm_verifier::verify_source_discovery(disc_submission, &disc_ctx);
                 if !verify_out.accepted {
                     return Err(HubError::unprocessable(format!(
                         "Source discovery submission invalid: {}",
                         verify_out.errors.join("; ")
                     )));
                 }
-                let verified_sources = verify_out
-                    .sanitized
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
+                let verified_sources = verify_out.sanitized.as_array().cloned().unwrap_or_default();
 
                 // D-7: Schedule two independent Stage 2 R1 reading tasks per verified discovered source!
                 let spawned_r1_ids = Self::spawn_dual_readings_for_discovery_on_tx(
@@ -1213,7 +1232,9 @@ impl DeskService {
                     (Some(tfid), _) => tfid,
                     (None, Some(sfid)) => sfid,
                     (None, None) => {
-                        return Err(HubError::unprocessable("verification.finding_id is required."));
+                        return Err(HubError::unprocessable(
+                            "verification.finding_id is required.",
+                        ));
                     }
                 };
                 let verdict = ver
@@ -1237,8 +1258,8 @@ impl DeskService {
                     )));
                 }
 
-                let checks_map = normalize_checks(ver.get("checks"), true)
-                    .map_err(HubError::unprocessable)?;
+                let checks_map =
+                    normalize_checks(ver.get("checks"), true).map_err(HubError::unprocessable)?;
                 let checks_val = checks_map_to_json(&checks_map);
                 let repro_metrics = ver
                     .get("reproduced_metrics")
@@ -1253,7 +1274,9 @@ impl DeskService {
                         &[DbValue::from(finding_id.as_str())],
                     )
                     .await?
-                    .ok_or_else(|| HubError::not_found(format!("Finding '{finding_id}' not found.")))?;
+                    .ok_or_else(|| {
+                        HubError::not_found(format!("Finding '{finding_id}' not found."))
+                    })?;
 
                 let finding_status_low = finding_row.get_str("status").to_ascii_lowercase();
                 if finding_row.get_bool("quarantined")
@@ -1298,7 +1321,10 @@ impl DeskService {
 
                 // Confirm checks, reproduced_metrics consistency, and mandatory observed artifact digest(s)
                 let mut source_changed = false;
-                let finding_prov = loads_json(finding_row.get_opt_str("provenance_json").as_deref(), json!({}));
+                let finding_prov = loads_json(
+                    finding_row.get_opt_str("provenance_json").as_deref(),
+                    json!({}),
+                );
                 let finding_sha = finding_row
                     .get_opt_str("artifact_sha256")
                     .map(|s| s.trim().to_ascii_lowercase())
@@ -1412,7 +1438,8 @@ impl DeskService {
                 }
 
                 let pv_id = format!("pv-{}", rand_hex(6));
-                let task_payload = loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
+                let task_payload =
+                    loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
                 let review_type = task_payload
                     .get("review_type")
                     .and_then(Value::as_str)
@@ -1424,7 +1451,8 @@ impl DeskService {
 
                 let final_notes = if source_changed && !clean_notes.contains("source_changed") {
                     if clean_notes.is_empty() {
-                        "source_changed: observed SHA-256 differs from finding artifact_sha256".to_string()
+                        "source_changed: observed SHA-256 differs from finding artifact_sha256"
+                            .to_string()
                     } else {
                         format!("source_changed: {clean_notes}")
                     }
@@ -1615,7 +1643,8 @@ impl DeskService {
                         }
                         Self::cancel_remaining_peer_verify_tasks(&mut tx, &finding_id, &tid, &now)
                             .await?;
-                        rti_draft_id = Self::auto_generate_rti_on_tx(&mut tx, &finding_row, &now).await?;
+                        rti_draft_id =
+                            Self::auto_generate_rti_on_tx(&mut tx, &finding_row, &now).await?;
                     } else if eval.all_fp && eval.dispute_count >= req_quorum {
                         new_status = "retracted_false_positive".to_string();
                         tx.execute(
@@ -1642,7 +1671,10 @@ impl DeskService {
                             "UPDATE rti_drafts SET status = 'editorial_hold', \
                              editorial_notice = 'Retracted as false positive by peer review.', \
                              version = version + 1, updated_at = ? WHERE finding_id = ?",
-                            &[DbValue::from(now.as_str()), DbValue::from(finding_id.as_str())],
+                            &[
+                                DbValue::from(now.as_str()),
+                                DbValue::from(finding_id.as_str()),
+                            ],
                         )
                         .await?;
                     } else {
@@ -1654,7 +1686,10 @@ impl DeskService {
                                 "SELECT COUNT(*) AS c FROM tasks \
                                  WHERE target_finding_id = ? AND task_type = 'peer_verify' \
                                  AND id != ? AND status IN ('queued', 'claimed')",
-                                &[DbValue::from(finding_id.as_str()), DbValue::from(tid.as_str())],
+                                &[
+                                    DbValue::from(finding_id.as_str()),
+                                    DbValue::from(tid.as_str()),
+                                ],
                             )
                             .await?
                             .map(|r| r.get_i64("c").max(0) as usize)
@@ -1717,8 +1752,12 @@ impl DeskService {
                                     let mut adj_ev = Map::new();
                                     adj_ev.insert("finding_id".into(), json!(finding_id));
                                     adj_ev.insert("mission_slug".into(), json!(mslug));
-                                    adj_ev.insert("confirm_count".into(), json!(eval.qualified_confirms));
-                                    adj_ev.insert("dispute_count".into(), json!(eval.dispute_count));
+                                    adj_ev.insert(
+                                        "confirm_count".into(),
+                                        json!(eval.qualified_confirms),
+                                    );
+                                    adj_ev
+                                        .insert("dispute_count".into(), json!(eval.dispute_count));
                                     if let Ok(env) = self
                                         .broker
                                         .persist_event(
@@ -1747,13 +1786,21 @@ impl DeskService {
                                 ],
                             )
                             .await?;
-                            Self::cancel_remaining_peer_verify_tasks(&mut tx, &finding_id, &tid, &now)
-                                .await?;
+                            Self::cancel_remaining_peer_verify_tasks(
+                                &mut tx,
+                                &finding_id,
+                                &tid,
+                                &now,
+                            )
+                            .await?;
                             tx.execute(
                                 "UPDATE rti_drafts SET status = 'editorial_hold', \
                                  editorial_notice = 'Disputed during independent peer review.', \
                                  version = version + 1, updated_at = ? WHERE finding_id = ?",
-                                &[DbValue::from(now.as_str()), DbValue::from(finding_id.as_str())],
+                                &[
+                                    DbValue::from(now.as_str()),
+                                    DbValue::from(finding_id.as_str()),
+                                ],
                             )
                             .await?;
                         } else {
@@ -1823,7 +1870,13 @@ impl DeskService {
                 ev_map.insert("finding_status".into(), json!(new_status));
                 if let Ok(env) = self
                     .broker
-                    .persist_event(&mut tx, "peer_verified", ev_map, Some(&now), Some(&finding_id))
+                    .persist_event(
+                        &mut tx,
+                        "peer_verified",
+                        ev_map,
+                        Some(&now),
+                        Some(&finding_id),
+                    )
                     .await
                 {
                     envelopes.push(env);
@@ -2039,9 +2092,7 @@ impl DeskService {
                     .trim()
                     .trim_matches('"')
                     .to_ascii_lowercase();
-                if line_idx == 0
-                    && matches!(first_col.as_str(), "domain" | "host" | "hostname")
-                {
+                if line_idx == 0 && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
                     continue;
                 }
                 if !first_col.is_empty() {
@@ -2209,11 +2260,8 @@ impl DeskService {
                         "Pinned reading page_texts file '{rel_path}' has an empty pages map; refusing structural-only approval."
                     )));
                 }
-                let outcome = reading_verifier::verify_document_extraction(
-                    ext,
-                    &page_texts,
-                    &reading_ctx,
-                );
+                let outcome =
+                    reading_verifier::verify_document_extraction(ext, &page_texts, &reading_ctx);
                 if !outcome.accepted {
                     return Err(HubError::unprocessable(format!(
                         "Reading extraction failed deterministic verification: {}",
@@ -2449,13 +2497,9 @@ impl DeskService {
             if let Some(obj) = r2_payload.as_object_mut() {
                 obj.insert("hub_spawned".into(), json!(true));
                 obj.insert("corroborates_task_id".into(), json!(r1_task_id));
-                let ctx = obj
-                    .entry("context")
-                    .or_insert_with(|| json!({}));
+                let ctx = obj.entry("context").or_insert_with(|| json!({}));
                 if let Some(cobj) = ctx.as_object_mut() {
-                    let rctx = cobj
-                        .entry("reading")
-                        .or_insert_with(|| json!({}));
+                    let rctx = cobj.entry("reading").or_insert_with(|| json!({}));
                     if let Some(robj) = rctx.as_object_mut() {
                         robj.insert("dual_reading".into(), json!(true));
                         robj.insert("slot".into(), json!(2));

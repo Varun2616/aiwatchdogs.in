@@ -109,12 +109,16 @@ impl UsageReport {
         }
         if let Some(it) = self.iterations {
             if it > MAX_ITERATIONS {
-                return Err(format!("iterations exceeds maximum allowed ({MAX_ITERATIONS})."));
+                return Err(format!(
+                    "iterations exceeds maximum allowed ({MAX_ITERATIONS})."
+                ));
             }
         }
         if let Some(tc) = self.tool_calls {
             if tc > MAX_TOOL_CALLS {
-                return Err(format!("tool_calls exceeds maximum allowed ({MAX_TOOL_CALLS})."));
+                return Err(format!(
+                    "tool_calls exceeds maximum allowed ({MAX_TOOL_CALLS})."
+                ));
             }
         }
         if let Some(dur) = self.duration_seconds {
@@ -245,7 +249,11 @@ impl UsageReport {
         if let Some(ref layers) = self.layers {
             for (k, v) in layers {
                 if v.is_object() {
-                    let norm_k = if k == "coding_agent" { "agent" } else { k.as_str() };
+                    let norm_k = if k == "coding_agent" {
+                        "agent"
+                    } else {
+                        k.as_str()
+                    };
                     root.insert(norm_k.to_string(), v.clone());
                 }
             }
@@ -356,7 +364,11 @@ pub fn normalize_usage_layers(usage: &Value) -> Value {
     if let Some(nested) = obj.get("layers").and_then(Value::as_object) {
         for (k, v) in nested {
             if let Some(vobj) = v.as_object() {
-                let norm_k = if k == "coding_agent" { "agent" } else { k.as_str() };
+                let norm_k = if k == "coding_agent" {
+                    "agent"
+                } else {
+                    k.as_str()
+                };
                 let target = out
                     .entry(norm_k.to_string())
                     .or_insert_with(|| Value::Object(Map::new()));
@@ -669,7 +681,10 @@ mod tests {
         });
         let report: UsageReport = serde_json::from_value(raw).expect("parse CLI usage payload");
         let layered = report.to_layered_value();
-        assert!(layered.get("agent").is_some(), "coding_agent must normalize to agent layer");
+        assert!(
+            layered.get("agent").is_some(),
+            "coding_agent must normalize to agent layer"
+        );
         assert_eq!(layered["agent"]["cached_input_tokens"], json!(600));
         assert_eq!(tokens_used(&layered), Some(2100));
 

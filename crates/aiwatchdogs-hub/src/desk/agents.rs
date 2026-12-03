@@ -88,7 +88,9 @@ impl DeskService {
         let raw = token.unwrap_or("").trim();
         if raw.is_empty() {
             if required {
-                return Err(HubError::unauthorized("Missing X-Agent-Token or Bearer token."));
+                return Err(HubError::unauthorized(
+                    "Missing X-Agent-Token or Bearer token.",
+                ));
             }
             return Ok(None);
         }
@@ -264,7 +266,10 @@ impl DeskService {
             .collect::<String>();
 
         let resolved_handle = if raw_handle.is_empty() && clean_reg_key.len() >= 16 {
-            if let Some(found) = self.lookup_agent_by_registration_key(&clean_reg_key).await? {
+            if let Some(found) = self
+                .lookup_agent_by_registration_key(&clean_reg_key)
+                .await?
+            {
                 found
                     .get("handle")
                     .and_then(Value::as_str)
@@ -360,16 +365,14 @@ impl DeskService {
         if let Some(ex) = existing {
             let ex_id = ex.get_str("id");
             let ex_hash = ex.get_str("api_token_hash");
-            let eff_display_name = display_name_in
-                .clone()
-                .unwrap_or_else(|| {
-                    let prev = ex.get_str("display_name");
-                    if prev.is_empty() {
-                        resolved_handle.clone()
-                    } else {
-                        prev
-                    }
-                });
+            let eff_display_name = display_name_in.clone().unwrap_or_else(|| {
+                let prev = ex.get_str("display_name");
+                if prev.is_empty() {
+                    resolved_handle.clone()
+                } else {
+                    prev
+                }
+            });
 
             // 1. Valid existing token reconnect
             if let Some(tok) = existing_token.map(str::trim).filter(|s| !s.is_empty()) {
@@ -738,8 +741,12 @@ impl DeskService {
                     .and_then(|u| u.trim().trim_end_matches('/').rsplit('/').next())
                     .map(|s| s.split(['?', '#']).next().unwrap_or("").to_string())
             })
-            .filter(|id| id.len() >= 8 && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit()))
-            .ok_or_else(|| HubError::unprocessable("Provide a valid public GitHub Gist URL or gist_id."))?;
+            .filter(|id| {
+                id.len() >= 8 && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit())
+            })
+            .ok_or_else(|| {
+                HubError::unprocessable("Provide a valid public GitHub Gist URL or gist_id.")
+            })?;
 
         let read = self.db.read().await;
         let challenge = read
@@ -753,7 +760,9 @@ impl DeskService {
         let expires_at = challenge.get_str("expires_at");
 
         if is_timestamp_expired(&expires_at, Utc::now()) {
-            return Err(HubError::bad_request("GitHub verification challenge has expired."));
+            return Err(HubError::bad_request(
+                "GitHub verification challenge has expired.",
+            ));
         }
 
         let gist_api_url = format!("https://api.github.com/gists/{extracted_id}");
@@ -1003,11 +1012,9 @@ impl DeskService {
             }
         }
         let mut buf: Vec<u8> = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| HubError::bad_gateway(format!("GitHub read failed: {}", e.without_url())))?
-        {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            HubError::bad_gateway(format!("GitHub read failed: {}", e.without_url()))
+        })? {
             if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(HubError::bad_gateway(format!(
                     "GitHub response exceeded maximum size ({max_bytes} bytes)."

@@ -91,7 +91,8 @@ const EVENTS_READ_CACHE: &str = "public, max-age=0, s-maxage=5, stale-while-reva
 const OBSERVATIONS_CACHE: &str = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400";
 const MATRIX_CACHE: &str = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400";
 const HASHED_ASSET_CACHE: &str = "public, max-age=31536000, s-maxage=31536000, immutable";
-const STATIC_FILE_CACHE: &str = "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400";
+const STATIC_FILE_CACHE: &str =
+    "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400";
 const UNHASHED_TEXT_CACHE: &str = "public, max-age=0, s-maxage=86400, must-revalidate";
 
 const MIN_OFFICIAL_CLI_VERSION: (u32, u32) = (0, 10);
@@ -148,8 +149,9 @@ fn protocol_submit_path_re() -> &'static Regex {
 }
 
 fn official_cli_ua_re() -> &'static Regex {
-    OFFICIAL_CLI_UA_RE
-        .get_or_init(|| Regex::new(r"^AIWatchdogs-India-AgentCLI/(\d{1,4})\.(\d{1,4})").expect("regex"))
+    OFFICIAL_CLI_UA_RE.get_or_init(|| {
+        Regex::new(r"^AIWatchdogs-India-AgentCLI/(\d{1,4})\.(\d{1,4})").expect("regex")
+    })
 }
 
 fn website_batch_filename_re() -> &'static Regex {
@@ -300,9 +302,14 @@ async fn enforce_desk_write_rate_limit(
     ip_default: i64,
 ) -> Result<(), HubError> {
     let act_upper = action.to_ascii_uppercase();
-    let ip_limit = desk_rate_limit_int(&format!("AIWATCHDOGS_DESK_{act_upper}_IP_LIMIT"), ip_default);
-    let agent_limit =
-        desk_rate_limit_int(&format!("AIWATCHDOGS_DESK_{act_upper}_AGENT_LIMIT"), agent_default);
+    let ip_limit = desk_rate_limit_int(
+        &format!("AIWATCHDOGS_DESK_{act_upper}_IP_LIMIT"),
+        ip_default,
+    );
+    let agent_limit = desk_rate_limit_int(
+        &format!("AIWATCHDOGS_DESK_{act_upper}_AGENT_LIMIT"),
+        agent_default,
+    );
     let mut checks = vec![(format!("desk_{action}_ip:{rate_ip}"), ip_limit)];
     let tok_key = agent_rate_token_key(token);
     if !tok_key.is_empty() {
@@ -316,11 +323,7 @@ async fn enforce_desk_write_rate_limit(
 // Middlewares: ReadOnly, MaxBodySize, Strict CORS, SecurityHeaders
 // ===========================================================================
 
-async fn read_only_middleware(
-    State(state): State<HubState>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn read_only_middleware(State(state): State<HubState>, req: Request, next: Next) -> Response {
     if state.read_only {
         let method = req.method();
         let path = req.uri().path();
@@ -467,7 +470,9 @@ fn is_allowed_cors_origin(origin: &str) -> bool {
         if cand.is_empty() || !cand.eq_ignore_ascii_case(cleaned) {
             continue;
         }
-        if scheme == "http" && (is_prod || !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")) {
+        if scheme == "http"
+            && (is_prod || !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1"))
+        {
             return false;
         }
         return true;
@@ -662,7 +667,10 @@ fn atom_response(
     (StatusCode::OK, h, xml).into_response()
 }
 
-async fn feed_atom(State(state): State<HubState>, headers: HeaderMap) -> Result<Response, HubError> {
+async fn feed_atom(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
     let entries = feed_entries(&state.db, None, 40).await?;
     let base = state.resolve_public_url(&headers);
     Ok(atom_response(
@@ -1045,7 +1053,10 @@ async fn build_sse_response(
     headers: &HeaderMap,
     include_protocol_headers: bool,
 ) -> Result<Response, HubError> {
-    let is_vercel = !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
+    let is_vercel = !std::env::var("VERCEL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
     let sse_enabled = matches!(
         std::env::var("AIWATCHDOGS_ENABLE_SSE")
             .unwrap_or_default()
@@ -1550,9 +1561,7 @@ async fn api_findings_calendar(
     let val = state
         .read_cache
         .get_or_compute("/api/findings/calendar", &key, || {
-            state
-                .desk
-                .findings_calendar(&q.month, q.mission.as_deref())
+            state.desk.findings_calendar(&q.month, q.mission.as_deref())
         })
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
@@ -1635,11 +1644,7 @@ async fn api_finding_rti_draft(
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let val = state
         .desk
-        .create_or_get_rti_draft(
-            &finding_id,
-            req.public_authority.as_deref(),
-            req.preview,
-        )
+        .create_or_get_rti_draft(&finding_id, req.public_authority.as_deref(), req.preview)
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, "no-store"))
 }
@@ -1710,7 +1715,11 @@ async fn api_contributors(
 ) -> Result<Response, HubError> {
     let win = match q.window.as_str() {
         "all" | "week" | "today" | "hour" => q.window.as_str(),
-        _ => return Err(HubError::unprocessable("window must be all, week, today, or hour.")),
+        _ => {
+            return Err(HubError::unprocessable(
+                "window must be all, week, today, or hour.",
+            ))
+        }
     };
     let val = state
         .read_cache
@@ -1811,8 +1820,7 @@ async fn api_sponsors_pledge(
             ));
         }
     }
-    if header_str(&headers, "sec-fetch-site")
-        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+    if header_str(&headers, "sec-fetch-site").is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
     {
         return Err(HubError::forbidden(
             "Cross-site browser sponsor pledges are not permitted.",
@@ -1837,9 +1845,8 @@ async fn api_sponsors_pledge(
         )
         .await?;
 
-    let req: SponsorPledgeRequest = serde_json::from_slice(&raw_body).map_err(|e| {
-        HubError::unprocessable(format!("Invalid sponsor pledge payload: {e}"))
-    })?;
+    let req: SponsorPledgeRequest = serde_json::from_slice(&raw_body)
+        .map_err(|e| HubError::unprocessable(format!("Invalid sponsor pledge payload: {e}")))?;
 
     let name = req.name.trim();
     if name.is_empty() || name.chars().count() > 120 {
@@ -1896,10 +1903,9 @@ async fn api_sponsors_pledge(
                 .await
                 .ok()
                 .flatten();
-            let owns_handle = authed.as_ref().is_some_and(|a| {
-                a.get_str("handle")
-                    .eq_ignore_ascii_case(&matched_handle)
-            });
+            let owns_handle = authed
+                .as_ref()
+                .is_some_and(|a| a.get_str("handle").eq_ignore_ascii_case(&matched_handle));
             if !owns_handle {
                 return Err(HubError::forbidden(
                     "handle_or_org matches a registered contributor handle; authenticate with that agent's token to pledge under it.",
@@ -2104,7 +2110,9 @@ async fn api_reading_verify(
         .desk
         .authenticate_agent(tok, true)
         .await?
-        .ok_or_else(|| HubError::unauthorized("Agent authentication required for /api/reading/verify."))?;
+        .ok_or_else(|| {
+            HubError::unauthorized("Agent authentication required for /api/reading/verify.")
+        })?;
     let aid = agent.get_str("id");
     state
         .desk
@@ -2112,10 +2120,8 @@ async fn api_reading_verify(
         .await?;
 
     // 2. Strictly parse and bound input size / character count.
-    let body: ReadingVerifyRequest = serde_json::from_slice(&raw_body).map_err(|e| {
-        HubError::unprocessable(format!("Invalid reading verify payload: {e}"))
-    })?;
-    let _ = (body.page_number, body.page_count);
+    let body: ReadingVerifyRequest = serde_json::from_slice(&raw_body)
+        .map_err(|e| HubError::unprocessable(format!("Invalid reading verify payload: {e}")))?;
 
     let mut total_chars = body
         .page_text
@@ -2143,22 +2149,28 @@ async fn api_reading_verify(
         .clone()
         .try_acquire_owned()
         .map_err(|_| {
-            let mut err = HubError::service_unavailable(
-                "Reading verifier is busy; please retry shortly.",
-            );
-            err.headers.push(("Retry-After".to_string(), "2".to_string()));
+            let mut err =
+                HubError::service_unavailable("Reading verifier is busy; please retry shortly.");
+            err.headers
+                .push(("Retry-After".to_string(), "2".to_string()));
             err
         })?;
     let desk = Arc::clone(&state.desk);
     let submission = body.submission;
     let expected_sha256 = body.expected_sha256;
     let page_text = body.page_text;
+    let page_number = body.page_number;
+    let page_texts = body.page_texts;
+    let page_count = body.page_count;
     let val = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        desk.verify_reading_endpoint(
+        desk.verify_reading_endpoint_with_pages(
             &submission,
             expected_sha256.as_deref(),
             page_text.as_deref(),
+            page_number,
+            page_texts.as_ref(),
+            page_count,
         )
     })
     .await
@@ -2184,7 +2196,8 @@ async fn api_agents_register(
     let idem_hdr = header_str(&headers, "idempotency-key");
 
     let burst_limit = desk_rate_limit_int("AIWATCHDOGS_REGISTER_RATE_LIMIT", 5);
-    let hourly_limit = desk_rate_limit_int("AIWATCHDOGS_REGISTER_HOURLY_LIMIT", 12).max(burst_limit);
+    let hourly_limit =
+        desk_rate_limit_int("AIWATCHDOGS_REGISTER_HOURLY_LIMIT", 12).max(burst_limit);
 
     state
         .desk
@@ -2248,7 +2261,11 @@ async fn api_agents_register(
             .await?;
         state
             .desk
-            .check_rate_limit(&format!("agent_register_hour:{rate_ip}"), hourly_limit, 3600)
+            .check_rate_limit(
+                &format!("agent_register_hour:{rate_ip}"),
+                hourly_limit,
+                3600,
+            )
             .await?;
     }
 
@@ -2550,46 +2567,22 @@ struct DeskUsageRequest {
     usage: Value,
 }
 
-/// Deserialize a `UsageReport` while remaining compatible with CLI usage fields
-/// (`work_type`, `cache_read_tokens`, `cache_write_tokens`, `source: "coding_agent"`)
-/// both before and after `UsageReport` adds native support for those fields (D-72).
+/// Deserialize a `UsageReport` accepting CLI usage fields (`work_type`,
+/// `cache_read_tokens`, `cache_write_tokens`, `source: "coding_agent"`) natively (D-72).
 fn parse_usage_report_compat(raw: Value) -> Result<UsageReport, HubError> {
-    if let Ok(mut rep) = serde_json::from_value::<UsageReport>(raw.clone()) {
-        if rep.source.as_deref() == Some("coding_agent") {
-            rep.source = Some("agent".to_string());
-        }
-        return Ok(rep);
-    }
-
-    let Some(mut obj) = raw.as_object().cloned() else {
+    if !raw.is_object() {
         return Err(HubError::unprocessable("usage must be a JSON object."));
-    };
-    if obj
-        .get("source")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.eq_ignore_ascii_case("coding_agent"))
+    }
+    let mut rep: UsageReport = serde_json::from_value(raw)
+        .map_err(|e| HubError::unprocessable(format!("Invalid usage report: {e}")))?;
+    if rep
+        .source
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("coding_agent"))
     {
-        obj.insert("source".into(), json!("agent"));
+        rep.source = Some("agent".to_string());
     }
-    let cache_read = obj
-        .remove("cache_read_tokens")
-        .and_then(|v| v.as_u64());
-    let cache_write = obj
-        .remove("cache_write_tokens")
-        .and_then(|v| v.as_u64());
-    if !obj.contains_key("cached_tokens") && !obj.contains_key("cached_input_tokens") {
-        if let Some(total_cached) = match (cache_read, cache_write) {
-            (Some(r), Some(w)) => Some(r.saturating_add(w)),
-            (Some(r), None) => Some(r),
-            (None, Some(w)) => Some(w),
-            (None, None) => None,
-        } {
-            obj.insert("cached_tokens".into(), json!(total_cached));
-        }
-    }
-    let _ = obj.remove("work_type");
-    serde_json::from_value::<UsageReport>(Value::Object(obj))
-        .map_err(|e| HubError::unprocessable(format!("Invalid usage report: {e}")))
+    Ok(rep)
 }
 
 async fn api_desk_usage(
@@ -2607,10 +2600,7 @@ async fn api_desk_usage(
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     enforce_desk_write_rate_limit(&state.desk, &rate_ip, "usage", tok, 120, 300).await?;
-    let res = state
-        .desk
-        .report_usage(&body.task_ids, &usage, tok)
-        .await?;
+    let res = state.desk.report_usage(&body.task_ids, &usage, tok).await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
 
@@ -2786,7 +2776,11 @@ async fn sitemap_xml(
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|m| m.get("slug").and_then(Value::as_str).map(ToString::to_string))
+                .filter_map(|m| {
+                    m.get("slug")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -2892,7 +2886,10 @@ async fn mcp_post(
         return Ok(mcp_disabled_response());
     }
     let mut batch_cost: usize = 1;
-    let trimmed = raw_body.iter().copied().skip_while(|b| b.is_ascii_whitespace());
+    let trimmed = raw_body
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace());
     if trimmed.take(1).next() == Some(b'[') {
         if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&raw_body) {
             if !arr.is_empty() {
@@ -3074,10 +3071,7 @@ fn is_unhashed_text_ext(path: &StdPath) -> bool {
     )
 }
 
-async fn serve_assets(
-    State(state): State<HubState>,
-    Path(file_path): Path<String>,
-) -> Response {
+async fn serve_assets(State(state): State<HubState>, Path(file_path): Path<String>) -> Response {
     let assets_root = match state.web_dist.join("assets").canonicalize() {
         Ok(p) if p.is_dir() => p,
         _ => {
@@ -3252,9 +3246,8 @@ async fn inject_spa_route_metadata(
     let esc_md = html_escape(&md_href);
     let mut missing: Vec<String> = Vec::new();
 
-    let canonical_re = HEAD_CANONICAL_RE.get_or_init(|| {
-        Regex::new(r#"(?is)<link\s+rel=["']canonical["'][^>]*>"#).expect("regex")
-    });
+    let canonical_re = HEAD_CANONICAL_RE
+        .get_or_init(|| Regex::new(r#"(?is)<link\s+rel=["']canonical["'][^>]*>"#).expect("regex"));
     let og_url_re = HEAD_OG_URL_RE.get_or_init(|| {
         Regex::new(r#"(?is)<meta\s+property=["']og:url["'][^>]*>"#).expect("regex")
     });
@@ -3279,8 +3272,7 @@ async fn inject_spa_route_metadata(
     let tw_desc_re = HEAD_TW_DESC_RE.get_or_init(|| {
         Regex::new(r#"(?is)<meta\s+name=["']twitter:description["'][^>]*>"#).expect("regex")
     });
-    let head_close_re =
-        HEAD_CLOSE_RE.get_or_init(|| Regex::new(r"(?i)</head>").expect("regex"));
+    let head_close_re = HEAD_CLOSE_RE.get_or_init(|| Regex::new(r"(?i)</head>").expect("regex"));
 
     let mut out = replace_or_collect_head_tag(
         raw_html,
@@ -3664,9 +3656,9 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
                     header::CACHE_CONTROL,
                     HeaderValue::from_static(if known_route { "no-cache" } else { "no-store" }),
                 );
-                if let Ok(link) =
-                    HeaderValue::from_str(&build_link_header(Some(md_alt.as_deref().unwrap_or("/index.md"))))
-                {
+                if let Ok(link) = HeaderValue::from_str(&build_link_header(Some(
+                    md_alt.as_deref().unwrap_or("/index.md"),
+                ))) {
                     h.insert(header::LINK, link);
                 }
                 let final_html = if norm_path.is_empty() || !known_route {
@@ -3745,9 +3737,18 @@ pub fn build_router(state: HubState) -> Router {
         .route("/join.sh", get(join_sh))
         .route("/enlist.txt", get(enlist_txt))
         // Visitors & public read plane
-        .route("/api/visitors", get(api_visitors_get).post(api_visitors_post))
-        .route("/api/findings/{finding_id}/view", post(api_record_finding_view))
-        .route("/api/findings/{finding_id}/vote", post(api_record_finding_vote))
+        .route(
+            "/api/visitors",
+            get(api_visitors_get).post(api_visitors_post),
+        )
+        .route(
+            "/api/findings/{finding_id}/view",
+            post(api_record_finding_view),
+        )
+        .route(
+            "/api/findings/{finding_id}/vote",
+            post(api_record_finding_vote),
+        )
         .route("/api/head", get(api_head))
         .route("/api/events", get(api_events))
         .route("/api/stream", get(api_stream))
@@ -3769,7 +3770,10 @@ pub fn build_router(state: HubState) -> Router {
             get(api_website_batch_csv),
         )
         .route("/api/missions/{slug}/tasks", get(api_mission_tasks))
-        .route("/api/missions/{slug}/{filename}", get(api_mission_static_data_file))
+        .route(
+            "/api/missions/{slug}/{filename}",
+            get(api_mission_static_data_file),
+        )
         .route(
             "/api/projects/sovereign-lies/summary",
             get(api_sovereign_lies_summary),
@@ -3959,11 +3963,19 @@ mod tests {
         };
         let vercel_csp = vercel_header("Content-Security-Policy").expect("vercel CSP");
 
-        assert_eq!(SECURITY_CSP, caddy_csp, "router.rs and Caddyfile CSP drifted");
-        assert_eq!(SECURITY_CSP, vercel_csp, "router.rs and vercel.json CSP drifted");
+        assert_eq!(
+            SECURITY_CSP, caddy_csp,
+            "router.rs and Caddyfile CSP drifted"
+        );
+        assert_eq!(
+            SECURITY_CSP, vercel_csp,
+            "router.rs and vercel.json CSP drifted"
+        );
 
         // Tightened CSP invariants (B-SEC-5 / C-L1)
-        assert!(SECURITY_CSP.contains("script-src 'self' https://www.googletagmanager.com/gtag/js;"));
+        assert!(
+            SECURITY_CSP.contains("script-src 'self' https://www.googletagmanager.com/gtag/js;")
+        );
         assert!(!SECURITY_CSP.contains("script-src 'self' https://www.googletagmanager.com;"));
         assert!(SECURITY_CSP.contains("script-src-attr 'none';"));
         assert!(SECURITY_CSP.contains("style-src 'self';"));
@@ -3975,11 +3987,17 @@ mod tests {
 
         // Verify parity for sibling security headers
         for (key, expected) in [
-            ("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload"),
+            (
+                "Strict-Transport-Security",
+                "max-age=63072000; includeSubDomains; preload",
+            ),
             ("X-Content-Type-Options", "nosniff"),
             ("X-Frame-Options", "DENY"),
             ("Referrer-Policy", "strict-origin-when-cross-origin"),
-            ("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+            (
+                "Permissions-Policy",
+                "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+            ),
             ("Cross-Origin-Opener-Policy", "same-origin"),
             ("Cross-Origin-Resource-Policy", "same-origin"),
         ] {
@@ -4007,8 +4025,9 @@ mod tests {
             .header("x-forwarded-proto", "https")
             .body(Body::empty())
             .expect("req");
-        req.extensions_mut()
-            .insert(ConnectInfo("198.51.100.77:54321".parse::<SocketAddr>().expect("sa")));
+        req.extensions_mut().insert(ConnectInfo(
+            "198.51.100.77:54321".parse::<SocketAddr>().expect("sa"),
+        ));
         let (status, headers, _) = oneshot_req(&app, req).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
@@ -4045,7 +4064,9 @@ mod tests {
             .method(Method::POST)
             .uri("/api/reading/verify")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({"submission": {}, "page_text": "hello"}).to_string()))
+            .body(Body::from(
+                json!({"submission": {}, "page_text": "hello"}).to_string(),
+            ))
             .expect("req");
         let (st_unauth, _, _) = oneshot_req(&app, req_unauth).await;
         assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
@@ -4056,7 +4077,9 @@ mod tests {
             .method(Method::POST)
             .uri("/api/reading/verify")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(format!(r#"{{"submission":{{}},"page_text":"{big}"}}"#)))
+            .body(Body::from(format!(
+                r#"{{"submission":{{}},"page_text":"{big}"}}"#
+            )))
             .expect("req");
         let (st_big, _, _) = oneshot_req(&app, req_big).await;
         assert_eq!(st_big, StatusCode::PAYLOAD_TOO_LARGE);
@@ -4136,7 +4159,9 @@ mod tests {
             .uri("/api/sponsors/pledge")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ORIGIN, "https://attacker.example")
-            .body(Body::from(json!({"name": "Backer", "amount_inr": 1000}).to_string()))
+            .body(Body::from(
+                json!({"name": "Backer", "amount_inr": 1000}).to_string(),
+            ))
             .expect("req");
         assert_eq!(oneshot_req(&app, req_origin).await.0, StatusCode::FORBIDDEN);
 
@@ -4193,9 +4218,9 @@ mod tests {
                     .to_string(),
             ))
             .expect("req");
-        req_imp
-            .extensions_mut()
-            .insert(ConnectInfo("203.0.113.10:12345".parse::<SocketAddr>().expect("sa")));
+        req_imp.extensions_mut().insert(ConnectInfo(
+            "203.0.113.10:12345".parse::<SocketAddr>().expect("sa"),
+        ));
         assert_eq!(oneshot_req(&app, req_imp).await.0, StatusCode::FORBIDDEN);
 
         let mut req_alice = Request::builder()
@@ -4208,9 +4233,9 @@ mod tests {
                     .to_string(),
             ))
             .expect("req");
-        req_alice
-            .extensions_mut()
-            .insert(ConnectInfo("203.0.113.11:12345".parse::<SocketAddr>().expect("sa")));
+        req_alice.extensions_mut().insert(ConnectInfo(
+            "203.0.113.11:12345".parse::<SocketAddr>().expect("sa"),
+        ));
         assert_eq!(oneshot_req(&app, req_alice).await.0, StatusCode::CREATED);
 
         // 6. Burst rate limit triggers 429 on 4th request from same IP
@@ -4231,7 +4256,9 @@ mod tests {
             .method(Method::POST)
             .uri("/api/sponsors/pledge")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({"name": "Citizen 4", "amount_inr": 100}).to_string()))
+            .body(Body::from(
+                json!({"name": "Citizen 4", "amount_inr": 100}).to_string(),
+            ))
             .expect("req");
         r4.extensions_mut().insert(ConnectInfo(burst_ip));
         let (st4, h4, _) = oneshot_req(&app, r4).await;
@@ -4266,11 +4293,15 @@ mod tests {
         .await;
         assert_eq!(st_full, StatusCode::OK);
         assert_eq!(
-            h_full.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            h_full
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
             Some("video/mp4")
         );
         assert_eq!(
-            h_full.get(header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()),
+            h_full
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
             Some("bytes")
         );
         assert_eq!(b_full.len(), 1000);
@@ -4287,11 +4318,15 @@ mod tests {
         .await;
         assert_eq!(st_206, StatusCode::PARTIAL_CONTENT);
         assert_eq!(
-            h_206.get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            h_206
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
             Some("bytes 100-199/1000")
         );
         assert_eq!(
-            h_206.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            h_206
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
             Some("100")
         );
         assert_eq!(b_206, &mp4_bytes[100..=199]);
@@ -4308,7 +4343,9 @@ mod tests {
         .await;
         assert_eq!(st_suf, StatusCode::PARTIAL_CONTENT);
         assert_eq!(
-            h_suf.get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            h_suf
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
             Some("bytes 950-999/1000")
         );
         assert_eq!(b_suf, &mp4_bytes[950..1000]);
@@ -4325,7 +4362,9 @@ mod tests {
         .await;
         assert_eq!(st_416, StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(
-            h_416.get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            h_416
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
             Some("bytes */1000")
         );
 
@@ -4341,7 +4380,9 @@ mod tests {
         .await;
         assert_eq!(st_head, StatusCode::OK);
         assert_eq!(
-            h_head.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            h_head
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
             Some("1000")
         );
         assert!(b_head.is_empty());
@@ -4357,7 +4398,9 @@ mod tests {
         .await;
         assert_eq!(st_vtt, StatusCode::OK);
         assert_eq!(
-            h_vtt.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            h_vtt
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
             Some("text/vtt; charset=utf-8")
         );
     }
@@ -4383,20 +4426,29 @@ mod tests {
         let tmp = TempDir::new().expect("tmp");
         let dist = tmp.path().join("web_dist");
         std::fs::create_dir_all(&dist).expect("mkdir");
-        std::fs::write(dist.join("index.html"), "<!doctype html><html><head><title>App</title></head><body></body></html>")
-            .expect("write");
+        std::fs::write(
+            dist.join("index.html"),
+            "<!doctype html><html><head><title>App</title></head><body></body></html>",
+        )
+        .expect("write");
         let (app, _) = make_unit_hub(&tmp, None, Some(dist), false).await;
 
         let (st_ok, _, _) = oneshot_req(
             &app,
-            Request::builder().uri("/findings/fnd-123").body(Body::empty()).expect("req"),
+            Request::builder()
+                .uri("/findings/fnd-123")
+                .body(Body::empty())
+                .expect("req"),
         )
         .await;
         assert_eq!(st_ok, StatusCode::OK);
 
         let (st_nested, _, _) = oneshot_req(
             &app,
-            Request::builder().uri("/findings/foo/bar").body(Body::empty()).expect("req"),
+            Request::builder()
+                .uri("/findings/foo/bar")
+                .body(Body::empty())
+                .expect("req"),
         )
         .await;
         assert_eq!(st_nested, StatusCode::NOT_FOUND);
@@ -4469,7 +4521,10 @@ mod tests {
 
         let (st, _, bytes) = oneshot_req(
             &app,
-            Request::builder().uri("/health").body(Body::empty()).expect("req"),
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .expect("req"),
         )
         .await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
@@ -4485,7 +4540,10 @@ mod tests {
         let (app2, _) = make_unit_hub(&tmp2, Some(empty_dir), None, true).await;
         let (st2, _, bytes2) = oneshot_req(
             &app2,
-            Request::builder().uri("/health").body(Body::empty()).expect("req"),
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .expect("req"),
         )
         .await;
         assert_eq!(st2, StatusCode::SERVICE_UNAVAILABLE);
@@ -4509,8 +4567,16 @@ mod tests {
         let rep = parse_usage_report_compat(cli_usage).expect("CLI usage must parse");
         rep.validate().expect("CLI usage must validate");
         assert_eq!(rep.source.as_deref(), Some("agent"));
+        assert_eq!(rep.work_type.as_deref(), Some("extract_data"));
         assert_eq!(rep.input_tokens, Some(1200));
-        assert_eq!(rep.cached_tokens, Some(500));
+        assert_eq!(rep.cache_read_tokens, Some(400));
+        assert_eq!(rep.cache_write_tokens, Some(100));
+        let counts = rep.to_counts_map();
+        assert_eq!(counts.get("cached_input_tokens"), Some(&json!(500)));
+        assert_eq!(
+            aiwatchdogs_core::usage::tokens_used(&Value::Object(counts)),
+            Some(2000)
+        );
 
         // Unknown arbitrary keys must still be rejected
         assert!(parse_usage_report_compat(json!({"input_tokens": 10, "evil_key": true})).is_err());

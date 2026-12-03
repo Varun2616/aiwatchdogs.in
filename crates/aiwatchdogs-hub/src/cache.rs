@@ -29,9 +29,7 @@ const PROTECTED_CORE_PREFIXES: &[&str] = &["head:", "missions:", "mission:"];
 
 fn is_protected_route(route: &str) -> bool {
     PROTECTED_CORE_ROUTES.contains(&route)
-        || PROTECTED_CORE_PREFIXES
-            .iter()
-            .any(|p| route.starts_with(p))
+        || PROTECTED_CORE_PREFIXES.iter().any(|p| route.starts_with(p))
 }
 
 pub fn read_cache_ttl_from_env() -> Duration {
@@ -87,8 +85,16 @@ impl<V: Clone> LruPartition<V> {
         None
     }
 
-    fn insert(&mut self, key: CacheKey, expires_at: Instant, value: V, generation: u64, now: Instant) {
-        self.map.insert(key.clone(), CacheEntry { expires_at, value });
+    fn insert(
+        &mut self,
+        key: CacheKey,
+        expires_at: Instant,
+        value: V,
+        generation: u64,
+        now: Instant,
+    ) {
+        self.map
+            .insert(key.clone(), CacheEntry { expires_at, value });
         self.touch(&key);
         if self.map.len() > self.cap {
             self.prune(generation, now);
@@ -217,7 +223,12 @@ pub struct ReadCache {
 
 impl ReadCache {
     pub fn new(generation: Arc<AtomicU64>, ttl: Option<Duration>) -> Self {
-        Self::with_limits(generation, ttl, DEFAULT_MAX_ENTRIES, MIN_CORE_ENTRIES.max(DEFAULT_MAX_ENTRIES))
+        Self::with_limits(
+            generation,
+            ttl,
+            DEFAULT_MAX_ENTRIES,
+            MIN_CORE_ENTRIES.max(DEFAULT_MAX_ENTRIES),
+        )
     }
 
     pub fn with_limits(
@@ -263,11 +274,15 @@ impl ReadCache {
             let gen = self.generation.load(Ordering::Acquire);
             st.advance_generation_locked(gen);
             if st.last_generation.is_some_and(|last| gen < last) {
-                (gen, CacheKey {
-                    generation: gen,
-                    route: route.to_string(),
-                    params: params.to_string(),
-                }, None)
+                (
+                    gen,
+                    CacheKey {
+                        generation: gen,
+                        route: route.to_string(),
+                        params: params.to_string(),
+                    },
+                    None,
+                )
             } else {
                 let key = CacheKey {
                     generation: gen,
@@ -282,10 +297,13 @@ impl ReadCache {
                 if let Some(val) = hit {
                     return Ok(val);
                 }
-                let slot = st.key_locks.entry(key.clone()).or_insert_with(|| KeyLockSlot {
-                    lock: Arc::new(tokio::sync::Mutex::new(())),
-                    waiters: 0,
-                });
+                let slot = st
+                    .key_locks
+                    .entry(key.clone())
+                    .or_insert_with(|| KeyLockSlot {
+                        lock: Arc::new(tokio::sync::Mutex::new(())),
+                        waiters: 0,
+                    });
                 slot.waiters += 1;
                 let lk = Arc::clone(&slot.lock);
                 if st.key_locks.len() > 2 * (self.max_entries + self.max_core_entries) {
@@ -335,9 +353,11 @@ impl ReadCache {
                 let now_store = Instant::now();
                 let exp = now_store + self.ttl;
                 if is_core {
-                    st.core_entries.insert(key, exp, value.clone(), cur_gen, now_store);
+                    st.core_entries
+                        .insert(key, exp, value.clone(), cur_gen, now_store);
                 } else {
-                    st.entries.insert(key, exp, value.clone(), cur_gen, now_store);
+                    st.entries
+                        .insert(key, exp, value.clone(), cur_gen, now_store);
                 }
             }
         }

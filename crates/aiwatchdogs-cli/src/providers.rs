@@ -41,13 +41,7 @@ pub const DEFAULT_BENIGN_FALLBACK: &str = "Requires verification against origina
 pub const EDITORIAL_INTERPRETATION_LABEL: &str =
     "AI Editorial Interpretation (non-authoritative commentary; verified structured metrics govern)";
 
-const LOCAL_LLM_PROVIDERS: &[&str] = &[
-    "ollama",
-    "openai-compatible",
-    "lmstudio",
-    "vllm",
-    "local",
-];
+const LOCAL_LLM_PROVIDERS: &[&str] = &["ollama", "openai-compatible", "lmstudio", "vllm", "local"];
 
 static SAFE_GEMINI_MODEL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,128}$").expect("valid SAFE_GEMINI_MODEL_RE"));
@@ -63,8 +57,9 @@ static CURRENCY_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid CURRENCY_CLAIM_RE")
 });
 
-static PERCENT_CLAIM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*%").expect("valid PERCENT_CLAIM_RE"));
+static PERCENT_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*%").expect("valid PERCENT_CLAIM_RE")
+});
 
 static RAW_NUMBER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[0-9][0-9,]*(?:\.[0-9]+)?").expect("valid RAW_NUMBER_RE"));
@@ -78,7 +73,10 @@ static CODE_FENCE_END_RE: LazyLock<Regex> =
 #[derive(Debug, Error)]
 pub enum ProviderError {
     #[error("Transient LLM provider error (status {status:?}): {message}")]
-    Transient { status: Option<u16>, message: String },
+    Transient {
+        status: Option<u16>,
+        message: String,
+    },
 
     #[error("Invalid provider endpoint URL: {0}")]
     InvalidEndpoint(String),
@@ -269,8 +267,7 @@ fn is_loopback_url(url: &str) -> bool {
         return false;
     };
     let low = host.to_ascii_lowercase();
-    LOOPBACK_HOSTS.contains(&low.as_str())
-        || low.trim_matches(|c| c == '[' || c == ']') == "::1"
+    LOOPBACK_HOSTS.contains(&low.as_str()) || low.trim_matches(|c| c == '[' || c == ']') == "::1"
 }
 
 /// Validate a provider endpoint URL via `validate_safe_http_url_opts`.
@@ -1068,7 +1065,10 @@ pub fn wrap_untrusted_data_block(tag_name: &str, body: &str) -> (String, String)
             .replace(&nonce, ""),
         Err(_) => body.replace(&nonce, ""),
     };
-    let wrapped = format!(r#"<{tag_name} id="{nonce}">{nl}{sanitized}{nl}</{tag_name} id="{nonce}">"#, nl = "\n");
+    let wrapped = format!(
+        r#"<{tag_name} id="{nonce}">{nl}{sanitized}{nl}</{tag_name} id="{nonce}">"#,
+        nl = "\n"
+    );
     (wrapped, nonce)
 }
 
@@ -1508,8 +1508,9 @@ pub async fn post_bounded_json_with_retry(
         if is_retryable_status(status_code) {
             let retry_after = parse_retry_after_header(resp.headers());
             if attempt + 1 < attempts {
-                let delay = retry_after
-                    .unwrap_or_else(|| (0.25 * 2_f64.powi(attempt as i32)).min(MAX_LLM_RETRY_AFTER_SECS));
+                let delay = retry_after.unwrap_or_else(|| {
+                    (0.25 * 2_f64.powi(attempt as i32)).min(MAX_LLM_RETRY_AFTER_SECS)
+                });
                 tokio::time::sleep(Duration::from_secs_f64(delay)).await;
                 continue;
             }
@@ -1597,7 +1598,14 @@ pub fn parse_gemini_response(data: &Value) -> (Option<String>, LlmCallUsage) {
         })
         .collect();
     let joined = answer_texts.join("\n").trim().to_string();
-    (if joined.is_empty() { None } else { Some(joined) }, usage)
+    (
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
+        },
+        usage,
+    )
 }
 
 /// Make an async bounded, retry-hardened REST call to the configured LLM provider.
@@ -1879,7 +1887,14 @@ pub async fn call_llm_provider_with_usage(
             })
             .unwrap_or_default();
         let joined = texts.join("\n").trim().to_string();
-        return Ok((if joined.is_empty() { None } else { Some(joined) }, usage));
+        return Ok((
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined)
+            },
+            usage,
+        ));
     }
 
     Ok((None, LlmCallUsage::default()))
@@ -2129,12 +2144,11 @@ pub async fn enrich_finding_summary(
     let est_cost =
         estimate_enrichment_cost_usd(cfg, &system_prompt, &user_prompt, DEFAULT_MAX_OUTPUT_TOKENS);
 
-    let (allowed, block_reason, reservation_id) = match budget_tracker
-        .reserve_before_dispatch(cfg, est_cost)
-    {
-        Ok(res) => res,
-        Err(e) => return det_result(Some(e.to_string()), true, est_cost, 0.0, 0, 0),
-    };
+    let (allowed, block_reason, reservation_id) =
+        match budget_tracker.reserve_before_dispatch(cfg, est_cost) {
+            Ok(res) => res,
+            Err(e) => return det_result(Some(e.to_string()), true, est_cost, 0.0, 0, 0),
+        };
     if !allowed {
         return det_result(
             Some(block_reason.unwrap_or_else(|| "budget_blocked".into())),
@@ -2258,7 +2272,10 @@ pub async fn enrich_finding_summary(
     }
 
     let mut merged_benign = clean_benign.clone();
-    let mut seen_low: Vec<String> = merged_benign.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let mut seen_low: Vec<String> = merged_benign
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
     for item in &candidate_benign {
         if merged_benign.len() >= 6 {
             break;
@@ -2275,7 +2292,10 @@ pub async fn enrich_finding_summary(
     let lint_res = lint_lead_neutrality(&clean_title, &candidate_editorial, &merged_benign, None);
     if !lint_res.passed {
         return det_result(
-            Some(format!("neutrality_violation: {}", lint_res.violations.join(", "))),
+            Some(format!(
+                "neutrality_violation: {}",
+                lint_res.violations.join(", ")
+            )),
             false,
             est_cost,
             actual_cost,
@@ -2499,12 +2519,8 @@ mod tests {
         assert_eq!(ant.provider, "anthropic");
         assert_ne!(ant.model, "gpt-4o-mini");
 
-        let oai = resolve_provider_config(
-            Some("openai"),
-            Some("claude-sonnet-4-20250514"),
-            None,
-            true,
-        );
+        let oai =
+            resolve_provider_config(Some("openai"), Some("claude-sonnet-4-20250514"), None, true);
         assert_eq!(oai.provider, "openai");
         assert_ne!(oai.model, "claude-sonnet-4-20250514");
 
@@ -2585,11 +2601,16 @@ mod tests {
             .reserve_before_dispatch(&paid, 0.05)
             .expect("blocked");
         assert!(!ok_blocked);
-        assert!(reason.as_deref().is_some_and(|r| r.contains("daily_budget")));
+        assert!(reason
+            .as_deref()
+            .is_some_and(|r| r.contains("daily_budget")));
 
         // Advance to Day 2 -> daily cap hard_stopped MUST clear automatically!
         *clock.lock() = "2026-12-02".to_string();
-        assert!(tracker.has_remaining_budget(), "must recover on UTC rollover");
+        assert!(
+            tracker.has_remaining_budget(),
+            "must recover on UTC rollover"
+        );
         assert!(!tracker.is_daily_cap_stopped());
         assert!(!tracker.snapshot().hard_stopped);
         assert!((tracker.snapshot().daily_spent_usd - 0.0).abs() < 1e-6);
@@ -2676,8 +2697,8 @@ mod tests {
             "anomaly_metrics": {"single_bid_share": 1.0}
         });
 
-        let res = enrich_finding_summary(&lead, Some(&cfg), &tracker, Duration::from_secs(5), None)
-            .await;
+        let res =
+            enrich_finding_summary(&lead, Some(&cfg), &tracker, Duration::from_secs(5), None).await;
         srv.abort();
 
         assert!(

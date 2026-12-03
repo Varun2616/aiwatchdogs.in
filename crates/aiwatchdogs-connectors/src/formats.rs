@@ -87,7 +87,8 @@ static CGA_FY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 static CGA_UPTO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)Actuals[@\s]*up\s*to\s+([A-Za-z]+)[,\s]+(20\d{2})").expect("valid static regex")
+    Regex::new(r"(?i)Actuals[@\s]*up\s*to\s+([A-Za-z]+)[,\s]+(20\d{2})")
+        .expect("valid static regex")
 });
 static WB_AWARDED_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:awarded|successful)\s+(?:bidder(?:\(s\)|s)?|firm(?:/individual|s)?|consultant(?:\(s\)|s)?|contractor(?:\(s\)|s)?|supplier(?:\(s\)|s)?)\s*[:|-]*")
@@ -106,8 +107,10 @@ static WB_STOP_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 static WB_NAME_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:name|bidder\s*name|firm\s*name|consultant\s*name|supplier\s*name)\s*[:|]\s*(.+)$")
-        .expect("valid static regex")
+    Regex::new(
+        r"(?i)^(?:name|bidder\s*name|firm\s*name|consultant\s*name|supplier\s*name)\s*[:|]\s*(.+)$",
+    )
+    .expect("valid static regex")
 });
 static WB_SUPPLIER_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.*?)\s*\((\d{4,12})\)\s*$").expect("valid static regex"));
@@ -171,7 +174,9 @@ pub struct ParsedXlsx {
 
 /// Decode bytes as UTF-8 (lossy) and strip a leading UTF-8 BOM (`\u{feff}`) if present.
 pub(crate) fn decode_utf8_sig_lossy(raw_bytes: &[u8]) -> String {
-    let trimmed = raw_bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw_bytes);
+    let trimmed = raw_bytes
+        .strip_prefix(&[0xef, 0xbb, 0xbf])
+        .unwrap_or(raw_bytes);
     String::from_utf8_lossy(trimmed).into_owned()
 }
 
@@ -668,7 +673,9 @@ pub fn parse_csv_bytes(
 
     let raw_headers = reader
         .headers()
-        .map_err(|e| ConnectorError::Parse(format!("Failed reading CSV headers in {source_ref}: {e}")))?
+        .map_err(|e| {
+            ConnectorError::Parse(format!("Failed reading CSV headers in {source_ref}: {e}"))
+        })?
         .clone();
 
     let header_names: Vec<String> = raw_headers.iter().map(|h| h.trim().to_string()).collect();
@@ -687,7 +694,9 @@ pub fn parse_csv_bytes(
     for (idx, rec_res) in reader.records().enumerate() {
         let row_idx = idx + 1;
         let rec = rec_res.map_err(|e| {
-            ConnectorError::Parse(format!("CSV parse error at row {row_idx} in {source_ref}: {e}"))
+            ConnectorError::Parse(format!(
+                "CSV parse error at row {row_idx} in {source_ref}: {e}"
+            ))
         })?;
         if records.len() >= max_parse_rows {
             return Err(ConnectorError::RowLimitExceeded(format!(
@@ -1085,7 +1094,8 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     next_col_idx = 0;
                     for attr in e.attributes().flatten() {
                         if local_xml_name(attr.key.as_ref()) == b"r" {
-                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            {
                                 excel_row_num = v.trim().parse::<usize>().ok();
                             }
                         }
@@ -1106,12 +1116,16 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     for attr in e.attributes().flatten() {
                         match local_xml_name(attr.key.as_ref()) {
                             b"r" => {
-                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                if let Ok(v) =
+                                    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                {
                                     ref_attr = v.into_owned();
                                 }
                             }
                             b"t" => {
-                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                if let Ok(v) =
+                                    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                {
                                     cell_type = v.into_owned();
                                 }
                             }
@@ -1147,7 +1161,8 @@ pub(crate) fn read_xlsx_sheet<R: Read + std::io::Seek>(
                     let mut ref_attr = String::new();
                     for attr in e.attributes().flatten() {
                         if local_xml_name(attr.key.as_ref()) == b"r" {
-                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            {
                                 ref_attr = v.into_owned();
                             }
                         }
@@ -1287,12 +1302,16 @@ fn parse_xlsx_rels(rels_bytes: &[u8]) -> Result<HashMap<String, String>, Connect
                     for attr in e.attributes().flatten() {
                         match local_xml_name(attr.key.as_ref()) {
                             b"Id" => {
-                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                if let Ok(v) =
+                                    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                {
                                     rid = v.into_owned();
                                 }
                             }
                             b"Target" => {
-                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                                if let Ok(v) =
+                                    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                {
                                     target = v.into_owned();
                                 }
                             }
@@ -1337,11 +1356,13 @@ fn parse_xlsx_workbook_sheets(
                         let key = attr.key.as_ref();
                         let lname = local_xml_name(key);
                         if lname == b"name" {
-                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            {
                                 sname = v.into_owned();
                             }
                         } else if lname == b"id" && (key.contains(&b':') || rid.is_empty()) {
-                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            {
                                 rid = v.into_owned();
                             }
                         }
@@ -1632,7 +1653,9 @@ pub fn parse_jsonl_bytes(
             continue;
         }
         let val: Value = serde_json::from_str(line).map_err(|e| {
-            ConnectorError::Parse(format!("Invalid JSONL at line {line_no} in {source_ref}: {e}"))
+            ConnectorError::Parse(format!(
+                "Invalid JSONL at line {line_no} in {source_ref}: {e}"
+            ))
         })?;
         let Some(obj) = val.as_object() else {
             continue;
@@ -1763,9 +1786,7 @@ pub fn parse_json_bytes(
         }
         let dict_rows: Vec<&Map<String, Value>> = arr.iter().filter_map(Value::as_object).collect();
         if let Some(first) = dict_rows.first() {
-            if first
-                .get("compiledRelease")
-                .is_some_and(Value::is_object)
+            if first.get("compiledRelease").is_some_and(Value::is_object)
                 || looks_like_ocds_release(first)
             {
                 let pkg_meta = build_package_meta(
@@ -1947,11 +1968,7 @@ pub fn parse_json_bytes(
                                 "CKAN dataset exceeds maximum allowed row cap ({max_parse_rows})."
                             )));
                         }
-                        let records = rows
-                            .iter()
-                            .filter_map(Value::as_object)
-                            .cloned()
-                            .collect();
+                        let records = rows.iter().filter_map(Value::as_object).cloned().collect();
                         return Ok(ParsedJson {
                             records,
                             preview,
@@ -1987,11 +2004,7 @@ pub fn parse_json_bytes(
                         "JSON dataset '{key}' exceeds maximum allowed row cap ({max_parse_rows})."
                     )));
                 }
-                let records = rows
-                    .iter()
-                    .filter_map(Value::as_object)
-                    .cloned()
-                    .collect();
+                let records = rows.iter().filter_map(Value::as_object).cloned().collect();
                 return Ok(ParsedJson {
                     records,
                     preview,
@@ -2123,7 +2136,11 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
         let visible = extract_html_visible_text(raw_html.as_bytes(), DEFAULT_MAX_PDF_CHARS);
         let lines: Vec<String> = visible
             .lines()
-            .map(|ln| collapse_ws(ln).trim_matches(|c: char| c == ' ' || c == '|').to_string())
+            .map(|ln| {
+                collapse_ws(ln)
+                    .trim_matches(|c: char| c == ' ' || c == '|')
+                    .to_string()
+            })
             .filter(|ln| !ln.is_empty())
             .collect();
         let plain_text = lines.join("\n");
@@ -2148,7 +2165,8 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
         for ln in &lines {
             if let Some(m) = WB_AWARDED_HEAD_RE.find(ln) {
                 active_sec = Some("awarded");
-                let rem = ln[m.end()..].trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '-'));
+                let rem = ln[m.end()..]
+                    .trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '-'));
                 if !rem.is_empty() {
                     sec_awarded.push(rem.to_string());
                 }
@@ -2157,7 +2175,8 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
             if let Some(m) = WB_EVALUATED_HEAD_RE.find(ln) {
                 active_sec = Some("evaluated");
                 has_evaluated_section = true;
-                let rem = ln[m.end()..].trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '-'));
+                let rem = ln[m.end()..]
+                    .trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '-'));
                 if !rem.is_empty() {
                     sec_evaluated.push(rem.to_string());
                 }
@@ -2166,7 +2185,8 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
             if let Some(m) = WB_REJECTED_HEAD_RE.find(ln) {
                 active_sec = Some("rejected");
                 has_rejected_section = true;
-                let rem = ln[m.end()..].trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '-'));
+                let rem = ln[m.end()..]
+                    .trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | '-'));
                 if !rem.is_empty() {
                     sec_rejected.push(rem.to_string());
                 }
@@ -2282,7 +2302,11 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
         let (proc_method, bid_count, qualified_bid_count) = if is_direct {
             if !awarded_bidders.is_empty() {
                 let base = n_awd.max(1);
-                ("direct", Some((base + n_eval + n_rej) as i64), Some((base + n_eval) as i64))
+                (
+                    "direct",
+                    Some((base + n_eval + n_rej) as i64),
+                    Some((base + n_eval) as i64),
+                )
             } else {
                 ("direct", None, None)
             }
@@ -2290,7 +2314,11 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
             ("open", None, None)
         } else if (has_evaluated_section || has_rejected_section) && (raw_n_eval + raw_n_rej) > 0 {
             let base = n_awd.max(1);
-            ("open", Some((base + n_eval + n_rej) as i64), Some((base + n_eval) as i64))
+            (
+                "open",
+                Some((base + n_eval + n_rej) as i64),
+                Some((base + n_eval) as i64),
+            )
         } else {
             ("open", None, None)
         };
@@ -2379,14 +2407,23 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
             }),
         );
         rec.insert("bid_reference_no".into(), Value::String(bid_ref));
-        rec.insert("project_id".into(), Value::String(val_to_str(item.get("project_id"))));
+        rec.insert(
+            "project_id".into(),
+            Value::String(val_to_str(item.get("project_id"))),
+        );
         rec.insert("project_name".into(), Value::String(project_name));
         rec.insert("tender_title".into(), Value::String(title));
         rec.insert("buyer_name".into(), Value::String(buyer_name));
         rec.insert("vendor_name".into(), Value::String(winner_name.clone()));
         rec.insert("vendor_id".into(), Value::String(vendor_id));
-        rec.insert("procurement_method".into(), Value::String(proc_method.to_string()));
-        rec.insert("procurement_method_details".into(), Value::String(method_details));
+        rec.insert(
+            "procurement_method".into(),
+            Value::String(proc_method.to_string()),
+        );
+        rec.insert(
+            "procurement_method_details".into(),
+            Value::String(method_details),
+        );
         rec.insert("exemption_reason".into(), Value::String(String::new()));
         rec.insert(
             "bid_count".into(),
@@ -2400,8 +2437,14 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
                 .map(|n| Value::Number(n.into()))
                 .unwrap_or(Value::Null),
         );
-        rec.insert("evaluated_bidder_count".into(), Value::Number((n_eval as u64).into()));
-        rec.insert("rejected_bidder_count".into(), Value::Number((n_rej as u64).into()));
+        rec.insert(
+            "evaluated_bidder_count".into(),
+            Value::Number((n_eval as u64).into()),
+        );
+        rec.insert(
+            "rejected_bidder_count".into(),
+            Value::Number((n_rej as u64).into()),
+        );
         rec.insert(
             "has_award".into(),
             Value::Bool(award_value_inr.is_some() || !winner_name.is_empty()),
@@ -2414,11 +2457,15 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
         rec.insert("award_amount_inr".into(), aw_val);
         rec.insert(
             "tender_estimate_inr".into(),
-            Number::from_f64(0.0).map(Value::Number).unwrap_or(Value::Null),
+            Number::from_f64(0.0)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
         );
         rec.insert(
             "tender_value_inr".into(),
-            Number::from_f64(0.0).map(Value::Number).unwrap_or(Value::Null),
+            Number::from_f64(0.0)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
         );
         rec.insert(
             "amount_type".into(),
@@ -2440,7 +2487,10 @@ fn parse_worldbank_procnotices(notices: &[Value], source_ref: &str) -> Vec<Map<S
         rec.insert("fiscal_year".into(), Value::String(fiscal_year));
         rec.insert("source_url".into(), Value::String(detail_url.clone()));
         rec.insert("record_url".into(), Value::String(detail_url));
-        rec.insert("source_row_index".into(), Value::Number(((idx + 1) as u64).into()));
+        rec.insert(
+            "source_row_index".into(),
+            Value::Number(((idx + 1) as u64).into()),
+        );
         records.push(rec);
     }
     records
@@ -2708,7 +2758,11 @@ pub fn parse_html_bytes(
     let mut parsed_upto_ym: Option<(i32, i32)> = None;
     if let Some(c) = CGA_UPTO_RE.captures(&header_probe) {
         let m_word = c[1].trim();
-        let m_key: String = m_word.chars().take(3).collect::<String>().to_ascii_uppercase();
+        let m_key: String = m_word
+            .chars()
+            .take(3)
+            .collect::<String>()
+            .to_ascii_uppercase();
         if let Some(cal_month) = month_num(&m_key) {
             let mut titled = m_word.to_ascii_lowercase();
             if let Some(first) = titled.get_mut(0..1) {
@@ -2804,10 +2858,13 @@ pub fn parse_html_bytes(
             }
             let be_cr = num_vals[0];
             let actual_cr = num_vals[1];
-            let actual_pct = pct_vals
-                .first()
-                .copied()
-                .unwrap_or_else(|| if be_cr != 0.0 { actual_cr / be_cr * 100.0 } else { 0.0 });
+            let actual_pct = pct_vals.first().copied().unwrap_or_else(|| {
+                if be_cr != 0.0 {
+                    actual_cr / be_cr * 100.0
+                } else {
+                    0.0
+                }
+            });
             let coppy_pct = pct_vals.get(1).copied();
 
             let demand_suffix = if !cells[0].is_empty() && cells[0] != "." {
@@ -2817,21 +2874,33 @@ pub fn parse_html_bytes(
             };
 
             let mut rec = Map::new();
-            rec.insert("record_type".into(), Value::String("cga_monthly_account".into()));
-            rec.insert("demand_no".into(), Value::String(format!("CGA-{demand_suffix}")));
+            rec.insert(
+                "record_type".into(),
+                Value::String("cga_monthly_account".into()),
+            );
+            rec.insert(
+                "demand_no".into(),
+                Value::String(format!("CGA-{demand_suffix}")),
+            );
             rec.insert("ministry_name".into(), Value::String(desc.clone()));
             rec.insert("entity_name".into(), Value::String(desc));
             rec.insert(
                 "be_crore".into(),
-                Number::from_f64(be_cr).map(Value::Number).unwrap_or(Value::Null),
+                Number::from_f64(be_cr)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
             );
             rec.insert(
                 "re_crore".into(),
-                Number::from_f64(be_cr).map(Value::Number).unwrap_or(Value::Null),
+                Number::from_f64(be_cr)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
             );
             rec.insert(
                 "actual_crore".into(),
-                Number::from_f64(actual_cr).map(Value::Number).unwrap_or(Value::Null),
+                Number::from_f64(actual_cr)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
             );
             rec.insert(
                 "actual_to_be_pct".into(),
@@ -2860,9 +2929,15 @@ pub fn parse_html_bytes(
                     .unwrap_or(Value::Null),
             );
             rec.insert("fiscal_year".into(), Value::String(fy_label.clone()));
-            rec.insert("jurisdiction".into(), Value::String("Union of India".into()));
+            rec.insert(
+                "jurisdiction".into(),
+                Value::String("Union of India".into()),
+            );
             rec.insert("source_url".into(), Value::String(source_url.clone()));
-            rec.insert("source_row_index".into(), Value::Number(((idx + 1) as u64).into()));
+            rec.insert(
+                "source_row_index".into(),
+                Value::Number(((idx + 1) as u64).into()),
+            );
             cga_records.push(rec);
         }
         if !cga_records.is_empty() {
@@ -3240,7 +3315,10 @@ pub fn parse_pdf_bytes(
         rec.insert("source_ref".into(), Value::String(source_ref.to_string()));
         rec.insert("source_url".into(), Value::String(source_url.clone()));
         rec.insert("jurisdiction".into(), Value::String(jurisdiction.clone()));
-        rec.insert("pdf_extractor".into(), Value::String(extractor_name.to_string()));
+        rec.insert(
+            "pdf_extractor".into(),
+            Value::String(extractor_name.to_string()),
+        );
         records.push(rec);
     }
 
@@ -3348,7 +3426,8 @@ mod tests {
 
     #[test]
     fn csv_hash_headers_comments_multiline_and_tabs() {
-        let (r1, _) = parse_csv_bytes(b"#,Name,Amount\n1,Alpha,100\n", "test.csv", 100).expect("ok");
+        let (r1, _) =
+            parse_csv_bytes(b"#,Name,Amount\n1,Alpha,100\n", "test.csv", 100).expect("ok");
         assert_eq!(r1.len(), 1);
         assert_eq!(r1[0].get("#"), Some(&json!("1")));
         assert_eq!(r1[0].get("Name"), Some(&json!("Alpha")));
@@ -3367,20 +3446,19 @@ mod tests {
         assert_eq!(r3.len(), 1);
         assert_eq!(r3[0].get("ID"), Some(&json!("7")));
 
-        let (r4, _) = parse_csv_bytes(
-            b"\"Sl.\nNo.\",Name,Amount\n1,Delta,400\n",
-            "test.csv",
-            100,
-        )
-        .expect("ok");
+        let (r4, _) = parse_csv_bytes(b"\"Sl.\nNo.\",Name,Amount\n1,Delta,400\n", "test.csv", 100)
+            .expect("ok");
         assert_eq!(r4.len(), 1);
         assert_eq!(r4[0].get("Name"), Some(&json!("Delta")));
         assert_eq!(r4[0].get("Amount"), Some(&json!("400")));
 
         // Tab-delimited sniffing
-        let (r5, _) =
-            parse_csv_bytes(b"Dept\tScheme\tAmount\nHealth\tClinic\t500\n", "primary-source", 100)
-                .expect("ok");
+        let (r5, _) = parse_csv_bytes(
+            b"Dept\tScheme\tAmount\nHealth\tClinic\t500\n",
+            "primary-source",
+            100,
+        )
+        .expect("ok");
         assert_eq!(r5.len(), 1);
         assert_eq!(r5[0].get("Dept"), Some(&json!("Health")));
         assert_eq!(r5[0].get("Amount"), Some(&json!("500")));
@@ -3452,24 +3530,42 @@ mod tests {
         }
 
         // Benign XML with predefined entities passes
-        assert!(check_xml_safe(b"<?xml version=\"1.0\"?><root a=\"1 &amp; 2\">ok &lt;3&gt;</root>", "ok.xml").is_ok());
+        assert!(check_xml_safe(
+            b"<?xml version=\"1.0\"?><root a=\"1 &amp; 2\">ok &lt;3&gt;</root>",
+            "ok.xml"
+        )
+        .is_ok());
     }
 
     #[test]
     fn format_sniffing_extensionless_and_soft_404() {
         assert_eq!(
-            infer_format(b"dept,scheme,amount\nHealth,Clinic,50000\n", "primary-source", "", ""),
+            infer_format(
+                b"dept,scheme,amount\nHealth,Clinic,50000\n",
+                "primary-source",
+                "",
+                ""
+            ),
             "csv"
         );
         assert_eq!(
-            infer_format(b"dept\tscheme\tamount\nHealth\tClinic\t50000\n", "primary-source", "", ""),
+            infer_format(
+                b"dept\tscheme\tamount\nHealth\tClinic\t50000\n",
+                "primary-source",
+                "",
+                ""
+            ),
             "csv"
         );
         let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-        let sheet = format!(r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData/></worksheet>"#);
+        let sheet =
+            format!(r#"<?xml version="1.0"?><worksheet xmlns="{ns}"><sheetData/></worksheet>"#);
         let xlsx = make_xlsx(&[("Sheet1", &sheet)], "worksheets/");
         assert_eq!(infer_format(&xlsx, "primary-source", "", ""), "xlsx");
-        assert_eq!(infer_format(b"%PDF-1.7\n...", "primary-source", "", ""), "pdf");
+        assert_eq!(
+            infer_format(b"%PDF-1.7\n...", "primary-source", "", ""),
+            "pdf"
+        );
         assert_eq!(
             infer_format(b"<?xml version=\"1.0\"?><root/>", "primary-source", "", ""),
             "xml"
@@ -3479,9 +3575,15 @@ mod tests {
             "html"
         );
         // Soft-404 HTML is NEVER overridden by .csv/.json URL extension
-        let soft_404 = b"<!DOCTYPE html><html><head><title>404</title></head><body>Not found</body></html>";
+        let soft_404 =
+            b"<!DOCTYPE html><html><head><title>404</title></head><body>Not found</body></html>";
         assert_eq!(
-            infer_format(soft_404, "https://portal.gov.in/report.csv", "text/html; charset=utf-8", ""),
+            infer_format(
+                soft_404,
+                "https://portal.gov.in/report.csv",
+                "text/html; charset=utf-8",
+                ""
+            ),
             "html"
         );
         assert_eq!(
@@ -3518,8 +3620,8 @@ mod tests {
     #[test]
     fn pdf_pure_rust_and_fallback_extraction() {
         let pdf_bytes = build_minimal_test_pdf("CAG Audit Report FY 2024-25 Total Rs 500 Crore");
-        let pages_pure =
-            extract_pdf_pages_pure_rust(&pdf_bytes, "cag.pdf", 100, 100_000).expect("pure rust pdf");
+        let pages_pure = extract_pdf_pages_pure_rust(&pdf_bytes, "cag.pdf", 100, 100_000)
+            .expect("pure rust pdf");
         assert_eq!(pages_pure.len(), 1);
         assert!(
             pages_pure[0].raw_text.contains("CAG Audit Report"),
@@ -3527,8 +3629,9 @@ mod tests {
             pages_pure[0].raw_text
         );
 
-        let pages_fb = extract_pdf_pages_with_fallback(&pdf_bytes, "cag.pdf", 100, 100_000, Some(true))
-            .expect("with fallback");
+        let pages_fb =
+            extract_pdf_pages_with_fallback(&pdf_bytes, "cag.pdf", 100, 100_000, Some(true))
+                .expect("with fallback");
         assert_eq!(pages_fb.len(), 1);
         assert!(pages_fb[0].raw_text.contains("CAG Audit Report"));
 
@@ -3538,8 +3641,9 @@ mod tests {
         assert!(matches!(err, ConnectorError::PdfLimitExceeded(_)));
 
         // Explicit fallback disabled works cleanly
-        let pages_no_fb = extract_pdf_pages_with_fallback(&pdf_bytes, "cag.pdf", 100, 100_000, Some(false))
-            .expect("no fallback");
+        let pages_no_fb =
+            extract_pdf_pages_with_fallback(&pdf_bytes, "cag.pdf", 100, 100_000, Some(false))
+                .expect("no fallback");
         assert_eq!(pages_no_fb.len(), 1);
     }
 
@@ -3601,8 +3705,14 @@ mod tests {
         assert_eq!(parsed.format, "xlsx_ocds");
         assert_eq!(parsed.source_locator, "sheets=tenders+awards");
         assert_eq!(parsed.records.len(), 1);
-        assert_eq!(parsed.records[0].get("buyer_name"), Some(&json!("HP Health")));
-        assert_eq!(parsed.records[0].get("award_value_inr"), Some(&json!(925000.0)));
+        assert_eq!(
+            parsed.records[0].get("buyer_name"),
+            Some(&json!("HP Health"))
+        );
+        assert_eq!(
+            parsed.records[0].get("award_value_inr"),
+            Some(&json!(925000.0))
+        );
         assert_eq!(
             parsed.records[0].get("jurisdiction"),
             Some(&json!("State:Himachal Pradesh"))
@@ -3639,14 +3749,21 @@ mod tests {
         assert_eq!(parsed.format, "worldbank_procnotices_json");
         assert_eq!(parsed.records.len(), 2, "corrupt OP003 must be dropped");
         assert_eq!(parsed.records[0].get("bid_count"), Some(&json!(3)));
-        assert_eq!(parsed.records[0].get("qualified_bid_count"), Some(&json!(2)));
-        assert_eq!(parsed.records[0].get("award_value_inr"), Some(&json!(5_000_000.0)));
+        assert_eq!(
+            parsed.records[0].get("qualified_bid_count"),
+            Some(&json!(2))
+        );
+        assert_eq!(
+            parsed.records[0].get("award_value_inr"),
+            Some(&json!(5_000_000.0))
+        );
         // Awarded-only RFB must NOT be misclassified as 1 bid!
         assert_eq!(parsed.records[1].get("bid_count"), Some(&Value::Null));
 
         let cga_html = b"<table><tr><td>Budget Estimates 2024-25</td><td>Actuals upto January, 2025</td><td>%</td><td>COPPY**</td></tr>\
             <tr><td>1</td><td>Revenue Expenditure</td><td>37,00,000</td><td>28,00,000</td><td>75.68%</td><td>74.10%</td></tr></table>";
-        let (cga_recs, _, fmt) = parse_html_bytes(cga_html, "https://cga.nic.in/monthly.html", 100).unwrap();
+        let (cga_recs, _, fmt) =
+            parse_html_bytes(cga_html, "https://cga.nic.in/monthly.html", 100).unwrap();
         assert_eq!(fmt, "html_table");
         assert_eq!(cga_recs.len(), 1);
         assert_eq!(cga_recs[0].get("fiscal_year"), Some(&json!("FY 2024-25")));
@@ -3718,7 +3835,8 @@ mod tests {
             "records": [{"ocid": "ocds-r1", "compiledRelease": {"ocid": "ocds-r1", "tender": {"id": "TR1"}}}]
         }))
         .unwrap();
-        let parsed_rec = parse_json_bytes(&rec_pkg, "https://data.example.org/recs.json", 100).unwrap();
+        let parsed_rec =
+            parse_json_bytes(&rec_pkg, "https://data.example.org/recs.json", 100).unwrap();
         assert_eq!(
             parsed_rec.records[0].get("jurisdiction"),
             Some(&json!("Union of India"))
@@ -3732,8 +3850,12 @@ mod tests {
                 "releases": [{"ocid": "ocds-l1", "tender": {"id": "TL1"}}]
             })
         );
-        let (jsonl_recs, _, _) =
-            parse_jsonl_bytes(jsonl_pkg.as_bytes(), "https://data.example.org/pkg.jsonl", 100).unwrap();
+        let (jsonl_recs, _, _) = parse_jsonl_bytes(
+            jsonl_pkg.as_bytes(),
+            "https://data.example.org/pkg.jsonl",
+            100,
+        )
+        .unwrap();
         assert_eq!(
             jsonl_recs[0].get("jurisdiction"),
             Some(&json!("Union of India"))
@@ -3762,9 +3884,14 @@ mod tests {
               </table>
             </body></html>
         "#;
-        let (recs, _, fmt) = parse_html_bytes(html.as_bytes(), "https://portal.gov.in/report.html", 100).unwrap();
+        let (recs, _, fmt) =
+            parse_html_bytes(html.as_bytes(), "https://portal.gov.in/report.html", 100).unwrap();
         assert_eq!(fmt, "html_table");
-        assert_eq!(recs.len(), 4, "must extract 1 data row from each of the 4 independent tables");
+        assert_eq!(
+            recs.len(),
+            4,
+            "must extract 1 data row from each of the 4 independent tables"
+        );
 
         // Table 1
         assert_eq!(recs[0].get("Dept"), Some(&json!("PWD")));

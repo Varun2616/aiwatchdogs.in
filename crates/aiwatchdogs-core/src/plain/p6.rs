@@ -23,10 +23,10 @@ const ACRONYMS: &[&str] = &[
     "EPF", "EPFO", "ESIC", "EV", "EWS", "FCI", "FDI", "G20", "GDP", "GST", "HAL", "HPCL", "IBC",
     "ICDS", "ICMR", "IES", "IIM", "IIT", "IOCL", "ISRO", "ITI", "IVF", "KYC", "LIC", "LPG",
     "MGNREGA", "MSME", "MSP", "NAVIC", "NCDC", "NCM", "NE", "NEP", "NER", "NFSA", "NGO", "NHAI",
-    "NIA", "NIT", "NPS", "NRI", "NTA", "NTPC", "OBC", "ONGC", "ORIDL", "OTT", "PAC", "PACS",
-    "PDS", "PLI", "PM", "PMAY", "PMFBY", "PMGSY", "PMIS", "PMKVY", "POCSO", "PPP", "PSU", "QR",
-    "RBI", "SAI", "SAIL", "SC", "SCL", "SCM", "SEBI", "SEZ", "SHG", "SPRM", "ST", "TDB", "TLP",
-    "TRP", "UDAN", "UGC", "UPI", "USA", "VB",
+    "NIA", "NIT", "NPS", "NRI", "NTA", "NTPC", "OBC", "ONGC", "ORIDL", "OTT", "PAC", "PACS", "PDS",
+    "PLI", "PM", "PMAY", "PMFBY", "PMGSY", "PMIS", "PMKVY", "POCSO", "PPP", "PSU", "QR", "RBI",
+    "SAI", "SAIL", "SC", "SCL", "SCM", "SEBI", "SEZ", "SHG", "SPRM", "ST", "TDB", "TLP", "TRP",
+    "UDAN", "UGC", "UPI", "USA", "VB",
 ];
 
 fn special_case(upper: &str) -> Option<&'static str> {
@@ -346,7 +346,10 @@ fn render_inner(finding: &Value) -> (String, String) {
         } else {
             norm_note
         };
-        return (headline.clone(), join_brief(vec![open(&headline), second, third]));
+        return (
+            headline.clone(),
+            join_brief(vec![open(&headline), second, third]),
+        );
     }
 
     if rule == "P6-DROPPED-ASSURANCE"
@@ -411,7 +414,8 @@ fn render_inner(finding: &Value) -> (String, String) {
         } else {
             "an unreadable scan."
         };
-        let second = format!("Records mark it fully implemented, but the linked {report} is {tail}");
+        let second =
+            format!("Records mark it fully implemented, but the linked {report} is {tail}");
         return (headline.clone(), join_brief(vec![open(&headline), second]));
     }
 

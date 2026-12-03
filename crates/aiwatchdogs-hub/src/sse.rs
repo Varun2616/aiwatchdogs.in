@@ -78,7 +78,10 @@ pub fn collapse_client_ip_for_sse(raw_ip: &str) -> String {
                     return v4_mapped.to_string();
                 }
                 let segs = v6.segments();
-                format!("{:x}:{:x}:{:x}:{:x}::/64", segs[0], segs[1], segs[2], segs[3])
+                format!(
+                    "{:x}:{:x}:{:x}:{:x}::/64",
+                    segs[0], segs[1], segs[2], segs[3]
+                )
             }
         }
     } else {
@@ -456,7 +459,8 @@ impl SSEBroker {
             let retry_after = (10_u64 << strikes.2.saturating_sub(1).min(3)).min(60);
             return Err(SseLimitError {
                 status_code: 429,
-                message: "Too many concurrent live stream connections from this client.".to_string(),
+                message: "Too many concurrent live stream connections from this client."
+                    .to_string(),
                 retry_after_secs: retry_after,
             });
         }
@@ -849,7 +853,11 @@ impl SSEBroker {
 
             let initial_floor = since_id.map(|s| s.max(0)).unwrap_or(db_latest);
             let eff_gap_ttl = max_duration_seconds
-                .map(|d| broker.gap_ttl.max(Duration::from_secs_f64(d.max(0.5) + 30.0)))
+                .map(|d| {
+                    broker
+                        .gap_ttl
+                        .max(Duration::from_secs_f64(d.max(0.5) + 30.0))
+                })
                 .unwrap_or(broker.gap_ttl);
             let mut sub = SubscriberCursor {
                 initial_floor,
@@ -884,9 +892,7 @@ impl SSEBroker {
             }
 
             // Durable subscriber-local replay when client supplied since_id / Last-Event-ID
-            if since_id.is_some()
-                && !sub.catch_up_from_db(&broker, &out_tx, max_events, 50).await
-            {
+            if since_id.is_some() && !sub.catch_up_from_db(&broker, &out_tx, max_events, 50).await {
                 return;
             }
 
@@ -916,10 +922,10 @@ impl SSEBroker {
                     }
                 }
 
-                let until_keepalive = eff_keepalive
-                    .saturating_sub(now.saturating_duration_since(sub.last_keepalive));
-                let until_poll = poll_interval
-                    .saturating_sub(now.saturating_duration_since(last_db_poll));
+                let until_keepalive =
+                    eff_keepalive.saturating_sub(now.saturating_duration_since(sub.last_keepalive));
+                let until_poll =
+                    poll_interval.saturating_sub(now.saturating_duration_since(last_db_poll));
                 let mut wait = until_keepalive.min(until_poll);
                 if let Some(dl) = deadline {
                     wait = wait.min(dl.saturating_duration_since(now));
@@ -1020,7 +1026,10 @@ mod tests {
             collapse_client_ip_for_sse("2001:db8:abcd:1234::1"),
             collapse_client_ip_for_sse("2001:db8:abcd:1234:ffff:eeee:dddd:cccc")
         );
-        assert_eq!(collapse_client_ip_for_sse("::ffff:203.0.113.5"), "203.0.113.5");
+        assert_eq!(
+            collapse_client_ip_for_sse("::ffff:203.0.113.5"),
+            "203.0.113.5"
+        );
     }
 
     #[tokio::test]
@@ -1028,9 +1037,16 @@ mod tests {
         let db = Database::open_in_memory().await.expect("db");
         let broker = SSEBroker::with_limits(db.clone(), 10, 2);
 
-        let g1 = broker.acquire_client_slot("2001:db8:1:2::1").expect("slot 1");
-        let g2 = broker.acquire_client_slot("2001:db8:1:2::9999").expect("slot 2");
-        let err = broker.acquire_client_slot("2001:db8:1:2::aaaa").err().expect("cap hit");
+        let g1 = broker
+            .acquire_client_slot("2001:db8:1:2::1")
+            .expect("slot 1");
+        let g2 = broker
+            .acquire_client_slot("2001:db8:1:2::9999")
+            .expect("slot 2");
+        let err = broker
+            .acquire_client_slot("2001:db8:1:2::aaaa")
+            .err()
+            .expect("cap hit");
         assert_eq!(err.status_code, 429);
         drop(g1);
         drop(g2);
@@ -1040,7 +1056,10 @@ mod tests {
         for i in 1..=3 {
             let mut m = Map::new();
             m.insert("msg".into(), json!(format!("ev-{i}")));
-            broker.persist_event(&mut tx, "whisper", m, None, None).await.expect("persist");
+            broker
+                .persist_event(&mut tx, "whisper", m, None, None)
+                .await
+                .expect("persist");
         }
         tx.commit().await.expect("commit");
 
@@ -1049,13 +1068,19 @@ mod tests {
         assert_eq!(page1["has_more"], json!(true));
         let last1 = page1["last_event_id"].as_i64().unwrap_or(0);
 
-        let page2 = broker.list_events_page(last1, 2, None).await.expect("page2");
+        let page2 = broker
+            .list_events_page(last1, 2, None)
+            .await
+            .expect("page2");
         assert_eq!(page2["events"].as_array().map(Vec::len), Some(1));
         assert_eq!(page2["has_more"], json!(false));
         let last2 = page2["last_event_id"].as_i64().unwrap_or(0);
 
         // Empty page keeps last_event_id == since_id without skipping
-        let empty = broker.list_events_page(last2, 2, None).await.expect("empty");
+        let empty = broker
+            .list_events_page(last2, 2, None)
+            .await
+            .expect("empty");
         assert_eq!(empty["events"].as_array().map(Vec::len), Some(0));
         assert_eq!(empty["last_event_id"], json!(last2));
     }
@@ -1146,7 +1171,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found.len(), 3, "all 3 lagged events must be recovered from DB, got {found:?}");
+        assert_eq!(
+            found.len(),
+            3,
+            "all 3 lagged events must be recovered from DB, got {found:?}"
+        );
     }
 
     #[tokio::test]
@@ -1157,7 +1186,11 @@ mod tests {
         let mut guards = Vec::new();
         for i in 0..8 {
             let ip = format!("203.0.113.{}", i + 1);
-            guards.push(broker.acquire_client_slot_with_tier(&ip, false).expect("unauth slot"));
+            guards.push(
+                broker
+                    .acquire_client_slot_with_tier(&ip, false)
+                    .expect("unauth slot"),
+            );
         }
         // 9th unauthenticated client gets 503 with Retry-After >= 10
         let unauth_err = broker

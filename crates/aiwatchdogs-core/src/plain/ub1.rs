@@ -56,7 +56,16 @@ const CLEAN_CUTS: &[&str] = &[
 ];
 
 const DANGLING_EXTRA: &[&str] = &[
-    "already", "any", "those", "including", "its", "their", "other", "new", "based", "related",
+    "already",
+    "any",
+    "those",
+    "including",
+    "its",
+    "their",
+    "other",
+    "new",
+    "based",
+    "related",
     "engaged",
 ];
 
@@ -74,10 +83,34 @@ const TERRITORIES: &[&str] = &[
 ];
 
 const STATES: &[&str] = &[
-    "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chhattisgarh", "Goa", "Gujarat",
-    "Haryana", "Himachal Pradesh", "Jharkhand", "Karnataka", "Kerala", "Madhya Pradesh",
-    "Maharashtra", "Manipur", "Meghalaya", "Mizoram", "Nagaland", "Odisha", "Punjab", "Rajasthan",
-    "Sikkim", "Tamil Nadu", "Telangana", "Tripura", "Uttar Pradesh", "Uttarakhand", "West Bengal",
+    "Andhra Pradesh",
+    "Arunachal Pradesh",
+    "Assam",
+    "Bihar",
+    "Chhattisgarh",
+    "Goa",
+    "Gujarat",
+    "Haryana",
+    "Himachal Pradesh",
+    "Jharkhand",
+    "Karnataka",
+    "Kerala",
+    "Madhya Pradesh",
+    "Maharashtra",
+    "Manipur",
+    "Meghalaya",
+    "Mizoram",
+    "Nagaland",
+    "Odisha",
+    "Punjab",
+    "Rajasthan",
+    "Sikkim",
+    "Tamil Nadu",
+    "Telangana",
+    "Tripura",
+    "Uttar Pradesh",
+    "Uttarakhand",
+    "West Bengal",
 ];
 
 const ADJECTIVES: &[&str] = &[
@@ -85,21 +118,108 @@ const ADJECTIVES: &[&str] = &[
 ];
 
 const GENERIC_WORDS: &[&str] = &[
-    "activities", "administration", "administrative", "assistance", "attached", "autonomous",
-    "bodies", "body", "building", "buildings", "capacity", "capital", "central", "charges",
-    "communication", "component", "components", "conferences", "construction", "cooperation",
-    "co-operation", "development", "direction", "economic", "education", "equipment",
-    "establishment", "evaluation", "expenditure", "extension", "general", "grant", "grants",
-    "headquarters", "human", "information", "infrastructure", "institutions", "international",
-    "items", "loans", "machinery", "maintenance", "management", "mass", "members", "miscellaneous",
-    "modernisation", "modernization", "monitoring", "office", "offices", "organisation",
-    "organization", "other", "others", "outlay", "payments", "plan", "planning", "policy",
-    "programme", "programmes", "program", "programs", "project", "projects", "provision",
-    "provisions", "publications", "publicity", "purchase", "regulatory", "research", "residential",
-    "resource", "resources", "revenue", "scheme", "schemes", "science", "secretariat", "services",
-    "social", "special", "state", "states", "statutory", "strengthening", "studies", "subordinate",
-    "sub-ordinate", "support", "survey", "technology", "training", "transfer", "transfers", "ut",
-    "uts", "welfare", "works",
+    "activities",
+    "administration",
+    "administrative",
+    "assistance",
+    "attached",
+    "autonomous",
+    "bodies",
+    "body",
+    "building",
+    "buildings",
+    "capacity",
+    "capital",
+    "central",
+    "charges",
+    "communication",
+    "component",
+    "components",
+    "conferences",
+    "construction",
+    "cooperation",
+    "co-operation",
+    "development",
+    "direction",
+    "economic",
+    "education",
+    "equipment",
+    "establishment",
+    "evaluation",
+    "expenditure",
+    "extension",
+    "general",
+    "grant",
+    "grants",
+    "headquarters",
+    "human",
+    "information",
+    "infrastructure",
+    "institutions",
+    "international",
+    "items",
+    "loans",
+    "machinery",
+    "maintenance",
+    "management",
+    "mass",
+    "members",
+    "miscellaneous",
+    "modernisation",
+    "modernization",
+    "monitoring",
+    "office",
+    "offices",
+    "organisation",
+    "organization",
+    "other",
+    "others",
+    "outlay",
+    "payments",
+    "plan",
+    "planning",
+    "policy",
+    "programme",
+    "programmes",
+    "program",
+    "programs",
+    "project",
+    "projects",
+    "provision",
+    "provisions",
+    "publications",
+    "publicity",
+    "purchase",
+    "regulatory",
+    "research",
+    "residential",
+    "resource",
+    "resources",
+    "revenue",
+    "scheme",
+    "schemes",
+    "science",
+    "secretariat",
+    "services",
+    "social",
+    "special",
+    "state",
+    "states",
+    "statutory",
+    "strengthening",
+    "studies",
+    "subordinate",
+    "sub-ordinate",
+    "support",
+    "survey",
+    "technology",
+    "training",
+    "transfer",
+    "transfers",
+    "ut",
+    "uts",
+    "welfare",
+    "works",
 ];
 
 const NAME_MATCH_NOTE: &str = "The rows in the two budgets were matched by name.";
@@ -128,8 +248,10 @@ fn spelling_fix(lower: &str) -> Option<&'static str> {
 fn title_tail_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i):\s+(?:actual expenditure in|revised estimate for|no (?:actual|revised)\b).*\z")
-            .expect("valid")
+        Regex::new(
+            r"(?i):\s+(?:actual expenditure in|revised estimate for|no (?:actual|revised)\b).*\z",
+        )
+        .expect("valid")
     })
 }
 
@@ -190,7 +312,11 @@ fn title_case(text: &str) -> String {
     let words: Vec<&str> = text.split(' ').collect();
     let long_caps = words
         .iter()
-        .filter(|w| char_len(w) > 5 && w.chars().all(char::is_alphabetic) && w.chars().all(char::is_uppercase))
+        .filter(|w| {
+            char_len(w) > 5
+                && w.chars().all(char::is_alphabetic)
+                && w.chars().all(char::is_uppercase)
+        })
         .count();
     if long_caps < 2 || long_caps * 2 < words.len() {
         return text.to_string();
@@ -219,9 +345,7 @@ fn title_case(text: &str) -> String {
 }
 
 fn tidy(raw: &str) -> String {
-    let mut text = clean_str(raw)
-        .replace(['—', '–'], "-")
-        .replace(';', ",");
+    let mut text = clean_str(raw).replace(['—', '–'], "-").replace(';', ",");
     if let Some((before, _)) = text.split_once('…') {
         let trimmed = before.trim_end();
         text = match trimmed.rfind(' ') {
@@ -229,12 +353,8 @@ fn tidy(raw: &str) -> String {
             None => trimmed.to_string(),
         };
     }
-    text = wrapped_hyphen_re()
-        .replace_all(&text, "$1-$2")
-        .into_owned();
-    text = loose_dash_re()
-        .replace_all(&text, "$1 - $2")
-        .into_owned();
+    text = wrapped_hyphen_re().replace_all(&text, "$1-$2").into_owned();
+    text = loose_dash_re().replace_all(&text, "$1 - $2").into_owned();
     static ALPHA_LPAREN: OnceLock<Regex> = OnceLock::new();
     text = ALPHA_LPAREN
         .get_or_init(|| Regex::new(r"([A-Za-z])\((\w)").expect("valid"))
@@ -365,9 +485,7 @@ fn short_department(department: &str) -> String {
     }
     let head = department.split(',').next().unwrap_or("").trim();
     let words: Vec<&str> = head.split_whitespace().collect();
-    if head == department
-        || words.len() < 3
-        || words.last().is_some_and(|w| ADJECTIVES.contains(w))
+    if head == department || words.len() < 3 || words.last().is_some_and(|w| ADJECTIVES.contains(w))
     {
         return String::new();
     }
@@ -420,7 +538,10 @@ fn context_options(
     if !parent.is_empty() && is_generic(name) && !is_generic(parent) && char_len(parent) <= 60 {
         options.push(format!(" under {parent}"));
     }
-    if !department.is_empty() && !name.to_ascii_lowercase().contains(&department.to_ascii_lowercase())
+    if !department.is_empty()
+        && !name
+            .to_ascii_lowercase()
+            .contains(&department.to_ascii_lowercase())
     {
         let with_art = with_article(department);
         options.push(format!(" under {with_art}"));
@@ -508,7 +629,11 @@ pub fn word_cut(name: &str, room: isize) -> String {
     }
     let trimmed = cut.trim_end_matches([' ', ',', '-', '/', '(', '&']);
     let mut words: Vec<&str> = trimmed.split(' ').collect();
-    if words.len() > 4 && matches!(words[words.len() - 2].to_ascii_lowercase().as_str(), "and" | "&")
+    if words.len() > 4
+        && matches!(
+            words[words.len() - 2].to_ascii_lowercase().as_str(),
+            "and" | "&"
+        )
     {
         words.truncate(words.len() - 2);
     }
@@ -592,7 +717,9 @@ fn without_short_form(name: &str) -> String {
         || low.starts_with("formerly")
         || low.starts_with("earlier")
     {
-        caps.get(1).map(|m| m.as_str().trim().to_string()).unwrap_or_default()
+        caps.get(1)
+            .map(|m| m.as_str().trim().to_string())
+            .unwrap_or_default()
     } else {
         String::new()
     }
@@ -726,8 +853,7 @@ fn choose_headline(
     for tmpl in templates {
         let room = (HEAD_LIMIT as isize) - (char_len(&fill(tmpl, "")) as isize);
         let cut = cut_name(cut_target, room);
-        if !cut.is_empty()
-            && (best_name.is_empty() || char_len(&cut) >= char_len(&best_name) + 12)
+        if !cut.is_empty() && (best_name.is_empty() || char_len(&cut) >= char_len(&best_name) + 12)
         {
             best_name = cut;
             best_tmpl = tmpl.clone();
@@ -738,8 +864,7 @@ fn choose_headline(
     }
     let last_tmpl = &templates[templates.len() - 1];
     let room = ((HEAD_LIMIT as isize) - (char_len(&fill(last_tmpl, "")) as isize)).max(12) as usize;
-    let fallback = take_chars(name, room)
-        .trim_end_matches([' ', ',', '-', '/', '(', '&']);
+    let fallback = take_chars(name, room).trim_end_matches([' ', ',', '-', '/', '(', '&']);
     (fill(last_tmpl, fallback), true, String::new())
 }
 
@@ -748,7 +873,10 @@ fn budget_phrase(department: &str, terr: &str) -> String {
         return String::new();
     }
     if !terr.is_empty() && department.starts_with("Ministry of Home Affairs") {
-        return format!("the Ministry of Home Affairs budget for {}", the_territory(terr));
+        return format!(
+            "the Ministry of Home Affairs budget for {}",
+            the_territory(terr)
+        );
     }
     static MIN_DEPT: OnceLock<Regex> = OnceLock::new();
     if MIN_DEPT
@@ -774,7 +902,9 @@ fn place_sentences(
     let mut named = Vec::new();
     if cut && !truncated {
         if !parent.is_empty() && !budget.is_empty() {
-            named.push(format!("The line is {name}, listed under {parent} in {budget}."));
+            named.push(format!(
+                "The line is {name}, listed under {parent} in {budget}."
+            ));
         }
         if !budget.is_empty() {
             named.push(format!("The line is {name}, in {budget}."));
@@ -913,8 +1043,12 @@ fn actual_texts(m: &Map<String, Value>, year: &str) -> Option<(Vec<String>, Vec<
         let verb = if printed { "recorded" } else { "shown" };
         let mut t = Vec::new();
         if !b_round.is_empty() {
-            t.push(format!("No spending {verb} on {{s}}{in_year} against a {b_round} budget"));
-            t.push(format!("No spending {verb} on {{s}} against a {b_round} budget"));
+            t.push(format!(
+                "No spending {verb} on {{s}}{in_year} against a {b_round} budget"
+            ));
+            t.push(format!(
+                "No spending {verb} on {{s}} against a {b_round} budget"
+            ));
         }
         t.push(format!("No spending {verb} on {{s}}{in_year}"));
         t.push(format!("No spending {verb} on {{s}}"));
@@ -1069,9 +1203,13 @@ fn revised_texts(m: &Map<String, Value>, year: &str) -> Option<(Vec<String>, Vec
             "Union Budget papers show the revised estimate{for_year} was below the budget estimate."
         )]
     } else if !printed {
-        vec![format!("{opening} and no revised estimate is printed for this line.")]
+        vec![format!(
+            "{opening} and no revised estimate is printed for this line."
+        )]
     } else if revised == Some(0.0) {
-        vec![format!("{opening} and the revised estimate printed is nil.")]
+        vec![format!(
+            "{opening} and the revised estimate printed is nil."
+        )]
     } else if !r_text.is_empty() {
         let gap = if c_text.is_empty() {
             String::new()
@@ -1149,7 +1287,8 @@ pub fn render(finding: &Value) -> (String, String) {
     let needs_context = !terr.is_empty() || is_generic(&name);
     let (headline, cut, context) =
         choose_headline(&templates, &name, &contexts, &terse, needs_context);
-    let (named, plain) = place_sentences(&name, &parent, &department, terr, &context, cut, truncated);
+    let (named, plain) =
+        place_sentences(&name, &parent, &department, terr, &context, cut, truncated);
     let brief = choose_brief(
         &leads,
         &caveat,

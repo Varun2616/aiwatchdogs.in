@@ -43,10 +43,12 @@ static NEUTRAL_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid static regex")
 });
-static LS_IMP_DATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\s*$").expect("valid static regex"));
-static ANY_DMY_DATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b").expect("valid static regex"));
+static LS_IMP_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\s*$").expect("valid static regex")
+});
+static ANY_DMY_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b").expect("valid static regex")
+});
 static ANY_ISO_DATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(20\d{2})-(\d{2})-(\d{2})\b").expect("valid static regex"));
 static MINISTER_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -80,8 +82,10 @@ static EOFFICE_GENERATED_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid static regex")
 });
 static EOFFICE_FILE_NO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bFile\s+No\.?\s+[A-Z0-9][A-Za-z0-9./\-()\s]{3,140}?\(Computer\s+No\.?\s*\d+\)")
-        .expect("valid static regex")
+    Regex::new(
+        r"(?i)\bFile\s+No\.?\s+[A-Z0-9][A-Za-z0-9./\-()\s]{3,140}?\(Computer\s+No\.?\s*\d+\)",
+    )
+    .expect("valid static regex")
 });
 static EOFFICE_RECEIPT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*\d{4,10}/20\d{2}/[^\n]{2,80}\s*$").expect("valid static regex")
@@ -201,7 +205,10 @@ fn format_ministry_entity(ministry: &str) -> String {
 }
 
 fn normalize_recorded_status(raw_status: &str) -> String {
-    let text = MULTI_SPACE_RE.replace_all(raw_status, " ").trim().to_uppercase();
+    let text = MULTI_SPACE_RE
+        .replace_all(raw_status, " ")
+        .trim()
+        .to_uppercase();
     if text.is_empty() {
         return "unknown".to_string();
     }
@@ -571,7 +578,11 @@ fn extract_ir_pdf_summary(
 
     let snippet = if let Some(m_sec) = IR_SECTION_RE.find(&combined) {
         let char_start = combined[..m_sec.start()].chars().count();
-        combined.chars().skip(char_start).take(420).collect::<String>()
+        combined
+            .chars()
+            .skip(char_start)
+            .take(420)
+            .collect::<String>()
     } else {
         combined.chars().take(420).collect::<String>()
     };
@@ -610,10 +621,8 @@ fn unwrap_possible_json_records(records: &[Record]) -> Vec<Record> {
                 "rows",
             ] {
                 if let Some(Value::Array(arr)) = rec.get(key) {
-                    let objs: Vec<Record> = arr
-                        .iter()
-                        .filter_map(|x| x.as_object().cloned())
-                        .collect();
+                    let objs: Vec<Record> =
+                        arr.iter().filter_map(|x| x.as_object().cloned()).collect();
                     if !objs.is_empty() {
                         out.extend(objs);
                         unwrapped = true;
@@ -674,8 +683,7 @@ fn norm_qtype(val: Option<&Value>) -> String {
     if s.is_empty() {
         return String::new();
     }
-    if matches!(s.as_str(), "SQ" | "STARRED" | "STARRED QUESTION" | "S")
-        || s.starts_with("STARRED")
+    if matches!(s.as_str(), "SQ" | "STARRED" | "STARRED QUESTION" | "S") || s.starts_with("STARRED")
     {
         return "SQ".to_string();
     }
@@ -701,7 +709,10 @@ fn extract_int_opt(val: Option<&Value>) -> i64 {
     let Some(v) = val else {
         return 0;
     };
-    if matches!(v, Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)) {
+    if matches!(
+        v,
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)
+    ) {
         return 0;
     }
     let parsed_opt = match v {
@@ -788,8 +799,7 @@ fn select_matching_assurance_rows<'a>(
                 && !target_qno.is_empty()
                 && row_sess == target_session
                 && row_qno == target_qno
-                && (target_qtype.is_empty()
-                    || (!row_qtype.is_empty() && row_qtype == target_qtype))
+                && (target_qtype.is_empty() || (!row_qtype.is_empty() && row_qtype == target_qtype))
             {
                 fallback_matches.push(row);
             }
@@ -819,8 +829,7 @@ fn select_matching_assurance_rows<'a>(
                 && row_sess == target_session
                 && row_qno == target_qno
                 && (target_ls == 0 || row_ls == 0 || row_ls == target_ls)
-                && (target_qtype.is_empty()
-                    || (!row_qtype.is_empty() && row_qtype == target_qtype))
+                && (target_qtype.is_empty() || (!row_qtype.is_empty() && row_qtype == target_qtype))
             {
                 fallback_matches.push(row);
             }
@@ -950,7 +959,8 @@ fn evaluate_assurance(
             triggered.push("missing_followup_reference".to_string());
         }
         if !triggered.is_empty() {
-            let severity = if fulfillment_days.is_some_and(|fd| fd > SEVERE_FULFILLMENT_DELAY_DAYS) {
+            let severity = if fulfillment_days.is_some_and(|fd| fd > SEVERE_FULFILLMENT_DELAY_DAYS)
+            {
                 Severity::Medium
             } else {
                 Severity::Low
@@ -1003,9 +1013,11 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     let retrieval_url = safe_http_url(ctx.get("retrieval_url").or_else(|| ctx.get("dataset_url")))
         .unwrap_or_default();
-    let secondary_url =
-        safe_http_url(ctx.get("secondary_url").or_else(|| ctx.get("secondary_dataset_url")))
-            .unwrap_or_default();
+    let secondary_url = safe_http_url(
+        ctx.get("secondary_url")
+            .or_else(|| ctx.get("secondary_dataset_url")),
+    )
+    .unwrap_or_default();
     let portal_url = safe_http_url(spec.get("portal_url"))
         .or_else(|| safe_http_url(ctx.get("source_landing_page")))
         .unwrap_or_else(|| "https://sansad.in".to_string());
@@ -1211,8 +1223,8 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
     let subject = clean_parliament_text(&subject_raw, Some(240));
 
-    let promise_dt =
-        parse_parliament_date(row.get("date")).or_else(|| parse_parliament_date(spec.get("promise_date")));
+    let promise_dt = parse_parliament_date(row.get("date"))
+        .or_else(|| parse_parliament_date(spec.get("promise_date")));
     let promise_date_iso = promise_dt
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| val_to_str(spec.get("promise_date")).trim().to_string());
@@ -1542,7 +1554,9 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
         (
             "unknown_status",
-            format!("Digital Sansad records status '{st_lbl}' with no follow-up transcript attached."),
+            format!(
+                "Digital Sansad records status '{st_lbl}' with no follow-up transcript attached."
+            ),
         )
     };
 
@@ -1686,7 +1700,9 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .map(|m| format!(", answered by {m}"))
         .unwrap_or_default();
     let supp_clause = if supplementary_rows_count > 0 {
-        format!(" (+{supplementary_rows_count} supplementary assurance row(s) on the same question)")
+        format!(
+            " (+{supplementary_rows_count} supplementary assurance row(s) on the same question)"
+        )
     } else {
         String::new()
     };
@@ -1727,13 +1743,17 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         extra.insert("title".into(), json!("Original Promise"));
         extra.insert(
             "document".into(),
-            json!(format!("Digital Sansad {house} Assurances API ({assurance_ref})")),
+            json!(format!(
+                "Digital Sansad {house} Assurances API ({assurance_ref})"
+            )),
         );
         extra.insert("landing_url".into(), json!(portal_url));
         extra.insert("official_publisher".into(), json!(official_publisher));
         extra.insert(
             "source_locator".into(),
-            json!(format!("{house} {assurance_ref} · {promise_date_iso} · {ministry}")),
+            json!(format!(
+                "{house} {assurance_ref} · {promise_date_iso} · {ministry}"
+            )),
         );
         citations.push(Citation {
             source_url: Some(primary_url.clone()),
@@ -1800,10 +1820,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     &promise_date_iso
                 }
             ),
-            format!(
-                "As Of={}",
-                as_of_iso.as_deref().unwrap_or("unrecorded")
-            ),
+            format!("As Of={}", as_of_iso.as_deref().unwrap_or("unrecorded")),
         ];
         if let Some(de) = days_elapsed {
             status_parts.push(format!("Elapsed={de} days (90-day norm)"));
@@ -1828,13 +1845,17 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         extra.insert("title".into(), json!("Recorded Status"));
         extra.insert(
             "document".into(),
-            json!(format!("Digital Sansad {house} Assurance Register ({assurance_ref})")),
+            json!(format!(
+                "Digital Sansad {house} Assurance Register ({assurance_ref})"
+            )),
         );
         extra.insert("landing_url".into(), json!(portal_url));
         extra.insert("official_publisher".into(), json!(official_publisher));
         extra.insert(
             "source_locator".into(),
-            json!(format!("{house} {assurance_ref} · Status: {raw_status_display}")),
+            json!(format!(
+                "{house} {assurance_ref} · Status: {raw_status_display}"
+            )),
         );
         citations.push(Citation {
             source_url: Some(primary_url.clone()),
@@ -1868,7 +1889,10 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         };
 
         let mut extra = Map::new();
-        extra.insert("title".into(), json!("Follow-Up / Implementation Statement"));
+        extra.insert(
+            "title".into(),
+            json!("Follow-Up / Implementation Statement"),
+        );
         extra.insert("document".into(), json!(doc_title));
         extra.insert("landing_url".into(), json!(portal_url));
         extra.insert("official_publisher".into(), json!(official_publisher));
@@ -2006,13 +2030,21 @@ mod tests {
     fn exact_id_priority_and_no_conflicting_id_or_cross_ls_or_sq_usq_fallback() {
         let records = vec![
             // Conflicting assuNo on same session+qno -> MUST NOT match as fallback!
-            rec(json!({"assuNo": "LS-OTHER-99", "loksabha": 18, "session": "3", "qno": "100", "qtype": "SQ", "status": "FULLY IMPLEMENTED", "date": "2024-07-25"})),
+            rec(
+                json!({"assuNo": "LS-OTHER-99", "loksabha": 18, "session": "3", "qno": "100", "qtype": "SQ", "status": "FULLY IMPLEMENTED", "date": "2024-07-25"}),
+            ),
             // Wrong Lok Sabha -> MUST NOT match
-            rec(json!({"loksabha": 17, "session": "3", "qno": "100", "qtype": "SQ", "status": "PENDING", "date": "2024-07-25"})),
+            rec(
+                json!({"loksabha": 17, "session": "3", "qno": "100", "qtype": "SQ", "status": "PENDING", "date": "2024-07-25"}),
+            ),
             // Wrong question type USQ vs SQ -> MUST NOT match
-            rec(json!({"loksabha": 18, "session": "3", "qno": "100", "qtype": "USQ", "status": "PENDING", "date": "2024-07-25"})),
+            rec(
+                json!({"loksabha": 18, "session": "3", "qno": "100", "qtype": "USQ", "status": "PENDING", "date": "2024-07-25"}),
+            ),
             // Exact assuNo match!
-            rec(json!({"assuNo": "LS-TARGET-1", "loksabha": 18, "session": "3", "qno": "100", "qtype": "SQ", "status": "PENDING", "date": "2024-07-25", "textOfAssurance": "Detailed report will be laid on the table."})),
+            rec(
+                json!({"assuNo": "LS-TARGET-1", "loksabha": 18, "session": "3", "qno": "100", "qtype": "SQ", "status": "PENDING", "date": "2024-07-25", "textOfAssurance": "Detailed report will be laid on the table."}),
+            ),
         ];
         let mut ctx = Context::new();
         ctx.insert("as_of_date".into(), json!("2025-05-01"));
@@ -2094,6 +2126,9 @@ mod tests {
         let ir_out = run_p6(&ir_rows, &ir_ctx).expect("p6 unloaded ir");
         assert_eq!(ir_out.unevaluable_count, 1);
         assert_eq!(ir_out.cleared_count, 0);
-        assert_eq!(ir_out.engine_meta.get("reason"), Some(&json!("ir_pdf_unloaded")));
+        assert_eq!(
+            ir_out.engine_meta.get("reason"),
+            Some(&json!("ir_pdf_unloaded"))
+        );
     }
 }

@@ -157,12 +157,8 @@ pub const CONDITIONAL_NA_FIELDS: &[&str] = &[
     "pio_faa_disclosure",
 ];
 
-pub const VALID_CHECK_STATES: &[&str] = &[
-    "observed",
-    "not_observed",
-    "unassessable",
-    "not_applicable",
-];
+pub const VALID_CHECK_STATES: &[&str] =
+    &["observed", "not_observed", "unassessable", "not_applicable"];
 
 pub const W1_REASON_KEYS: &[&str] = &[
     "robots_restricted",
@@ -197,19 +193,67 @@ pub const RTI_SEC24_EXEMPT_BASE_DOMAINS: &[&str] = &[
 
 /// Canonical State, UT, municipal, and judiciary namespaces excluded from Union-only scope.
 pub const NON_UNION_SUFFIXES: &[&str] = &[
-    "andamannicobar.gov.in", "ap.gov.in", "arunachal.gov.in", "arunachalpradesh.gov.in",
-    "assam.gov.in", "bihar.gov.in", "cg.gov.in", "cgstate.gov.in", "chandigarh.gov.in",
-    "chhattisgarh.gov.in", "daman.gov.in", "dd.gov.in", "delhi.gov.in", "dnh.gov.in",
-    "dnhdd.gov.in", "goa.gov.in", "gujarat.gov.in", "haryana.gov.in", "haryanapolice.gov.in",
-    "hp.gov.in", "himachal.gov.in", "jharkhand.gov.in", "jk.gov.in", "jammukashmir.gov.in",
-    "karnataka.gov.in", "kerala.gov.in", "lsgkerala.gov.in", "ladakh.gov.in",
-    "lakshadweep.gov.in", "maharashtra.gov.in", "mahaonline.gov.in", "manipur.gov.in",
-    "meghalaya.gov.in", "mizoram.gov.in", "mn.gov.in", "mp.gov.in", "mponline.gov.in",
-    "nagaland.gov.in", "odisha.gov.in", "orissa.gov.in", "puducherry.gov.in", "punjab.gov.in",
-    "py.gov.in", "rajasthan.gov.in", "sikkim.gov.in", "tamilnadu.gov.in", "telangana.gov.in",
-    "tn.gov.in", "tripura.gov.in", "uk.gov.in", "up.gov.in", "upsdc.gov.in",
-    "uttarakhand.gov.in", "uttarpradesh.gov.in", "wb.gov.in", "westbengal.gov.in",
-    "dcourts.gov.in", "ecourts.gov.in", "mcgm.gov.in", "bbmp.gov.in", "ghmc.gov.in",
+    "andamannicobar.gov.in",
+    "ap.gov.in",
+    "arunachal.gov.in",
+    "arunachalpradesh.gov.in",
+    "assam.gov.in",
+    "bihar.gov.in",
+    "cg.gov.in",
+    "cgstate.gov.in",
+    "chandigarh.gov.in",
+    "chhattisgarh.gov.in",
+    "daman.gov.in",
+    "dd.gov.in",
+    "delhi.gov.in",
+    "dnh.gov.in",
+    "dnhdd.gov.in",
+    "goa.gov.in",
+    "gujarat.gov.in",
+    "haryana.gov.in",
+    "haryanapolice.gov.in",
+    "hp.gov.in",
+    "himachal.gov.in",
+    "jharkhand.gov.in",
+    "jk.gov.in",
+    "jammukashmir.gov.in",
+    "karnataka.gov.in",
+    "kerala.gov.in",
+    "lsgkerala.gov.in",
+    "ladakh.gov.in",
+    "lakshadweep.gov.in",
+    "maharashtra.gov.in",
+    "mahaonline.gov.in",
+    "manipur.gov.in",
+    "meghalaya.gov.in",
+    "mizoram.gov.in",
+    "mn.gov.in",
+    "mp.gov.in",
+    "mponline.gov.in",
+    "nagaland.gov.in",
+    "odisha.gov.in",
+    "orissa.gov.in",
+    "puducherry.gov.in",
+    "punjab.gov.in",
+    "py.gov.in",
+    "rajasthan.gov.in",
+    "sikkim.gov.in",
+    "tamilnadu.gov.in",
+    "telangana.gov.in",
+    "tn.gov.in",
+    "tripura.gov.in",
+    "uk.gov.in",
+    "up.gov.in",
+    "upsdc.gov.in",
+    "uttarakhand.gov.in",
+    "uttarpradesh.gov.in",
+    "wb.gov.in",
+    "westbengal.gov.in",
+    "dcourts.gov.in",
+    "ecourts.gov.in",
+    "mcgm.gov.in",
+    "bbmp.gov.in",
+    "ghmc.gov.in",
 ];
 
 static GOV_OR_NIC_DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -306,7 +350,10 @@ pub fn page_url(base: &str, target: &str, domain: &str) -> Result<String, &'stat
 
 /// Publish generic navigation paths; keep the site origin `/` for arbitrary CMS paths.
 pub fn public_evidence_url(url: &str, domain: &str) -> Result<String, &'static str> {
-    let base = format!("https://{}/", domain.trim().trim_end_matches('.').to_ascii_lowercase());
+    let base = format!(
+        "https://{}/",
+        domain.trim().trim_end_matches('.').to_ascii_lowercase()
+    );
     let checked = page_url(&base, url, domain)?;
     let mut parsed = Url::parse(&checked).map_err(|_| "unsupported_page")?;
     let all_nav = parsed
@@ -456,9 +503,7 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
     }
 
     // Exact 46-key check set and valid check states.
-    if checks.len() != W1_CHECKS.len()
-        || !W1_CHECKS.iter().all(|k| checks.contains_key(*k))
-    {
+    if checks.len() != W1_CHECKS.len() || !W1_CHECKS.iter().all(|k| checks.contains_key(*k)) {
         return Err("Invalid website check or page list".to_string());
     }
     for (k, v) in checks {
@@ -485,7 +530,10 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
 
     if outcome != "observed"
         || pages.is_empty()
-        || !matches!(reason, None | Some("contact_unavailable" | "rti_unavailable"))
+        || !matches!(
+            reason,
+            None | Some("contact_unavailable" | "rti_unavailable")
+        )
     {
         return Err("Observed sites require page evidence".to_string());
     }
@@ -509,7 +557,9 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
     let pio_faa_state = get_state("pio_faa_disclosure");
 
     if pages.len() == 2 && contact_link != "observed" && rti_link != "observed" {
-        return Err("Two distinct sampled pages require an observed contact or RTI link".to_string());
+        return Err(
+            "Two distinct sampled pages require an observed contact or RTI link".to_string(),
+        );
     }
     if pages.len() == 3 && (contact_link != "observed" || rti_link != "observed") {
         return Err(
@@ -581,7 +631,9 @@ pub fn validate_website_report(report: &Value) -> Result<(), String> {
     match report {
         Value::Array(rows) => {
             if rows.is_empty() {
-                return Err("Website observation report must contain at least one observation".to_string());
+                return Err(
+                    "Website observation report must contain at least one observation".to_string(),
+                );
             }
             let mut seen_domains = HashSet::new();
             for row in rows {
@@ -604,7 +656,9 @@ pub fn validate_website_report(report: &Value) -> Result<(), String> {
             }
             validate_observation_row(map)
         }
-        _ => Err("Website observation report must be an object or array of observations".to_string()),
+        _ => {
+            Err("Website observation report must be an object or array of observations".to_string())
+        }
     }
 }
 
@@ -681,7 +735,10 @@ mod tests {
         row.insert("reason".into(), json!("contact_unavailable"));
         row.insert(
             "pages".into(),
-            json!(["https://ministry.gov.in/", "https://ministry.gov.in/contact/"]),
+            json!([
+                "https://ministry.gov.in/",
+                "https://ministry.gov.in/contact/"
+            ]),
         );
         let checks = row
             .get_mut("checks")
