@@ -102,7 +102,7 @@ services:
   # Optional release-watch scheduler for self-hosted deployments (mirrors 15-min release scan cadence).
   # Start with: docker compose --profile tls up -d   OR   docker compose --profile scheduler up -d
   release-scheduler:
-    image: curlimages/curl:8.11.1
+    image: curlimages/curl:8.23.0
     container_name: aiwatchdogs-release-scheduler
     profiles: ["tls", "prod", "scheduler"]
     restart: unless-stopped
