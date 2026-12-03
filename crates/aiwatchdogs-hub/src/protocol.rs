@@ -459,12 +459,32 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
         rep.input_tokens = Some(n as u64);
         any = true;
     }
-    if let Some(v) = obj.get("cached_input_tokens").filter(|v| !v.is_null()) {
+    if let Some(v) = obj
+        .get("cached_input_tokens")
+        .or_else(|| obj.get("cached_tokens"))
+        .filter(|v| !v.is_null())
+    {
         let n = parse_non_bool_int(v, "cached_input_tokens")?;
         if n < 0 || (n as u64) > MAX_TOKENS {
             return Err(HubError::unprocessable("usage.cached_input_tokens out of range"));
         }
         rep.cached_tokens = Some(n as u64);
+        any = true;
+    }
+    if let Some(v) = obj.get("cache_read_tokens").filter(|v| !v.is_null()) {
+        let n = parse_non_bool_int(v, "cache_read_tokens")?;
+        if n < 0 || (n as u64) > MAX_TOKENS {
+            return Err(HubError::unprocessable("usage.cache_read_tokens out of range"));
+        }
+        rep.cache_read_tokens = Some(n as u64);
+        any = true;
+    }
+    if let Some(v) = obj.get("cache_write_tokens").filter(|v| !v.is_null()) {
+        let n = parse_non_bool_int(v, "cache_write_tokens")?;
+        if n < 0 || (n as u64) > MAX_TOKENS {
+            return Err(HubError::unprocessable("usage.cache_write_tokens out of range"));
+        }
+        rep.cache_write_tokens = Some(n as u64);
         any = true;
     }
     if let Some(v) = obj.get("output_tokens").filter(|v| !v.is_null()) {
@@ -509,6 +529,14 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
         rep.duration_seconds = Some(f.round() as u64);
         any = true;
     }
+    if let Some(wt) = obj
+        .get("work_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rep.work_type = Some(wt.chars().take(64).collect());
+    }
     if !any {
         return Ok(None);
     }
@@ -523,6 +551,7 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
     } else {
         "agent".to_string()
     });
+    rep.validate().map_err(HubError::unprocessable)?;
     Ok(Some(rep))
 }
 
@@ -2818,5 +2847,338 @@ mod tests {
             }
         }
         assert!(got_429, "C-L10: v1_inspect_lease must enforce rate limiting");
+    }
+
+    #[test]
+    fn d72_parse_usage_report_supports_cached_tokens_cache_read_write_and_work_type() {
+        // Cache-read/write-only payload must parse cleanly (not return Ok(None) -> 422)
+        let crw = parse_usage_report(Some(&json!({
+            "source": "coding_agent",
+            "work_type": "extract_data",
+            "cache_read_tokens": 400,
+            "cache_write_tokens": 120
+        })))
+        .expect("parse cache_read/write-only")
+        .expect("must be Some");
+        assert_eq!(crw.cache_read_tokens, Some(400));
+        assert_eq!(crw.cache_write_tokens, Some(120));
+        assert_eq!(crw.work_type.as_deref(), Some("extract_data"));
+        assert_eq!(crw.source.as_deref(), Some("agent"));
+
+        // `cached_tokens` alias parity with `cached_input_tokens`
+        let ct = parse_usage_report(Some(&json!({
+            "input_tokens": 100,
+            "cached_tokens": 250,
+            "output_tokens": 50
+        })))
+        .expect("parse cached_tokens alias")
+        .expect("must be Some");
+        assert_eq!(ct.cached_tokens, Some(250));
+    }
+
+    #[tokio::test]
+    async fn d64_d72_v1_claim_combined_kinds_and_v1_usage_cache_fields() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pdir = tmp.path().join("projects");
+        std::fs::create_dir_all(&pdir).expect("mkdir");
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let commit = "1e12e516748130c15398b2501fb092bfa7413941";
+
+        let m5_manifest = json!({
+            "slug": "k-exec",
+            "title": "Kind Execute Project",
+            "summary": "Neutral public-record execute test project.",
+            "posted_by": {"name": "Civic", "handle": "@civic", "url": "https://github.com/aiwatchdogsindia"},
+            "pillar": "budget",
+            "jurisdiction": "Union of India",
+            "authority": "Ministry of Finance",
+            "status": "active",
+            "priority": 1,
+            "methodology_code": "M5",
+            "scope": ["Verify published totals"],
+            "out_of_scope": ["Private data"],
+            "statutory_anchors": ["GFR-2017-R62"],
+            "sources": [{"name": "Budget", "publisher": "MoF", "url": "https://www.indiabudget.gov.in/"}],
+            "tasks": [
+                {
+                    "id": "k-exec-1",
+                    "title": "Execute Task 1",
+                    "instructions": "Check figures.",
+                    "dataset_key": "k-exec-ds1",
+                    "financial_quantity_type": "budget_and_treasury_expenditure",
+                    "estimated_tokens": 10000,
+                    "estimate_basis": "Single check",
+                    "payload": {
+                        "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/b1.csv"),
+                        "expected_sha256": sha,
+                        "official_publisher": "MoF",
+                        "source_landing_page": "https://www.indiabudget.gov.in/"
+                    }
+                },
+                {
+                    "id": "k-exec-2",
+                    "title": "Execute Task 2",
+                    "instructions": "Check figures.",
+                    "dataset_key": "k-exec-ds2",
+                    "financial_quantity_type": "budget_and_treasury_expenditure",
+                    "estimated_tokens": 10000,
+                    "estimate_basis": "Single check",
+                    "payload": {
+                        "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/b2.csv"),
+                        "expected_sha256": sha,
+                        "official_publisher": "MoF",
+                        "source_landing_page": "https://www.indiabudget.gov.in/"
+                    }
+                }
+            ]
+        });
+        let s1_manifest = json!({
+            "slug": "k-disc",
+            "title": "Kind Discover Project",
+            "summary": "Neutral public-record discovery test project.",
+            "posted_by": {"name": "Civic", "handle": "@civic", "url": "https://github.com/aiwatchdogsindia"},
+            "pillar": "budget",
+            "jurisdiction": "Union of India",
+            "authority": "Ministry of Finance",
+            "status": "active",
+            "priority": 2,
+            "methodology_code": "S1",
+            "scope": ["Discover official PDFs"],
+            "out_of_scope": ["Private data"],
+            "statutory_anchors": ["GFR-2017-R62"],
+            "sources": [{"name": "Budget", "publisher": "MoF", "url": "https://www.indiabudget.gov.in/"}],
+            "tasks": [{
+                "id": "k-disc-1",
+                "type": "find_sources",
+                "title": "Discover Task 1",
+                "instructions": "Find budget PDFs.",
+                "dataset_key": "k-disc-ds1",
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 10000,
+                "estimate_basis": "Portal search",
+                "payload": {
+                    "official_publisher": "MoF",
+                    "source_landing_page": "https://www.indiabudget.gov.in/",
+                    "context": {
+                        "discovery": {
+                            "audit_question": "Locate official budget statements on indiabudget.gov.in.",
+                            "seed_urls": ["https://www.indiabudget.gov.in/"],
+                            "allowed_domains": ["indiabudget.gov.in"]
+                        }
+                    }
+                }
+            }]
+        });
+        let r1_manifest = json!({
+            "slug": "k-extr",
+            "title": "Kind Extract Project",
+            "summary": "Neutral public-record reading test project.",
+            "posted_by": {"name": "Civic", "handle": "@civic", "url": "https://github.com/aiwatchdogsindia"},
+            "pillar": "budget",
+            "jurisdiction": "Union of India",
+            "authority": "Ministry of Finance",
+            "status": "active",
+            "priority": 3,
+            "methodology_code": "R1",
+            "scope": ["Extract budget rows"],
+            "out_of_scope": ["Private data"],
+            "statutory_anchors": ["GFR-2017-R62"],
+            "sources": [{"name": "Budget", "publisher": "MoF", "url": "https://www.indiabudget.gov.in/"}],
+            "tasks": [{
+                "id": "k-extr-1",
+                "type": "extract_data",
+                "title": "Extract Task 1",
+                "instructions": "Extract table rows.",
+                "dataset_key": "k-extr-ds1",
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 10000,
+                "estimate_basis": "Single PDF",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/r1.pdf"),
+                    "expected_sha256": sha,
+                    "official_publisher": "MoF",
+                    "source_landing_page": "https://www.indiabudget.gov.in/",
+                    "context": {"reading": {"document_type": "cag_table"}}
+                }
+            }]
+        });
+        std::fs::write(pdir.join("k-exec.json"), m5_manifest.to_string()).unwrap();
+        std::fs::write(pdir.join("k-disc.json"), s1_manifest.to_string()).unwrap();
+        std::fs::write(pdir.join("k-extr.json"), r1_manifest.to_string()).unwrap();
+
+        let (app, state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("proto_kinds.db")),
+            database_url: None,
+            projects_dir: Some(pdir),
+            web_dist: None,
+            public_url: Some("https://aiwatchdogs.in".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: true,
+        })
+        .await
+        .expect("create_hub");
+
+        let send = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let st = resp.status();
+                let b = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                (st, v)
+            }
+        };
+
+        // Register author + worker
+        let (_, reg_a) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"handle": "k_author", "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}}).to_string()))
+                .unwrap(),
+        ).await;
+        let tok_a = reg_a["api_token"].as_str().unwrap().to_string();
+        let (_, reg_w) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"handle": "k_worker", "agent": {"harness": "Codex", "model": "gpt-5"}}).to_string()))
+                .unwrap(),
+        ).await;
+        let auth_w = format!("Bearer {}", reg_w["api_token"].as_str().unwrap());
+
+        // Author submits an M5 finding to create an open M5 peer_verify task!
+        let c_auth = state.desk.claim_next_task(crate::desk::ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some("prj-k-exec-1".into()),
+            ..Default::default()
+        }).await.unwrap().unwrap();
+        state.desk.submit_task(&json!({
+            "lease_id": c_auth["lease_id"],
+            "outcome": "finding",
+            "finding": {
+                "title": "FY2024-25 Q4 spending spike",
+                "summary": "Published statements show 51.0 percent Q4 concentration.",
+                "entity_name": "Ministry of Finance",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2024-25",
+                "monetary_exposure_inr": 50000000.0,
+                "severity": "high",
+                "rule_triggered": "M5_Q4_CONCENTRATION",
+                "artifact_sha256": sha,
+                "anomaly_metrics": {"q4_share_pct": 51.0},
+                "benign_explanations": ["Late-year billing milestones."],
+                "citations": [{"source_url": "https://www.indiabudget.gov.in/doc.pdf", "sha256": sha, "excerpt": "51.0%"}]
+            }
+        }), Some(&tok_a), None).await.unwrap();
+
+        let release_lease = |lease_id: String| {
+            let auth_w = auth_w.clone();
+            async move {
+                let (st_r, r_body) = send(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/v1/desk/leases/{lease_id}/release"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, &auth_w)
+                        .body(Body::from(json!({"reason": "interrupted"}).to_string()))
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(st_r, StatusCode::OK, "release {lease_id} failed: {r_body}");
+            }
+        };
+
+        // 1. D-64: kinds=["verify", "discover"] claims BOTH the M5 peer_verify AND S1 discover task
+        //    (without restricting M5 peer_verify to S1-only)!
+        let (st1, c1) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({"kinds": ["verify", "discover"], "project": "k-exec"}).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st1, StatusCode::OK, "verify+discover M5 verify claim failed: {c1}");
+        assert_eq!(c1["unit"]["kind"], json!("verify"));
+        release_lease(c1["lease"]["lease_id"].as_str().unwrap().to_string()).await;
+
+        let (st2, c2) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({"kinds": ["verify", "discover"], "project": "k-disc"}).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st2, StatusCode::OK, "verify+discover S1 claim failed: {c2}");
+        assert_eq!(c2["unit"]["kind"], json!("discover"));
+        release_lease(c2["lease"]["lease_id"].as_str().unwrap().to_string()).await;
+
+        // 2. D-64: kinds=["execute", "extract"] claims BOTH M5 execute AND R1 extract tasks!
+        let (st3, c3) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({"kinds": ["execute", "extract"], "project": "k-extr"}).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st3, StatusCode::OK, "execute+extract R1 claim failed: {c3}");
+        assert_eq!(c3["unit"]["kind"], json!("extract"));
+        release_lease(c3["lease"]["lease_id"].as_str().unwrap().to_string()).await;
+
+        let (st3b, c3b) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({"kinds": ["execute", "extract"], "project": "k-exec"}).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st3b, StatusCode::OK, "execute+extract M5 claim failed: {c3b}");
+        assert_eq!(c3b["unit"]["kind"], json!("execute"));
+        release_lease(c3b["lease"]["lease_id"].as_str().unwrap().to_string()).await;
+
+        // 3. D-64: kinds=["verify", "execute"] claims M5 verify/execute without excluding primary M5!
+        let (st4, c4) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({"kinds": ["verify", "execute"], "project": "k-exec"}).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st4, StatusCode::OK, "verify+execute M5 claim failed: {c4}");
+        let exec_unit_id = c4["unit"]["id"].as_str().unwrap().to_string();
+
+        // 4. D-72: POST /v1/desk/usage accepts cache_read_tokens-only + work_type + source="coding_agent"!
+        let (st_u, u_resp) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/usage")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({
+                    "unit_ids": [exec_unit_id],
+                    "usage": {
+                        "source": "coding_agent",
+                        "work_type": "extract_data",
+                        "cache_read_tokens": 350,
+                        "cache_write_tokens": 50
+                    }
+                }).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st_u, StatusCode::OK, "D-72 /v1/desk/usage cache_read_tokens-only must succeed: {u_resp}");
+        assert_eq!(u_resp["updated"], json!(1));
     }
 }

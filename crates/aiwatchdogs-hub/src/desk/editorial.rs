@@ -592,6 +592,8 @@ impl DeskService {
         tx.execute(
             "UPDATE findings SET status = ?, editorial_status = ?, quarantined = ?, \
              title = ?, summary = ?, anomaly_metrics_json = ?, monetary_exposure_inr = ?, \
+             plain_brief = CASE WHEN ? = 1 THEN '' ELSE plain_brief END, \
+             plain_detail = CASE WHEN ? = 1 THEN '' ELSE plain_detail END, \
              ever_published = CASE WHEN ? = 1 THEN 1 ELSE ever_published END, \
              verified_at = CASE WHEN ? IN ('verified', 'rti_filed', 'corrected') AND verified_at IS NULL THEN ? ELSE verified_at END \
              WHERE id = ?",
@@ -603,6 +605,8 @@ impl DeskService {
                 DbValue::from(new_summary_val.as_str()),
                 DbValue::from(new_metrics_str.as_str()),
                 DbValue::Float(new_exposure_val),
+                DbValue::from(has_revised_content),
+                DbValue::from(has_revised_content),
                 DbValue::from(mark_published),
                 DbValue::from(eff_status),
                 DbValue::from(now.as_str()),

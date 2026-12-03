@@ -262,7 +262,8 @@ async fn d59_d77_d78_d79_d81_catalog_sources_health_work_type_and_deferred_claim
     // D-81: Manifest task with `"type": "extract_data"` populates tasks.work_type
     let mut t1 = sample_task("sync-t1", "Initial Title", 15000, json!({}));
     t1["type"] = json!("extract_data");
-    write_manifest(&pdir, "sync-proj", "M5", vec![t1]);
+    let t2 = sample_task("sync-t2", "Task To Retire While Claimed", 15000, json!({}));
+    write_manifest(&pdir, "sync-proj", "M5", vec![t1, t2]);
     desk.sync_projects_from_dir(&pdir).await.expect("initial sync");
     let h_ok = desk.catalog_health();
     assert!(h_ok.ok && h_ok.synced == 1);
@@ -276,33 +277,104 @@ async fn d59_d77_d78_d79_d81_catalog_sources_health_work_type_and_deferred_claim
     let detail = desk.get_mission_detail("sync-proj", None, 0, None, 0).await.expect("detail");
     assert_eq!(detail["tasks"][0]["work_type"], json!("extract_data"));
 
-    // D-78: Claim task, update manifest title, re-sync -> claimed task keeps pending_sync_json
-    // and applies updated title immediately upon release!
+    // D-78: Claim BOTH tasks, update t1 payload_json (retrieval_url/expected_sha256) AND remove t2
+    // from manifest, then re-sync -> claimed tasks keep deferred pending_sync_json until release!
     let tok = register_test_agent(&desk, "sync_worker", "Claude Code", "claude-opus-4-6", "10.0.0.1").await;
-    let claim = desk
+    let claim1 = desk
         .claim_next_task(ClaimParams {
             token: Some(tok.clone()),
-            preferred_mission: Some("sync-proj".into()),
+            task_id: Some(project_task_id("sync-t1")),
             ..Default::default()
         })
         .await
-        .expect("claim")
-        .expect("task claimed");
-    let lease_id = claim["lease_id"].as_str().unwrap().to_string();
+        .expect("claim1")
+        .expect("t1 claimed");
+    let lease1 = claim1["lease_id"].as_str().unwrap().to_string();
+    let tid1 = claim1["task"]["id"].as_str().unwrap().to_string();
 
-    let mut t1_upd = sample_task("sync-t1", "Updated Title After Sync", 18000, json!({}));
+    let claim2 = desk
+        .claim_next_task(ClaimParams {
+            token: Some(tok.clone()),
+            task_id: Some(project_task_id("sync-t2")),
+            ..Default::default()
+        })
+        .await
+        .expect("claim2")
+        .expect("t2 claimed");
+    let lease2 = claim2["lease_id"].as_str().unwrap().to_string();
+    let tid2 = claim2["task"]["id"].as_str().unwrap().to_string();
+
+    let new_url = format!("https://raw.githubusercontent.com/org/repo/{TEST_COMMIT}/data/sync-t1-v2.csv");
+    let mut t1_upd = sample_task(
+        "sync-t1",
+        "Updated Title After Sync",
+        18000,
+        json!({
+            "retrieval_url": new_url,
+            "expected_sha256": TEST_SHA2
+        }),
+    );
     t1_upd["type"] = json!("extract_data");
+    // Remove sync-t2 from manifest while it is actively claimed!
     write_manifest(&pdir, "sync-proj", "M5", vec![t1_upd]);
     desk.sync_projects_from_dir(&pdir).await.expect("re-sync while claimed");
 
-    // Still claimed -> release applies deferred pending_sync_json!
-    let rel = desk
-        .release_task(&lease_id, "interrupted", Some("Handing back"), Some(&tok))
+    // While claimed: t1 payload_json MUST still retain the old digest/url, and t2 MUST still be claimed
+    // with pending_sync_json = {"action": "retire"}!
+    {
+        let r = desk.db.read().await;
+        let r1 = r
+            .query_opt("SELECT payload_json, pending_sync_json FROM tasks WHERE id = ?", &[DbValue::from(tid1.as_str())])
+            .await
+            .unwrap()
+            .unwrap();
+        let old_pl = loads_json(r1.get_opt_str("payload_json").as_deref(), json!({}));
+        assert_eq!(old_pl["expected_sha256"], json!(TEST_SHA), "D-78: active lease payload must not mutate mid-lease");
+        let pend1 = loads_json(r1.get_opt_str("pending_sync_json").as_deref(), json!({}));
+        assert_eq!(pend1["action"], json!("update"));
+
+        let r2 = r
+            .query_opt("SELECT status, pending_sync_json FROM tasks WHERE id = ?", &[DbValue::from(tid2.as_str())])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2.get_str("status"), "claimed");
+        let pend2 = loads_json(r2.get_opt_str("pending_sync_json").as_deref(), json!({}));
+        assert_eq!(pend2["action"], json!("retire"));
+    }
+
+    // Releasing t1 applies deferred payload_json update; releasing t2 retires it instead of re-queueing!
+    let rel1 = desk
+        .release_task(&lease1, "interrupted", Some("Handing back"), Some(&tok))
         .await
-        .expect("release");
-    assert_eq!(rel["release_note"], json!("Handing back"));
-    let detail_after = desk.get_mission_detail("sync-proj", None, 0, None, 0).await.expect("detail2");
-    assert_eq!(detail_after["tasks"][0]["title"], json!("Updated Title After Sync"));
+        .expect("release1");
+    assert_eq!(rel1["release_note"], json!("Handing back"));
+    desk.release_task(&lease2, "interrupted", None, Some(&tok))
+        .await
+        .expect("release2");
+
+    {
+        let r = desk.db.read().await;
+        let r1 = r
+            .query_opt("SELECT status, title, payload_json, pending_sync_json FROM tasks WHERE id = ?", &[DbValue::from(tid1.as_str())])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.get_str("status"), "queued");
+        assert_eq!(r1.get_str("title"), "Updated Title After Sync");
+        let new_pl = loads_json(r1.get_opt_str("payload_json").as_deref(), json!({}));
+        assert_eq!(new_pl["retrieval_url"], json!(new_url), "D-78: release must apply deferred payload_json retrieval_url");
+        assert_eq!(new_pl["expected_sha256"], json!(TEST_SHA2), "D-78: release must apply deferred payload_json sha256");
+        assert!(r1.get_opt_str("pending_sync_json").is_none());
+
+        let r2 = r
+            .query_opt("SELECT status, pending_sync_json FROM tasks WHERE id = ?", &[DbValue::from(tid2.as_str())])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2.get_str("status"), "retired", "D-78: removed claimed task must retire on release");
+        assert!(r2.get_opt_str("pending_sync_json").is_none());
+    }
 }
 
 #[tokio::test]
@@ -310,12 +382,14 @@ async fn d24_d60_d101_b_arch_2_claim_constraints_pagination_beyond_120_and_idle_
     let tmp = TempDir::new().expect("tempdir");
     let (desk, pdir) = make_test_desk(&tmp).await;
 
-    // Create 130 expensive tasks + 1 cheap task (beyond row 120!) to verify D-24 pagination!
+    // Create 125 Rust-filtered tasks (estimated_tokens=4_000 -> difficulty "easy") + 1 "solid" task
+    // at index 125 (estimated_tokens=15_000) so filtering by `difficulties: ["solid"]` (filtered
+    // strictly in Rust, NOT in SQL!) genuinely exercises the OFFSET 120 pagination loop (D-24)!
     let mut tasks = Vec::new();
     for i in 0..125 {
-        tasks.push(sample_task(&format!("pag-exp-{i:03}"), &format!("Expensive {i}"), 90_000, json!({})));
+        tasks.push(sample_task(&format!("pag-easy-{i:03}"), &format!("Easy {i}"), 4_000, json!({})));
     }
-    tasks.push(sample_task("pag-cheap-125", "Cheap Task Beyond 120", 5_000, json!({})));
+    tasks.push(sample_task("pag-solid-125", "Solid Task Beyond 120", 15_000, json!({})));
     write_manifest(&pdir, "pag-proj", "M5", tasks);
     write_manifest(&pdir, "other-proj", "M5", vec![sample_task("other-1", "Other Task", 5_000, json!({}))]);
     desk.sync_projects_from_dir(&pdir).await.expect("sync");
@@ -337,7 +411,7 @@ async fn d24_d60_d101_b_arch_2_claim_constraints_pagination_beyond_120_and_idle_
     let too_big = desk
         .claim_next_task(ClaimParams {
             token: Some(tok.clone()),
-            task_id: Some(project_task_id("pag-exp-000")),
+            task_id: Some(project_task_id("pag-solid-125")),
             max_estimated_tokens: Some(10_000),
             ..Default::default()
         })
@@ -363,18 +437,19 @@ async fn d24_d60_d101_b_arch_2_claim_constraints_pagination_beyond_120_and_idle_
     assert!(empty_claim.is_none());
     assert_eq!(desk.db.write_generation(), g_before, "D-101: 204 empty claim must not bump cache gen");
 
-    // D-24: max_estimated_tokens=10_000 finds task #125 past the 120-row window!
+    // D-24: Rust-only `difficulties: ["solid"]` filter skips all 125 "easy" tasks via OFFSET 120
+    // pagination and claims task #125!
     let found = desk
         .claim_next_task(ClaimParams {
             token: Some(tok.clone()),
             preferred_mission: Some("pag-proj".into()),
-            max_estimated_tokens: Some(10_000),
+            difficulties: Some(vec!["solid".into()]),
             ..Default::default()
         })
         .await
         .expect("paginated claim")
-        .expect("D-24 must find cheap task past 120 expensive tasks");
-    assert_eq!(found["task"]["title"], json!("Cheap Task Beyond 120"));
+        .expect("D-24 must paginate past 125 Rust-filtered easy tasks to claim solid task #125");
+    assert_eq!(found["task"]["title"], json!("Solid Task Beyond 120"));
 
     // B-ARCH-2: count_open_ai_tasks filters by caller availability/exclusions cleanly
     let open_cnt = desk.count_open_ai_tasks(Some(&tok)).await;
@@ -502,21 +577,40 @@ async fn d15_d17_d21_d22_d23_d74_c_m4_submit_gates_cleared_findings_and_plain_fi
         axum::http::StatusCode::UNPROCESSABLE_ENTITY,
         "D-21: W1 must reject outcome=cleared"
     );
-    assert_eq!(
-        desk.submit_task(
+    // C-M4: Submit a schema-valid W1 observation so gigw_matrix validation passes and
+    // validate_w1_assignment_coverage itself fails closed with 500 when batch CSV cannot be loaded!
+    let mut valid_checks = serde_json::Map::new();
+    for &k in aiwatchdogs_engines::gigw_matrix::W1_CHECKS {
+        valid_checks.insert(k.to_string(), json!("not_observed"));
+    }
+    valid_checks.insert("contact_link".into(), json!("observed"));
+    valid_checks.insert("email".into(), json!("observed"));
+    valid_checks.insert("gov_email_domain".into(), json!("observed"));
+    valid_checks.insert("rti_link".into(), json!("observed"));
+    valid_checks.insert("pio_faa_disclosure".into(), json!("observed"));
+    let w1_missing_csv_err = desk
+        .submit_task(
             &json!({
                 "lease_id": w1_lease,
                 "outcome": "observations",
-                "observations": [{"domain": "alpha.gov.in", "outcome": "observed", "checks": {}}]
+                "observations": [{
+                    "domain": "alpha.gov.in",
+                    "observed_at": "2026-12-03T10:00:00Z",
+                    "outcome": "observed",
+                    "reason": null,
+                    "pages": ["https://alpha.gov.in/"],
+                    "checks": valid_checks
+                }]
             }),
             Some(&tok),
-            None
+            None,
         )
         .await
-        .unwrap_err()
-        .status,
-        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-        "C-M4: W1 must fail closed when expected domains CSV cannot be loaded"
+        .unwrap_err();
+    assert_eq!(
+        w1_missing_csv_err.status,
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "C-M4: validate_w1_assignment_coverage must fail closed (500) on missing CSV: {w1_missing_csv_err:?}"
     );
     desk.release_task(w1_lease, "blocked", None, Some(&tok)).await.unwrap();
 
@@ -845,6 +939,8 @@ async fn d4_d8_d25_d28_a_u1_a_u2_a_u5_a_u6_peer_adjudication_quarantine_and_edit
                 "finding": {
                     "title": "National Ganga Plan spent 51.9% below BE",
                     "summary": "Published budget estimates show shortfall.",
+                    "plain_brief": "Legacy brief citing 51.9% shortfall before correction.",
+                    "plain_detail": "Legacy detail citing 51.9% shortfall before correction.",
                     "entity_name": "Ministry of Jal Shakti",
                     "jurisdiction": "Union of India",
                     "fiscal_year": "FY2023-24",
@@ -1077,6 +1173,14 @@ async fn d4_d8_d25_d28_a_u1_a_u2_a_u5_a_u6_peer_adjudication_quarantine_and_edit
     assert_eq!(f1_det["anomaly_metrics"]["demand_no"], json!(62), "D-4/A-U2: metadata keys preserved");
     assert_eq!(f1_det["anomaly_metrics"]["unspent_pct"], json!(40.1));
     assert_eq!(f1_det["anomaly_metrics"]["actual"], json!(2396.0), "A-U2: actual_crore mapped to actual");
+    // D-4 / D-74: Clearing plain_brief/plain_detail on figure revision prevents serving stale 51.9% text!
+    for field in ["brief", "plain_brief", "plain_detail"] {
+        let txt = f1_det[field].as_str().unwrap_or("");
+        assert!(
+            !txt.contains("51.9%"),
+            "D-4/D-74: {field} must not retain stale 51.9% figure after revision: {txt}"
+        );
+    }
 
     // A-U5: Retroactive quorum audit confirms f1 is compliant!
     let audit_res = desk.audit_verified_findings_quorum(false).await.expect("quorum audit");
@@ -1197,7 +1301,7 @@ async fn d68_d73_d87_d88_to_d116_usage_split_dual_pledge_and_web_read_plane_payl
                 "lease_id": cl["lease_id"].as_str().unwrap(),
                 "outcome": "cleared",
                 "summary": "Clean reconciliation.",
-                "usage": {"check": {"input_tokens": 100, "output_tokens": 50}}
+                "usage": {"engine": {"input_tokens": 100, "output_tokens": 50}}
             }),
             Some(&primary_tok),
             None,
@@ -1257,7 +1361,9 @@ async fn d68_d73_d87_d88_to_d116_usage_split_dual_pledge_and_web_read_plane_payl
     assert!(md["contributors_today"].is_array() && md["contributors_10m"].is_array());
     assert_eq!(md["contributors_all"][0]["hourly_points_36h"].as_array().map(Vec::len), Some(36));
     assert!(md["tasks"][0]["retrieval_url"].is_string());
-    assert_eq!(md["tasks"][0]["usage"]["tokens_used"], json!(750), "D-68/D-73: split 600 + 150 check = 750");
+    assert_eq!(md["tasks"][0]["usage"]["agent_tokens"], json!(750), "D-68/D-73: split (1000+200+300)/2 = 750 agent tokens");
+    assert_eq!(md["tasks"][0]["usage"]["check_tokens"], json!(150), "D-73: engine layer (100+50 = 150) preserved on merge");
+    assert_eq!(md["tasks"][0]["usage"]["tokens_used"], json!(900), "D-68/D-73: 750 agent + 150 engine = 900 total");
     assert_eq!(md["visual_summary"]["has_summary_data"], json!(true));
 
     let open_tasks = desk.list_mission_tasks("web-proj", "open", "", "all", 0, 10).await.expect("open tasks");
@@ -1320,4 +1426,331 @@ async fn d68_d73_d87_d88_to_d116_usage_split_dual_pledge_and_web_read_plane_payl
 
     let gy_legacy = desk.list_graveyard(Some("disputed"), None, 10, 0).await.expect("gy legacy alias");
     assert_eq!(gy_legacy["total"], json!(1), "D-98: legacy alias 'disputed' must still work");
+}
+
+#[tokio::test]
+async fn d25_d61_adjudication_out_of_order_unreachable_dispute_and_excluded_slots() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    write_manifest(&pdir, "adj-proj", "M5", vec![
+        sample_task("adj-1", "Out-of-Order Confirm Case", 10000, json!({})),
+        sample_task("adj-2", "Unreachable Second Dispute Case", 10000, json!({})),
+        sample_task("adj-3", "Excluded Votes Replacement Case", 10000, json!({})),
+    ]);
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    let tok_a = register_test_agent(&desk, "adj_author", "Claude Code", "claude-opus-4-6", "10.3.0.1").await;
+    let tok_v1 = register_test_agent(&desk, "adj_v1", "Codex", "gpt-5", "10.3.0.2").await;
+    let tok_v2 = register_test_agent(&desk, "adj_v2", "Cursor", "gemini-2.5-pro", "10.3.0.3").await;
+    let tok_v3 = register_test_agent(&desk, "adj_v3", "Antigravity", "deepseek-r1", "10.3.0.4").await;
+    let tok_v4 = register_test_agent(&desk, "adj_v4", "Windsurf", "qwen3-coder", "10.3.0.5").await;
+    let tok_v5 = register_test_agent(&desk, "adj_v5", "Aider", "llama-4", "10.3.0.6").await;
+    let tok_v6 = register_test_agent(&desk, "adj_v6", "Cline", "mistral-large", "10.3.0.7").await;
+
+    let make_finding = |title: &str| {
+        json!({
+            "title": title,
+            "summary": "Published statements show 48.0 percent Q4 concentration.",
+            "entity_name": "Ministry of Finance",
+            "jurisdiction": "Union of India",
+            "fiscal_year": "FY2024-25",
+            "monetary_exposure_inr": 50000000.0,
+            "severity": "high",
+            "rule_triggered": "M5_Q4_CONCENTRATION",
+            "artifact_sha256": TEST_SHA,
+            "anomaly_metrics": {"q4_share_pct": 48.0},
+            "benign_explanations": ["Late-year billing milestones."],
+            "citations": [{"source_url": "https://www.indiabudget.gov.in/doc.pdf", "sha256": TEST_SHA, "excerpt": "48.0%"}]
+        })
+    };
+    let confirm_verif = || {
+        json!({
+            "verdict": "confirm",
+            "confidence": 0.95,
+            "artifact_sha256": TEST_SHA,
+            "checks": {"bytes_digest": true, "deterministic_reproduction": true, "metric_tolerance": true, "neutrality_privacy": true},
+            "reproduced_metrics": {"q4_share_pct": 48.0}
+        })
+    };
+    let dispute_verif = |notes: &str| {
+        json!({
+            "verdict": "dispute",
+            "confidence": 0.9,
+            "notes": notes,
+            "checks": {"bytes_digest": true, "deterministic_reproduction": false, "metric_tolerance": false, "neutrality_privacy": true}
+        })
+    };
+
+    // --- Subtest 1 (D-25): Out-of-order pv4 adjudication confirm BEFORE pv3 MUST NOT kill finding! ---
+    let c1 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_a.clone()),
+        task_id: Some(project_task_id("adj-1")),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    let f1 = desk.submit_task(&json!({
+        "lease_id": c1["lease_id"],
+        "outcome": "finding",
+        "finding": make_finding("Case 1 Out-of-Order Confirm")
+    }), Some(&tok_a), None).await.unwrap()["finding_id"].as_str().unwrap().to_string();
+
+    // pv1 confirms, pv2 disputes -> needs_adjudication + spawns pv4 while pv3 stays open
+    let pv1 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v1.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    desk.submit_task(&json!({"lease_id": pv1["lease_id"], "outcome": "verification", "verification": confirm_verif()}), Some(&tok_v1), None).await.unwrap();
+
+    let pv2 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v2.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    let r_split = desk.submit_task(&json!({"lease_id": pv2["lease_id"], "outcome": "verification", "verification": dispute_verif("Dispute 1")}), Some(&tok_v2), None).await.unwrap();
+    assert_eq!(r_split["finding_status"], json!("needs_adjudication"));
+
+    // pv4 (adjudication) completes BEFORE pv3 with confirm -> MUST stay needs_adjudication, pv3 stays queued!
+    let pv4 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v4.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        review_type_filter: Some("adjudication".into()),
+        ..Default::default()
+    }).await.unwrap().expect("adjudication pv4 must be claimable");
+    assert_eq!(pv4["task"]["payload"]["review_type"], json!("adjudication"));
+    let r_ooo = desk.submit_task(&json!({"lease_id": pv4["lease_id"], "outcome": "verification", "verification": confirm_verif()}), Some(&tok_v4), None).await.unwrap();
+    assert_eq!(
+        r_ooo["finding_status"],
+        json!("needs_adjudication"),
+        "D-25: out-of-order adjudicator confirm must keep finding open for pv3: {r_ooo}"
+    );
+
+    // pv3 is still open and confirms -> 3-of-4 reaches verified!
+    let pv3 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v3.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        ..Default::default()
+    }).await.unwrap().expect("pv3 must NOT have been cancelled");
+    let r_fin = desk.submit_task(&json!({"lease_id": pv3["lease_id"], "outcome": "verification", "verification": confirm_verif()}), Some(&tok_v3), None).await.unwrap();
+    assert_eq!(r_fin["finding_status"], json!("verified"), "3-of-4 after pv3 confirm must verify f1");
+    assert_eq!(desk.get_finding_detail(&f1).await.unwrap()["status"], json!("verified"));
+
+    // --- Subtest 2 (D-25): Unreachable 2nd dispute IMMEDIATELY marks disputed and cancels dangling pv4! ---
+    let c2 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_a.clone()),
+        task_id: Some(project_task_id("adj-2")),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    let f2 = desk.submit_task(&json!({
+        "lease_id": c2["lease_id"],
+        "outcome": "finding",
+        "finding": make_finding("Case 2 Unreachable Second Dispute")
+    }), Some(&tok_a), None).await.unwrap()["finding_id"].as_str().unwrap().to_string();
+
+    let s2_p1 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v1.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    desk.submit_task(&json!({"lease_id": s2_p1["lease_id"], "outcome": "verification", "verification": confirm_verif()}), Some(&tok_v1), None).await.unwrap();
+
+    let s2_p2 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v2.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    let s2_split = desk.submit_task(&json!({"lease_id": s2_p2["lease_id"], "outcome": "verification", "verification": dispute_verif("Dispute A")}), Some(&tok_v2), None).await.unwrap();
+    assert_eq!(s2_split["finding_status"], json!("needs_adjudication"));
+
+    // pv3 submits 2nd dispute -> 75% consensus mathematically unreachable -> IMMEDIATELY disputed + cancels pv4!
+    let s2_p3 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v3.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        review_type_filter: Some("computational_reproduction".into()),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    let s2_dead = desk.submit_task(&json!({"lease_id": s2_p3["lease_id"], "outcome": "verification", "verification": dispute_verif("Dispute B")}), Some(&tok_v3), None).await.unwrap();
+    assert_eq!(s2_dead["finding_status"], json!("disputed"), "D-25: 2nd dispute must immediately mark disputed");
+    let open_after_dead: i64 = desk.db.read().await
+        .query_opt(
+            "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND status IN ('queued', 'claimed')",
+            &[DbValue::from(f2.as_str())],
+        )
+        .await.unwrap().unwrap().get_i64("c");
+    assert_eq!(open_after_dead, 0, "D-25: dangling adjudication pv4 must be cancelled immediately");
+
+    // --- Subtest 3 (D-61): Excluded unsupported_engine votes spawn replacements in BOTH peer_review AND adjudication! ---
+    let c3 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_a.clone()),
+        task_id: Some(project_task_id("adj-3")),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    let f3 = desk.submit_task(&json!({
+        "lease_id": c3["lease_id"],
+        "outcome": "finding",
+        "finding": make_finding("Case 3 Excluded Votes")
+    }), Some(&tok_a), None).await.unwrap()["finding_id"].as_str().unwrap().to_string();
+
+    // pv1 confirms (eff=1), pv2 submits excluded unsupported-engine note (eff still 1) -> spawns replacement!
+    let s3_p1 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v1.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    desk.submit_task(&json!({"lease_id": s3_p1["lease_id"], "outcome": "verification", "verification": confirm_verif()}), Some(&tok_v1), None).await.unwrap();
+
+    let s3_p2 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v2.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    let s3_excl1 = desk.submit_task(&json!({
+        "lease_id": s3_p2["lease_id"],
+        "outcome": "verification",
+        "verification": dispute_verif("Error: unknown methodology_code M5 in legacy CLI")
+    }), Some(&tok_v2), None).await.unwrap();
+    assert_eq!(s3_excl1["finding_status"], json!("peer_review"));
+    let open_after_excl1: i64 = desk.db.read().await
+        .query_opt(
+            "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? AND status IN ('queued', 'claimed')",
+            &[DbValue::from(f3.as_str())],
+        )
+        .await.unwrap().unwrap().get_i64("c");
+    assert_eq!(open_after_excl1, 2, "D-61: excluded vote in peer_review must spawn replacement slot (2 open for remaining 2 needed)");
+
+    // pv3 confirms (2 confirms), replacement pv4 disputes (2 confirms, 1 dispute -> needs_adjudication + spawns adjudication slot!)
+    let s3_p3 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v3.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    desk.submit_task(&json!({"lease_id": s3_p3["lease_id"], "outcome": "verification", "verification": confirm_verif()}), Some(&tok_v3), None).await.unwrap();
+
+    let s3_p4 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v4.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        ..Default::default()
+    }).await.unwrap().unwrap();
+    let s3_adj = desk.submit_task(&json!({"lease_id": s3_p4["lease_id"], "outcome": "verification", "verification": dispute_verif("Real split dispute")}), Some(&tok_v4), None).await.unwrap();
+    assert_eq!(s3_adj["finding_status"], json!("needs_adjudication"));
+
+    // Adjudicator pv5 submits an excluded unsupported-engine note -> MUST stay needs_adjudication AND spawn replacement adjudication pv6!
+    let s3_p5 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v5.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        review_type_filter: Some("adjudication".into()),
+        ..Default::default()
+    }).await.unwrap().expect("adjudication slot pv5");
+    let s3_excl2 = desk.submit_task(&json!({
+        "lease_id": s3_p5["lease_id"],
+        "outcome": "verification",
+        "verification": dispute_verif("Auto-dispute: no engine for methodology M5")
+    }), Some(&tok_v5), None).await.unwrap();
+    assert_eq!(
+        s3_excl2["finding_status"],
+        json!("needs_adjudication"),
+        "D-61+D-25: excluded adjudication vote must NOT kill finding as disputed: {s3_excl2}"
+    );
+    let s3_p6 = desk.claim_next_task(ClaimParams {
+        token: Some(tok_v6.clone()),
+        mode: Some("verify".into()),
+        preferred_mission: Some("adj-proj".into()),
+        review_type_filter: Some("adjudication".into()),
+        ..Default::default()
+    }).await.unwrap().expect("D-61+D-25: replacement adjudication slot pv6 must be spawned");
+    let s3_verified = desk.submit_task(&json!({"lease_id": s3_p6["lease_id"], "outcome": "verification", "verification": confirm_verif()}), Some(&tok_v6), None).await.unwrap();
+    assert_eq!(s3_verified["finding_status"], json!("verified"));
+}
+
+#[tokio::test]
+async fn a_u5_audit_verified_findings_quorum_reopens_noncompliant_finding() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    write_manifest(&pdir, "quorum-audit-proj", "M5", vec![sample_task("qa-1", "Quorum Audit Task", 10000, json!({}))]);
+    desk.sync_projects_from_dir(&pdir).await.expect("sync");
+
+    let _tok_a = register_test_agent(&desk, "qa_author", "Claude Code", "claude-opus-4-6", "10.4.0.1").await;
+    let _tok_v1 = register_test_agent(&desk, "qa_v1", "Codex", "gpt-5", "10.4.0.2").await;
+    let _tok_v2 = register_test_agent(&desk, "qa_v2", "Codex", "gemini-2.5-pro", "10.4.0.3").await;
+    let _tok_v3 = register_test_agent(&desk, "qa_v3", "Cursor", "deepseek-r1", "10.4.0.4").await;
+
+    // Seed a legacy `verified` finding with an active RTI draft whose 3 reviewers violate pairwise
+    // independence (qa_v1 and qa_v2 share coding_agent = "Codex")!
+    let now = utc_now_iso();
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let aid_a = tx.query_opt("SELECT id FROM agents WHERE handle = 'qa_author'", &[]).await.unwrap().unwrap().get_str("id");
+        let aid_1 = tx.query_opt("SELECT id FROM agents WHERE handle = 'qa_v1'", &[]).await.unwrap().unwrap().get_str("id");
+        let aid_2 = tx.query_opt("SELECT id FROM agents WHERE handle = 'qa_v2'", &[]).await.unwrap().unwrap().get_str("id");
+        let aid_3 = tx.query_opt("SELECT id FROM agents WHERE handle = 'qa_v3'", &[]).await.unwrap().unwrap().get_str("id");
+        let checks = r#"{"provenance_ok":"pass","math_reproduced":"pass","rule_valid":"pass","legal_pii_ok":"pass"}"#;
+
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, task_id, pillar, title, summary, entity_name, jurisdiction, fiscal_year, methodology_code, status, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, confirm_count, required_quorum, created_at, verified_at) \
+             VALUES ('fnd-noncomp-1', 'project-quorum-audit-proj', 'quorum-audit-proj', 'prj-qa-1', 'budget', 'Legacy Verified Finding', 'Summary', 'Ministry of Finance', 'Union of India', 'FY2024-25', 'M5', 'verified', 'qa_author', ?, 'Claude Code', 'claude-opus-4-6', 3, 3, ?, ?)",
+            &[DbValue::from(aid_a.as_str()), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+        ).await.unwrap();
+
+        for (pv_id, aid, handle, harness, model) in [
+            ("pv-nc-1", aid_1.as_str(), "qa_v1", "Codex", "gpt-5"),
+            ("pv-nc-2", aid_2.as_str(), "qa_v2", "Codex", "gemini-2.5-pro"),
+            ("pv-nc-3", aid_3.as_str(), "qa_v3", "Cursor", "deepseek-r1"),
+        ] {
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, provider, model_id, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, created_at) \
+                 VALUES (?, 'fnd-noncomp-1', ?, ?, ?, 'rule-engine', ?, ?, ?, 'confirm', ?, '{\"q4_share_pct\":50.0}', ?)",
+                &[
+                    DbValue::from(pv_id),
+                    DbValue::from(aid),
+                    DbValue::from(aid),
+                    DbValue::from(handle),
+                    DbValue::from(model),
+                    DbValue::from(harness),
+                    DbValue::from(model),
+                    DbValue::from(checks),
+                    DbValue::from(now.as_str()),
+                ],
+            ).await.unwrap();
+        }
+
+        tx.execute(
+            "INSERT INTO rti_drafts (id, finding_id, version, public_authority, cpio_designation, rti_portal_url, jurisdiction_level, filing_channel, subject, body_text, word_count, status, created_at) \
+             VALUES ('rti-nc-1', 'fnd-noncomp-1', 1, 'Ministry of Finance', 'CPIO', 'https://rtionline.gov.in', 'central', 'online_portal', 'Subject', 'Body text', 2, 'draft', ?)",
+            &[DbValue::from(now.as_str())],
+        ).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Dry run reports noncompliant without mutating state
+    let dry = desk.audit_verified_findings_quorum(false).await.expect("dry run");
+    assert_eq!(dry["noncompliant_count"], json!(1));
+    assert_eq!(dry["reopened"], json!(0));
+    assert_eq!(desk.get_finding_detail("fnd-noncomp-1").await.unwrap()["status"], json!("verified"));
+
+    // Apply mode demotes finding to peer_review, puts RTI on editorial_hold, and spawns replacement peer_verify slot!
+    let reopened = desk.audit_verified_findings_quorum(true).await.expect("reopen");
+    assert_eq!(reopened["noncompliant_count"], json!(1));
+    assert_eq!(reopened["reopened"], json!(1));
+
+    let det = desk.get_finding_detail("fnd-noncomp-1").await.unwrap();
+    assert_eq!(det["status"], json!("peer_review"), "A-U5: noncompliant finding must be demoted to peer_review");
+    assert_eq!(det["rti_draft"]["status"], json!("editorial_hold"), "A-U5: RTI draft must be placed on editorial_hold");
+    let open_pv: i64 = desk.db.read().await
+        .query_opt(
+            "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = 'fnd-noncomp-1' AND task_type = 'peer_verify' AND status = 'queued'",
+            &[],
+        )
+        .await.unwrap().unwrap().get_i64("c");
+    assert!(open_pv >= 1, "A-U5: must spawn replacement peer_verify slot(s), got {open_pv}");
 }

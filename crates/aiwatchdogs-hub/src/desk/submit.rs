@@ -1646,38 +1646,41 @@ impl DeskService {
                         )
                         .await?;
                     } else {
-                        // D-25: Check if split peer votes qualify for an independent adjudication tie-breaker
-                        // instead of immediately marking 'disputed' with no adjudication task!
-                        let adj_row = tx
+                        // D-25 & D-61: Unified adjudication & replacement-slot state machine based strictly
+                        // on effective quorum votes and live remaining open peer_verify slots (immune to
+                        // out-of-order adjudicator completion, dangling unreachable disputes, and excluded votes).
+                        let open_slots = tx
                             .query_opt(
-                                "SELECT COUNT(*) AS total, \
-                                 SUM(CASE WHEN status IN ('queued', 'claimed') AND id != ? THEN 1 ELSE 0 END) AS open_cnt, \
-                                 SUM(CASE WHEN status = 'completed' OR id = ? THEN 1 ELSE 0 END) AS done_cnt \
-                                 FROM tasks \
+                                "SELECT COUNT(*) AS c FROM tasks \
                                  WHERE target_finding_id = ? AND task_type = 'peer_verify' \
-                                 AND LOWER(payload_json) LIKE '%\"adjudication\"%'",
-                                &[
-                                    DbValue::from(tid.as_str()),
-                                    DbValue::from(tid.as_str()),
-                                    DbValue::from(finding_id.as_str()),
-                                ],
+                                 AND id != ? AND status IN ('queued', 'claimed')",
+                                &[DbValue::from(finding_id.as_str()), DbValue::from(tid.as_str())],
                             )
-                            .await?;
-                        let adj_total = adj_row.as_ref().map(|r| r.get_i64("total")).unwrap_or(0);
-                        let adj_open = adj_row.as_ref().map(|r| r.get_i64("open_cnt")).unwrap_or(0);
-                        let adj_done = adj_row.as_ref().map(|r| r.get_i64("done_cnt")).unwrap_or(0);
+                            .await?
+                            .map(|r| r.get_i64("c").max(0) as usize)
+                            .unwrap_or(0);
 
-                        // Consensus (3-of-4 = 75%) is still reachable with 1 dispute when a tie-breaker
-                        // adjudication vote can push confirms to >= req_quorum (3).
                         let is_split = eval.dispute_count > 0 && eval.qualified_confirms > 0;
-                        let tiebreak_reachable = is_split
+                        let can_reach_with_tiebreak = eval.dispute_count > 0
                             && crate::quorum::meets_consensus_threshold(
-                                eval.qualified_confirms.max(req_quorum.saturating_sub(1)) + 1,
+                                req_quorum,
                                 eval.dispute_count,
-                            )
-                            && adj_done == 0;
+                            );
+                        let target_votes_for_split = req_quorum.saturating_add(eval.dispute_count);
+                        let tiebreak_reachable = is_split
+                            && can_reach_with_tiebreak
+                            && eval.effective_votes < target_votes_for_split;
+                        let keep_open_for_fp = eval.all_fp && eval.effective_votes < req_quorum;
+                        let keep_open_initial_dispute = eval.qualified_confirms == 0
+                            && can_reach_with_tiebreak
+                            && eval.effective_votes < req_quorum;
+                        let unreachable_dispute = eval.dispute_count > 0
+                            && !tiebreak_reachable
+                            && !keep_open_for_fp
+                            && !keep_open_initial_dispute;
 
                         if tiebreak_reachable {
+                            let prev_finding_status = finding_row.get_str("status");
                             new_status = "needs_adjudication".to_string();
                             tx.execute(
                                 "UPDATE findings SET status = 'needs_adjudication', confirm_count = ?, \
@@ -1690,7 +1693,10 @@ impl DeskService {
                                 ],
                             )
                             .await?;
-                            if adj_total == 0 {
+                            let needed_votes =
+                                target_votes_for_split.saturating_sub(eval.effective_votes);
+                            let deficit = needed_votes.saturating_sub(open_slots);
+                            if deficit > 0 {
                                 Self::spawn_peer_verify_tasks(
                                     &mut tx,
                                     &finding_id,
@@ -1698,7 +1704,7 @@ impl DeskService {
                                     &mslug,
                                     &method,
                                     &finding_row.get_str("title"),
-                                    1,
+                                    deficit,
                                     "adjudication",
                                     Some(&parent_task_payload),
                                     &parent_dataset_key,
@@ -1707,28 +1713,28 @@ impl DeskService {
                                     &now,
                                 )
                                 .await?;
-                                let mut adj_ev = Map::new();
-                                adj_ev.insert("finding_id".into(), json!(finding_id));
-                                adj_ev.insert("mission_slug".into(), json!(mslug));
-                                adj_ev.insert("confirm_count".into(), json!(eval.qualified_confirms));
-                                adj_ev.insert("dispute_count".into(), json!(eval.dispute_count));
-                                if let Ok(env) = self
-                                    .broker
-                                    .persist_event(
-                                        &mut tx,
-                                        "adjudication_queued",
-                                        adj_ev,
-                                        Some(&now),
-                                        Some(&finding_id),
-                                    )
-                                    .await
-                                {
-                                    envelopes.push(env);
+                                if prev_finding_status != "needs_adjudication" {
+                                    let mut adj_ev = Map::new();
+                                    adj_ev.insert("finding_id".into(), json!(finding_id));
+                                    adj_ev.insert("mission_slug".into(), json!(mslug));
+                                    adj_ev.insert("confirm_count".into(), json!(eval.qualified_confirms));
+                                    adj_ev.insert("dispute_count".into(), json!(eval.dispute_count));
+                                    if let Ok(env) = self
+                                        .broker
+                                        .persist_event(
+                                            &mut tx,
+                                            "adjudication_queued",
+                                            adj_ev,
+                                            Some(&now),
+                                            Some(&finding_id),
+                                        )
+                                        .await
+                                    {
+                                        envelopes.push(env);
+                                    }
                                 }
                             }
-                        } else if eval.dispute_count > 0
-                            && (eval.effective_votes >= req_quorum && adj_open == 0)
-                        {
+                        } else if unreachable_dispute {
                             new_status = "disputed".to_string();
                             tx.execute(
                                 "UPDATE findings SET status = 'disputed', confirm_count = ?, \
@@ -1751,9 +1757,6 @@ impl DeskService {
                             )
                             .await?;
                         } else {
-                            if is_split {
-                                new_status = "needs_adjudication".to_string();
-                            }
                             tx.execute(
                                 "UPDATE findings SET status = ?, confirm_count = ?, \
                                  dispute_count = ?, verification_score = ? WHERE id = ?",
@@ -1766,21 +1769,8 @@ impl DeskService {
                                 ],
                             )
                             .await?;
-                        }
-
-                        // D-61: Ensure quorum-excluded votes (e.g., unsupported engine or unverified GitHub)
-                        // never strand an unresolved finding with fewer open review slots than needed!
-                        if matches!(new_status.as_str(), "peer_review" | "needs_adjudication") {
-                            let open_slots = tx
-                                .query_opt(
-                                    "SELECT COUNT(*) AS c FROM tasks \
-                                     WHERE target_finding_id = ? AND task_type = 'peer_verify' \
-                                     AND id != ? AND status IN ('queued', 'claimed')",
-                                    &[DbValue::from(finding_id.as_str()), DbValue::from(tid.as_str())],
-                                )
-                                .await?
-                                .map(|r| r.get_i64("c").max(0) as usize)
-                                .unwrap_or(0);
+                            // D-61: Ensure quorum-excluded votes (e.g., unsupported engine or unverified GitHub)
+                            // never strand an unresolved finding with fewer open review slots than needed.
                             let remaining_needed = req_quorum.saturating_sub(eval.effective_votes);
                             if open_slots < remaining_needed {
                                 let deficit = remaining_needed - open_slots;
