@@ -158,7 +158,6 @@ fn voter_id_re() -> &'static Regex {
 /// Optional peer socket address extractor (works both with TCP `ConnectInfo` and `tower::ServiceExt::oneshot`).
 pub struct OptPeerAddr(pub Option<SocketAddr>);
 
-#[axum::async_trait]
 impl<S> FromRequestParts<S> for OptPeerAddr
 where
     S: Send + Sync,
@@ -3051,7 +3050,7 @@ pub fn build_router(state: HubState) -> Router {
         .route("/health", get(health))
         .route("/feed.atom", get(feed_atom))
         .route("/graveyard.atom", get(graveyard_atom))
-        .route("/feeds/:slug_atom", get(project_feed_atom))
+        .route("/feeds/{slug_atom}", get(project_feed_atom))
         // Releases
         .route("/api/releases/scan", post(api_releases_scan_post))
         .route("/api/releases", get(api_releases))
@@ -3062,30 +3061,30 @@ pub fn build_router(state: HubState) -> Router {
         .route("/enlist.txt", get(enlist_txt))
         // Visitors & public read plane
         .route("/api/visitors", get(api_visitors_get).post(api_visitors_post))
-        .route("/api/findings/:finding_id/view", post(api_record_finding_view))
-        .route("/api/findings/:finding_id/vote", post(api_record_finding_vote))
+        .route("/api/findings/{finding_id}/view", post(api_record_finding_view))
+        .route("/api/findings/{finding_id}/vote", post(api_record_finding_vote))
         .route("/api/head", get(api_head))
         .route("/api/events", get(api_events))
         .route("/api/stream", get(api_stream))
         .route("/v1/events/stream", get(v1_events_stream))
         .route("/api/missions", get(api_missions))
-        .route("/api/missions/:slug", get(api_mission_detail))
+        .route("/api/missions/{slug}", get(api_mission_detail))
         .route(
-            "/api/missions/:slug/observations/:task_id",
+            "/api/missions/{slug}/observations/{task_id}",
             get(api_website_observations),
         )
-        .route("/api/missions/:slug/readings", get(api_mission_readings))
+        .route("/api/missions/{slug}/readings", get(api_mission_readings))
         .route(
-            "/api/missions/:slug/readings/:task_id",
+            "/api/missions/{slug}/readings/{task_id}",
             get(api_mission_reading_detail),
         )
-        .route("/api/missions/:slug/matrix", get(api_mission_matrix))
+        .route("/api/missions/{slug}/matrix", get(api_mission_matrix))
         .route(
-            "/api/missions/gov-in-public-information/batches/:filename",
+            "/api/missions/gov-in-public-information/batches/{filename}",
             get(api_website_batch_csv),
         )
-        .route("/api/missions/:slug/tasks", get(api_mission_tasks))
-        .route("/api/missions/:slug/:filename", get(api_mission_static_data_file))
+        .route("/api/missions/{slug}/tasks", get(api_mission_tasks))
+        .route("/api/missions/{slug}/{filename}", get(api_mission_static_data_file))
         .route(
             "/api/projects/sovereign-lies/summary",
             get(api_sovereign_lies_summary),
@@ -3099,14 +3098,14 @@ pub fn build_router(state: HubState) -> Router {
             get(api_innocent_but_locked_up_summary),
         )
         .route(
-            "/api/projects/:slug/leaderboard",
+            "/api/projects/{slug}/leaderboard",
             get(api_project_leaderboard),
         )
         .route("/api/findings", get(api_findings))
         .route("/api/findings/calendar", get(api_findings_calendar))
-        .route("/api/findings/:finding_id", get(api_finding_detail))
+        .route("/api/findings/{finding_id}", get(api_finding_detail))
         .route(
-            "/api/findings/:finding_id/rti-draft",
+            "/api/findings/{finding_id}/rti-draft",
             post(api_finding_rti_draft),
         )
         .route("/api/graveyard", get(api_graveyard))
@@ -3114,7 +3113,7 @@ pub fn build_router(state: HubState) -> Router {
         .route("/api/live", get(api_live))
         .route("/api/swarm/live", get(api_swarm_live))
         .route("/api/contributors", get(api_contributors))
-        .route("/api/contributors/:handle", get(api_contributor_profile))
+        .route("/api/contributors/{handle}", get(api_contributor_profile))
         .route("/api/sponsors", get(api_sponsors))
         .route("/api/sponsors/pledge", post(api_sponsors_pledge))
         .route("/api/ledger.csv", get(api_ledger_csv))
@@ -3150,7 +3149,7 @@ pub fn build_router(state: HubState) -> Router {
         .route("/api/desk/usage", post(api_desk_usage))
         .route("/api/desk/submit", post(api_desk_submit))
         .route(
-            "/api/admin/findings/:finding_id/correction",
+            "/api/admin/findings/{finding_id}/correction",
             post(api_admin_finding_correction),
         )
         // Agent discovery, crawlability, explicit .md pages, and Streamable HTTP MCP
@@ -3178,7 +3177,7 @@ pub fn build_router(state: HubState) -> Router {
         .route("/sponsors.md", get(md_back))
         .route("/ledger.md", get(md_back))
         // Static assets from web/dist
-        .route("/assets/*file_path", get(serve_assets))
+        .route("/assets/{*file_path}", get(serve_assets))
         // Merge native crowdsourcecompute/1.0 protocol surface
         .merge(protocol_router())
         // SPA + dynamic .md + Accept: text/markdown + static fallback

@@ -1056,3 +1056,105 @@ async fn desk_write_rate_limit_enforces_429_with_retry_after() {
         .expect_err("3rd call must exceed limit");
     assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[tokio::test]
+async fn axum_08_wildcard_routes_and_optional_json_compat() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    let dist = tmp.path().join("web_dist");
+    let assets_sub = dist.join("assets").join("chunks");
+    std::fs::create_dir_all(&pdir).expect("mkdir projects");
+    std::fs::create_dir_all(&assets_sub).expect("mkdir assets");
+    write_mini_project(&pdir, "axum-08-proj");
+    std::fs::write(assets_sub.join("app.js"), "console.log('ok');").expect("write asset");
+    std::fs::write(dist.join("secret.txt"), "not-in-assets").expect("write secret");
+
+    let (app, _) = make_test_hub(&tmp, Some(pdir), Some(dist), false).await;
+
+    // 1. `/assets/{*file_path}` resolves nested assets without leading slash issues
+    let (st_asset, h_asset, body_asset) = send_req(
+        &app,
+        Request::builder()
+            .uri("/assets/chunks/app.js")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(st_asset, StatusCode::OK, "nested asset failed: {body_asset}");
+    assert_eq!(body_asset, "console.log('ok');");
+    assert!(h_asset
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("javascript")));
+
+    // 2. Path traversal outside `/assets` is rejected with 404
+    let (st_trav, _, _) = send_req(
+        &app,
+        Request::builder()
+            .uri("/assets/../secret.txt")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(st_trav, StatusCode::NOT_FOUND);
+
+    // 3. `/v1/{*rest}` returns protocol-enveloped 404 JSON
+    let (st_404, h_404, body_404) = send_req(
+        &app,
+        Request::builder()
+            .uri("/v1/nonexistent/deep/path")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(st_404, StatusCode::NOT_FOUND);
+    assert!(h_404.get("x-crowdsourcecompute-protocol").is_some());
+    let v404: Value = serde_json::from_str(&body_404).expect("json 404");
+    assert_eq!(v404["error"], "not_found");
+
+    // 4. Optional `Option<Json<T>>` extractor accepts empty body without Content-Type
+    let (st_reg, _, reg) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "axum08-bot",
+            "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::CREATED, "reg failed: {reg}");
+    let tok = reg["api_token"].as_str().expect("api_token");
+    let (st_claim, _, body_claim) = send_req(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/desk/claim")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(
+        st_claim,
+        StatusCode::OK,
+        "empty-body /v1/desk/claim should succeed: {body_claim}"
+    );
+    let claim_json: Value = serde_json::from_str(&body_claim).expect("claim json");
+    let lease_id = claim_json["lease"]["lease_id"].as_str().expect("lease_id");
+    let (st_beat, _, body_beat) = send_req(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/desk/leases/{lease_id}/beat"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(
+        st_beat,
+        StatusCode::OK,
+        "empty-body /v1/desk/leases/{{lease_id}}/beat should succeed: {body_beat}"
+    );
+}
