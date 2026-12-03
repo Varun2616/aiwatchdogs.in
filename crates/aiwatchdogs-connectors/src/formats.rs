@@ -2885,8 +2885,9 @@ fn run_pdftotext_fallback(
     Ok(pages)
 }
 
-/// Extract PDF text page-by-page using pure Rust `lopdf`, optionally falling back to external
-/// `pdftotext -layout` (no shell!) when `lopdf` yields empty/garbled text on CID-font PDFs.
+/// Extract PDF text page-by-page, preferring `pdftotext -layout` (no shell!) when enabled and
+/// installed so columnar budget/government tables preserve row alignment, and falling back to
+/// pure Rust `lopdf` when `pdftotext` is disabled, unavailable, or returns empty/garbled output.
 pub fn extract_pdf_pages_with_fallback(
     raw_bytes: &[u8],
     source_ref: &str,
@@ -2894,50 +2895,25 @@ pub fn extract_pdf_pages_with_fallback(
     max_pdf_chars: usize,
     allow_pdftotext_fallback: Option<bool>,
 ) -> Result<Vec<PdfPage>, ConnectorError> {
-    let pure_res = extract_pdf_pages_pure_rust(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars);
     let fallback_allowed = pdftotext_fallback_enabled(allow_pdftotext_fallback);
-
-    match pure_res {
-        Ok(pages) => {
-            if fallback_allowed && pdf_text_looks_empty_or_garbled(&pages) {
-                match run_pdftotext_fallback(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars) {
-                    Ok(fb_pages) if !pdf_text_looks_empty_or_garbled(&fb_pages) => {
-                        tracing::debug!(
-                            source = source_ref,
-                            pages = fb_pages.len(),
-                            "Used pdftotext fallback for complex PDF"
-                        );
-                        return Ok(fb_pages);
-                    }
-                    Err(ConnectorError::PdfLimitExceeded(msg)) => {
-                        return Err(ConnectorError::PdfLimitExceeded(msg));
-                    }
-                    _ => {}
-                }
+    if fallback_allowed && raw_bytes.starts_with(b"%PDF-") {
+        match run_pdftotext_fallback(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars) {
+            Ok(fb_pages) if !pdf_text_looks_empty_or_garbled(&fb_pages) => {
+                tracing::debug!(
+                    source = source_ref,
+                    pages = fb_pages.len(),
+                    "Extracted layout-preserving PDF text via pdftotext"
+                );
+                return Ok(fb_pages);
             }
-            Ok(pages)
-        }
-        Err(ConnectorError::PdfLimitExceeded(msg)) => Err(ConnectorError::PdfLimitExceeded(msg)),
-        Err(pure_err) => {
-            if fallback_allowed && raw_bytes.starts_with(b"%PDF-") {
-                match run_pdftotext_fallback(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars) {
-                    Ok(fb_pages) => {
-                        tracing::debug!(
-                            source = source_ref,
-                            pages = fb_pages.len(),
-                            "Recovered PDF via pdftotext fallback"
-                        );
-                        return Ok(fb_pages);
-                    }
-                    Err(ConnectorError::PdfLimitExceeded(msg)) => {
-                        return Err(ConnectorError::PdfLimitExceeded(msg));
-                    }
-                    Err(_) => {}
-                }
+            Err(ConnectorError::PdfLimitExceeded(msg)) => {
+                return Err(ConnectorError::PdfLimitExceeded(msg));
             }
-            Err(pure_err)
+            _ => {}
         }
     }
+
+    extract_pdf_pages_pure_rust(raw_bytes, source_ref, max_pdf_pages, max_pdf_chars)
 }
 
 /// Extract PDF `/Info` dictionary string values for pre-cache PII inspection.

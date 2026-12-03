@@ -1,5 +1,5 @@
 {
-  "generated_on": "2026-11-26",
+  "generated_on": "2026-12-03",
   "financial_years": [
     "2014-15",
     "2015-16",
@@ -14,18 +14,18 @@
     "2024-25",
     "2025-26"
   ],
-  "tasks": 10011,
-  "ub1_tasks": 10000,
+  "tasks": 10018,
+  "ub1_tasks": 10007,
   "reading_tasks": 11,
-  "lines": 19208,
-  "lines_with_actuals": 14679,
-  "lines_alone": 8322,
+  "lines": 19215,
+  "lines_with_actuals": 14685,
+  "lines_alone": 8329,
   "alone_from_crore": 98.26,
   "set_size": 10,
   "links": {
-    "estimates_only": 4529,
+    "estimates_only": 4530,
     "name": 787,
-    "name+figure": 13892
+    "name+figure": 13898
   },
   "lines_left_out": {
     "money moved to a line of a similar name": 15,
@@ -69,46 +69,46 @@
       "budget_estimate_crore": 1761095.45
     },
     "2019-20": {
-      "lines": 1661,
-      "with_actuals": 1555,
-      "tasks": 858,
-      "budget_estimate_crore": 1998536.96
+      "lines": 1662,
+      "with_actuals": 1556,
+      "tasks": 859,
+      "budget_estimate_crore": 2058536.96
     },
     "2020-21": {
-      "lines": 1599,
-      "with_actuals": 1458,
-      "tasks": 868,
-      "budget_estimate_crore": 2175186.03
+      "lines": 1600,
+      "with_actuals": 1459,
+      "tasks": 869,
+      "budget_estimate_crore": 2236686.03
     },
     "2021-22": {
-      "lines": 1529,
-      "with_actuals": 1422,
-      "tasks": 829,
-      "budget_estimate_crore": 2400535.79
+      "lines": 1530,
+      "with_actuals": 1423,
+      "tasks": 830,
+      "budget_estimate_crore": 2473535.79
     },
     "2022-23": {
-      "lines": 1556,
-      "with_actuals": 1452,
-      "tasks": 875,
-      "budget_estimate_crore": 2789147.58
+      "lines": 1557,
+      "with_actuals": 1453,
+      "tasks": 876,
+      "budget_estimate_crore": 2862147.58
     },
     "2023-24": {
-      "lines": 1553,
-      "with_actuals": 1464,
-      "tasks": 889,
-      "budget_estimate_crore": 3063635.43
+      "lines": 1554,
+      "with_actuals": 1465,
+      "tasks": 890,
+      "budget_estimate_crore": 3123635.43
     },
     "2024-25": {
-      "lines": 1544,
-      "with_actuals": 1420,
-      "tasks": 899,
-      "budget_estimate_crore": 3208111.5
+      "lines": 1545,
+      "with_actuals": 1421,
+      "tasks": 900,
+      "budget_estimate_crore": 3294111.5
     },
     "2025-26": {
-      "lines": 1514,
+      "lines": 1515,
       "with_actuals": 0,
-      "tasks": 874,
-      "budget_estimate_crore": 3289555.97
+      "tasks": 875,
+      "budget_estimate_crore": 3375555.97
     }
   }
 }

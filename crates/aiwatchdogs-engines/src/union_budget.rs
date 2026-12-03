@@ -284,6 +284,8 @@ pub struct SbeRow {
     pub number: Option<String>,
     pub major_head: Option<String>,
     pub values: Option<[Option<f64>; VALUES_PER_ROW]>,
+    pub indent: usize,
+    pub after_blank: bool,
 }
 
 impl SbeRow {
@@ -415,6 +417,8 @@ fn row_from_segment(
     label_tokens: &[String],
     value_tokens: Option<&[String]>,
     by_major_head: bool,
+    indent: usize,
+    after_blank: bool,
 ) -> SbeRow {
     let mut tokens: Vec<&str> = label_tokens.iter().map(String::as_str).collect();
     let mut number: Option<String> = None;
@@ -460,6 +464,8 @@ fn row_from_segment(
         number,
         major_head,
         values,
+        indent,
+        after_blank,
     }
 }
 
@@ -473,11 +479,16 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
     let mut await_department = false;
 
     for (&page, raw_page) in pages {
+        let mut saw_blank = false;
         for raw_line in raw_page.lines() {
             let line = raw_line.trim();
             if line.is_empty() {
+                saw_blank = true;
                 continue;
             }
+            let indent = raw_line.chars().take_while(|c| *c == ' ').count();
+            let after_blank = saw_blank;
+            saw_blank = false;
             if doc.budget.is_empty() {
                 if let Some(caps) = BUDGET_TITLE_RE.captures(line) {
                     if let Some(y) = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok()) {
@@ -541,13 +552,16 @@ pub fn parse_statement(pages: &BTreeMap<i64, String>) -> SbeDocument {
                 }
             }
             let by_major_head = doc.subcolumns == Some(SUBCOLUMNS_OLD);
-            for (label_tokens, value_tokens) in split_segments(line) {
+            for (seg_idx, (label_tokens, value_tokens)) in split_segments(line).into_iter().enumerate()
+            {
                 let row = row_from_segment(
                     page,
                     order,
                     &label_tokens,
                     value_tokens.as_deref(),
                     by_major_head,
+                    if seg_idx == 0 { indent } else { 0 },
+                    seg_idx == 0 && after_blank,
                 );
                 if doc.periods.is_some() && doc.table_end.is_none() {
                     if doc.table_start.is_none() && (row.number.is_some() || row.has_values()) {
@@ -652,6 +666,21 @@ fn read_line_block(head: &SbeRow, block: &[&SbeRow]) -> Option<LineReading> {
         let label = row.label.trim();
         if !row.has_values() {
             if !figure_rows.is_empty() {
+                // Layout-preserving PDF extractors (e.g. `pdftotext -layout`) place figures on
+                // the first wrapped line and indent continuation label lines immediately below it.
+                if head.has_values()
+                    && figure_rows.len() == 1
+                    && row.page == head.page
+                    && !row.after_blank
+                    && row.indent > head.indent
+                    && !label.is_empty()
+                    && !TOTAL_LABEL_RE.is_match(label)
+                    && !GRAND_TOTAL_RE.is_match(label)
+                    && !PART_LABELS.contains(&label.to_ascii_lowercase().as_str())
+                {
+                    name_parts.push(label);
+                    continue;
+                }
                 break;
             }
             if !label.is_empty() {
@@ -1823,5 +1852,133 @@ mod tests {
         let out_exact = run_ub1(&[r1, r2], &ctx_exact).expect("run_ub1 exact");
         assert_eq!(out_exact.leads.len(), 0);
         assert_eq!(out_exact.cleared_count, 2);
+    }
+
+    #[test]
+    fn layout_wrapped_continuation_lines_preserved_without_swallowing_section_headers() {
+        let layout_page = [
+            "                                Notes on Demands for Grants, 2024-2025          299",
+            "                            MINISTRY OF RURAL DEVELOPMENT",
+            "                                    DEMAND NO. 87",
+            "                            Department of Rural Development",
+            "                                                                      (In ` crores)",
+            "                     Actual 2022-2023   Budget 2023-2024   Revised 2023-2024   Budget 2024-2025",
+            "               Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "A. The Budget allocations, net of recoveries, are given below:",
+            "",
+            "Establishment Expenditure of the Centre",
+            "         1.   Secretariat                                     85.60 ... 85.60 60.50 3.52 64.02 93.26 3.64 96.90 101.54 4.14 105.68",
+            "",
+            "Central Sector Schemes/Projects",
+            "         2.   Management Support to Rural Development        125.56 ... 125.56 113.49 ... 113.49 100.00 ... 100.00 153.00 ... 153.00",
+            "              Programs and Strengthening of District Planning",
+            "              Process",
+            "         3.   Grants to NIRD                                  75.80 ... 75.80 ... ... ... ... ... ... 97.53 ... 97.53",
+            "Total-Central Sector Schemes/Projects                        201.36 ... 201.36 113.49 ... 113.49 100.00 ... 100.00 250.53 ... 250.53",
+            "",
+            "Other Central Sector Expenditure",
+            "         4.   National Institute of Rural Development and     ... ... ... 115.00 ... 115.00 91.38 ... 91.38 10.84 ... 10.84",
+            "              Panchayati Raj, Hyderabad",
+            "Others",
+            "         5.   Recoveries                                      -8.21 ... -8.21 ... ... ... ... ... ... ... ... ...",
+            "Grand Total                                                  278.75 ... 278.75 288.99 3.52 292.51 284.64 3.64 288.28 363.91 4.14 368.05",
+        ]
+        .join("\n");
+        let mut pages = BTreeMap::new();
+        pages.insert(1, layout_page);
+        let doc = parse_statement(&pages);
+        let by_num: HashMap<String, LineReading> = numbered_lines(&doc)
+            .into_iter()
+            .map(|r| (r.number.clone(), r))
+            .collect();
+        assert_eq!(by_num["1"].name, "Secretariat");
+        assert_eq!(
+            by_num["2"].name,
+            "Management Support to Rural Development Programs and Strengthening of District Planning Process"
+        );
+        assert_eq!(
+            by_num["4"].name,
+            "National Institute of Rural Development and Panchayati Raj, Hyderabad"
+        );
+    }
+
+    #[test]
+    fn issue_47_recoveries_excluded_and_missing_counterpart_unevaluable() {
+        let est = [
+            "Notes on Demands for Grants, 2024-2025 1",
+            "MINISTRY OF JAL SHAKTI",
+            "DEMAND NO. 62",
+            "Department of Water Resources",
+            "(In ` crores)",
+            "Actual 2022-2023 Budget 2023-2024 Revised 2023-2024 Budget 2024-2025",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "19. National Ganga Plan",
+            "19.01 Programme Component 1000.00 ... 1000.00 4000.00 ... 4000.00 2400.00 ... 2400.00 3500.00 ... 3500.00",
+            "8. National Coastal Mission",
+            "8.01 Core Component 10.00 ... 10.00 100.00 ... 100.00 4.00 ... 4.00 50.00 ... 50.00",
+            "8.02 EAP Component 5.00 ... 5.00 95.00 ... 95.00 ... ... ... 10.00 ... 10.00",
+            "Grand Total 1015.00 ... 1015.00 4195.00 ... 4195.00 2404.00 ... 2404.00 3560.00 ... 3560.00",
+        ]
+        .join("\n");
+        let act = [
+            "Notes on Demands for Grants, 2025-2026 1",
+            "MINISTRY OF JAL SHAKTI",
+            "DEMAND NO. 62",
+            "Department of Water Resources",
+            "(In ` crores)",
+            "Actual 2023-2024 Budget 2024-2025 Revised 2024-2025 Budget 2025-2026",
+            "Revenue Capital Total Revenue Capital Total Revenue Capital Total Revenue Capital Total",
+            "20. National Ganga Plan",
+            "20.01 Programme Component 2396.10 ... 2396.10 3500.00 ... 3500.00 2600.00 ... 2600.00 3400.00 ... 3400.00",
+            "20.05 Recoveries -473.78 ... -473.78 ... ... ... ... ... ... ... ... ...",
+            "8. National Coastal Mission",
+            "8.01 Core Component 16.38 ... 16.38 50.00 ... 50.00 10.00 ... 10.00 40.00 ... 40.00",
+            "Grand Total 1938.70 ... 1938.70 3550.00 ... 3550.00 2610.00 ... 2610.00 3440.00 ... 3440.00",
+        ]
+        .join("\n");
+        let r1: Record = serde_json::from_value(json!({"page": 1, "raw_text": est, "document": "primary"})).expect("r1");
+        let r2: Record = serde_json::from_value(json!({"page": 1, "raw_text": act, "document": "secondary"})).expect("r2");
+        let ctx: Context = serde_json::from_value(json!({
+            "retrieval_url": "https://www.indiabudget.gov.in/budget2024-25/doc/eb/sbe62.pdf",
+            "expected_sha256": "a".repeat(64),
+            "secondary_url": "https://www.indiabudget.gov.in/budget2025-26/doc/eb/sbe62.pdf",
+            "secondary_expected_sha256": "b".repeat(64),
+            "union_budget": {
+                "financial_year": "2023-24",
+                "estimates_document": {"budget": "2024-25", "demand_no": 62},
+                "actuals_document": {"budget": "2025-26", "demand_no": 62},
+                "lines": [
+                    {
+                        "key": "19.01",
+                        "name": "National Ganga Plan",
+                        "estimates": [{"number": "19.01", "name": "National Ganga Plan > Programme Component"}],
+                        "actuals": [
+                            {"number": "20.01", "name": "National Ganga Plan > Programme Component"},
+                            {"number": "20.05", "name": "National Ganga Plan > Recoveries"}
+                        ],
+                        "link": "name+figure"
+                    },
+                    {
+                        "key": "8.01",
+                        "name": "National Coastal Mission",
+                        "estimates": [
+                            {"number": "8.01", "name": "National Coastal Mission > Core Component"},
+                            {"number": "8.02", "name": "National Coastal Mission > EAP Component"}
+                        ],
+                        "actuals": [{"number": "8.01", "name": "National Coastal Mission > Core Component"}],
+                        "link": "name+figure"
+                    }
+                ]
+            }
+        }))
+        .expect("ctx");
+
+        let out = run_ub1(&[r1, r2], &ctx).expect("run_ub1");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.unevaluable_count, 1);
+        // Gross actual 2396.10 vs BE 4000.00 -> shortfall 1603.90 cr (40.1%), NOT 2077.68 cr
+        assert!((out.leads[0].monetary_exposure_inr - 1603.90 * CRORE).abs() < 10.0);
+        // Audited total includes ONLY National Ganga Plan (4000 cr), excluding unevaluable Coastal Mission (195 cr)
+        assert!((out.monetary_audited_inr - 4000.0 * CRORE).abs() < 10.0);
     }
 }
