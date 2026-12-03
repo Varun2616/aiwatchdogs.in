@@ -107,7 +107,7 @@ jobs:
 
           BASE="http://127.0.0.1:18001"
           READY=0
-          for i in $(seq 1 120); do
+          for _ in $(seq 1 120); do
             if HEALTH="$(curl -fsS "${BASE}/health" 2>/dev/null)"; then
               if printf '%s' "$HEALTH" | grep -q '"db_ok":true' && printf '%s' "$HEALTH" | grep -q '"backend":"postgres"'; then
                 READY=1
@@ -545,7 +545,7 @@ jobs:
             -e AIWATCHDOGS_VOTE_SALT=ci-smoke-vote-salt-0123456789abcdef \
             aiwatchdogs-hub:ci
           trap 'docker logs awd-ci-hub || true; docker rm -fv awd-ci-hub || true' EXIT
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:18000/health | grep -q '"db_ok":true'; then
               JOIN_SH="$(curl -fsS http://127.0.0.1:18000/join.sh)"
               test -n "$JOIN_SH"
@@ -578,7 +578,7 @@ jobs:
             -e AIWATCHDOGS_VOTE_SALT=ci-smoke-vote-salt-0123456789abcdef \
             aiwatchdogs-hub:vercel-ci
           trap 'docker logs awd-ci-vercel || true; docker rm -fv awd-ci-vercel || true' EXIT
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:18080/health | grep -q '"db_ok":true'; then
               JOIN_SH="$(curl -fsS http://127.0.0.1:18080/join.sh)"
               test -n "$JOIN_SH"
