@@ -6,9 +6,11 @@ each of the 32 audited UB1 corrections to `POST /api/admin/findings/{id}/correct
 
 Safety defaults:
 - Runs in `--dry-run` mode unless `--apply` is explicitly passed.
-- Requires `AIWATCHDOGS_ADMIN_SECRET` (>= 16 chars) in the environment for `--apply`.
-- Idempotent: queries `/api/findings/{id}` before posting and skips findings that
-  already carry a `UB1-2026.11-v2 (Issue #47)` correction record.
+- Requires `--i-understand`, `AIWATCHDOGS_ALLOW_DESTRUCTIVE=1`, and
+  `AIWATCHDOGS_ADMIN_SECRET` (>= 16 chars) in the environment for `--apply`.
+- Idempotent: queries `/api/findings/{id}` before posting and skips findings only
+  when both the `UB1-2026.11-v2 (Issue #47)` correction record AND the revised
+  title/summary/canonical UB1 metrics are already converged on the Hub.
 """
 
 from __future__ import annotations
@@ -16,7 +18,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -27,6 +31,7 @@ from pathlib import Path
 MARKER = "UB1-2026.11-v2 (Issue #47)"
 ALLOWED_ACTIONS = {"revise_figures", "below_threshold", "unevaluable"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+SHORTFALL_PCT_TITLE_RE = re.compile(r"was\s+\d+(?:\.\d+)?%\s+below\s+the\s+budget\s+estimate")
 
 
 def validate_hub_url(hub_url: str, allow_insecure_http: bool = False) -> str:
@@ -61,7 +66,42 @@ def load_manifest_evidence(manifest_path: Path) -> dict[str, str]:
     return evidence
 
 
-def build_payload(row: dict[str, str], evidence_url: str | None, reviewer: str) -> dict[str, object]:
+def load_published_titles(published_path: Path) -> dict[str, str]:
+    titles: dict[str, str] = {}
+    if not published_path.exists():
+        return titles
+    with published_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            fid = rec.get("id") or rec.get("finding_id")
+            title = (rec.get("title") or "").strip()
+            if fid and title:
+                titles[str(fid)] = title
+    return titles
+
+
+def compute_revised_title(original_title: str | None, fy: str, line: str, v2_pct: str) -> str:
+    pct_display = f"{float(v2_pct):.1f}%"
+    if original_title:
+        revised, count = SHORTFALL_PCT_TITLE_RE.subn(
+            f"was {pct_display} below the budget estimate",
+            original_title,
+            count=1,
+        )
+        if count == 1:
+            return revised
+    return f"Union Budget {fy} line {line}: actual expenditure was {pct_display} below the budget estimate"
+
+
+def build_payload(
+    row: dict[str, str],
+    evidence_url: str | None,
+    reviewer: str,
+    original_title: str | None = None,
+) -> dict[str, object]:
     action = (row.get("action") or "").strip()
     fy = (row.get("fiscal_year") or "").strip()
     line = (row.get("line") or "").strip()
@@ -121,15 +161,19 @@ def build_payload(row: dict[str, str], evidence_url: str | None, reviewer: str) 
         }
 
     if action == "revise_figures":
+        # Send canonical UB1 metric keys matching crates/aiwatchdogs-engines/src/union_budget.rs
+        # and crates/aiwatchdogs-core/src/plain/ub1.rs (A-U2 / D-4). Hub merges these into the
+        # existing anomaly_metrics object so line_key/link/unit/thresholds are preserved.
         updated_metrics: dict[str, object] = {}
         try:
-            updated_metrics["budget_estimate_crore"] = float(v2_be)
-            updated_metrics["revised_estimate_crore"] = float(v2_re)
-            updated_metrics["actual_crore"] = float(v2_act)
-            updated_metrics["unspent_crore"] = float(v2_gap)
+            updated_metrics["budget_estimate"] = float(v2_be)
+            updated_metrics["revised_estimate"] = float(v2_re)
+            updated_metrics["actual"] = float(v2_act)
+            updated_metrics["unspent"] = float(v2_gap)
             updated_metrics["unspent_pct"] = float(v2_pct)
         except ValueError:
             pass
+        updated_title = compute_revised_title(original_title, fy, line, v2_pct)
         payload: dict[str, object] = {
             "correction_type": "correction",
             "new_status": "corrected",
@@ -145,6 +189,7 @@ def build_payload(row: dict[str, str], evidence_url: str | None, reviewer: str) 
                 f"to BE Rs {v2_be} crore / RE Rs {v2_re} crore / actual Rs {v2_act} crore / "
                 f"shortfall Rs {v2_gap} crore ({v2_pct}%)."
             ),
+            "updated_title": updated_title,
             "updated_summary": (
                 f"Union Budget {fy} line {line} (gross accounting under {MARKER}): "
                 f"BE Rs {v2_be} crore, RE Rs {v2_re} crore, Actual Rs {v2_act} crore — "
@@ -159,14 +204,73 @@ def build_payload(row: dict[str, str], evidence_url: str | None, reviewer: str) 
         }
         if updated_metrics:
             payload["updated_anomaly_metrics"] = updated_metrics
-            if "unspent_crore" in updated_metrics:
+            if "unspent" in updated_metrics:
                 payload["updated_monetary_exposure_inr"] = round(float(v2_gap) * 1e7, 2)
         return payload
 
     raise ValueError(f"Unsupported action '{action}' for finding {row.get('finding_id')}")
 
 
-def already_corrected(hub_url: str, finding_id: str) -> bool:
+def finding_matches_payload(data: dict[str, object], expected_payload: dict[str, object] | None) -> bool:
+    has_marker = False
+    for cor in data.get("corrections") or []:
+        if isinstance(cor, dict) and (
+            MARKER in str(cor.get("summary") or "") or MARKER in str(cor.get("details") or "")
+        ):
+            has_marker = True
+            break
+    if not has_marker:
+        return False
+    if not expected_payload:
+        return True
+
+    if str(data.get("status") or "") != str(expected_payload.get("new_status") or ""):
+        return False
+
+    # For figure revisions, also confirm title, summary, canonical UB1 metrics, exposure, and
+    # RTI draft state have actually converged (A-U1 / D-4) instead of skipping stale pre-fix rows.
+    exp_title = expected_payload.get("updated_title")
+    if exp_title and str(data.get("title") or "").strip() != str(exp_title).strip():
+        return False
+
+    exp_summary = expected_payload.get("updated_summary")
+    if exp_summary and str(data.get("summary") or "").strip() != str(exp_summary).strip():
+        return False
+
+    exp_metrics = expected_payload.get("updated_anomaly_metrics")
+    if isinstance(exp_metrics, dict):
+        cur_metrics = data.get("anomaly_metrics")
+        if not isinstance(cur_metrics, dict):
+            return False
+        for k, exp_v in exp_metrics.items():
+            cur_v = cur_metrics.get(k)
+            if isinstance(exp_v, (int, float)):
+                if not isinstance(cur_v, (int, float)) or not math.isclose(
+                    float(cur_v), float(exp_v), rel_tol=1e-6, abs_tol=1e-6
+                ):
+                    return False
+            elif cur_v != exp_v:
+                return False
+
+    exp_exposure = expected_payload.get("updated_monetary_exposure_inr")
+    if isinstance(exp_exposure, (int, float)):
+        cur_exposure = data.get("monetary_exposure_inr")
+        if not isinstance(cur_exposure, (int, float)) or not math.isclose(
+            float(cur_exposure), float(exp_exposure), rel_tol=1e-6, abs_tol=1.0
+        ):
+            return False
+        rti = data.get("rti_draft")
+        if isinstance(rti, dict) and str(rti.get("status") or "") == "editorial_hold":
+            return False
+
+    return True
+
+
+def already_corrected(
+    hub_url: str,
+    finding_id: str,
+    expected_payload: dict[str, object] | None = None,
+) -> bool:
     bust = time.time_ns()
     encoded_id = urllib.parse.quote(finding_id, safe="")
     url = f"{hub_url}/api/findings/{encoded_id}?_={bust}"
@@ -186,10 +290,7 @@ def already_corrected(hub_url: str, finding_id: str) -> bool:
         if exc.code in (403, 404):
             return False
         raise
-    for cor in data.get("corrections") or []:
-        if MARKER in str(cor.get("summary") or "") or MARKER in str(cor.get("details") or ""):
-            return True
-    return False
+    return finding_matches_payload(data, expected_payload)
 
 
 def post_correction(hub_url: str, secret: str, finding_id: str, payload: dict[str, object]) -> dict[str, object]:
@@ -210,13 +311,18 @@ def post_correction(hub_url: str, secret: str, finding_id: str, payload: dict[st
         return json.loads(resp.read().decode("utf-8"))
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Apply Issue #47 UB1-2026.11-v2 editorial corrections.")
     parser.add_argument("--hub-url", default="https://aiwatchdogs.in", help="Target hub base URL")
     parser.add_argument("--reviewed-by", default="editorial-desk", help="Reviewer handle/label")
     parser.add_argument("--finding-id", action="append", default=[], help="Optional subset of finding IDs")
     parser.add_argument("--apply", action="store_true", help="Actually POST corrections (default is dry-run)")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--i-understand",
+        action="store_true",
+        help="Explicit destructive guardrail confirmation required alongside --apply and AIWATCHDOGS_ALLOW_DESTRUCTIVE=1",
+    )
+    args = parser.parse_args(argv)
 
     try:
         hub_url = validate_hub_url(args.hub_url)
@@ -227,6 +333,7 @@ def main() -> int:
     here = Path(__file__).resolve().parent
     csv_path = here / "financial_changes.csv"
     evidence_map = load_manifest_evidence(here / "manifest.jsonl")
+    title_map = load_published_titles(here / "published.jsonl")
 
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
@@ -252,9 +359,23 @@ def main() -> int:
         if action not in ALLOWED_ACTIONS:
             print(f"ERROR: row {idx} ({fid}) has unsupported action '{action}'.", file=sys.stderr)
             return 2
-        payload = build_payload(row, evidence_map.get(fid), args.reviewed_by)
+        payload = build_payload(row, evidence_map.get(fid), args.reviewed_by, title_map.get(fid))
         counts[action] += 1
         prepared.append((fid, action, payload))
+
+    if args.apply:
+        if not args.i_understand:
+            print(
+                "ERROR: --apply triggers retractions/clawbacks and requires --i-understand.",
+                file=sys.stderr,
+            )
+            return 2
+        if os.environ.get("AIWATCHDOGS_ALLOW_DESTRUCTIVE", "").strip() != "1":
+            print(
+                "ERROR: --apply requires AIWATCHDOGS_ALLOW_DESTRUCTIVE=1 in environment.",
+                file=sys.stderr,
+            )
+            return 2
 
     secret = os.environ.get("AIWATCHDOGS_ADMIN_SECRET", "").strip()
     if args.apply and len(secret) < 16:
@@ -270,8 +391,8 @@ def main() -> int:
             continue
 
         try:
-            if already_corrected(hub_url, fid):
-                print(f"[SKIP] {fid}: already has a {MARKER} correction")
+            if already_corrected(hub_url, fid, payload):
+                print(f"[SKIP] {fid}: already converged with {MARKER} correction")
                 skipped += 1
                 continue
             res = post_correction(hub_url, secret, fid, payload)

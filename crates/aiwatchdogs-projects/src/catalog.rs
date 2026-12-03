@@ -34,6 +34,15 @@ pub const SOVEREIGN_LIES_PROJECT_SLUG: &str = "sovereign-lies";
 pub const AUDITING_GOVERNMENT_EXAMS_PROJECT_SLUG: &str = "auditing-government-exams";
 pub const INNOCENT_BUT_LOCKED_UP_PROJECT_SLUG: &str = "innocent-but-locked-up";
 
+/// Canonical slug-to-code lookup backed by [`CANONICAL_PROJECT_CODES`] (B-ARCH-9).
+pub fn canonical_project_code(slug: &str) -> Option<&'static str> {
+    let norm = slug.trim();
+    CANONICAL_PROJECT_CODES
+        .iter()
+        .find(|&&(s, _)| s.eq_ignore_ascii_case(norm))
+        .map(|&(_, code)| code)
+}
+
 pub const TRUST_ANCHOR_REPO_URL: &str = "https://github.com/aiwatchdogsindia/aiwatchdogs.in";
 
 const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1"];
@@ -192,27 +201,46 @@ pub struct ProjectHeader {
     pub task_count: usize,
 }
 
+/// Fallible directory scanner that returns `Err` whenever `projects_dir` cannot be read or any
+/// directory entry fails I/O, rather than silently returning an empty catalog (D-79).
+pub fn try_project_paths(projects_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if !projects_dir.is_dir() {
+        return Err(format!(
+            "Projects directory does not exist or is not a directory: {}",
+            projects_dir.display()
+        ));
+    }
+    let entries = fs::read_dir(projects_dir).map_err(|e| {
+        format!(
+            "Failed to read projects directory '{}': {e}",
+            projects_dir.display()
+        )
+    })?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            format!(
+                "Failed reading entry in projects directory '{}': {e}",
+                projects_dir.display()
+            )
+        })?;
+        let p = entry.path();
+        if p.is_file()
+            && p.extension().is_some_and(|ext| ext == "json")
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| !name.starts_with('_'))
+        {
+            paths.push(p);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 /// Return all sorted `*.json` paths in `projects_dir`, skipping `_`-prefixed templates.
 pub fn project_paths(projects_dir: &Path) -> Vec<PathBuf> {
-    if !projects_dir.is_dir() {
-        return Vec::new();
-    }
-    let Ok(entries) = fs::read_dir(projects_dir) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension().is_some_and(|ext| ext == "json")
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| !name.starts_with('_'))
-        })
-        .collect();
-    paths.sort();
-    paths
+    try_project_paths(projects_dir).unwrap_or_default()
 }
 
 /// Locate the default `projects/` directory from environment variables or current working directory.
@@ -244,22 +272,40 @@ pub fn default_projects_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("projects"))
 }
 
-/// Compute a deterministic SHA-256 fingerprint across all non-template project JSON files on disk.
-pub fn files_fingerprint(projects_dir: &Path) -> String {
+/// Fallible SHA-256 fingerprint across all non-template project JSON files on disk (D-79).
+pub fn try_files_fingerprint(projects_dir: &Path) -> Result<String, String> {
+    let paths = try_project_paths(projects_dir)?;
     let mut buf = Vec::new();
     buf.extend_from_slice(b"files-v2:");
-    for path in project_paths(projects_dir) {
+    for path in paths {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let bytes = fs::read(&path).unwrap_or_default();
+        let bytes = fs::read(&path).map_err(|e| {
+            format!(
+                "Failed reading project manifest '{}' for fingerprint: {e}",
+                path.display()
+            )
+        })?;
         let file_hash = compute_sha256(&bytes);
         buf.extend_from_slice(name.as_bytes());
         buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
         buf.extend_from_slice(file_hash.as_bytes());
     }
-    compute_sha256(&buf)
+    Ok(compute_sha256(&buf))
+}
+
+/// Compute a deterministic SHA-256 fingerprint across all non-template project JSON files on disk.
+pub fn files_fingerprint(projects_dir: &Path) -> String {
+    try_files_fingerprint(projects_dir).unwrap_or_else(|_| compute_sha256(b"files-v2:"))
+}
+
+/// Fallible catalog loader that surfaces unreadable `projects_dir` errors instead of treating an
+/// unreadable directory as an empty catalog (D-79).
+pub fn try_load_projects(projects_dir: &Path) -> Result<CatalogLoadResult, String> {
+    let paths = try_project_paths(projects_dir)?;
+    Ok(load_projects_from_paths(paths))
 }
 
 /// Load and cross-validate every non-template `*.json` file in `projects_dir`.
@@ -269,6 +315,10 @@ pub fn files_fingerprint(projects_dir: &Path) -> String {
 /// valid project, and valid-vs-valid conflicts are reported on BOTH conflicting owners.
 pub fn load_projects(projects_dir: &Path) -> CatalogLoadResult {
     let paths = project_paths(projects_dir);
+    load_projects_from_paths(paths)
+}
+
+fn load_projects_from_paths(paths: Vec<PathBuf>) -> CatalogLoadResult {
     let mut all_present_stems: Vec<String> = Vec::with_capacity(paths.len());
     let mut files: Vec<ProjectFile> = Vec::with_capacity(paths.len());
 

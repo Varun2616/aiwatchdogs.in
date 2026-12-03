@@ -39,6 +39,10 @@ pub struct UsageReport {
     )]
     pub cached_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
@@ -57,15 +61,27 @@ pub struct UsageReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Map<String, Value>>,
 }
 
 impl UsageReport {
+    /// Normalize `source` (`"coding_agent"` -> `"agent"`, `"engine"` -> `"engine"`).
+    pub fn normalized_layer_name(&self) -> &'static str {
+        match self.source.as_deref().map(str::trim) {
+            Some("engine") => "engine",
+            _ => "agent",
+        }
+    }
+
     /// Validate non-negative bounds and require at least one reported figure.
     pub fn validate(&self) -> Result<(), String> {
         let has_any = self.input_tokens.is_some()
             || self.output_tokens.is_some()
             || self.cached_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.cache_write_tokens.is_some()
             || self.estimated_tokens.is_some()
             || self.cost_usd.is_some()
             || self.iterations.is_some()
@@ -81,6 +97,8 @@ impl UsageReport {
             ("input_tokens", self.input_tokens),
             ("output_tokens", self.output_tokens),
             ("cached_tokens", self.cached_tokens),
+            ("cache_read_tokens", self.cache_read_tokens),
+            ("cache_write_tokens", self.cache_write_tokens),
             ("estimated_tokens", self.estimated_tokens),
         ] {
             if let Some(v) = val {
@@ -112,8 +130,11 @@ impl UsageReport {
             }
         }
         if let Some(src) = &self.source {
-            if src != "agent" && src != "engine" {
-                return Err(format!("source must be 'agent' or 'engine' (got '{src}')."));
+            let clean = src.trim();
+            if clean != "agent" && clean != "coding_agent" && clean != "engine" {
+                return Err(format!(
+                    "source must be 'agent', 'coding_agent', or 'engine' (got '{src}')."
+                ));
             }
         }
         Ok(())
@@ -143,6 +164,8 @@ impl UsageReport {
                 input_tokens: split_opt(self.input_tokens, i),
                 output_tokens: split_opt(self.output_tokens, i),
                 cached_tokens: split_opt(self.cached_tokens, i),
+                cache_read_tokens: split_opt(self.cache_read_tokens, i),
+                cache_write_tokens: split_opt(self.cache_write_tokens, i),
                 estimated_tokens: split_opt(self.estimated_tokens, i),
                 cost_usd: self.cost_usd.map(|c| c / (n as f64)),
                 iterations: split_opt(self.iterations, i),
@@ -152,6 +175,7 @@ impl UsageReport {
                 provider: self.provider.clone(),
                 model: self.model.clone(),
                 source: self.source.clone(),
+                work_type: self.work_type.clone(),
                 layers: self.layers.clone(),
             });
         }
@@ -164,11 +188,31 @@ impl UsageReport {
         if let Some(v) = self.input_tokens {
             map.insert("input_tokens".into(), Value::Number(v.into()));
         }
-        if let Some(v) = self.cached_tokens {
+        let eff_cached = self.cached_tokens.or_else(|| {
+            match (self.cache_read_tokens, self.cache_write_tokens) {
+                (None, None) => None,
+                (r, w) => Some(r.unwrap_or(0).saturating_add(w.unwrap_or(0))),
+            }
+        });
+        if let Some(v) = eff_cached {
             map.insert("cached_input_tokens".into(), Value::Number(v.into()));
+        }
+        if let Some(v) = self.cache_read_tokens {
+            map.insert("cache_read_tokens".into(), Value::Number(v.into()));
+        }
+        if let Some(v) = self.cache_write_tokens {
+            map.insert("cache_write_tokens".into(), Value::Number(v.into()));
         }
         if let Some(v) = self.output_tokens {
             map.insert("output_tokens".into(), Value::Number(v.into()));
+        }
+        if let Some(v) = self.estimated_tokens {
+            map.insert("estimated_tokens".into(), Value::Number(v.into()));
+        }
+        if let Some(v) = self.cost_usd {
+            if let Some(n) = serde_json::Number::from_f64(v) {
+                map.insert("cost_usd".into(), Value::Number(n));
+            }
         }
         if let Some(v) = self.iterations {
             map.insert("iterations".into(), Value::Number(v.into()));
@@ -182,7 +226,43 @@ impl UsageReport {
         if let Some(v) = self.split_across {
             map.insert("split_across".into(), Value::Number((v as u64).into()));
         }
+        if let Some(ref v) = self.provider {
+            map.insert("provider".into(), Value::String(v.clone()));
+        }
+        if let Some(ref v) = self.model {
+            map.insert("model".into(), Value::String(v.clone()));
+        }
+        if let Some(ref v) = self.work_type {
+            map.insert("work_type".into(), Value::String(v.clone()));
+        }
         map
+    }
+
+    /// Serialize into canonical layered JSON (`{"agent": {...}}` or `{"engine": {...}}`) while
+    /// preserving any explicit nested `layers`.
+    pub fn to_layered_value(&self) -> Value {
+        let mut root = Map::new();
+        if let Some(ref layers) = self.layers {
+            for (k, v) in layers {
+                if v.is_object() {
+                    let norm_k = if k == "coding_agent" { "agent" } else { k.as_str() };
+                    root.insert(norm_k.to_string(), v.clone());
+                }
+            }
+        }
+        let counts = self.to_counts_map();
+        if !counts.is_empty() {
+            let layer_key = self.normalized_layer_name().to_string();
+            let entry = root
+                .entry(layer_key)
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(obj) = entry.as_object_mut() {
+                for (k, v) in counts {
+                    obj.insert(k, v);
+                }
+            }
+        }
+        Value::Object(root)
     }
 }
 
@@ -217,8 +297,9 @@ pub fn parse_nonneg_int(val: &Value) -> Option<u64> {
     }
 }
 
-/// Sum `input_tokens`, `cached_input_tokens` (or `cached_tokens`), and `output_tokens`
-/// from one usage layer JSON object. Returns `None` if no valid count is present.
+/// Sum `input_tokens`, cached token fields (`cached_input_tokens`/`cached_tokens` or
+/// `cache_read_tokens` + `cache_write_tokens`), and `output_tokens` from one usage layer JSON
+/// object. Returns `None` if no valid count is present.
 pub fn layer_tokens(layer: &Value) -> Option<u64> {
     let obj = layer.as_object()?;
     let mut total: u64 = 0;
@@ -235,6 +316,15 @@ pub fn layer_tokens(layer: &Value) -> Option<u64> {
     {
         total = total.saturating_add(v);
         found = true;
+    } else {
+        if let Some(v) = obj.get("cache_read_tokens").and_then(parse_nonneg_int) {
+            total = total.saturating_add(v);
+            found = true;
+        }
+        if let Some(v) = obj.get("cache_write_tokens").and_then(parse_nonneg_int) {
+            total = total.saturating_add(v);
+            found = true;
+        }
     }
     if let Some(v) = obj.get("output_tokens").and_then(parse_nonneg_int) {
         total = total.saturating_add(v);
@@ -243,11 +333,120 @@ pub fn layer_tokens(layer: &Value) -> Option<u64> {
     found.then_some(total)
 }
 
+/// Normalize an arbitrary usage JSON payload (either layered `{"agent":..,"engine":..}` or flat
+/// `UsageReport` fields) into canonical layered JSON (`{"agent": {...}, "engine": {...}}`).
+pub fn normalize_usage_layers(usage: &Value) -> Value {
+    let Some(obj) = usage.as_object() else {
+        return json!({});
+    };
+    let mut out = Map::new();
+    let has_explicit_layers = obj.get("agent").is_some_and(Value::is_object)
+        || obj.get("coding_agent").is_some_and(Value::is_object)
+        || obj.get("engine").is_some_and(Value::is_object);
+    if let Some(a) = obj
+        .get("agent")
+        .or_else(|| obj.get("coding_agent"))
+        .filter(|v| v.is_object())
+    {
+        out.insert("agent".into(), a.clone());
+    }
+    if let Some(e) = obj.get("engine").filter(|v| v.is_object()) {
+        out.insert("engine".into(), e.clone());
+    }
+    if let Some(nested) = obj.get("layers").and_then(Value::as_object) {
+        for (k, v) in nested {
+            if let Some(vobj) = v.as_object() {
+                let norm_k = if k == "coding_agent" { "agent" } else { k.as_str() };
+                let target = out
+                    .entry(norm_k.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(tobj) = target.as_object_mut() {
+                    for (ik, iv) in vobj {
+                        tobj.insert(ik.clone(), iv.clone());
+                    }
+                }
+            }
+        }
+    }
+    if !has_explicit_layers {
+        let mut flat = Map::new();
+        for key in [
+            "input_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "cached_input_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "estimated_tokens",
+            "cost_usd",
+            "iterations",
+            "tool_calls",
+            "duration_seconds",
+            "split_across",
+            "provider",
+            "model",
+            "work_type",
+        ] {
+            if let Some(v) = obj.get(key) {
+                if !v.is_null() {
+                    flat.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        if !flat.is_empty() {
+            let layer_key = match obj.get("source").and_then(Value::as_str).map(str::trim) {
+                Some("engine") => "engine",
+                _ => "agent",
+            };
+            let target = out
+                .entry(layer_key.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(tobj) = target.as_object_mut() {
+                for (k, v) in flat {
+                    tobj.insert(k, v);
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// Merge an incoming usage JSON payload into an existing persisted usage JSON object without
+/// overwriting previously recorded measurements from other layers or omitted fields.
+pub fn merge_usage_layers(existing: &Value, incoming: &Value) -> Value {
+    let mut base = match normalize_usage_layers(existing) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    let inc = match normalize_usage_layers(incoming) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    for (layer_key, layer_val) in inc {
+        if let Some(inc_obj) = layer_val.as_object() {
+            let entry = base
+                .entry(layer_key)
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(dst_obj) = entry.as_object_mut() {
+                for (k, v) in inc_obj {
+                    if !v.is_null() {
+                        dst_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    Value::Object(base)
+}
+
 /// Reported tokens for a task, or `None` when no coding agent or paid model usage is known.
 ///
+/// Accepts both canonical layered usage (`{"agent": {...}, "engine": {...}}`) and flat
+/// `UsageReport` payloads (`{"input_tokens": ..., "output_tokens": ...}`).
 /// A code-only engine check (`0` tokens) with no `agent` layer returns `None` rather than `0`.
 pub fn tokens_used(usage: &Value) -> Option<u64> {
-    let obj = usage.as_object()?;
+    let norm = normalize_usage_layers(usage);
+    let obj = norm.as_object()?;
     let agent = obj.get("agent").and_then(layer_tokens);
     let engine = obj.get("engine").and_then(layer_tokens);
     match agent {
@@ -260,7 +459,10 @@ fn seconds_between(start: &str, end: &str) -> Option<u64> {
     let a = DateTime::parse_from_rfc3339(start).ok()?;
     let b = DateTime::parse_from_rfc3339(end).ok()?;
     let diff = (b - a).num_seconds();
-    Some(diff.max(0) as u64)
+    if diff < 0 {
+        return None;
+    }
+    Some(diff as u64)
 }
 
 /// Build the public usage block for a completed task (or `None` when not completed).
@@ -271,8 +473,9 @@ pub fn public_usage(
     attempts: u32,
 ) -> Option<Value> {
     let completed = completed_at.filter(|s| !s.trim().is_empty())?;
+    let norm = normalize_usage_layers(usage);
     let empty_obj = Value::Object(Map::new());
-    let data = if usage.is_object() { usage } else { &empty_obj };
+    let data = if norm.is_object() { &norm } else { &empty_obj };
     let agent = data
         .get("agent")
         .filter(|v| v.is_object())
@@ -448,5 +651,55 @@ mod tests {
         assert_eq!(summary2.tokens_used, None);
         assert_eq!(summary2.completed_tasks, 1);
         assert_eq!(summary2.reported_tasks, 0);
+    }
+
+    #[test]
+    fn d72_d73_b_bug_17_cli_fields_flat_tokens_merge_and_inverted_clock() {
+        // D-72: Accept work_type, cache_read_tokens, cache_write_tokens, and source = "coding_agent"
+        let raw = json!({
+            "source": "coding_agent",
+            "work_type": "extract_data",
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "cache_read_tokens": 500,
+            "cache_write_tokens": 100,
+            "iterations": 3,
+            "tool_calls": 4,
+            "duration_seconds": 12
+        });
+        let report: UsageReport = serde_json::from_value(raw).expect("parse CLI usage payload");
+        let layered = report.to_layered_value();
+        assert!(layered.get("agent").is_some(), "coding_agent must normalize to agent layer");
+        assert_eq!(layered["agent"]["cached_input_tokens"], json!(600));
+        assert_eq!(tokens_used(&layered), Some(2100));
+
+        // D-73: tokens_used handles BOTH flat and layered usage payloads
+        let flat = json!({"input_tokens": 400, "output_tokens": 100});
+        assert_eq!(tokens_used(&flat), Some(500));
+        let engine_layer = json!({"engine": {"input_tokens": 50, "output_tokens": 25}});
+        let merged = merge_usage_layers(&engine_layer, &layered);
+        assert_eq!(tokens_used(&merged), Some(2175));
+        assert!(merged.get("agent").is_some() && merged.get("engine").is_some());
+
+        // B-BUG-17: Inverted timestamps (end < start) must return None, never 0!
+        let pub_inv = public_usage(
+            &layered,
+            Some("2026-12-03T12:00:00Z"),
+            Some("2026-12-03T11:55:00Z"),
+            1,
+        )
+        .expect("public_usage");
+        assert!(
+            pub_inv["hub_seconds"].is_null(),
+            "inverted lease_started_at > completed_at must set hub_seconds to null (not 0): {pub_inv}"
+        );
+        let pub_ok = public_usage(
+            &layered,
+            Some("2026-12-03T11:55:00Z"),
+            Some("2026-12-03T12:00:00Z"),
+            1,
+        )
+        .expect("public_usage ok");
+        assert_eq!(pub_ok["hub_seconds"], json!(300));
     }
 }

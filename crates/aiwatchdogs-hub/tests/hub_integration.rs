@@ -6,8 +6,45 @@ use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
 use tower::ServiceExt;
+
+/// B-TEST-4: Serialize and restore process-global environment mutations across hub integration tests.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    saved: Vec<(String, Option<String>)>,
+}
+
+impl EnvGuard {
+    fn lock() -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            _lock: lock,
+            saved: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, key: &str, val: &str) {
+        if !self.saved.iter().any(|(k, _)| k == key) {
+            self.saved.push((key.to_string(), std::env::var(key).ok()));
+        }
+        std::env::set_var(key, val);
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.drain(..).rev() {
+            match prev {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
+    }
+}
 
 fn repo_projects_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -210,16 +247,33 @@ async fn health_security_headers_and_cors() {
 }
 
 #[tokio::test]
-async fn syncs_all_29_real_projects_and_serves_brief_and_discovery() {
+async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
     let pdir = repo_projects_dir();
     assert!(pdir.is_dir(), "expected real projects/ dir");
+    // B-TEST-5: Derive expected active project count dynamically from disk rather than hardcoding 29.
+    let expected_projects = aiwatchdogs_projects::try_project_paths(&pdir)
+        .expect("project manifest paths")
+        .len();
+    assert!(expected_projects >= 1, "expected at least one project manifest");
     let tmp = TempDir::new().expect("tempdir");
     let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
 
     let (st, _, missions_body) = get_json(&app, "/api/missions").await;
     assert_eq!(st, StatusCode::OK);
     let missions = missions_body["missions"].as_array().expect("missions array");
-    assert_eq!(missions.len(), 29, "All 29 active checked-in projects must sync");
+    assert_eq!(
+        missions.len(),
+        expected_projects,
+        "All {expected_projects} active checked-in projects must sync"
+    );
+
+    // D-59: Fresh install must immediately populate /api/sources from manifest sources.
+    let (st_src, _, sources_body) = get_json(&app, "/api/sources").await;
+    assert_eq!(st_src, StatusCode::OK);
+    assert!(
+        sources_body["total"].as_i64().unwrap_or(0) > 0,
+        "GET /api/sources must be populated after catalog sync: {sources_body}"
+    );
 
     let (st_h, _, head_body) = get_json(&app, "/api/head").await;
     assert_eq!(st_h, StatusCode::OK);
@@ -231,7 +285,7 @@ async fn syncs_all_29_real_projects_and_serves_brief_and_discovery() {
     assert!(detail_body["tasks_total"].as_i64().unwrap_or(0) > 0);
     assert!(detail_body["tasks"].as_array().map(Vec::len).unwrap_or(0) <= 5);
 
-    // /brief.md renders live dynamic project count (29) + UB1 count
+    // /brief.md renders live dynamic project count + UB1 count
     let req_brief = Request::builder()
         .method(Method::GET)
         .uri("/brief.md")
@@ -244,9 +298,11 @@ async fn syncs_all_29_real_projects_and_serves_brief_and_discovery() {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("text/markdown")));
     assert!(h_b.get("x-markdown-tokens").is_some());
+    let expected_heading = format!("({expected_projects} Live Projects)");
+    let expected_queues = format!("all {expected_projects} active queues");
     assert!(
-        brief_text.contains("(29 Live Projects)") && brief_text.contains("all 29 active queues"),
-        "brief.md should show live 29 active projects, got:\n{brief_text}"
+        brief_text.contains(&expected_heading) && brief_text.contains(&expected_queues),
+        "brief.md should show live {expected_projects} active projects, got:\n{brief_text}"
     );
 
     // Discovery & onboarding routes
@@ -522,7 +578,8 @@ async fn crowdsourcecompute_v1_protocol_lifecycle_and_guardrails() {
 
 #[tokio::test]
 async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_clawback() {
-    std::env::set_var("AIWATCHDOGS_ADMIN_SECRET", "test-admin-secret-1234567890abcdef");
+    let mut _env = EnvGuard::lock();
+    _env.set("AIWATCHDOGS_ADMIN_SECRET", "test-admin-secret-1234567890abcdef");
     let tmp = TempDir::new().expect("tempdir");
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");

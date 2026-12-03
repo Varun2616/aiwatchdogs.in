@@ -9,8 +9,8 @@
 use crate::agent_access::is_mcp_http_enabled;
 use crate::db::{utc_now_iso, DbValue};
 use crate::desk::{
-    effective_max_concurrent_leases, task_difficulty, ClaimParams, DeskService,
-    HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL,
+    effective_max_concurrent_leases, is_timestamp_expired, task_difficulty, ClaimFilterOptions,
+    ClaimParams, DeskService, HIDDEN_RELEASE_TASK_SQL, TASK_NOT_QUARANTINED_SQL,
 };
 use crate::router::OptPeerAddr;
 use crate::templates::{normalize_base_url, TRUST_ANCHOR_REPO_URL};
@@ -366,10 +366,8 @@ fn unit_state_for_task_status(raw: &str, lease_expires_at: Option<&str>) -> &'st
     let st = raw.trim().to_ascii_lowercase();
     if st == "claimed" {
         if let Some(exp) = lease_expires_at {
-            let expired = chrono::DateTime::parse_from_rfc3339(exp.trim())
-                .map(|dt| dt.with_timezone(&chrono::Utc) <= chrono::Utc::now())
-                .unwrap_or_else(|_| exp.replace("+00:00", "Z").as_str() <= utc_now_iso().as_str());
-            if expired {
+            // B-BUG-10: Use shared strict multi-format UTC parser (no lexicographic fallback).
+            if is_timestamp_expired(exp, chrono::Utc::now()) {
                 return "open";
             }
         }
@@ -461,12 +459,32 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
         rep.input_tokens = Some(n as u64);
         any = true;
     }
-    if let Some(v) = obj.get("cached_input_tokens").filter(|v| !v.is_null()) {
+    if let Some(v) = obj
+        .get("cached_input_tokens")
+        .or_else(|| obj.get("cached_tokens"))
+        .filter(|v| !v.is_null())
+    {
         let n = parse_non_bool_int(v, "cached_input_tokens")?;
         if n < 0 || (n as u64) > MAX_TOKENS {
             return Err(HubError::unprocessable("usage.cached_input_tokens out of range"));
         }
         rep.cached_tokens = Some(n as u64);
+        any = true;
+    }
+    if let Some(v) = obj.get("cache_read_tokens").filter(|v| !v.is_null()) {
+        let n = parse_non_bool_int(v, "cache_read_tokens")?;
+        if n < 0 || (n as u64) > MAX_TOKENS {
+            return Err(HubError::unprocessable("usage.cache_read_tokens out of range"));
+        }
+        rep.cache_read_tokens = Some(n as u64);
+        any = true;
+    }
+    if let Some(v) = obj.get("cache_write_tokens").filter(|v| !v.is_null()) {
+        let n = parse_non_bool_int(v, "cache_write_tokens")?;
+        if n < 0 || (n as u64) > MAX_TOKENS {
+            return Err(HubError::unprocessable("usage.cache_write_tokens out of range"));
+        }
+        rep.cache_write_tokens = Some(n as u64);
         any = true;
     }
     if let Some(v) = obj.get("output_tokens").filter(|v| !v.is_null()) {
@@ -511,6 +529,14 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
         rep.duration_seconds = Some(f.round() as u64);
         any = true;
     }
+    if let Some(wt) = obj
+        .get("work_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rep.work_type = Some(wt.chars().take(64).collect());
+    }
     if !any {
         return Ok(None);
     }
@@ -525,6 +551,7 @@ fn parse_usage_report(raw: Option<&Value>) -> Result<Option<UsageReport>, HubErr
     } else {
         "agent".to_string()
     });
+    rep.validate().map_err(HubError::unprocessable)?;
     Ok(Some(rep))
 }
 
@@ -895,22 +922,49 @@ async fn v1_register(
             .is_valid_reconnect_token(&handle, existing_tok.as_deref())
             .await;
 
+    // B-ARCH-3: Align registration rate-limit buckets, windows, and env overrides with router.rs!
+    let burst_limit = std::env::var("AIWATCHDOGS_REGISTER_RATE_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(5);
+    let hourly_limit = std::env::var("AIWATCHDOGS_REGISTER_HOURLY_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(12)
+        .max(burst_limit);
+    if let Err(e) = state
+        .desk
+        .check_rate_limit(
+            &format!("agent_register_probe:{rate_ip}"),
+            60_i64.max(burst_limit).max(hourly_limit),
+            60,
+        )
+        .await
+    {
+        return protocol_error_response(e);
+    }
+
     let rl_res = if is_reconnect || is_idem_retry {
         state
             .desk
             .check_rate_limit(&format!("agent_reconnect:{rate_ip}"), 30, 60)
             .await
     } else {
-        state
+        match state
             .desk
-            .check_rate_limits(
-                &[
-                    (&format!("agent_register_burst:{rate_ip}"), 20),
-                    (&format!("agent_register_hour:{rate_ip}"), 60),
-                ],
-                600,
-            )
+            .check_rate_limit(&format!("agent_register_burst:{rate_ip}"), burst_limit, 600)
             .await
+        {
+            Ok(()) => {
+                state
+                    .desk
+                    .check_rate_limit(&format!("agent_register_hour:{rate_ip}"), hourly_limit, 3600)
+                    .await
+            }
+            Err(e) => Err(e),
+        }
     };
     if let Err(e) = rl_res {
         return protocol_error_response(e);
@@ -1099,7 +1153,7 @@ async fn v1_rotate_token(
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) = state
         .desk
-        .check_rate_limit(&format!("rotate:{rate_ip}"), 10, 60)
+        .check_rate_limit(&format!("agent_rotate:{rate_ip}"), 10, 60)
         .await
     {
         return protocol_error_response(e);
@@ -1128,7 +1182,7 @@ async fn v1_revoke_token(
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) = state
         .desk
-        .check_rate_limit(&format!("revoke:{rate_ip}"), 10, 60)
+        .check_rate_limit(&format!("agent_revoke:{rate_ip}"), 10, 60)
         .await
     {
         return protocol_error_response(e);
@@ -1166,6 +1220,8 @@ struct ProtoClaimReq {
     capabilities: Option<Vec<String>>,
     #[serde(default)]
     engine_versions: Option<HashMap<String, String>>,
+    #[serde(default)]
+    allow_legacy_ruleset: bool,
 }
 
 fn default_true() -> bool {
@@ -1275,104 +1331,146 @@ async fn v1_claim(
     let want_extract = kinds.iter().any(|k| k == "extract");
     let want_execute = kinds.iter().any(|k| k == "execute");
 
-    let (eff_mode, eff_types, eff_review_filter, eff_methods, eff_w1, eff_r1, eff_swarm) =
-        if kinds.is_empty() {
-            let mode = if req.prefer_verify { "auto" } else { "investigate" };
-            let r1 = ev_methods.is_empty() || ev_methods.contains("R1") || caps_lower.contains("r1");
-            let swarm = ev_methods.is_empty()
-                || ev_methods.contains("S1")
-                || ev_methods.contains("R1")
-                || ev_methods.contains("X1")
-                || caps_lower.contains("swarm");
-            let w1 = ev_methods.contains("W1")
-                || caps_lower.contains("w1")
-                || (ev_methods.is_empty() && caps_lower.is_empty());
-            let meths = if ev_methods.is_empty() {
-                None
-            } else {
-                Some(ev_methods.into_iter().collect::<Vec<_>>())
-            };
-            (mode.to_string(), None, None, meths, w1, r1, swarm)
+    let (
+        eff_mode,
+        eff_types,
+        eff_review_filter,
+        eff_methods,
+        primary_methods,
+        review_methods,
+        eff_w1,
+        eff_r1,
+        eff_swarm,
+    ) = if kinds.is_empty() {
+        let mode = if req.prefer_verify { "auto" } else { "investigate" };
+        let r1 = ev_methods.is_empty() || ev_methods.contains("R1") || caps_lower.contains("r1");
+        let swarm = ev_methods.is_empty()
+            || ev_methods.contains("S1")
+            || ev_methods.contains("R1")
+            || ev_methods.contains("X1")
+            || caps_lower.contains("swarm");
+        let w1 = ev_methods.contains("W1")
+            || caps_lower.contains("w1")
+            || (ev_methods.is_empty() && caps_lower.is_empty());
+        let meths = if ev_methods.is_empty() {
+            None
         } else {
-            let has_rev = want_verify || want_adj;
-            let has_prim = want_discover || want_extract || want_execute;
-            let mode = if has_rev && !has_prim {
-                "verify"
-            } else if has_prim && !has_rev {
-                "investigate"
-            } else if req.prefer_verify {
-                "auto"
-            } else {
-                "investigate"
-            };
-            let mut ttypes = Vec::new();
-            if has_rev {
-                ttypes.push("peer_verify".to_string());
-            }
-            if has_prim {
-                ttypes.push("anomaly_scan".to_string());
-                ttypes.push("ingest_parse".to_string());
-            }
-            let rfilter = if want_adj && !want_verify {
-                Some("adjudication".to_string())
-            } else if want_verify && !want_adj {
-                Some("verify".to_string())
-            } else {
-                None
-            };
-            let mut allowed_m: HashSet<String> = HashSet::new();
-            if want_discover {
-                allowed_m.insert("S1".to_string());
-            }
-            if want_extract {
-                allowed_m.insert("R1".to_string());
-            }
-            if want_execute || has_rev {
-                for &km in KNOWN_METHODOLOGIES {
-                    if want_execute && (km == "S1" || km == "R1") && !want_discover && !want_extract
-                    {
-                        continue;
-                    }
-                    allowed_m.insert(km.to_string());
+            Some(ev_methods.iter().cloned().collect::<Vec<_>>())
+        };
+        (mode.to_string(), None, None, meths, None, None, w1, r1, swarm)
+    } else {
+        // D-64: Compute primary and review methodology sets separately so combining kinds like
+        // ["verify", "discover"], ["execute", "extract"], or ["verify", "execute"] never leaks
+        // unrequested primary work or blocks peer-verification of S1/R1 findings!
+        let has_rev = want_verify || want_adj;
+        let has_prim = want_discover || want_extract || want_execute;
+        let mode = if has_rev && !has_prim {
+            "verify"
+        } else if has_prim && !has_rev {
+            "investigate"
+        } else if req.prefer_verify {
+            "auto"
+        } else {
+            "investigate"
+        };
+        let mut ttypes = Vec::new();
+        if has_rev {
+            ttypes.push("peer_verify".to_string());
+        }
+        if has_prim {
+            ttypes.push("anomaly_scan".to_string());
+            ttypes.push("ingest_parse".to_string());
+        }
+        let rfilter = if want_adj && !want_verify {
+            Some("adjudication".to_string())
+        } else if want_verify && !want_adj {
+            Some("verify".to_string())
+        } else {
+            None
+        };
+
+        let mut prim_m: HashSet<String> = HashSet::new();
+        if want_discover {
+            prim_m.insert("S1".to_string());
+        }
+        if want_extract {
+            prim_m.insert("R1".to_string());
+        }
+        if want_execute {
+            for &km in KNOWN_METHODOLOGIES {
+                if km != "S1" && km != "R1" {
+                    prim_m.insert(km.to_string());
                 }
             }
-            if !ev_methods.is_empty() {
-                allowed_m.retain(|m| ev_methods.contains(m));
+        }
+        let mut rev_m: HashSet<String> = HashSet::new();
+        if has_rev {
+            for &km in KNOWN_METHODOLOGIES {
+                rev_m.insert(km.to_string());
             }
-            let r1 = allowed_m.contains("R1");
-            let swarm = allowed_m.contains("S1") || allowed_m.contains("R1") || allowed_m.contains("X1");
-            let w1 = allowed_m.contains("W1");
-            (
-                mode.to_string(),
-                Some(ttypes),
-                rfilter,
-                Some(allowed_m.into_iter().collect::<Vec<_>>()),
-                w1,
-                r1,
-                swarm,
-            )
-        };
+        }
+        if !ev_methods.is_empty() {
+            prim_m.retain(|m| ev_methods.contains(m));
+            rev_m.retain(|m| ev_methods.contains(m));
+        }
+
+        let mut union_m: HashSet<String> = prim_m.union(&rev_m).cloned().collect();
+        if union_m.is_empty() && ev_methods.is_empty() {
+            // Preserve non-empty filter behavior cleanly
+            union_m = HashSet::new();
+        }
+        let r1 = want_extract && prim_m.contains("R1");
+        let swarm = (want_discover && prim_m.contains("S1"))
+            || (want_extract && prim_m.contains("R1"))
+            || (want_execute && prim_m.contains("X1"));
+        let w1 = want_execute && prim_m.contains("W1");
+        (
+            mode.to_string(),
+            Some(ttypes),
+            rfilter,
+            Some(union_m.into_iter().collect::<Vec<_>>()),
+            has_prim.then_some(prim_m),
+            has_rev.then_some(rev_m),
+            w1,
+            r1,
+            swarm,
+        )
+    };
+
+    let open_methods_filter: Option<HashSet<String>> = eff_methods
+        .as_ref()
+        .map(|v| v.iter().map(|s| s.to_ascii_uppercase()).collect());
+    let open_types_filter: Option<HashSet<String>> = eff_types
+        .as_ref()
+        .map(|v| v.iter().map(|s| s.to_ascii_lowercase()).collect());
 
     let claimed = match state
         .desk
-        .claim_next_task(ClaimParams {
-            token: tok.clone(),
-            handle: None,
-            mode: Some(eff_mode),
-            preferred_mission: req.project,
-            max_estimated_tokens: req.max_estimated_tokens,
-            website_observations: eff_w1,
-            document_reading: eff_r1,
-            swarm_tasks: eff_swarm,
-            task_id: req.unit_id,
-            request_id: req_id,
-            supported_methodologies: eff_methods,
-            methodology_rulesets: req.engine_versions,
-            max_concurrent_leases: Some(max_concurrent),
-            allowed_task_types: eff_types,
-            review_type_filter: eff_review_filter,
-            difficulties: eff_difficulties,
-        })
+        .claim_next_task_with_options(
+            ClaimParams {
+                token: tok.clone(),
+                handle: None,
+                mode: Some(eff_mode),
+                preferred_mission: req.project,
+                max_estimated_tokens: req.max_estimated_tokens,
+                website_observations: eff_w1,
+                document_reading: eff_r1,
+                swarm_tasks: eff_swarm,
+                task_id: req.unit_id,
+                request_id: req_id,
+                supported_methodologies: eff_methods,
+                methodology_rulesets: req.engine_versions,
+                max_concurrent_leases: Some(max_concurrent),
+                allowed_task_types: eff_types,
+                review_type_filter: eff_review_filter,
+                difficulties: eff_difficulties,
+            },
+            ClaimFilterOptions {
+                primary_methodologies: primary_methods,
+                review_methodologies: review_methods,
+                allow_legacy_ruleset: req.allow_legacy_ruleset,
+            },
+        )
         .await
     {
         Ok(c) => c,
@@ -1380,16 +1478,24 @@ async fn v1_claim(
     };
 
     let Some(claimed) = claimed else {
-        let open_ai = state.desk.count_open_ai_tasks(tok.as_deref()).await;
+        // B-ARCH-2: Report open units matching caller's requested kinds/methods & eligibility.
+        let open_units = state
+            .desk
+            .count_open_tasks_filtered(
+                tok.as_deref(),
+                open_methods_filter.as_ref(),
+                open_types_filter.as_ref(),
+            )
+            .await;
         let mut h = protocol_headers(Some("no-store"));
         h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
-        if let Ok(v) = HeaderValue::from_str(&open_ai.to_string()) {
+        if let Ok(v) = HeaderValue::from_str(&open_units.to_string()) {
             h.insert("x-crowdsourcecompute-open-units", v);
         }
         return (
             StatusCode::OK,
             h,
-            Json(json!({"lease": null, "unit": null, "retry_after_s": 15, "open_units": open_ai})),
+            Json(json!({"lease": null, "unit": null, "retry_after_s": 15, "open_units": open_units})),
         )
             .into_response();
     };
@@ -1476,6 +1582,7 @@ async fn v1_claim(
 
 async fn v1_inspect_lease(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
     Path(lease_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -1484,6 +1591,20 @@ async fn v1_inspect_lease(
         return protocol_error_response(e);
     }
     let tok = extract_protocol_token(&headers);
+    // C-L10: Rate-limit authenticated uncached lease inspection per IP + agent token!
+    let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
+    if let Err(e) = enforce_desk_write_rate_limit(
+        &state.desk,
+        &rate_ip,
+        tok.as_deref(),
+        "lease_inspect",
+        120,
+        300,
+    )
+    .await
+    {
+        return protocol_error_response(e);
+    }
     let authed = match state.desk.authenticate_agent(tok.as_deref(), true).await {
         Ok(Some(a)) => a,
         Ok(None) => return protocol_error_response(HubError::unauthorized("Authentication required")),
@@ -1511,7 +1632,11 @@ async fn v1_inspect_lease(
     }
     let st = row.get_str("status");
     let exp = row.get_opt_str("lease_expires_at");
-    let is_expired = st == "claimed" && exp.as_deref().is_some_and(|e| e <= utc_now_iso().as_str());
+    // B-BUG-10: Use shared strict UTC parser matching unit_state_for_task_status!
+    let is_expired = st == "claimed"
+        && exp
+            .as_deref()
+            .is_some_and(|e| is_timestamp_expired(e, chrono::Utc::now()));
     let is_live = st == "claimed" && !is_expired;
     protocol_json(
         StatusCode::OK,
@@ -1962,7 +2087,7 @@ async fn v1_submit(
 #[derive(Deserialize)]
 struct ProtoReleaseReq {
     reason: String,
-    #[serde(default)]
+    #[serde(default, alias = "note")]
     notes: String,
     #[serde(default)]
     program_sha256: Option<String>,
@@ -2034,6 +2159,7 @@ async fn v1_release(
                 "status": res.get("status").and_then(Value::as_str).unwrap_or("released"),
                 "reason": body.reason,
                 "mapped_reason": mapped,
+                "release_note": res.get("release_note").cloned().unwrap_or(Value::Null),
                 "points_awarded": 0,
             }),
             Some("no-store"),
@@ -2071,6 +2197,12 @@ async fn v1_usage(
     .await
     {
         return protocol_error_response(e);
+    }
+    // D-68 / B-ARCH-3: Enforce the same 1..=20 batch cap as POST /api/desk/usage!
+    if body.unit_ids.is_empty() || body.unit_ids.len() > 20 {
+        return protocol_error_response(HubError::unprocessable(
+            "unit_ids must contain 1..=20 IDs.",
+        ));
     }
     let rep = match parse_usage_report(Some(&body.usage)) {
         Ok(Some(u)) => u,
@@ -2277,12 +2409,13 @@ async fn v1_leaderboard(
     let mapped = match req_win.as_str() {
         "10m" => "10m",
         "1h" | "hour" => "hour",
-        "24h" | "today" => "today",
+        "today" => "today",
+        "24h" => "24h",
         "week" | "7d" => "week",
         "all" | "" => "all",
         _ => {
             return protocol_error_response(HubError::unprocessable(format!(
-                "window '{}' invalid; use one of: 10m, 1h, 24h, week, all",
+                "window '{}' invalid; use one of: 10m, 1h, today, 24h, week, all",
                 q.window
             )));
         }
@@ -2323,6 +2456,10 @@ async fn v1_leaderboard(
             "today" => (
                 c.get("score_today").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
                 c.get("checks_today").or_else(|| c.get("window_checks")).and_then(Value::as_i64).unwrap_or(0),
+            ),
+            "24h" => (
+                c.get("window_score").or_else(|| c.get("score_today")).and_then(Value::as_i64).unwrap_or(0),
+                c.get("window_checks").or_else(|| c.get("checks_today")).and_then(Value::as_i64).unwrap_or(0),
             ),
             "week" => (
                 c.get("score_week").or_else(|| c.get("window_score")).and_then(Value::as_i64).unwrap_or(0),
@@ -2508,4 +2645,540 @@ async fn v1_version_guard_middleware(
         return protocol_error_response(e);
     }
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request};
+    use chrono::Utc;
+    use tower::ServiceExt;
+
+    #[test]
+    fn b_bug_10_unit_state_parses_non_colon_offsets_and_fails_expired_on_corrupt_ts() {
+        let future_utc = (Utc::now() + chrono::Duration::minutes(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let past_utc = (Utc::now() - chrono::Duration::minutes(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert_eq!(unit_state_for_task_status("claimed", Some(&future_utc)), "leased");
+        assert_eq!(unit_state_for_task_status("claimed", Some(&past_utc)), "open");
+
+        // Non-colon IST offset (+0530) in the future must remain leased; past must become open
+        let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+        let future_ist = (Utc::now() + chrono::Duration::minutes(30))
+            .with_timezone(&ist)
+            .format("%Y-%m-%dT%H:%M:%S%z")
+            .to_string();
+        let past_ist = (Utc::now() - chrono::Duration::minutes(30))
+            .with_timezone(&ist)
+            .format("%Y-%m-%dT%H:%M:%S%z")
+            .to_string();
+        assert_eq!(unit_state_for_task_status("claimed", Some(&future_ist)), "leased");
+        assert_eq!(unit_state_for_task_status("claimed", Some(&past_ist)), "open");
+
+        // Corrupt/unparsable timestamp fails expired ("open") instead of broken lexicographic string compare!
+        assert_eq!(unit_state_for_task_status("claimed", Some("not-a-timestamp")), "open");
+        assert_eq!(unit_state_for_task_status("claimed", Some("zzzz-99-99")), "open");
+    }
+
+    #[test]
+    fn d103_a_u3_request_structs_accept_note_alias_and_allow_legacy_ruleset() {
+        let rel: ProtoReleaseReq =
+            serde_json::from_value(json!({"reason": "blocked", "note": "PDF 404"})).unwrap();
+        assert_eq!(rel.notes, "PDF 404");
+
+        let rel2: ProtoReleaseReq =
+            serde_json::from_value(json!({"reason": "blocked", "notes": "Timeout"})).unwrap();
+        assert_eq!(rel2.notes, "Timeout");
+
+        let claim: ProtoClaimReq =
+            serde_json::from_value(json!({"allow_legacy_ruleset": true})).unwrap();
+        assert!(claim.allow_legacy_ruleset);
+    }
+
+    #[tokio::test]
+    async fn d68_d103_c_l10_protocol_usage_cap_release_note_and_inspect_rate_limit() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pdir = tmp.path().join("projects");
+        std::fs::create_dir_all(&pdir).expect("mkdir");
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let commit = "1e12e516748130c15398b2501fb092bfa7413941";
+        let manifest = json!({
+            "slug": "proto-unit-test",
+            "title": "Protocol Unit Test Project",
+            "summary": "Neutral public-record test project.",
+            "posted_by": {"name": "Civic", "handle": "@civic", "url": "https://github.com/aiwatchdogsindia"},
+            "pillar": "budget",
+            "jurisdiction": "Union of India",
+            "authority": "Ministry of Finance",
+            "status": "active",
+            "priority": 1,
+            "methodology_code": "M5",
+            "scope": ["Verify published totals"],
+            "out_of_scope": ["Private data"],
+            "statutory_anchors": ["GFR-2017-R62"],
+            "sources": [{"name": "Union Budget", "publisher": "MoF", "url": "https://www.indiabudget.gov.in/"}],
+            "tasks": [{
+                "id": "proto-unit-t1",
+                "title": "Audit Demand 1",
+                "instructions": "Check totals.",
+                "dataset_key": "proto-unit-ds1",
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 10000,
+                "estimate_basis": "Single table",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/b1.csv"),
+                    "expected_sha256": sha,
+                    "official_publisher": "MoF",
+                    "source_landing_page": "https://www.indiabudget.gov.in/"
+                }
+            }]
+        });
+        std::fs::write(pdir.join("proto-unit-test.json"), manifest.to_string()).unwrap();
+
+        let (app, _state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("proto.db")),
+            database_url: None,
+            projects_dir: Some(pdir),
+            web_dist: None,
+            public_url: Some("https://aiwatchdogs.in".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: true,
+        })
+        .await
+        .expect("create_hub");
+
+        let send = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let st = resp.status();
+                let b = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                (st, v)
+            }
+        };
+
+        let (st_reg, reg) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "handle": "proto_tester",
+                        "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_reg, StatusCode::CREATED, "{reg}");
+        let tok = reg["api_token"].as_str().unwrap().to_string();
+        let auth = format!("Bearer {tok}");
+
+        // D-68: v1/desk/usage rejects >20 unit_ids
+        let many_ids: Vec<String> = (0..21).map(|i| format!("unit-{i}")).collect();
+        let (st_u, u_body) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/usage")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    json!({
+                        "unit_ids": many_ids,
+                        "usage": {"input_tokens": 100, "output_tokens": 20}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_u, StatusCode::UNPROCESSABLE_ENTITY, "{u_body}");
+
+        // D-103: v1/desk/claim + release with `note` alias returns scrubbed `release_note`
+        let (st_cl, cl) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(json!({"project": "proto-unit-test"}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cl, StatusCode::OK, "{cl}");
+        let lease_id = cl["lease"]["lease_id"].as_str().unwrap().to_string();
+
+        let (st_rel, rel) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/desk/leases/{lease_id}/release"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    json!({"reason": "source_unavailable", "note": "Portal HTTP 503"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rel, StatusCode::OK, "{rel}");
+        assert_eq!(rel["release_note"], json!("Portal HTTP 503"));
+
+        // C-L10: v1_inspect_lease enforces rate limiting (120/min per agent -> 429 on #121)
+        let mut got_429 = false;
+        for _ in 0..125 {
+            let (st_i, _) = send(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v1/desk/leases/{lease_id}"))
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            if st_i == StatusCode::TOO_MANY_REQUESTS {
+                got_429 = true;
+                break;
+            }
+        }
+        assert!(got_429, "C-L10: v1_inspect_lease must enforce rate limiting");
+    }
+
+    #[test]
+    fn d72_parse_usage_report_supports_cached_tokens_cache_read_write_and_work_type() {
+        // Cache-read/write-only payload must parse cleanly (not return Ok(None) -> 422)
+        let crw = parse_usage_report(Some(&json!({
+            "source": "coding_agent",
+            "work_type": "extract_data",
+            "cache_read_tokens": 400,
+            "cache_write_tokens": 120
+        })))
+        .expect("parse cache_read/write-only")
+        .expect("must be Some");
+        assert_eq!(crw.cache_read_tokens, Some(400));
+        assert_eq!(crw.cache_write_tokens, Some(120));
+        assert_eq!(crw.work_type.as_deref(), Some("extract_data"));
+        assert_eq!(crw.source.as_deref(), Some("agent"));
+
+        // `cached_tokens` alias parity with `cached_input_tokens`
+        let ct = parse_usage_report(Some(&json!({
+            "input_tokens": 100,
+            "cached_tokens": 250,
+            "output_tokens": 50
+        })))
+        .expect("parse cached_tokens alias")
+        .expect("must be Some");
+        assert_eq!(ct.cached_tokens, Some(250));
+    }
+
+    #[tokio::test]
+    async fn d64_d72_v1_claim_combined_kinds_and_v1_usage_cache_fields() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pdir = tmp.path().join("projects");
+        std::fs::create_dir_all(&pdir).expect("mkdir");
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let commit = "1e12e516748130c15398b2501fb092bfa7413941";
+
+        let m5_manifest = json!({
+            "slug": "k-exec",
+            "title": "Kind Execute Project",
+            "summary": "Neutral public-record execute test project.",
+            "posted_by": {"name": "Civic", "handle": "@civic", "url": "https://github.com/aiwatchdogsindia"},
+            "pillar": "budget",
+            "jurisdiction": "Union of India",
+            "authority": "Ministry of Finance",
+            "status": "active",
+            "priority": 1,
+            "methodology_code": "M5",
+            "scope": ["Verify published totals"],
+            "out_of_scope": ["Private data"],
+            "statutory_anchors": ["GFR-2017-R62"],
+            "sources": [{"name": "Budget", "publisher": "MoF", "url": "https://www.indiabudget.gov.in/"}],
+            "tasks": [
+                {
+                    "id": "k-exec-1",
+                    "title": "Execute Task 1",
+                    "instructions": "Check figures.",
+                    "dataset_key": "k-exec-ds1",
+                    "financial_quantity_type": "budget_and_treasury_expenditure",
+                    "estimated_tokens": 10000,
+                    "estimate_basis": "Single check",
+                    "payload": {
+                        "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/b1.csv"),
+                        "expected_sha256": sha,
+                        "official_publisher": "MoF",
+                        "source_landing_page": "https://www.indiabudget.gov.in/"
+                    }
+                },
+                {
+                    "id": "k-exec-2",
+                    "title": "Execute Task 2",
+                    "instructions": "Check figures.",
+                    "dataset_key": "k-exec-ds2",
+                    "financial_quantity_type": "budget_and_treasury_expenditure",
+                    "estimated_tokens": 10000,
+                    "estimate_basis": "Single check",
+                    "payload": {
+                        "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/b2.csv"),
+                        "expected_sha256": sha,
+                        "official_publisher": "MoF",
+                        "source_landing_page": "https://www.indiabudget.gov.in/"
+                    }
+                }
+            ]
+        });
+        let s1_manifest = json!({
+            "slug": "k-disc",
+            "title": "Kind Discover Project",
+            "summary": "Neutral public-record discovery test project.",
+            "posted_by": {"name": "Civic", "handle": "@civic", "url": "https://github.com/aiwatchdogsindia"},
+            "pillar": "budget",
+            "jurisdiction": "Union of India",
+            "authority": "Ministry of Finance",
+            "status": "active",
+            "priority": 2,
+            "methodology_code": "S1",
+            "scope": ["Discover official PDFs"],
+            "out_of_scope": ["Private data"],
+            "statutory_anchors": ["GFR-2017-R62"],
+            "sources": [{"name": "Budget", "publisher": "MoF", "url": "https://www.indiabudget.gov.in/"}],
+            "tasks": [{
+                "id": "k-disc-1",
+                "type": "find_sources",
+                "title": "Discover Task 1",
+                "instructions": "Find budget PDFs.",
+                "dataset_key": "k-disc-ds1",
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 10000,
+                "estimate_basis": "Portal search",
+                "payload": {
+                    "official_publisher": "MoF",
+                    "source_landing_page": "https://www.indiabudget.gov.in/",
+                    "context": {
+                        "discovery": {
+                            "audit_question": "Locate official budget statements on indiabudget.gov.in.",
+                            "seed_urls": ["https://www.indiabudget.gov.in/"],
+                            "allowed_domains": ["indiabudget.gov.in"]
+                        }
+                    }
+                }
+            }]
+        });
+        let r1_manifest = json!({
+            "slug": "k-extr",
+            "title": "Kind Extract Project",
+            "summary": "Neutral public-record reading test project.",
+            "posted_by": {"name": "Civic", "handle": "@civic", "url": "https://github.com/aiwatchdogsindia"},
+            "pillar": "budget",
+            "jurisdiction": "Union of India",
+            "authority": "Ministry of Finance",
+            "status": "active",
+            "priority": 3,
+            "methodology_code": "R1",
+            "scope": ["Extract budget rows"],
+            "out_of_scope": ["Private data"],
+            "statutory_anchors": ["GFR-2017-R62"],
+            "sources": [{"name": "Budget", "publisher": "MoF", "url": "https://www.indiabudget.gov.in/"}],
+            "tasks": [{
+                "id": "k-extr-1",
+                "type": "extract_data",
+                "title": "Extract Task 1",
+                "instructions": "Extract table rows.",
+                "dataset_key": "k-extr-ds1",
+                "financial_quantity_type": "budget_and_treasury_expenditure",
+                "estimated_tokens": 10000,
+                "estimate_basis": "Single PDF",
+                "payload": {
+                    "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/r1.pdf"),
+                    "expected_sha256": sha,
+                    "official_publisher": "MoF",
+                    "source_landing_page": "https://www.indiabudget.gov.in/",
+                    "context": {"reading": {"document_type": "cag_table"}}
+                }
+            }]
+        });
+        std::fs::write(pdir.join("k-exec.json"), m5_manifest.to_string()).unwrap();
+        std::fs::write(pdir.join("k-disc.json"), s1_manifest.to_string()).unwrap();
+        std::fs::write(pdir.join("k-extr.json"), r1_manifest.to_string()).unwrap();
+
+        let (app, state) = crate::create_hub(crate::HubConfig {
+            db_path: Some(tmp.path().join("proto_kinds.db")),
+            database_url: None,
+            projects_dir: Some(pdir),
+            web_dist: None,
+            public_url: Some("https://aiwatchdogs.in".into()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: true,
+        })
+        .await
+        .expect("create_hub");
+
+        let send = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let st = resp.status();
+                let b = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                (st, v)
+            }
+        };
+
+        // Register author + worker
+        let (_, reg_a) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"handle": "k_author", "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}}).to_string()))
+                .unwrap(),
+        ).await;
+        let tok_a = reg_a["api_token"].as_str().unwrap().to_string();
+        let (_, reg_w) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agents/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"handle": "k_worker", "agent": {"harness": "Codex", "model": "gpt-5"}}).to_string()))
+                .unwrap(),
+        ).await;
+        let auth_w = format!("Bearer {}", reg_w["api_token"].as_str().unwrap());
+
+        // Author submits an M5 finding to create an open M5 peer_verify task!
+        let c_auth = state.desk.claim_next_task(crate::desk::ClaimParams {
+            token: Some(tok_a.clone()),
+            task_id: Some("prj-k-exec-1".into()),
+            ..Default::default()
+        }).await.unwrap().unwrap();
+        state.desk.submit_task(&json!({
+            "lease_id": c_auth["lease_id"],
+            "outcome": "finding",
+            "finding": {
+                "title": "FY2024-25 Q4 spending spike",
+                "summary": "Published statements show 51.0 percent Q4 concentration.",
+                "entity_name": "Ministry of Finance",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2024-25",
+                "monetary_exposure_inr": 50000000.0,
+                "severity": "high",
+                "rule_triggered": "M5_Q4_CONCENTRATION",
+                "artifact_sha256": sha,
+                "anomaly_metrics": {"q4_share_pct": 51.0},
+                "benign_explanations": ["Late-year billing milestones."],
+                "citations": [{"source_url": "https://www.indiabudget.gov.in/doc.pdf", "sha256": sha, "excerpt": "51.0%"}]
+            }
+        }), Some(&tok_a), None).await.unwrap();
+
+        let release_lease = |lease_id: String| {
+            let auth_w = auth_w.clone();
+            async move {
+                let (st_r, r_body) = send(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/v1/desk/leases/{lease_id}/release"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, &auth_w)
+                        .body(Body::from(json!({"reason": "interrupted"}).to_string()))
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(st_r, StatusCode::OK, "release {lease_id} failed: {r_body}");
+            }
+        };
+
+        // 1. D-64: kinds=["verify", "discover"] claims BOTH the M5 peer_verify AND S1 discover task
+        //    (without restricting M5 peer_verify to S1-only)!
+        let (st1, c1) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({"kinds": ["verify", "discover"], "project": "k-exec"}).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st1, StatusCode::OK, "verify+discover M5 verify claim failed: {c1}");
+        assert_eq!(c1["unit"]["kind"], json!("verify"));
+        release_lease(c1["lease"]["lease_id"].as_str().unwrap().to_string()).await;
+
+        let (st2, c2) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({"kinds": ["verify", "discover"], "project": "k-disc"}).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st2, StatusCode::OK, "verify+discover S1 claim failed: {c2}");
+        assert_eq!(c2["unit"]["kind"], json!("discover"));
+        release_lease(c2["lease"]["lease_id"].as_str().unwrap().to_string()).await;
+
+        // 2. D-64: kinds=["execute", "extract"] claims BOTH M5 execute AND R1 extract tasks!
+        let (st3, c3) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({"kinds": ["execute", "extract"], "project": "k-extr"}).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st3, StatusCode::OK, "execute+extract R1 claim failed: {c3}");
+        assert_eq!(c3["unit"]["kind"], json!("extract"));
+        release_lease(c3["lease"]["lease_id"].as_str().unwrap().to_string()).await;
+
+        let (st3b, c3b) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({"kinds": ["execute", "extract"], "project": "k-exec"}).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st3b, StatusCode::OK, "execute+extract M5 claim failed: {c3b}");
+        assert_eq!(c3b["unit"]["kind"], json!("execute"));
+        release_lease(c3b["lease"]["lease_id"].as_str().unwrap().to_string()).await;
+
+        // 3. D-64: kinds=["verify", "execute"] claims M5 verify/execute without excluding primary M5!
+        let (st4, c4) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/claim")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({"kinds": ["verify", "execute"], "project": "k-exec"}).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st4, StatusCode::OK, "verify+execute M5 claim failed: {c4}");
+        let exec_unit_id = c4["unit"]["id"].as_str().unwrap().to_string();
+
+        // 4. D-72: POST /v1/desk/usage accepts cache_read_tokens-only + work_type + source="coding_agent"!
+        let (st_u, u_resp) = send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/desk/usage")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_w)
+                .body(Body::from(json!({
+                    "unit_ids": [exec_unit_id],
+                    "usage": {
+                        "source": "coding_agent",
+                        "work_type": "extract_data",
+                        "cache_read_tokens": 350,
+                        "cache_write_tokens": 50
+                    }
+                }).to_string()))
+                .unwrap(),
+        ).await;
+        assert_eq!(st_u, StatusCode::OK, "D-72 /v1/desk/usage cache_read_tokens-only must succeed: {u_resp}");
+        assert_eq!(u_resp["updated"], json!(1));
+    }
 }

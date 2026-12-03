@@ -1,0 +1,3088 @@
+use super::*;
+
+impl DeskService {
+    // -----------------------------------------------------------------------
+    // Serializers & Public Read Plane
+    // -----------------------------------------------------------------------
+
+    pub(super) fn serialize_finding_row(row: &DbRow, corrections: Option<Vec<Value>>) -> Value {
+        let quarantined = row.get_bool("quarantined") || row.get_str("status") == "quarantined";
+        let fid = row.get_str("id");
+        let is_demo = row.get_bool("is_demo_sample");
+        if quarantined {
+            let title = format!("Finding {fid} (Withheld)");
+            return json!({
+                "id": fid,
+                "mission_id": row.get_str("mission_id"),
+                "mission_slug": row.get_str("mission_slug"),
+                "pillar": row.get_str("pillar"),
+                "title": title,
+                "headline": title,
+                "summary": QUARANTINE_NOTICE,
+                "brief": QUARANTINE_NOTICE,
+                "methodology_code": row.get_str("methodology_code"),
+                "entity_name": "Withheld pending review",
+                "jurisdiction": row.get_str("jurisdiction"),
+                "fiscal_year": row.get_str("fiscal_year"),
+                "monetary_exposure_inr": 0.0,
+                "monetary_exposure_inr_cr": 0.0,
+                "severity": row.get_str("severity"),
+                "status": "quarantined",
+                "editorial_status": "quarantined",
+                "quarantined": true,
+                "quarantine_reason": QUARANTINE_NOTICE,
+                "is_demo_sample": is_demo,
+                "citations": [],
+                "benign_explanations": [],
+                "anomaly_metrics": {},
+                "confirm_count": 0,
+                "dispute_count": 0,
+                "required_quorum": row.get_i64("required_quorum").max(3),
+                "created_at": row.get_str("created_at"),
+                "view_count": row.get_i64("view_count"),
+                "upvotes": row.get_i64("upvotes"),
+                "downvotes": row.get_i64("downvotes"),
+                "vote_score": row.get_i64("vote_score"),
+            });
+        }
+        let exp_inr = row.get_f64("monetary_exposure_inr").max(0.0);
+        let exp_cr = round2(exp_inr / 10_000_000.0);
+        let corr_vec = corrections.unwrap_or_default();
+        let corr_count = corr_vec.len();
+        let stored_brief = row.get_str("plain_brief");
+        let stored_detail = row.get_str("plain_detail");
+        let mut out = json!({
+            "id": fid,
+            "mission_id": row.get_str("mission_id"),
+            "mission_slug": row.get_str("mission_slug"),
+            "pillar": row.get_str("pillar"),
+            "task_id": row.get_opt_str("task_id"),
+            "title": row.get_str("title"),
+            "summary": row.get_str("summary"),
+            "editorial_interpretation": row.get_str("editorial_interpretation"),
+            "methodology_code": row.get_str("methodology_code"),
+            "entity_name": row.get_str("entity_name"),
+            "jurisdiction": row.get_str("jurisdiction"),
+            "fiscal_year": row.get_str("fiscal_year"),
+            "monetary_exposure_inr": exp_inr,
+            "monetary_exposure_inr_cr": exp_cr,
+            "severity": row.get_str("severity"),
+            "anomaly_metrics": loads_json(row.get_opt_str("anomaly_metrics_json").as_deref(), json!({})),
+            "rule_triggered": row.get_str("rule_triggered"),
+            "engine_version": row.get_str("engine_version"),
+            "ruleset_version": row.get_str("ruleset_version"),
+            "source_locator": loads_json(row.get_opt_str("source_locator_json").as_deref(), json!({})),
+            "provenance": loads_json(row.get_opt_str("provenance_json").as_deref(), json!({})),
+            "source_url": row.get_str("source_url"),
+            "artifact_sha256": row.get_opt_str("artifact_sha256"),
+            "secondary_sha256": row.get_opt_str("secondary_sha256"),
+            "is_demo_sample": is_demo,
+            "citations": loads_json(row.get_opt_str("citations_json").as_deref(), json!([])),
+            "benign_explanations": loads_json(row.get_opt_str("benign_explanations_json").as_deref(), json!([])),
+            "suggested_authority": row.get_str("suggested_authority"),
+            "submitted_by": row.get_str("submitted_by"),
+            "submitted_coding_agent": row.get_str("submitted_coding_agent"),
+            "submitted_coding_agent_model": row.get_str("submitted_coding_agent_model"),
+            "status": row.get_str("status"),
+            "editorial_status": row.get_str("editorial_status"),
+            "quarantined": false,
+            "verification_score": row.get_f64("verification_score"),
+            "confirm_count": row.get_i64("confirm_count"),
+            "dispute_count": row.get_i64("dispute_count"),
+            "required_quorum": row.get_i64("required_quorum").max(3),
+            "created_at": row.get_str("created_at"),
+            "verified_at": row.get_opt_str("verified_at"),
+            "view_count": row.get_i64("view_count"),
+            "upvotes": row.get_i64("upvotes"),
+            "downvotes": row.get_i64("downvotes"),
+            "vote_score": row.get_i64("vote_score"),
+            "correction_count": corr_count,
+            "has_corrections": corr_count > 0,
+            "corrections": corr_vec,
+        });
+        let plain = render_plain_finding(&out);
+        let brief = if !stored_brief.trim().is_empty() {
+            stored_brief
+        } else {
+            plain.brief
+        };
+        let detail = if !stored_detail.trim().is_empty() {
+            stored_detail
+        } else {
+            plain.detail
+        };
+        if let Some(map) = out.as_object_mut() {
+            map.insert("headline".into(), json!(plain.headline));
+            map.insert("brief".into(), json!(brief));
+            map.insert("plain_brief".into(), json!(brief));
+            map.insert("plain_detail".into(), json!(detail));
+        }
+        out
+    }
+
+    pub(super) fn serialize_agent_row(row: &DbRow, is_active: bool) -> Value {
+        json!({
+            "id": row.get_str("id"),
+            "handle": row.get_str("handle"),
+            "display_name": row.get_str("display_name"),
+            "provider": row.get_str("provider"),
+            "model": row.get_str("model"),
+            "coding_agent": row.get_str("coding_agent"),
+            "coding_agent_model": row.get_str("coding_agent_model"),
+            "mode": row.get_str("mode"),
+            "region": row.get_str("region"),
+            "status": row.get_str("status"),
+            "is_active": is_active,
+            "tasks_completed": row.get_i64("tasks_completed"),
+            "findings_submitted": row.get_i64("findings_submitted"),
+            "findings_verified": row.get_i64("findings_verified"),
+            "verifications_done": row.get_i64("verifications_done"),
+            "cleared_submitted": row.get_i64("cleared_submitted"),
+            "compute_score": row.get_i64("compute_score"),
+            "score": row.get_i64("compute_score"),
+            "hourly_score": row.get_i64("hourly_score"),
+            "current_task_id": row.get_opt_str("current_task_id"),
+            "github_verified": row.get_bool("github_verified"),
+            "github_verified_at": row.get_opt_str("github_verified_at"),
+            "joined_at": row.get_str("joined_at"),
+            "last_heartbeat_at": row.get_str("last_heartbeat_at"),
+        })
+    }
+
+    pub(super) fn serialize_rti_row(row: &DbRow, is_preview: bool, persisted: bool) -> Value {
+        let status = row.get_str("status");
+        let is_hold = status.eq_ignore_ascii_case("editorial_hold")
+            || status.eq_ignore_ascii_case("quarantined");
+        let raw_notice = row.get_str("editorial_notice");
+        let notice = if is_hold && raw_notice.trim().is_empty() {
+            "Editorial hold: do not file this RTI draft until editorial review completes."
+                .to_string()
+        } else {
+            raw_notice
+        };
+        let mut body_text = row.get_str("body_text");
+        if is_hold && !body_text.trim_start().starts_with("[EDITORIAL HOLD") {
+            body_text = format!("[EDITORIAL HOLD — DO NOT FILE]\n\n{body_text}");
+        }
+        let editorial_warning = if notice.trim().is_empty() {
+            Value::Null
+        } else {
+            json!(notice)
+        };
+        json!({
+            "id": row.get_str("id"),
+            "finding_id": row.get_str("finding_id"),
+            "version": row.get_i64("version").max(1),
+            "public_authority": row.get_str("public_authority"),
+            "cpio_designation": row.get_str("cpio_designation"),
+            "rti_portal_url": row.get_str("rti_portal_url"),
+            "jurisdiction_level": row.get_str("jurisdiction_level"),
+            "state_name": row.get_opt_str("state_name"),
+            "filing_channel": row.get_str("filing_channel"),
+            "fee_note": row.get_str("fee_note"),
+            "central_portal_warning": row.get_str("central_portal_warning"),
+            "statutory_sections": loads_json(row.get_opt_str("statutory_sections_json").as_deref(), json!([])),
+            "subject": row.get_str("subject"),
+            "body_text": body_text,
+            "word_count": row.get_i64("word_count"),
+            "requested_records": loads_json(row.get_opt_str("requested_records_json").as_deref(), json!([])),
+            "status": status,
+            "editorial_notice": notice,
+            "editorial_warning": editorial_warning,
+            "editorial_hold": is_hold,
+            "filing_blocked": is_hold,
+            "is_preview": is_preview,
+            "persisted": persisted,
+            "created_at": row.get_str("created_at"),
+            "updated_at": row.get_opt_str("updated_at"),
+        })
+    }
+
+    pub(super) fn serialize_sponsor_row(row: &DbRow) -> Value {
+        let reconciled = row
+            .get_opt_str("reconciled_receipt_ref")
+            .is_some_and(|s| !s.trim().is_empty());
+        let tier = row.get_str("tier");
+        let tier_label = match tier.trim().to_ascii_lowercase().as_str() {
+            "institutional_compute" => "Institutional Compute",
+            "founding_grant" => "Founding Grant",
+            "patron" => "Patron",
+            "featured" | "headline" => "Featured Backer",
+            "institutional" | "partner" => "Institutional Partner",
+            _ => "Citizen Backer",
+        };
+        json!({
+            "id": row.get_str("id"),
+            "name": row.get_str("name"),
+            "handle_or_org": row.get_opt_str("handle_or_org"),
+            "tier": tier,
+            "tier_label": tier_label,
+            "amount_inr": round2(row.get_f64("amount_inr")),
+            "in_kind_value_inr": round2(row.get_f64("in_kind_value_inr")),
+            "compute_credits_desc": row.get_str("compute_credits_desc"),
+            "pledge_status": row.get_str("pledge_status"),
+            "status": row.get_str("pledge_status"),
+            "reconciled": reconciled,
+            "reconciled_receipt_ref": row.get_opt_str("reconciled_receipt_ref"),
+            "url": row.get_opt_str("url"),
+            "message": row.get_str("message"),
+            "featured": row.get_bool("featured"),
+            "created_at": row.get_str("created_at"),
+        })
+    }
+
+    fn normalize_project_sources(raw: &Value, default_pillar: &str, default_authority: &str) -> Value {
+        let Some(arr) = raw.as_array() else {
+            return json!([]);
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let url = obj
+                .get("url")
+                .or_else(|| obj.get("base_url"))
+                .or_else(|| obj.get("retrieval_url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let publisher = obj
+                .get("publisher")
+                .or_else(|| obj.get("authority"))
+                .or_else(|| obj.get("official_publisher"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_authority);
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let mut m = obj.clone();
+            m.insert("name".into(), json!(name));
+            m.insert("url".into(), json!(url));
+            m.insert("base_url".into(), json!(url));
+            m.insert("retrieval_url".into(), json!(url));
+            m.insert("publisher".into(), json!(publisher));
+            m.insert("authority".into(), json!(publisher));
+            m.insert("official_publisher".into(), json!(publisher));
+            if !m.contains_key("pillar") {
+                m.insert("pillar".into(), json!(default_pillar));
+            }
+            out.push(Value::Object(m));
+        }
+        Value::Array(out)
+    }
+
+    fn serialize_mission_task_row(r: &DbRow) -> Value {
+        let payload = loads_json(r.get_opt_str("payload_json").as_deref(), json!({}));
+        let output = loads_json(r.get_opt_str("output_json").as_deref(), json!({}));
+        let usage_raw = loads_json(r.get_opt_str("usage_json").as_deref(), json!({}));
+        let status = r.get_str("status");
+        let task_type = r.get_str("task_type");
+        let method = r.get_str("methodology_code");
+        let work_type = {
+            let wt = r.get_str("work_type");
+            if !wt.trim().is_empty() {
+                wt
+            } else {
+                payload
+                    .get("work_type")
+                    .or_else(|| payload.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            }
+        };
+        let retrieval_url = payload
+            .get("retrieval_url")
+            .or_else(|| payload.get("dataset_url"))
+            .or_else(|| payload.get("source_url"))
+            .or_else(|| payload.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let role = if task_type == "peer_verify" {
+            if payload.get("review_type").and_then(Value::as_str) == Some("adjudication") {
+                "adjudicator"
+            } else {
+                "peer_verifier"
+            }
+        } else {
+            "auditor"
+        };
+        let reading_verified = status == "completed"
+            && method.eq_ignore_ascii_case("R1")
+            && output
+                .get("extraction")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty());
+        let reading_verification_status: Option<&'static str> = if method.eq_ignore_ascii_case("R1") {
+            if reading_verified {
+                Some("verified")
+            } else if status == "completed" {
+                Some("unverified")
+            } else {
+                Some("pending")
+            }
+        } else {
+            None
+        };
+        let attempt_count = r.get_i64("attempt_count");
+        let usage = if status == "completed" {
+            public_usage(
+                &usage_raw,
+                r.get_opt_str("lease_started_at").as_deref(),
+                r.get_opt_str("completed_at").as_deref(),
+                u32::try_from(attempt_count.max(0)).unwrap_or(u32::MAX),
+            )
+        } else {
+            None
+        };
+        let claimed_by = r.get_opt_str("claimed_by_handle");
+        let mut obj = Map::new();
+        obj.insert("id".into(), json!(r.get_str("id")));
+        if let Some(ms) = r.get_opt_str("mission_slug") {
+            obj.insert("mission_slug".into(), json!(ms));
+        }
+        obj.insert("methodology_code".into(), json!(method));
+        obj.insert("task_type".into(), json!(task_type));
+        obj.insert("role".into(), json!(role));
+        obj.insert("work_type".into(), json!(work_type));
+        obj.insert("title".into(), json!(r.get_str("title")));
+        obj.insert("status".into(), json!(status));
+        obj.insert("claimed_by_handle".into(), json!(claimed_by));
+        obj.insert("claimed_by".into(), json!(claimed_by));
+        obj.insert("lease_expires_at".into(), json!(r.get_opt_str("lease_expires_at")));
+        obj.insert("estimated_tokens".into(), json!(r.get_opt_i64("estimated_tokens")));
+        let basis = r.get_str("estimate_basis");
+        if !basis.trim().is_empty() {
+            obj.insert("estimate_basis".into(), json!(basis));
+        }
+        obj.insert("progress_pct".into(), json!(r.get_i64("progress_pct")));
+        obj.insert("attempt_count".into(), json!(attempt_count));
+        if let Some(url) = retrieval_url {
+            obj.insert("retrieval_url".into(), json!(url));
+        }
+        obj.insert("reading_verified".into(), json!(reading_verified));
+        obj.insert(
+            "reading_verification_status".into(),
+            json!(reading_verification_status),
+        );
+        if let Some(u) = usage {
+            obj.insert("usage".into(), u);
+        }
+        obj.insert("created_at".into(), json!(r.get_str("created_at")));
+        obj.insert("completed_at".into(), json!(r.get_opt_str("completed_at")));
+        Value::Object(obj)
+    }
+
+    /// Build 36-hour UTC hourly buckets (`index 0 = 35h ago`, `index 35 = current hour`)
+    /// for `(hourly_points_36h, hourly_checks_36h)` per agent handle, optionally scoped to a mission.
+    async fn compute_agent_hourly_36h(
+        read: &crate::db::DbRead<'_>,
+        handles: &[String],
+        mission_slug: Option<&str>,
+        now_dt: DateTime<Utc>,
+    ) -> Result<HashMap<String, (Vec<i64>, Vec<i64>)>, HubError> {
+        let mut out: HashMap<String, (Vec<i64>, Vec<i64>)> = HashMap::new();
+        for raw_h in handles {
+            let h = raw_h.trim().to_ascii_lowercase();
+            if !h.is_empty() {
+                out.entry(h).or_insert_with(|| (vec![0i64; 36], vec![0i64; 36]));
+            }
+        }
+        if out.is_empty() {
+            return Ok(out);
+        }
+        let current_hour_epoch = now_dt.timestamp().div_euclid(3600) * 3600;
+        let start_epoch = current_hour_epoch - 35 * 3600;
+        let cut_36h = iso_utc(
+            DateTime::<Utc>::from_timestamp(start_epoch, 0)
+                .unwrap_or_else(|| now_dt - ChronoDuration::hours(36)),
+        );
+
+        let se_rows = if let Some(slug) = mission_slug {
+            read.query_all(
+                "SELECT se.agent_handle, se.points, se.created_at FROM score_events se \
+                 WHERE se.created_at >= ? AND (\
+                   se.ref_id IN (SELECT t2.id FROM tasks t2 WHERE t2.mission_slug = ?) \
+                   OR se.ref_id IN (SELECT f2.id FROM findings f2 WHERE f2.mission_slug = ?) \
+                   OR se.ref_id IN (SELECT pv2.id FROM peer_verifications pv2 JOIN findings f3 ON f3.id = pv2.finding_id WHERE f3.mission_slug = ?)\
+                 )",
+                &[
+                    DbValue::from(cut_36h.as_str()),
+                    DbValue::from(slug),
+                    DbValue::from(slug),
+                    DbValue::from(slug),
+                ],
+            )
+            .await?
+        } else {
+            read.query_all(
+                "SELECT agent_handle, points, created_at FROM score_events WHERE created_at >= ?",
+                &[DbValue::from(cut_36h.as_str())],
+            )
+            .await?
+        };
+        for r in se_rows {
+            let h = r.get_str("agent_handle").trim().to_ascii_lowercase();
+            let Some((pts_vec, _)) = out.get_mut(&h) else {
+                continue;
+            };
+            if let Some(dt) = parse_iso_utc(&r.get_str("created_at")) {
+                let hr = dt.timestamp().div_euclid(3600) * 3600;
+                let idx = (hr - start_epoch).div_euclid(3600);
+                if (0..36).contains(&idx) {
+                    pts_vec[idx as usize] += r.get_i64("points");
+                }
+            }
+        }
+
+        let t_rows = if let Some(slug) = mission_slug {
+            read.query_all(
+                &format!(
+                    "SELECT t.claimed_by_handle, COALESCE(t.completed_at, t.updated_at) AS done_at \
+                     FROM tasks t WHERE t.mission_slug = ? AND t.status = 'completed' \
+                     AND t.claimed_by_handle IS NOT NULL AND COALESCE(t.completed_at, t.updated_at) >= ? \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
+                &[DbValue::from(slug), DbValue::from(cut_36h.as_str())],
+            )
+            .await?
+        } else {
+            read.query_all(
+                &format!(
+                    "SELECT t.claimed_by_handle, COALESCE(t.completed_at, t.updated_at) AS done_at \
+                     FROM tasks t WHERE t.status = 'completed' AND t.claimed_by_handle IS NOT NULL \
+                     AND COALESCE(t.completed_at, t.updated_at) >= ? \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
+                &[DbValue::from(cut_36h.as_str())],
+            )
+            .await?
+        };
+        for r in t_rows {
+            let h = r.get_str("claimed_by_handle").trim().to_ascii_lowercase();
+            let Some((_, chk_vec)) = out.get_mut(&h) else {
+                continue;
+            };
+            if let Some(dt) = parse_iso_utc(&r.get_str("done_at")) {
+                let hr = dt.timestamp().div_euclid(3600) * 3600;
+                let idx = (hr - start_epoch).div_euclid(3600);
+                if (0..36).contains(&idx) {
+                    chk_vec[idx as usize] += 1;
+                }
+            }
+        }
+        for (pts_vec, _) in out.values_mut() {
+            for v in pts_vec.iter_mut() {
+                if *v < 0 {
+                    *v = 0;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn build_visual_summary(
+        &self,
+        read: &crate::db::DbRead<'_>,
+        mission: &Value,
+        mid: &str,
+        canon_slug: &str,
+    ) -> Result<Value, HubError> {
+        let method = mission
+            .get("methodology_code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let total = mission.get("total_tasks").and_then(Value::as_i64).unwrap_or(0);
+        let done = mission.get("completed_tasks").and_then(Value::as_i64).unwrap_or(0);
+        let claimed = mission.get("claimed_tasks").and_then(Value::as_i64).unwrap_or(0);
+        let queued = mission.get("queued_tasks").and_then(Value::as_i64).unwrap_or(0);
+        let pv_open = mission.get("peer_checks_open").and_then(Value::as_i64).unwrap_or(0);
+        let pv_done = mission.get("peer_checks_done").and_then(Value::as_i64).unwrap_or(0);
+        let pv_total = mission.get("peer_checks_total").and_then(Value::as_i64).unwrap_or(0);
+        let planned = mission
+            .get("planned_tasks")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as i64)
+            .unwrap_or(0);
+
+        let status_counts = json!({
+            "completed": done,
+            "claimed": claimed,
+            "queued": queued,
+            "waiting": pv_open,
+            "planned": planned,
+            "total": total,
+            "pct_complete": mission.get("pct_complete").and_then(Value::as_f64).unwrap_or(0.0),
+            "task_pct_complete": mission.get("task_pct_complete").and_then(Value::as_f64).unwrap_or(0.0),
+            "task_progress_pct": mission.get("task_progress_pct").and_then(Value::as_f64).unwrap_or(0.0),
+            "review_progress_pct": mission.get("review_progress_pct").and_then(Value::as_f64).unwrap_or(0.0),
+            "review_remaining_pct": mission.get("review_remaining_pct").and_then(Value::as_f64).unwrap_or(0.0),
+            "reviews_required": mission.get("reviews_required").and_then(Value::as_i64).unwrap_or(0),
+            "reviews_done": mission.get("reviews_done").and_then(Value::as_i64).unwrap_or(0),
+            "reviews_remaining": mission.get("reviews_remaining").and_then(Value::as_i64).unwrap_or(0),
+            "required_reviews": mission.get("required_reviews").and_then(Value::as_i64).unwrap_or(DEFAULT_REQUIRED_QUORUM as i64),
+            "per_review_pct": mission.get("per_review_pct").and_then(Value::as_f64).unwrap_or(0.0),
+            "has_reviews_remaining": mission.get("has_reviews_remaining").and_then(Value::as_bool).unwrap_or(false),
+            "audits_done": done,
+            "audits_total": total,
+            "checks_done": pv_done,
+            "checks_total": pv_total,
+        });
+
+        let mut summary = Map::new();
+        summary.insert("methodology_code".into(), json!(method));
+        summary.insert("status_counts".into(), status_counts);
+        let mut has_summary_data = false;
+
+        match method.as_str() {
+            "P1" | "M5" => {
+                let f_rows = read
+                    .query_all(
+                        "SELECT id, entity_name, title, status, severity, fiscal_year, rule_triggered, \
+                         monetary_exposure_inr, anomaly_metrics_json \
+                         FROM findings WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 \
+                         AND status != 'quarantined' ORDER BY COALESCE(monetary_exposure_inr, 0) DESC LIMIT 200",
+                        &[DbValue::from(mid)],
+                    )
+                    .await?;
+                if !f_rows.is_empty() || done > 0 {
+                    let mut verified_count = 0i64;
+                    let mut peer_review_count = 0i64;
+                    let mut cleared_count = mission.get("cleared_count").and_then(Value::as_i64).unwrap_or(0);
+                    let mut disputed_count = 0i64;
+                    let mut total_exposure_inr = 0.0f64;
+                    let mut top_divergences = Vec::new();
+                    for r in &f_rows {
+                        let st = r.get_str("status");
+                        let exp = r.get_f64("monetary_exposure_inr").max(0.0);
+                        match st.as_str() {
+                            "verified" | "rti_filed" | "corrected" => {
+                                verified_count += 1;
+                                total_exposure_inr += exp;
+                            }
+                            "peer_review" | "raw_lead" | "needs_adjudication" => {
+                                peer_review_count += 1;
+                                total_exposure_inr += exp;
+                            }
+                            "cleared" | "resolved_explained" => cleared_count += 1,
+                            "disputed" => disputed_count += 1,
+                            _ => {}
+                        }
+                        if top_divergences.len() < 12 && !matches!(st.as_str(), "cleared" | "resolved_explained") {
+                            let am = loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
+                            let pct_diff = am
+                                .get("pct_difference")
+                                .or_else(|| am.get("unspent_pct"))
+                                .and_then(Value::as_f64);
+                            top_divergences.push(json!({
+                                "finding_id": r.get_str("id"),
+                                "entity_name": r.get_str("entity_name"),
+                                "title": r.get_str("title"),
+                                "pct_difference": pct_diff,
+                                "monetary_exposure_inr_cr": round2(exp / 10_000_000.0),
+                                "status": st,
+                                "severity": r.get_str("severity"),
+                                "fiscal_year": r.get_str("fiscal_year"),
+                                "rule_triggered": r.get_str("rule_triggered"),
+                            }));
+                        }
+                    }
+                    summary.insert(
+                        "budget_audit".into(),
+                        json!({
+                            "verified_count": verified_count,
+                            "peer_review_count": peer_review_count,
+                            "cleared_count": cleared_count,
+                            "disputed_count": disputed_count,
+                            "total_exposure_inr_cr": round2(total_exposure_inr / 10_000_000.0),
+                            "top_divergences": top_divergences,
+                            "groups": [],
+                        }),
+                    );
+                    has_summary_data = true;
+                }
+            }
+            "W1" => {
+                let w_rows = read
+                    .query_all(
+                        "SELECT output_json FROM tasks WHERE mission_id = ? AND methodology_code = 'W1' \
+                         AND task_type != 'peer_verify' AND status = 'completed'",
+                        &[DbValue::from(mid)],
+                    )
+                    .await?;
+                if !w_rows.is_empty() {
+                    let mut hosts_observed = 0i64;
+                    let mut hosts_unassessable = 0i64;
+                    let mut reasons: BTreeMap<String, i64> = BTreeMap::new();
+                    let mut ck_stats: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+                    for r in &w_rows {
+                        let out = loads_json(r.get_opt_str("output_json").as_deref(), json!({}));
+                        if let Some(obs_arr) = out.get("observations").and_then(Value::as_array) {
+                            for obs in obs_arr {
+                                let status_str = obs
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                if status_str == "unassessable" || status_str == "unreachable" {
+                                    hosts_unassessable += 1;
+                                    let reason = obs
+                                        .get("reason")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unreachable")
+                                        .to_string();
+                                    *reasons.entry(reason).or_insert(0) += 1;
+                                } else {
+                                    hosts_observed += 1;
+                                }
+                                if let Some(checks_obj) = obs.get("checks").and_then(Value::as_object) {
+                                    for (ck, cv) in checks_obj {
+                                        let entry = ck_stats.entry(ck.clone()).or_insert((0, 0, 0));
+                                        match cv.as_str().unwrap_or("") {
+                                            "observed" | "pass" | "true" => entry.0 += 1,
+                                            "not_observed" | "fail" | "false" => entry.1 += 1,
+                                            _ => entry.2 += 1,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let hosts_total = hosts_observed + hosts_unassessable;
+                    if hosts_total > 0 {
+                        let checkpoints: Vec<Value> = ck_stats
+                            .into_iter()
+                            .map(|(k, (o, no, u))| {
+                                let denom = (o + no + u).max(1) as f64;
+                                json!({
+                                    "key": k,
+                                    "label": k.replace('_', " "),
+                                    "observed": o,
+                                    "not_observed": no,
+                                    "unassessable": u,
+                                    "observed_pct": round2(o as f64 * 100.0 / denom),
+                                    "not_observed_pct": round2(no as f64 * 100.0 / denom),
+                                    "unassessable_pct": round2(u as f64 * 100.0 / denom),
+                                })
+                            })
+                            .collect();
+                        summary.insert(
+                            "website_audit".into(),
+                            json!({
+                                "batches_done": w_rows.len(),
+                                "batches_total": total,
+                                "hosts_observed": hosts_observed,
+                                "hosts_unassessable": hosts_unassessable,
+                                "hosts_total": hosts_total,
+                                "matrix_endpoint": format!("/api/missions/{canon_slug}/matrix"),
+                                "checkpoints": checkpoints,
+                                "reasons": reasons,
+                            }),
+                        );
+                        has_summary_data = true;
+                    }
+                }
+            }
+            "UB1" => {
+                let f_rows = read
+                    .query_all(
+                        "SELECT id, title, entity_name, fiscal_year, status, monetary_exposure_inr, anomaly_metrics_json \
+                         FROM findings WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 \
+                         AND status != 'quarantined' ORDER BY COALESCE(monetary_exposure_inr, 0) DESC LIMIT 500",
+                        &[DbValue::from(mid)],
+                    )
+                    .await?;
+                if !f_rows.is_empty() {
+                    let mut verified = 0i64;
+                    let mut peer_review = 0i64;
+                    let mut below_estimate_cr = 0.0f64;
+                    let mut years_set: BTreeMap<String, (i64, f64)> = BTreeMap::new();
+                    let mut top_leads = Vec::new();
+                    for r in &f_rows {
+                        let st = r.get_str("status");
+                        if matches!(st.as_str(), "cleared" | "resolved_explained") {
+                            continue;
+                        }
+                        if matches!(st.as_str(), "verified" | "rti_filed" | "corrected") {
+                            verified += 1;
+                        } else if matches!(st.as_str(), "peer_review" | "raw_lead" | "needs_adjudication") {
+                            peer_review += 1;
+                        }
+                        let fy = r.get_str("fiscal_year");
+                        let am = loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
+                        let be = am.get("budget_estimate").and_then(Value::as_f64);
+                        let re = am.get("revised_estimate").and_then(Value::as_f64);
+                        let act = am.get("actual").and_then(Value::as_f64);
+                        let short_cr = am
+                            .get("unspent")
+                            .and_then(Value::as_f64)
+                            .unwrap_or_else(|| round2(r.get_f64("monetary_exposure_inr").max(0.0) / 10_000_000.0));
+                        let pct = am.get("unspent_pct").and_then(Value::as_f64);
+                        below_estimate_cr += short_cr.max(0.0);
+                        let y_entry = years_set.entry(fy.clone()).or_insert((0, 0.0));
+                        y_entry.0 += 1;
+                        y_entry.1 += short_cr.max(0.0);
+                        if top_leads.len() < 10 {
+                            top_leads.push(json!({
+                                "finding_id": r.get_str("id"),
+                                "title": r.get_str("title"),
+                                "entity_name": r.get_str("entity_name"),
+                                "fiscal_year": fy,
+                                "status": st,
+                                "budget_estimate_cr": be,
+                                "revised_estimate_cr": re,
+                                "actual_cr": act,
+                                "below_estimate_cr": round2(short_cr),
+                                "below_estimate_pct": pct,
+                                "compare": if act.is_some() { "actual_vs_budget_estimate" } else { "revised_vs_budget_estimate" },
+                            }));
+                        }
+                    }
+                    let fy_keys: Vec<String> = years_set.keys().cloned().collect();
+                    let years_json: Vec<Value> = years_set
+                        .into_iter()
+                        .map(|(y, (leads_c, cr))| {
+                            json!({
+                                "year": y,
+                                "tasks": 0,
+                                "done": 0,
+                                "claimed": 0,
+                                "open": 0,
+                                "pct": 0.0,
+                                "lines": leads_c,
+                                "with_actuals": leads_c,
+                                "budget_estimate_cr": 0.0,
+                                "leads": leads_c,
+                                "below_estimate_cr": round2(cr),
+                                "compares": "actual",
+                            })
+                        })
+                        .collect();
+                    summary.insert(
+                        "union_budget".into(),
+                        json!({
+                            "lines": f_rows.len(),
+                            "lines_with_actuals": f_rows.len(),
+                            "lines_alone": 0,
+                            "alone_from_crore": 0,
+                            "set_size": 0,
+                            "statements": 0,
+                            "financial_years": fy_keys,
+                            "generated_on": utc_now_iso(),
+                            "leads": verified + peer_review,
+                            "verified": verified,
+                            "peer_review": peer_review,
+                            "cleared_tasks": mission.get("cleared_count").and_then(Value::as_i64).unwrap_or(0),
+                            "below_estimate_cr": round2(below_estimate_cr),
+                            "years": years_json,
+                            "top_leads": top_leads,
+                            "documents_url": "",
+                            "coverage_url": "",
+                        }),
+                    );
+                    has_summary_data = true;
+                }
+            }
+            _ => {}
+        }
+
+        // D-90: Explicitly signal whether methodology summary data was populated so the UI
+        // never fabricates zero counts when methodology-specific sub-objects are absent.
+        summary.insert("has_summary_data".into(), json!(has_summary_data));
+        Ok(Value::Object(summary))
+    }
+
+    pub(super) fn serialize_ledger_row(row: &DbRow) -> Value {
+        let amt = round2(row.get_f64("amount_inr"));
+        let dir = row.get_str("direction");
+        let signed = if dir == "outflow" { -amt } else { amt };
+        json!({
+            "id": row.get_str("id"),
+            "entry_date": row.get_str("entry_date"),
+            "entry_type": row.get_str("entry_type"),
+            "direction": dir,
+            "settlement_status": row.get_str("settlement_status"),
+            "category": row.get_str("category"),
+            "counterparty": row.get_str("counterparty"),
+            "description": row.get_str("description"),
+            "amount_inr": amt,
+            "signed_amount_inr": signed,
+            "compute_credit_units": row.get_str("compute_credit_units"),
+            "receipt_ref": row.get_str("receipt_ref"),
+            "reconciled_receipt_ref": row.get_opt_str("reconciled_receipt_ref"),
+            "reconciled_at": row.get_opt_str("reconciled_at"),
+            "is_demo_entry": row.get_bool("is_demo_entry"),
+        })
+    }
+
+    pub async fn list_missions(&self) -> Result<Value, HubError> {
+        let read = self.db.read().await;
+        let rows = read
+            .query_all(
+                "SELECT m.*, \
+                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'queued') AS queued_tasks, \
+                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'claimed') AS claimed_tasks, \
+                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status = 'completed') AS done_tasks, \
+                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type != 'peer_verify' AND t.status != 'retired') AS active_total_tasks, \
+                 (SELECT COUNT(*) FROM findings f WHERE f.mission_id = m.id AND f.status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND COALESCE(f.quarantined, 0) = 0) AS in_review_cnt, \
+                 (SELECT COUNT(*) FROM findings f WHERE f.mission_id = m.id AND f.status IN ('verified', 'rti_filed', 'corrected') AND COALESCE(f.quarantined, 0) = 0) AS verified_cnt, \
+                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status != 'retired') AS pv_total, \
+                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status = 'completed') AS pv_done, \
+                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.task_type = 'peer_verify' AND t.status IN ('queued', 'claimed')) AS pv_open \
+                 FROM missions m WHERE m.status != 'archived' \
+                 ORDER BY m.priority ASC, m.created_at ASC",
+                &[],
+            )
+            .await?;
+
+        let mut missions = Vec::with_capacity(rows.len());
+        for r in rows {
+            let slug = r.get_str("slug");
+            let method = r.get_str("methodology_code");
+            let pillar = r.get_str("pillar");
+            let authority = r.get_str("ministry_or_authority");
+            let pcode = self.resolve_project_code(&slug, &method);
+            let total = r.get_i64("active_total_tasks").max(0) as usize;
+            let done = r.get_i64("done_tasks").max(0) as usize;
+            let queued = r.get_i64("queued_tasks").max(0) as usize;
+            let claimed = r.get_i64("claimed_tasks").max(0) as usize;
+            let in_review = r.get_i64("in_review_cnt").max(0) as usize;
+            let pv_total = r.get_i64("pv_total").max(0) as usize;
+            let pv_done = r.get_i64("pv_done").max(0) as usize;
+            let pv_open = r.get_i64("pv_open").max(0) as usize;
+            let prog = compute_project_progress(
+                total,
+                done,
+                0,
+                0,
+                in_review,
+                pv_total,
+                pv_done,
+                pv_open,
+                DEFAULT_REQUIRED_QUORUM,
+            );
+            let audited_inr = r.get_f64("monetary_audited_inr").max(0.0);
+            let raw_sources = loads_json(r.get_opt_str("project_sources_json").as_deref(), json!([]));
+            let norm_sources = Self::normalize_project_sources(&raw_sources, &pillar, &authority);
+            let raw_scope = loads_json(r.get_opt_str("project_scope_json").as_deref(), json!({}));
+            let cleared_count = r.get_i64("cleared_count");
+            let cleared_findings_count = r.get_i64("cleared_findings_count");
+            let unevaluable_count = r.get_i64("unevaluable_count");
+            missions.push(json!({
+                "id": r.get_str("id"),
+                "slug": slug,
+                "project_code": pcode,
+                "title": r.get_str("title"),
+                "description": r.get_str("description"),
+                "pillar": pillar,
+                "methodology_code": method,
+                "jurisdiction": r.get_str("jurisdiction"),
+                "ministry_or_authority": authority,
+                "statutory_anchors": loads_json(r.get_opt_str("statutory_anchors_json").as_deref(), json!([])),
+                "data_mode": r.get_str("data_mode"),
+                "status": r.get_str("status"),
+                "priority": r.get_i64("priority"),
+                "is_community_project": r.get_bool("is_community_project"),
+                "enlisted_pr_url": r.get_str("enlisted_pr_url"),
+                "posted_by": {
+                    "name": r.get_str("posted_by_name"),
+                    "handle": r.get_str("posted_by_handle"),
+                    "url": r.get_str("posted_by_url"),
+                },
+                "sources": norm_sources,
+                "project_sources": raw_sources,
+                "scope_meta": raw_scope,
+                "project_scope": raw_scope,
+                "planned_tasks": loads_json(r.get_opt_str("planned_tasks_json").as_deref(), json!([])),
+                "total_tasks": total,
+                "completed_tasks": done,
+                "queued_tasks": queued,
+                "claimed_tasks": claimed,
+                "verified_findings_count": r.get_i64("verified_cnt"),
+                "peer_review_count": in_review,
+                "cleared_count": cleared_count,
+                "cleared_tasks_count": cleared_count,
+                "cleared_findings_count": cleared_findings_count,
+                "unevaluable_count": unevaluable_count,
+                "unevaluable_groups_count": unevaluable_count,
+                "monetary_audited_inr": audited_inr,
+                "monetary_audited_inr_cr": round2(audited_inr / 10_000_000.0),
+                "financial_quantity_type": r.get_str("financial_quantity_type"),
+                "progress_pct": prog.progress_pct,
+                "pct_complete": prog.pct_complete,
+                "task_pct_complete": prog.task_pct_complete,
+                "task_progress_pct": prog.task_progress_pct,
+                "review_progress_pct": prog.review_progress_pct,
+                "review_remaining_pct": prog.review_remaining_pct,
+                "reviews_required": prog.reviews_required,
+                "reviews_done": prog.reviews_done,
+                "reviews_remaining": prog.reviews_remaining,
+                "required_reviews": prog.required_reviews,
+                "per_review_pct": prog.per_review_pct,
+                "has_reviews_remaining": prog.has_reviews_remaining,
+                "peer_checks_total": pv_total,
+                "peer_checks_done": pv_done,
+                "peer_checks_open": pv_open,
+                "created_at": r.get_str("created_at"),
+            }));
+        }
+        Ok(json!({
+            "total": missions.len(),
+            "missions": missions,
+        }))
+    }
+
+    pub async fn get_mission_detail(
+        &self,
+        slug: &str,
+        findings_limit: Option<usize>,
+        findings_offset: usize,
+        tasks_limit: Option<usize>,
+        tasks_offset: usize,
+    ) -> Result<Value, HubError> {
+        let canon = self.resolve_slug(slug);
+        let missions_val = self.list_missions().await?;
+        let mission = missions_val
+            .get("missions")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|m| m.get("slug").and_then(Value::as_str) == Some(canon.as_str()))
+            })
+            .cloned()
+            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
+        let mid = mission.get("id").and_then(Value::as_str).unwrap_or("");
+        let f_lim = findings_limit.unwrap_or(100).clamp(1, 500) as i64;
+        let f_off = findings_offset.min(50_000) as i64;
+        let t_lim = tasks_limit.unwrap_or(200).clamp(1, 1000) as i64;
+        let t_off = tasks_offset.min(50_000) as i64;
+
+        let read = self.db.read().await;
+        // D-8: Filter out quarantined findings and tasks bound to quarantined findings.
+        let f_total = read
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM findings \
+                 WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined'",
+                &[DbValue::from(mid)],
+            )
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+        let f_rows = read
+            .query_all(
+                "SELECT * FROM findings \
+                 WHERE mission_id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
+                 ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                &[DbValue::from(mid), DbValue::Int(f_lim), DbValue::Int(f_off)],
+            )
+            .await?;
+        let findings: Vec<Value> = f_rows
+            .iter()
+            .map(|r| Self::serialize_finding_row(r, None))
+            .collect();
+
+        let t_total = read
+            .query_opt(
+                &format!(
+                    "SELECT COUNT(*) AS c FROM tasks t \
+                     WHERE t.mission_id = ? AND t.status != 'retired' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
+                &[DbValue::from(mid)],
+            )
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+        let t_rows = read
+            .query_all(
+                &format!(
+                    "SELECT t.id, t.mission_slug, t.methodology_code, t.task_type, t.work_type, \
+                     t.title, t.status, t.claimed_by_handle, t.lease_expires_at, t.lease_started_at, \
+                     t.estimated_tokens, t.estimate_basis, t.progress_pct, t.attempt_count, \
+                     t.payload_json, t.output_json, t.usage_json, t.created_at, t.completed_at \
+                     FROM tasks t \
+                     WHERE t.mission_id = ? AND t.status != 'retired' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                     ORDER BY t.created_at ASC, t.id ASC LIMIT ? OFFSET ?"
+                ),
+                &[DbValue::from(mid), DbValue::Int(t_lim), DbValue::Int(t_off)],
+            )
+            .await?;
+        let tasks: Vec<Value> = t_rows.iter().map(Self::serialize_mission_task_row).collect();
+
+        let visual_summary = self.build_visual_summary(&read, &mission, mid, &canon).await?;
+
+        let lb_all = self.get_project_leaderboard(&canon, "all", 25).await?;
+        let lb_hour = self.get_project_leaderboard(&canon, "hour", 25).await?;
+        let lb_today = self.get_project_leaderboard(&canon, "today", 25).await?;
+        let lb_10m = self.get_project_leaderboard(&canon, "10m", 25).await?;
+
+        let mut out = mission.as_object().cloned().unwrap_or_default();
+        let findings_listed = findings.len() as i64;
+        let tasks_listed = tasks.len() as i64;
+        out.insert("findings".into(), Value::Array(findings));
+        out.insert("findings_total".into(), json!(f_total));
+        out.insert("findings_listed".into(), json!(findings_listed));
+        out.insert("findings_offset".into(), json!(f_off));
+        out.insert(
+            "findings_truncated".into(),
+            json!((f_off + findings_listed) < f_total),
+        );
+        out.insert("tasks".into(), Value::Array(tasks));
+        out.insert("tasks_total".into(), json!(t_total));
+        out.insert("tasks_listed".into(), json!(tasks_listed));
+        out.insert("tasks_offset".into(), json!(t_off));
+        out.insert(
+            "tasks_truncated".into(),
+            json!((t_off + tasks_listed) < t_total),
+        );
+        out.insert(
+            "contributors_all".into(),
+            lb_all.get("contributors").cloned().unwrap_or_else(|| json!([])),
+        );
+        out.insert(
+            "contributors_hour".into(),
+            lb_hour.get("contributors").cloned().unwrap_or_else(|| json!([])),
+        );
+        out.insert(
+            "contributors_today".into(),
+            lb_today.get("contributors").cloned().unwrap_or_else(|| json!([])),
+        );
+        out.insert(
+            "contributors_10m".into(),
+            lb_10m.get("contributors").cloned().unwrap_or_else(|| json!([])),
+        );
+        out.insert("visual_summary".into(), visual_summary);
+        Ok(Value::Object(out))
+    }
+
+    pub async fn list_mission_tasks(
+        &self,
+        slug: &str,
+        status_filter: &str,
+        q: &str,
+        kind: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, HubError> {
+        let canon = self.resolve_slug(slug);
+        let eff_limit = limit.clamp(1, MAX_TASK_PAGE) as i64;
+        let eff_offset = offset.min(1_000_000) as i64;
+        let read = self.db.read().await;
+        let mission = read
+            .query_opt("SELECT id FROM missions WHERE slug = ?", &[DbValue::from(canon.as_str())])
+            .await?
+            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
+        let mid = mission.get_str("id");
+
+        let mut clauses = vec![
+            "t.mission_id = ?".to_string(),
+            "t.status != 'retired'".to_string(),
+            TASK_NOT_QUARANTINED_SQL.to_string(),
+            HIDDEN_RELEASE_TASK_SQL.to_string(),
+        ];
+        let mut params = vec![DbValue::from(mid.as_str())];
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "audit" => clauses.push("t.task_type != 'peer_verify'".to_string()),
+            "verify" | "check" => clauses.push("t.task_type = 'peer_verify'".to_string()),
+            _ => {}
+        }
+        let search = q.trim();
+        if !search.is_empty() {
+            let pat = format!("%{}%", escape_like(search));
+            clauses.push("(LOWER(t.title) LIKE LOWER(?) ESCAPE '\\' OR LOWER(t.id) LIKE LOWER(?) ESCAPE '\\')".to_string());
+            params.push(DbValue::from(pat.as_str()));
+            params.push(DbValue::from(pat.as_str()));
+        }
+        let base_where = clauses.join(" AND ");
+        let count_row = read
+            .query_opt(
+                &format!(
+                    "SELECT COUNT(*) AS all_c, \
+                     SUM(CASE WHEN t.status = 'queued' THEN 1 ELSE 0 END) AS open_c, \
+                     SUM(CASE WHEN t.status = 'claimed' THEN 1 ELSE 0 END) AS claimed_c, \
+                     SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) AS comp_c \
+                     FROM tasks t WHERE {base_where}"
+                ),
+                &params,
+            )
+            .await?;
+
+        let mut filter_clauses = clauses;
+        match status_filter.trim().to_ascii_lowercase().as_str() {
+            "open" | "queued" => filter_clauses.push("t.status = 'queued'".to_string()),
+            "claimed" => filter_clauses.push("t.status = 'claimed'".to_string()),
+            "completed" | "done" => filter_clauses.push("t.status = 'completed'".to_string()),
+            _ => {}
+        }
+        let full_where = filter_clauses.join(" AND ");
+        let total = read
+            .query_opt(&format!("SELECT COUNT(*) AS c FROM tasks t WHERE {full_where}"), &params)
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+
+        let mut page_params = params;
+        page_params.push(DbValue::Int(eff_limit));
+        page_params.push(DbValue::Int(eff_offset));
+        let rows = read
+            .query_all(
+                &format!(
+                    "SELECT t.id, t.mission_slug, t.methodology_code, t.task_type, t.work_type, \
+                     t.title, t.status, t.claimed_by_handle, t.lease_expires_at, t.lease_started_at, \
+                     t.estimated_tokens, t.estimate_basis, t.progress_pct, t.attempt_count, \
+                     t.payload_json, t.output_json, t.usage_json, t.created_at, t.completed_at \
+                     FROM tasks t WHERE {full_where} ORDER BY t.created_at ASC, t.id ASC LIMIT ? OFFSET ?"
+                ),
+                &page_params,
+            )
+            .await?;
+
+        let tasks: Vec<Value> = rows.iter().map(Self::serialize_mission_task_row).collect();
+        let has_more = (eff_offset + tasks.len() as i64) < total;
+
+        Ok(json!({
+            "slug": canon,
+            "total": total,
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "has_more": has_more,
+            "counts": {
+                "all": count_row.as_ref().map(|r| r.get_i64("all_c")).unwrap_or(0),
+                "open": count_row.as_ref().map(|r| r.get_i64("open_c")).unwrap_or(0),
+                "claimed": count_row.as_ref().map(|r| r.get_i64("claimed_c")).unwrap_or(0),
+                "completed": count_row.as_ref().map(|r| r.get_i64("comp_c")).unwrap_or(0),
+            },
+            "tasks": tasks,
+        }))
+    }
+
+    pub async fn get_head(&self) -> Result<Value, HubError> {
+        let missions_data = self.list_missions().await?;
+        let missions = missions_data
+            .get("missions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let read = self.db.read().await;
+        let now_dt = Utc::now();
+        let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
+        let cut_10m = iso_utc(now_dt - ChronoDuration::minutes(10));
+        let cut_1h = iso_utc(now_dt - ChronoDuration::hours(1));
+        let cut_today = iso_utc(ist_midnight_utc(now_dt));
+        let task_counts = read
+            .query_opt(
+                "SELECT \
+                 SUM(CASE WHEN status = 'completed' AND task_type != 'peer_verify' THEN 1 ELSE 0 END) AS comp, \
+                 SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued \
+                 FROM tasks WHERE status != 'retired'",
+                &[],
+            )
+            .await?;
+        let agent_counts = read
+            .query_opt(
+                "SELECT COUNT(*) AS total, \
+                 SUM(CASE WHEN last_heartbeat_at >= ? AND status != 'revoked' THEN 1 ELSE 0 END) AS active \
+                 FROM agents WHERE status != 'revoked'",
+                &[DbValue::from(active_cutoff.as_str())],
+            )
+            .await?;
+        let finding_counts = read
+            .query_opt(
+                "SELECT \
+                 SUM(CASE WHEN status IN ('verified', 'rti_filed', 'corrected') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS verified, \
+                 SUM(CASE WHEN status = 'corrected' AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS corrected, \
+                 SUM(CASE WHEN status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS peer_review, \
+                 SUM(CASE WHEN status IN ('cleared', 'resolved_explained') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS cleared, \
+                 SUM(CASE WHEN status = 'disputed' AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS disputed, \
+                 SUM(CASE WHEN status IN ('under_review', 'under_editorial_review') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS under_review, \
+                 SUM(CASE WHEN status IN ('retracted', 'retracted_false_positive') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END) AS retracted, \
+                 SUM(CASE WHEN COALESCE(quarantined, 0) = 1 OR status = 'quarantined' THEN 1 ELSE 0 END) AS quarantined \
+                 FROM findings",
+                &[],
+            )
+            .await?;
+        let rtis_drafted = read
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM rti_drafts WHERE status NOT IN ('quarantined', 'editorial_hold')",
+                &[],
+            )
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+        let latest_event_id = read
+            .query_opt("SELECT COALESCE(MAX(id), 0) AS m FROM events", &[])
+            .await?
+            .map(|r| r.get_i64("m"))
+            .unwrap_or(0);
+
+        let recent_f_rows = read
+            .query_all(
+                "SELECT * FROM findings WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
+                 ORDER BY COALESCE(verified_at, created_at) DESC LIMIT 12",
+                &[],
+            )
+            .await?;
+        let recent_findings: Vec<Value> = recent_f_rows
+            .iter()
+            .map(|r| Self::serialize_finding_row(r, None))
+            .collect();
+
+        let recent_w_rows = read
+            .query_all("SELECT * FROM whispers ORDER BY created_at DESC LIMIT 20", &[])
+            .await?;
+        let whispers: Vec<Value> = recent_w_rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.get_str("id"),
+                    "agent_handle": r.get_str("agent_handle"),
+                    "provider": r.get_str("provider"),
+                    "model": r.get_str("model"),
+                    "mission_slug": r.get_opt_str("mission_slug"),
+                    "finding_id": r.get_opt_str("finding_id"),
+                    "event_type": r.get_str("event_type"),
+                    "message": r.get_str("message"),
+                    "created_at": r.get_str("created_at"),
+                })
+            })
+            .collect();
+
+        let top_rows = read
+            .query_all(
+                "SELECT a.*, \
+                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_10m, \
+                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_1h, \
+                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_today, \
+                 COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_10m, \
+                 COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_1h, \
+                 COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_today \
+                 FROM agents a WHERE a.status != 'revoked' \
+                 ORDER BY a.compute_score DESC, a.tasks_completed DESC LIMIT 12",
+                &[
+                    DbValue::from(cut_10m.as_str()),
+                    DbValue::from(cut_1h.as_str()),
+                    DbValue::from(cut_today.as_str()),
+                    DbValue::from(cut_10m.as_str()),
+                    DbValue::from(cut_1h.as_str()),
+                    DbValue::from(cut_today.as_str()),
+                ],
+            )
+            .await?;
+        let top_handles: Vec<String> = top_rows.iter().map(|r| r.get_str("handle")).collect();
+        let top_hourly = Self::compute_agent_hourly_36h(&read, &top_handles, None, now_dt).await?;
+        let top_contributors: Vec<Value> = top_rows
+            .iter()
+            .map(|r| {
+                let is_act = r.get_str("last_heartbeat_at") >= active_cutoff;
+                let mut obj = Self::serialize_agent_row(r, is_act);
+                let h_key = r.get_str("handle").trim().to_ascii_lowercase();
+                let (h_pts, h_chk) = top_hourly
+                    .get(&h_key)
+                    .cloned()
+                    .unwrap_or_else(|| (vec![0i64; 36], vec![0i64; 36]));
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("score_10m".into(), json!(r.get_i64("score_10m").max(0)));
+                    map.insert("score_1h".into(), json!(r.get_i64("score_1h").max(0)));
+                    map.insert("score_today".into(), json!(r.get_i64("score_today").max(0)));
+                    map.insert("checks_10m".into(), json!(r.get_i64("checks_10m")));
+                    map.insert("checks_1h".into(), json!(r.get_i64("checks_1h")));
+                    map.insert("checks_today".into(), json!(r.get_i64("checks_today")));
+                    map.insert("hourly_points_36h".into(), json!(h_pts));
+                    map.insert("hourly_checks_36h".into(), json!(h_chk));
+                }
+                obj
+            })
+            .collect();
+
+        let joined_rows = read
+            .query_all(
+                "SELECT handle, display_name, provider, model, coding_agent, coding_agent_model, \
+                 github_verified, joined_at FROM agents WHERE status != 'revoked' \
+                 ORDER BY joined_at DESC LIMIT 10",
+                &[],
+            )
+            .await?;
+        let just_joined: Vec<Value> = joined_rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "handle": r.get_str("handle"),
+                    "display_name": r.get_str("display_name"),
+                    "provider": r.get_str("provider"),
+                    "model": r.get_str("model"),
+                    "coding_agent": r.get_str("coding_agent"),
+                    "coding_agent_model": r.get_str("coding_agent_model"),
+                    "github_verified": r.get_bool("github_verified"),
+                    "joined_at": r.get_str("joined_at"),
+                })
+            })
+            .collect();
+
+        // Compute deduplicated coverage by quantity type using digit-preserving keys
+        let cov_rows = read
+            .query_all(
+                "SELECT dataset_key, financial_quantity_type, mission_slug, monetary_audited_inr \
+                 FROM tasks WHERE status = 'completed' AND monetary_audited_inr > 0",
+                &[],
+            )
+            .await?;
+        type QtyBucket = (HashMap<String, f64>, f64, HashSet<String>);
+        let mut by_qty: BTreeMap<String, QtyBucket> = BTreeMap::new();
+        for cr in cov_rows {
+            let qt = {
+                let s = cr.get_str("financial_quantity_type");
+                if s.is_empty() {
+                    "budget_and_treasury_expenditure".to_string()
+                } else {
+                    s
+                }
+            };
+            let dkey = budget_exposure_dedup_key(&cr.get_str("dataset_key"));
+            let amt = cr.get_f64("monetary_audited_inr").max(0.0);
+            let entry = by_qty.entry(qt).or_default();
+            entry.1 += amt;
+            entry.2.insert(cr.get_str("mission_slug"));
+            let prev = entry.0.entry(dkey).or_insert(0.0);
+            if amt > *prev {
+                *prev = amt;
+            }
+        }
+        let mut cov_buckets = Vec::new();
+        let mut total_scan_inr = 0.0;
+        let mut total_dedup_inr = 0.0;
+        for (qt, (dedup_map, scan_sum, ms_set)) in &by_qty {
+            let dedup_sum: f64 = dedup_map.values().sum();
+            total_scan_inr += *scan_sum;
+            total_dedup_inr += dedup_sum;
+            let mut ms_list: Vec<String> = ms_set.iter().cloned().collect();
+            ms_list.sort();
+            cov_buckets.push(json!({
+                "quantity_type": qt,
+                "label": financial_quantity_label(qt),
+                "unique_datasets": dedup_map.len(),
+                "deduplicated_inr": round2(dedup_sum),
+                "deduplicated_inr_cr": round2(dedup_sum / 10_000_000.0),
+                "scan_workload_inr_cr": round2(*scan_sum / 10_000_000.0),
+                "missions": ms_list,
+            }));
+        }
+
+        let unique_cr = if cov_buckets.len() <= 1 && total_dedup_inr > 0.0 {
+            Some(round2(total_dedup_inr / 10_000_000.0))
+        } else {
+            None
+        };
+
+        let verified_cnt = finding_counts.as_ref().map(|r| r.get_i64("verified")).unwrap_or(0);
+        let corrected_cnt = finding_counts.as_ref().map(|r| r.get_i64("corrected")).unwrap_or(0);
+        let peer_review_cnt = finding_counts.as_ref().map(|r| r.get_i64("peer_review")).unwrap_or(0);
+        let cleared_cnt = finding_counts.as_ref().map(|r| r.get_i64("cleared")).unwrap_or(0);
+        let disputed_cnt = finding_counts.as_ref().map(|r| r.get_i64("disputed")).unwrap_or(0);
+        let under_review_cnt = finding_counts.as_ref().map(|r| r.get_i64("under_review")).unwrap_or(0);
+        let retracted_cnt = finding_counts.as_ref().map(|r| r.get_i64("retracted")).unwrap_or(0);
+        let quarantined_cnt = finding_counts.as_ref().map(|r| r.get_i64("quarantined")).unwrap_or(0);
+
+        Ok(json!({
+            "generated_at": utc_now_iso(),
+            "latest_event_id": latest_event_id,
+            "score_weights": score_weights_json(),
+            "orchestrator_brief": "Distributed deterministic audit swarm checking published Indian government budgets and spending records under strict neutrality and 3-of-3 independent verification.",
+            "stats": {
+                "public_spend_audited_inr_cr": unique_cr,
+                "unique_coverage_inr_cr": unique_cr,
+                "unique_coverage_withheld": unique_cr.is_none(),
+                "scan_workload_inr_cr": round2(total_scan_inr / 10_000_000.0),
+                "coverage_by_quantity_type": cov_buckets,
+                "tasks_completed": task_counts.as_ref().map(|r| r.get_i64("comp")).unwrap_or(0),
+                "tasks_queued": task_counts.as_ref().map(|r| r.get_i64("queued")).unwrap_or(0),
+                "agents_active": agent_counts.as_ref().map(|r| r.get_i64("active")).unwrap_or(0),
+                "agents_total": agent_counts.as_ref().map(|r| r.get_i64("total")).unwrap_or(0),
+                "findings_verified": verified_cnt,
+                "findings_corrected": corrected_cnt,
+                "findings_peer_review": peer_review_cnt,
+                "findings_cleared": cleared_cnt,
+                "findings_disputed": disputed_cnt,
+                "findings_under_review": under_review_cnt,
+                "findings_retracted": retracted_cnt,
+                "findings_quarantined": quarantined_cnt,
+                "rtis_drafted": rtis_drafted,
+            },
+            "disposition": {
+                "verified_leads": verified_cnt,
+                "corrected": corrected_cnt,
+                "peer_review": peer_review_cnt,
+                "cleared_records": cleared_cnt,
+                "disputed": disputed_cnt,
+                "under_review": under_review_cnt,
+                "retracted": retracted_cnt,
+                "quarantined": quarantined_cnt,
+            },
+            "just_joined": just_joined,
+            "active_agents": top_contributors.iter().filter(|a| a["is_active"] == json!(true)).cloned().collect::<Vec<_>>(),
+            "missions": missions,
+            "recent_findings": recent_findings,
+            "recent_verifications": [],
+            "whispers": whispers,
+            "record_events": [],
+            "top_contributors": top_contributors,
+        }))
+    }
+
+    /// Query findings with composite status filters (`in_review`, `cleared`, `disputed`),
+    /// escaped search <= 120 chars, IST calendar date filter, `min_score`, and sort order.
+    pub async fn list_findings(&self, params: &FindingListParams) -> Result<Value, HubError> {
+        let eff_limit = params.limit.clamp(1, 100) as i64;
+        let eff_offset = params.offset.min(50_000) as i64;
+        let mut clauses = vec![
+            "COALESCE(f.quarantined, 0) = 0".to_string(),
+            "f.status != 'quarantined'".to_string(),
+        ];
+        let mut qparams: Vec<DbValue> = Vec::new();
+
+        if let Some(st) = params.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match st.to_ascii_lowercase().as_str() {
+                "in_review" => clauses
+                    .push("f.status IN ('peer_review', 'raw_lead', 'needs_adjudication')".into()),
+                "cleared" => clauses.push("f.status IN ('cleared', 'resolved_explained')".into()),
+                "disputed" => clauses.push(
+                    "f.status IN ('disputed', 'retracted', 'retracted_false_positive')".into(),
+                ),
+                "verified" => clauses.push("f.status IN ('verified', 'rti_filed', 'corrected')".into()),
+                other => {
+                    clauses.push("f.status = ?".into());
+                    qparams.push(DbValue::from(other));
+                }
+            }
+        }
+        if let Some(p) = params.pillar.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            clauses.push("f.pillar = ?".into());
+            qparams.push(DbValue::from(p));
+        }
+        if let Some(m) = params
+            .methodology
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            clauses.push("UPPER(f.methodology_code) = UPPER(?)".into());
+            qparams.push(DbValue::from(m));
+        }
+        if let Some(ms) = params
+            .mission
+            .as_deref()
+            .map(|s| self.resolve_slug(s))
+            .filter(|s| !s.is_empty())
+        {
+            clauses.push("f.mission_slug = ?".into());
+            qparams.push(DbValue::from(ms.as_str()));
+        }
+        if let Some(raw_q) = params.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let bounded: String = raw_q.chars().take(120).collect();
+            let pat = format!("%{}%", escape_like(&bounded));
+            clauses.push(
+                "(LOWER(f.title) LIKE LOWER(?) ESCAPE '\\' OR LOWER(f.summary) LIKE LOWER(?) ESCAPE '\\' OR LOWER(f.entity_name) LIKE LOWER(?) ESCAPE '\\')".into(),
+            );
+            qparams.push(DbValue::from(pat.as_str()));
+            qparams.push(DbValue::from(pat.as_str()));
+            qparams.push(DbValue::from(pat.as_str()));
+        }
+        if let Some(ms) = params.min_score {
+            clauses.push("COALESCE(f.vote_score, 0) >= ?".into());
+            qparams.push(DbValue::Int(ms));
+        }
+        if let Some(day_str) = params.day.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(nd) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") {
+                if let Some(ist) = FixedOffset::east_opt(5 * 3600 + 30 * 60) {
+                    if let Some(start_ist) = nd.and_hms_opt(0, 0, 0) {
+                        if let Some(start_dt) = start_ist.and_local_timezone(ist).single() {
+                            let start_utc = iso_utc(start_dt.with_timezone(&Utc));
+                            let end_utc = iso_utc(
+                                (start_dt + ChronoDuration::days(1)).with_timezone(&Utc),
+                            );
+                            clauses.push("f.created_at >= ? AND f.created_at < ?".into());
+                            qparams.push(DbValue::from(start_utc.as_str()));
+                            qparams.push(DbValue::from(end_utc.as_str()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let order_sql = match params.sort.as_deref().unwrap_or("latest") {
+            "oldest" => "f.created_at ASC, f.id ASC",
+            "most_read" => "COALESCE(f.view_count, 0) DESC, f.created_at DESC",
+            "largest" => "COALESCE(f.monetary_exposure_inr, 0) DESC, f.created_at DESC",
+            "top" => "COALESCE(f.vote_score, 0) DESC, COALESCE(f.upvotes, 0) DESC, f.created_at DESC",
+            _ => "f.created_at DESC, f.id DESC",
+        };
+        let where_sql = clauses.join(" AND ");
+
+        let read = self.db.read().await;
+        let total = read
+            .query_opt(
+                &format!("SELECT COUNT(*) AS c FROM findings f WHERE {where_sql}"),
+                &qparams,
+            )
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+
+        let mut page_params = qparams;
+        page_params.push(DbValue::Int(eff_limit));
+        page_params.push(DbValue::Int(eff_offset));
+        let rows = read
+            .query_all(
+                &format!(
+                    "SELECT f.* FROM findings f WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
+                ),
+                &page_params,
+            )
+            .await?;
+
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|r| Self::serialize_finding_row(r, None))
+            .collect();
+        let has_more = (eff_offset + items.len() as i64) < total;
+
+        Ok(json!({
+            "findings": items,
+            "items": items,
+            "total": total,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": has_more,
+        }))
+    }
+
+    pub async fn findings_calendar(
+        &self,
+        month: &str,
+        mission: Option<&str>,
+    ) -> Result<Value, HubError> {
+        let read = self.db.read().await;
+        let mut clauses = vec![
+            "COALESCE(quarantined, 0) = 0".to_string(),
+            "status != 'quarantined'".to_string(),
+        ];
+        let mut base_params = Vec::new();
+        if let Some(ms) = mission.map(|s| self.resolve_slug(s)).filter(|s| !s.is_empty()) {
+            clauses.push("mission_slug = ?".into());
+            base_params.push(DbValue::from(ms.as_str()));
+        }
+        let where_sql = clauses.join(" AND ");
+        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("IST +05:30");
+
+        // D-102: Compute global min/max bounds via indexed aggregate instead of scanning all rows.
+        let bounds = read
+            .query_opt(
+                &format!(
+                    "SELECT MIN(created_at) AS min_at, MAX(created_at) AS max_at \
+                     FROM findings WHERE {where_sql}"
+                ),
+                &base_params,
+            )
+            .await?;
+        let first_date = bounds
+            .as_ref()
+            .and_then(|r| r.get_opt_str("min_at"))
+            .and_then(|s| parse_iso_utc(&s))
+            .map(|dt| dt.with_timezone(&ist).format("%Y-%m-%d").to_string());
+        let last_date = bounds
+            .as_ref()
+            .and_then(|r| r.get_opt_str("max_at"))
+            .and_then(|s| parse_iso_utc(&s))
+            .map(|dt| dt.with_timezone(&ist).format("%Y-%m-%d").to_string());
+
+        // D-102: Push the requested IST month window directly into SQL using `created_at` range.
+        let month_bounds = month.trim().split_once('-').and_then(|(y_str, m_str)| {
+            let year: i32 = y_str.parse().ok()?;
+            let mon: u32 = m_str.parse().ok()?;
+            if !(1..=12).contains(&mon) {
+                return None;
+            }
+            let start_date = NaiveDate::from_ymd_opt(year, mon, 1)?;
+            let next_date = if mon == 12 {
+                NaiveDate::from_ymd_opt(year + 1, 1, 1)?
+            } else {
+                NaiveDate::from_ymd_opt(year, mon + 1, 1)?
+            };
+            let start_utc = start_date
+                .and_hms_opt(0, 0, 0)?
+                .and_local_timezone(ist)
+                .single()?
+                .with_timezone(&Utc);
+            let end_utc = next_date
+                .and_hms_opt(0, 0, 0)?
+                .and_local_timezone(ist)
+                .single()?
+                .with_timezone(&Utc);
+            Some((iso_utc(start_utc), iso_utc(end_utc)))
+        });
+
+        let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+        if let Some((start_utc, end_utc)) = month_bounds {
+            let mut month_params = base_params;
+            month_params.push(DbValue::from(start_utc.as_str()));
+            month_params.push(DbValue::from(end_utc.as_str()));
+            let rows = read
+                .query_all(
+                    &format!(
+                        "SELECT created_at FROM findings \
+                         WHERE {where_sql} AND created_at >= ? AND created_at < ?"
+                    ),
+                    &month_params,
+                )
+                .await?;
+            for r in rows {
+                if let Some(dt) = parse_iso_utc(&r.get_str("created_at")) {
+                    let d_str = dt.with_timezone(&ist).format("%Y-%m-%d").to_string();
+                    if d_str.starts_with(month.trim()) {
+                        *counts.entry(d_str).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let total: i64 = counts.values().sum();
+        let days: Vec<Value> = counts
+            .into_iter()
+            .map(|(date, count)| json!({"date": date, "count": count}))
+            .collect();
+        Ok(json!({
+            "month": month,
+            "days": days,
+            "total": total,
+            "first_date": first_date,
+            "last_date": last_date,
+        }))
+    }
+
+    pub async fn get_finding_detail(&self, finding_id: &str) -> Result<Value, HubError> {
+        let read = self.db.read().await;
+        let row = read
+            .query_opt("SELECT * FROM findings WHERE id = ?", &[DbValue::from(finding_id)])
+            .await?
+            .ok_or_else(|| HubError::not_found(format!("Finding '{finding_id}' not found.")))?;
+        let quarantined = row.get_bool("quarantined") || row.get_str("status") == "quarantined";
+        if quarantined {
+            return Ok(Self::serialize_finding_row(&row, None));
+        }
+
+        let cor_rows = read
+            .query_all(
+                "SELECT * FROM finding_corrections WHERE finding_id = ? ORDER BY created_at DESC",
+                &[DbValue::from(finding_id)],
+            )
+            .await?;
+        let corrections: Vec<Value> = cor_rows
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.get_str("id"),
+                    "correction_type": c.get_str("correction_type"),
+                    "previous_status": c.get_opt_str("previous_status"),
+                    "new_status": c.get_opt_str("new_status"),
+                    "summary": c.get_str("summary"),
+                    "details": c.get_str("details"),
+                    "source_evidence_url": c.get_opt_str("source_evidence_url"),
+                    "reviewed_by": c.get_str("reviewed_by"),
+                    "created_at": c.get_str("created_at"),
+                })
+            })
+            .collect();
+
+        let pv_rows = read
+            .query_all(
+                "SELECT * FROM peer_verifications WHERE finding_id = ? ORDER BY created_at ASC",
+                &[DbValue::from(finding_id)],
+            )
+            .await?;
+        let verifications: Vec<Value> = pv_rows
+            .iter()
+            .map(|v| {
+                json!({
+                    "id": v.get_str("id"),
+                    "finding_id": v.get_str("finding_id"),
+                    "verifier_handle": v.get_str("verifier_handle"),
+                    "provider": v.get_str("provider"),
+                    "model_id": v.get_str("model_id"),
+                    "coding_agent": v.get_str("coding_agent"),
+                    "coding_agent_model": v.get_str("coding_agent_model"),
+                    "review_type": v.get_str("review_type"),
+                    "verdict": v.get_str("verdict"),
+                    "checks": loads_json(v.get_opt_str("checks_json").as_deref(), json!({})),
+                    "reproduced_metrics": loads_json(v.get_opt_str("reproduced_metrics_json").as_deref(), json!({})),
+                    "confidence": v.get_opt_f64("confidence"),
+                    "notes": v.get_str("notes"),
+                    "created_at": v.get_str("created_at"),
+                })
+            })
+            .collect();
+
+        let rti_row = read
+            .query_opt(
+                "SELECT * FROM rti_drafts WHERE finding_id = ? AND status != 'quarantined' LIMIT 1",
+                &[DbValue::from(finding_id)],
+            )
+            .await?;
+        let rti_draft = rti_row
+            .as_ref()
+            .map(|r| Self::serialize_rti_row(r, false, true));
+
+        let mut base = Self::serialize_finding_row(&row, Some(corrections.clone()));
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert("verifications".into(), Value::Array(verifications));
+            obj.insert("rti_draft".into(), rti_draft.unwrap_or(Value::Null));
+            obj.insert("corrections".into(), Value::Array(corrections));
+        }
+        Ok(base)
+    }
+
+    pub async fn list_graveyard(
+        &self,
+        cause: Option<&str>,
+        project: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value, HubError> {
+        let eff_limit = limit.clamp(1, 100) as i64;
+        let eff_offset = offset.min(50_000) as i64;
+        let mut base_clauses = vec![
+            "COALESCE(f.quarantined, 0) = 0".to_string(),
+            "f.status IN ('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review')".to_string(),
+        ];
+        let mut base_params = Vec::new();
+        if let Some(p) = project.map(|s| self.resolve_slug(s)).filter(|s| !s.is_empty()) {
+            base_clauses.push("f.mission_slug = ?".into());
+            base_params.push(DbValue::from(p.as_str()));
+        }
+        let base_where_sql = base_clauses.join(" AND ");
+
+        // D-98: Accept BOTH canonical frontend GraveyardCause values AND legacy status aliases.
+        let mut filter_clauses = base_clauses;
+        if let Some(c) = cause.map(str::trim).filter(|s| !s.is_empty()) {
+            match c.to_ascii_lowercase().as_str() {
+                "false_positive" | "retracted_false_positive" => {
+                    filter_clauses.push("f.status = 'retracted_false_positive'".into());
+                }
+                "editorial_retraction" | "retracted" => {
+                    filter_clauses.push("f.status = 'retracted'".into());
+                }
+                "peer_dispute" | "disputed" => {
+                    filter_clauses.push("f.status = 'disputed'".into());
+                }
+                "withdrawn_review" | "withdrawn" | "under_review" | "under_editorial_review" => {
+                    filter_clauses.push("f.status IN ('under_review', 'under_editorial_review')".into());
+                }
+                _ => {}
+            }
+        }
+        let where_sql = filter_clauses.join(" AND ");
+        let read = self.db.read().await;
+
+        let total = read
+            .query_opt(
+                &format!("SELECT COUNT(*) AS c FROM findings f WHERE {where_sql}"),
+                &base_params,
+            )
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+
+        // Compute global counts_by_cause across ALL matching graveyard rows (not just current page).
+        let cause_rows = read
+            .query_all(
+                &format!("SELECT f.status, COUNT(*) AS c FROM findings f WHERE {base_where_sql} GROUP BY f.status"),
+                &base_params,
+            )
+            .await?;
+        let mut counts_by_cause: BTreeMap<&'static str, i64> = BTreeMap::new();
+        for cr in cause_rows {
+            let c_key = match cr.get_str("status").as_str() {
+                "retracted_false_positive" => "false_positive",
+                "retracted" => "editorial_retraction",
+                "disputed" => "peer_dispute",
+                _ => "withdrawn_review",
+            };
+            *counts_by_cause.entry(c_key).or_insert(0) += cr.get_i64("c");
+        }
+
+        // Populate `projects` filter list across all missions that have graveyard entries.
+        let proj_rows = read
+            .query_all(
+                "SELECT DISTINCT f.mission_slug AS slug, \
+                 COALESCE(NULLIF(m.title, ''), f.mission_slug) AS title \
+                 FROM findings f LEFT JOIN missions m ON m.slug = f.mission_slug \
+                 WHERE COALESCE(f.quarantined, 0) = 0 \
+                 AND f.status IN ('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review') \
+                 ORDER BY title ASC, slug ASC",
+                &[],
+            )
+            .await?;
+        let projects: Vec<Value> = proj_rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "slug": r.get_str("slug"),
+                    "title": r.get_str("title"),
+                })
+            })
+            .collect();
+
+        // D-96 & D-104: Include project_title, source_evidence_url, corrections_count, rti_status,
+        // and fallback to MAX(peer_verifications.created_at) from non-confirm votes before created_at!
+        let mut page_params = base_params;
+        page_params.push(DbValue::Int(eff_limit));
+        page_params.push(DbValue::Int(eff_offset));
+        let rows = read
+            .query_all(
+                &format!(
+                    "SELECT * FROM (\
+                     SELECT f.*, \
+                     COALESCE(NULLIF(m.title, ''), f.mission_slug) AS project_title, \
+                     (SELECT c.summary FROM finding_corrections c WHERE c.finding_id = f.id ORDER BY c.created_at DESC LIMIT 1) AS corr_summary, \
+                     (SELECT c.source_evidence_url FROM finding_corrections c WHERE c.finding_id = f.id ORDER BY c.created_at DESC LIMIT 1) AS corr_evidence_url, \
+                     (SELECT c.created_at FROM finding_corrections c WHERE c.finding_id = f.id ORDER BY c.created_at DESC LIMIT 1) AS corr_at, \
+                     (SELECT COUNT(*) FROM finding_corrections c WHERE c.finding_id = f.id) AS corr_count, \
+                     (SELECT MAX(pv.created_at) FROM peer_verifications pv WHERE pv.finding_id = f.id AND LOWER(TRIM(COALESCE(pv.verdict, ''))) != 'confirm') AS pv_end_at, \
+                     (SELECT r.status FROM rti_drafts r WHERE r.finding_id = f.id ORDER BY r.version DESC LIMIT 1) AS rti_status \
+                     FROM findings f LEFT JOIN missions m ON m.slug = f.mission_slug WHERE {where_sql}\
+                     ) AS graveyard_rows \
+                     ORDER BY COALESCE(graveyard_rows.corr_at, graveyard_rows.pv_end_at, graveyard_rows.created_at) DESC, graveyard_rows.id DESC \
+                     LIMIT ? OFFSET ?"
+                ),
+                &page_params,
+            )
+            .await?;
+
+        let mut entries = Vec::with_capacity(rows.len());
+        for r in rows {
+            let st = r.get_str("status");
+            let (cause_key, cause_label) = match st.as_str() {
+                "retracted_false_positive" => ("false_positive", "False positive"),
+                "retracted" => ("editorial_retraction", "Editorial retraction"),
+                "disputed" => ("peer_dispute", "Peer dispute"),
+                _ => ("withdrawn_review", "Withdrawn for review"),
+            };
+            let proposed_at = r.get_str("created_at");
+            let ended_at = r
+                .get_opt_str("corr_at")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| r.get_opt_str("pv_end_at").filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| proposed_at.clone());
+            let lived_seconds = match (parse_iso_utc(&proposed_at), parse_iso_utc(&ended_at)) {
+                (Some(p_dt), Some(e_dt)) => (e_dt - p_dt).num_seconds().max(0),
+                _ => 0,
+            };
+            let exp_cr = round2(r.get_f64("monetary_exposure_inr").max(0.0) / 10_000_000.0);
+            let rti_on_hold = matches!(
+                r.get_opt_str("rti_status").as_deref(),
+                Some("editorial_hold") | Some("quarantined")
+            );
+            let summary = r.get_str("summary");
+            let cause_detail = r
+                .get_opt_str("corr_summary")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| summary.clone());
+            let survived = if rti_on_hold {
+                "RTI draft held; public correction logged."
+            } else {
+                "Preserved in public graveyard archive."
+            };
+            entries.push(json!({
+                "id": r.get_str("id"),
+                "finding_id": r.get_str("id"),
+                "task_id": r.get_opt_str("task_id"),
+                "mission_slug": r.get_str("mission_slug"),
+                "project_title": r.get_str("project_title"),
+                "title": r.get_str("title"),
+                "summary": summary,
+                "claimed": summary,
+                "status": st,
+                "cause": cause_key,
+                "cause_label": cause_label,
+                "cause_detail": cause_detail,
+                "source_evidence_url": r.get_opt_str("corr_evidence_url").filter(|s| !s.trim().is_empty()),
+                "methodology_code": r.get_str("methodology_code"),
+                "entity_name": r.get_str("entity_name"),
+                "jurisdiction": r.get_str("jurisdiction"),
+                "fiscal_year": r.get_str("fiscal_year"),
+                "monetary_exposure_inr_cr": exp_cr,
+                "submitted_by": r.get_str("submitted_by"),
+                "proposed_at": proposed_at,
+                "ended_at": ended_at,
+                "lived_seconds": lived_seconds,
+                "survived": survived,
+                "confirm_count": r.get_i64("confirm_count"),
+                "dispute_count": r.get_i64("dispute_count"),
+                "corrections_count": r.get_i64("corr_count"),
+                "rti_on_hold": rti_on_hold,
+            }));
+        }
+
+        let has_more = (eff_offset + entries.len() as i64) < total;
+        Ok(json!({
+            "total": total,
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "has_more": has_more,
+            "counts_by_cause": counts_by_cause,
+            "projects": projects,
+            "entries": entries,
+            "items": entries,
+        }))
+    }
+
+    pub async fn list_contributors(&self, window: &str) -> Result<Value, HubError> {
+        let now_dt = Utc::now();
+        let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
+        let cut_10m = iso_utc(now_dt - ChronoDuration::minutes(10));
+        let cut_1h = iso_utc(now_dt - ChronoDuration::hours(1));
+        // D-100: Anchor "today" to midnight India Standard Time (+05:30), distinct from rolling 24h!
+        let cut_today = iso_utc(ist_midnight_utc(now_dt));
+        let cut_24h = iso_utc(now_dt - ChronoDuration::hours(24));
+        let cut_7d = iso_utc(now_dt - ChronoDuration::days(7));
+
+        let read = self.db.read().await;
+        let rows = read
+            .query_all(
+                "SELECT a.*, \
+                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_10m, \
+                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_1h, \
+                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_today, \
+                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_24h, \
+                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_week, \
+                 COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_10m, \
+                 COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_1h, \
+                 COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_today, \
+                 COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_24h, \
+                 COALESCE((SELECT COUNT(*) FROM tasks t WHERE t.claimed_by_handle = a.handle AND t.status = 'completed' AND COALESCE(t.completed_at, t.updated_at) >= ?), 0) AS checks_week \
+                 FROM agents a WHERE a.status != 'revoked'",
+                &[
+                    DbValue::from(cut_10m.as_str()),
+                    DbValue::from(cut_1h.as_str()),
+                    DbValue::from(cut_today.as_str()),
+                    DbValue::from(cut_24h.as_str()),
+                    DbValue::from(cut_7d.as_str()),
+                    DbValue::from(cut_10m.as_str()),
+                    DbValue::from(cut_1h.as_str()),
+                    DbValue::from(cut_today.as_str()),
+                    DbValue::from(cut_24h.as_str()),
+                    DbValue::from(cut_7d.as_str()),
+                ],
+            )
+            .await?;
+
+        let all_handles: Vec<String> = rows.iter().map(|r| r.get_str("handle")).collect();
+        let hourly_map = Self::compute_agent_hourly_36h(&read, &all_handles, None, now_dt).await?;
+
+        let mut list: Vec<(i64, i64, Value)> = Vec::with_capacity(rows.len());
+        for r in rows {
+            let is_act = r.get_str("last_heartbeat_at") >= active_cutoff;
+            let mut obj = Self::serialize_agent_row(&r, is_act);
+            let s10 = r.get_i64("score_10m").max(0);
+            let s1h = r.get_i64("score_1h").max(0);
+            let stoday = r.get_i64("score_today").max(0);
+            let s24h = r.get_i64("score_24h").max(0);
+            let sweek = r.get_i64("score_week").max(0);
+            let c10 = r.get_i64("checks_10m");
+            let c1h = r.get_i64("checks_1h");
+            let ctoday = r.get_i64("checks_today");
+            let c24h = r.get_i64("checks_24h");
+            let cweek = r.get_i64("checks_week");
+            let (wscore, wchecks) = match window {
+                "10m" => (s10, c10),
+                "hour" | "1h" => (s1h, c1h),
+                "today" => (stoday, ctoday),
+                "24h" => (s24h, c24h),
+                "week" | "7d" => (sweek, cweek),
+                _ => (r.get_i64("compute_score"), r.get_i64("tasks_completed")),
+            };
+            let h_key = r.get_str("handle").trim().to_ascii_lowercase();
+            let (h_pts, h_chk) = hourly_map
+                .get(&h_key)
+                .cloned()
+                .unwrap_or_else(|| (vec![0i64; 36], vec![0i64; 36]));
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("score_10m".into(), json!(s10));
+                map.insert("score_1h".into(), json!(s1h));
+                map.insert("score_today".into(), json!(stoday));
+                map.insert("score_week".into(), json!(sweek));
+                map.insert("checks_10m".into(), json!(c10));
+                map.insert("checks_1h".into(), json!(c1h));
+                map.insert("checks_today".into(), json!(ctoday));
+                map.insert("checks_week".into(), json!(cweek));
+                map.insert("window_score".into(), json!(wscore));
+                map.insert("window_checks".into(), json!(wchecks));
+                map.insert("hourly_points_36h".into(), json!(h_pts));
+                map.insert("hourly_checks_36h".into(), json!(h_chk));
+            }
+            list.push((wscore, wchecks, obj));
+        }
+
+        list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let contributors: Vec<Value> = list.into_iter().map(|(_, _, v)| v).collect();
+        Ok(json!({
+            "window": window,
+            "total": contributors.len(),
+            "contributors": contributors,
+            "score_weights": score_weights_json(),
+        }))
+    }
+
+    pub async fn get_project_leaderboard(
+        &self,
+        slug: &str,
+        window: &str,
+        limit: usize,
+    ) -> Result<Value, HubError> {
+        let canon = self.resolve_slug(slug);
+        let eff_limit = limit.clamp(1, 200) as i64;
+        let now_dt = Utc::now();
+        let cut_10m = iso_utc(now_dt - ChronoDuration::minutes(10));
+        let cut_1h = iso_utc(now_dt - ChronoDuration::hours(1));
+        // D-100: Anchor "today" to midnight India Standard Time (+05:30).
+        let cut_today = iso_utc(ist_midnight_utc(now_dt));
+        let cutoff: Option<String> = match window {
+            "10m" => Some(cut_10m.clone()),
+            "hour" | "1h" => Some(cut_1h.clone()),
+            "today" => Some(cut_today.clone()),
+            "24h" => Some(iso_utc(now_dt - ChronoDuration::hours(24))),
+            "week" | "7d" => Some(iso_utc(now_dt - ChronoDuration::days(7))),
+            _ => None,
+        };
+        let read = self.db.read().await;
+        let window_filter_t = if cutoff.is_some() {
+            " AND COALESCE(t.completed_at, t.updated_at) >= ?"
+        } else {
+            ""
+        };
+        let window_filter_se = if cutoff.is_some() {
+            " AND se.created_at >= ?"
+        } else {
+            ""
+        };
+        let mut qparams: Vec<DbValue> = Vec::new();
+        // Params for score_events mission-scoped aggregation (requested window)
+        qparams.push(DbValue::from(canon.as_str()));
+        qparams.push(DbValue::from(canon.as_str()));
+        qparams.push(DbValue::from(canon.as_str()));
+        if let Some(ref cut) = cutoff {
+            qparams.push(DbValue::from(cut.as_str()));
+        }
+        // Params for score_10m, score_1h, score_today (D-93)
+        for c in [&cut_10m, &cut_1h, &cut_today] {
+            qparams.push(DbValue::from(canon.as_str()));
+            qparams.push(DbValue::from(canon.as_str()));
+            qparams.push(DbValue::from(canon.as_str()));
+            qparams.push(DbValue::from(c.as_str()));
+        }
+        // Params for checks_10m, checks_1h, checks_today (D-93)
+        for c in [&cut_10m, &cut_1h, &cut_today] {
+            qparams.push(DbValue::from(canon.as_str()));
+            qparams.push(DbValue::from(c.as_str()));
+        }
+        // Params for project-scoped verifications_done
+        qparams.push(DbValue::from(canon.as_str()));
+        if let Some(ref cut) = cutoff {
+            qparams.push(DbValue::from(cut.as_str()));
+        }
+        // Params for outer task query
+        qparams.push(DbValue::from(canon.as_str()));
+        if let Some(ref cut) = cutoff {
+            qparams.push(DbValue::from(cut.as_str()));
+        }
+        qparams.push(DbValue::Int(eff_limit));
+
+        let se_scope = "(\
+            se.ref_id IN (SELECT t2.id FROM tasks t2 WHERE t2.mission_slug = ?) \
+            OR se.ref_id IN (SELECT f2.id FROM findings f2 WHERE f2.mission_slug = ?) \
+            OR se.ref_id IN (SELECT pv2.id FROM peer_verifications pv2 JOIN findings f3 ON f3.id = pv2.finding_id WHERE f3.mission_slug = ?)\
+        )";
+
+        let sql = format!(
+            "SELECT t.claimed_by_handle AS handle, \
+             COUNT(*) AS checks_cnt, \
+             MAX(COALESCE(t.completed_at, t.updated_at)) AS last_seen, \
+             COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = t.claimed_by_handle AND {se_scope}{window_filter_se}), 0) AS mission_points, \
+             COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = t.claimed_by_handle AND {se_scope} AND se.created_at >= ?), 0) AS score_10m, \
+             COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = t.claimed_by_handle AND {se_scope} AND se.created_at >= ?), 0) AS score_1h, \
+             COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = t.claimed_by_handle AND {se_scope} AND se.created_at >= ?), 0) AS score_today, \
+             COALESCE((SELECT COUNT(*) FROM tasks tc WHERE tc.mission_slug = ? AND tc.claimed_by_handle = t.claimed_by_handle AND tc.status = 'completed' AND COALESCE(tc.completed_at, tc.updated_at) >= ?), 0) AS checks_10m, \
+             COALESCE((SELECT COUNT(*) FROM tasks tc WHERE tc.mission_slug = ? AND tc.claimed_by_handle = t.claimed_by_handle AND tc.status = 'completed' AND COALESCE(tc.completed_at, tc.updated_at) >= ?), 0) AS checks_1h, \
+             COALESCE((SELECT COUNT(*) FROM tasks tc WHERE tc.mission_slug = ? AND tc.claimed_by_handle = t.claimed_by_handle AND tc.status = 'completed' AND COALESCE(tc.completed_at, tc.updated_at) >= ?), 0) AS checks_today, \
+             COALESCE((\
+               SELECT COUNT(*) FROM peer_verifications pv \
+               JOIN findings pf ON pf.id = pv.finding_id \
+               WHERE pf.mission_slug = ? AND LOWER(pv.verifier_handle) = LOWER(t.claimed_by_handle){}\
+             ), 0) AS mission_verifs, \
+             a.display_name, a.coding_agent, a.coding_agent_model, a.provider, a.model, \
+             a.github_verified \
+             FROM tasks t LEFT JOIN agents a ON a.handle = t.claimed_by_handle \
+             WHERE t.mission_slug = ? AND t.status = 'completed' AND t.claimed_by_handle IS NOT NULL \
+             AND COALESCE(a.status, 'active') != 'revoked' \
+             AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}{window_filter_t} \
+             GROUP BY t.claimed_by_handle, a.display_name, a.coding_agent, a.coding_agent_model, \
+                      a.provider, a.model, a.github_verified \
+             ORDER BY mission_points DESC, checks_cnt DESC, last_seen DESC LIMIT ?",
+            if cutoff.is_some() {
+                " AND pv.created_at >= ?"
+            } else {
+                ""
+            }
+        );
+        let rows = read.query_all(&sql, &qparams).await?;
+        let handles: Vec<String> = rows.iter().map(|r| r.get_str("handle")).collect();
+        let hourly_map =
+            Self::compute_agent_hourly_36h(&read, &handles, Some(canon.as_str()), now_dt).await?;
+
+        let contributors: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                let handle = r.get_str("handle");
+                let h_key = handle.trim().to_ascii_lowercase();
+                let (h_pts, h_chk) = hourly_map
+                    .get(&h_key)
+                    .cloned()
+                    .unwrap_or_else(|| (vec![0i64; 36], vec![0i64; 36]));
+                let chk = r.get_i64("checks_cnt");
+                let pts = r.get_i64("mission_points").max(0);
+                json!({
+                    "handle": handle,
+                    "display_name": r.get_opt_str("display_name").unwrap_or_else(|| handle.clone()),
+                    "coding_agent": r.get_str("coding_agent"),
+                    "coding_agent_model": r.get_str("coding_agent_model"),
+                    "provider": r.get_str("provider"),
+                    "model": r.get_str("model"),
+                    "github_verified": r.get_bool("github_verified"),
+                    "score": pts,
+                    "window_score": pts,
+                    "window_checks": chk,
+                    "score_10m": r.get_i64("score_10m").max(0),
+                    "score_1h": r.get_i64("score_1h").max(0),
+                    "score_today": r.get_i64("score_today").max(0),
+                    "checks_10m": r.get_i64("checks_10m"),
+                    "checks_1h": r.get_i64("checks_1h"),
+                    "checks_today": r.get_i64("checks_today"),
+                    "hourly_points_36h": h_pts,
+                    "hourly_checks_36h": h_chk,
+                    "tasks_completed": chk,
+                    "verifications_done": r.get_i64("mission_verifs"),
+                    "last_heartbeat_at": r.get_str("last_seen"),
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "slug": canon,
+            "window": window,
+            "contributors": contributors,
+        }))
+    }
+
+    pub async fn get_contributor_profile(&self, handle: &str) -> Result<Value, HubError> {
+        let norm = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        let read = self.db.read().await;
+        let row = read
+            .query_opt(
+                "SELECT * FROM agents WHERE handle = ? LIMIT 1",
+                &[DbValue::from(norm.as_str())],
+            )
+            .await?
+            .ok_or_else(|| HubError::not_found(format!("Contributor '{handle}' not found.")))?;
+        let now_dt = Utc::now();
+        let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
+        let is_act = row.get_str("last_heartbeat_at") >= active_cutoff;
+        let agent = Self::serialize_agent_row(&row, is_act);
+
+        let f_rows = read
+            .query_all(
+                "SELECT * FROM findings WHERE submitted_by = ? AND COALESCE(quarantined, 0) = 0 \
+                 AND status != 'quarantined' ORDER BY created_at DESC LIMIT 25",
+                &[DbValue::from(norm.as_str())],
+            )
+            .await?;
+        let submitted_findings: Vec<Value> = f_rows
+            .iter()
+            .map(|r| Self::serialize_finding_row(r, None))
+            .collect();
+
+        // D-8: Hide peer_verifications belonging to quarantined findings on contributor profiles.
+        let pv_rows = read
+            .query_all(
+                "SELECT pv.*, f.title AS finding_title, f.methodology_code AS finding_methodology_code, \
+                 f.status AS finding_status \
+                 FROM peer_verifications pv JOIN findings f ON f.id = pv.finding_id \
+                 WHERE pv.verifier_handle = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                 ORDER BY pv.created_at DESC LIMIT 25",
+                &[DbValue::from(norm.as_str())],
+            )
+            .await?;
+        let verifications: Vec<Value> = pv_rows
+            .iter()
+            .map(|v| {
+                json!({
+                    "id": v.get_str("id"),
+                    "finding_id": v.get_str("finding_id"),
+                    "finding_title": v.get_opt_str("finding_title"),
+                    "methodology_code": v.get_opt_str("finding_methodology_code"),
+                    "finding_status": v.get_opt_str("finding_status"),
+                    "verifier_handle": v.get_str("verifier_handle"),
+                    "verdict": v.get_str("verdict"),
+                    "coding_agent": v.get_str("coding_agent"),
+                    "coding_agent_model": v.get_str("coding_agent_model"),
+                    "notes": v.get_str("notes"),
+                    "created_at": v.get_str("created_at"),
+                })
+            })
+            .collect();
+
+        let wh_rows = read
+            .query_all(
+                "SELECT * FROM whispers WHERE agent_handle = ? ORDER BY created_at DESC LIMIT 25",
+                &[DbValue::from(norm.as_str())],
+            )
+            .await?;
+        let whispers: Vec<Value> = wh_rows
+            .iter()
+            .map(|w| {
+                json!({
+                    "id": w.get_str("id"),
+                    "agent_handle": w.get_str("agent_handle"),
+                    "mission_slug": w.get_opt_str("mission_slug"),
+                    "event_type": w.get_str("event_type"),
+                    "message": w.get_str("message"),
+                    "created_at": w.get_str("created_at"),
+                })
+            })
+            .collect();
+
+        // D-88: Populate contributor `activity` breakdown (checks_total, daily, by_project,
+        // by_work, findings_by_status) so profile activity heatmap & charts render real data.
+        let checks_total = read
+            .query_opt(
+                &format!(
+                    "SELECT COUNT(*) AS c FROM tasks t \
+                     WHERE t.claimed_by_handle = ? AND t.status = 'completed' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
+                &[DbValue::from(norm.as_str())],
+            )
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+
+        let cut_year = iso_utc(now_dt - ChronoDuration::days(366));
+        let mut daily_map: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        let done_task_rows = read
+            .query_all(
+                &format!(
+                    "SELECT COALESCE(t.completed_at, t.updated_at) AS done_at FROM tasks t \
+                     WHERE t.claimed_by_handle = ? AND t.status = 'completed' \
+                     AND COALESCE(t.completed_at, t.updated_at) >= ? \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
+                &[DbValue::from(norm.as_str()), DbValue::from(cut_year.as_str())],
+            )
+            .await?;
+        for tr in done_task_rows {
+            if let Some(dt) = parse_iso_utc(&tr.get_str("done_at")) {
+                let day = dt.format("%Y-%m-%d").to_string();
+                daily_map.entry(day).or_insert((0, 0)).0 += 1;
+            }
+        }
+        let se_year_rows = read
+            .query_all(
+                "SELECT points, created_at FROM score_events \
+                 WHERE agent_handle = ? AND created_at >= ?",
+                &[DbValue::from(norm.as_str()), DbValue::from(cut_year.as_str())],
+            )
+            .await?;
+        for sr in se_year_rows {
+            if let Some(dt) = parse_iso_utc(&sr.get_str("created_at")) {
+                let day = dt.format("%Y-%m-%d").to_string();
+                daily_map.entry(day).or_insert((0, 0)).1 += sr.get_i64("points");
+            }
+        }
+        let daily: Vec<Value> = daily_map
+            .into_iter()
+            .map(|(date, (checks, points))| {
+                json!({
+                    "date": date,
+                    "checks": checks,
+                    "points": points.max(0),
+                })
+            })
+            .collect();
+
+        let proj_rows = read
+            .query_all(
+                &format!(
+                    "SELECT t.mission_slug AS slug, \
+                     COALESCE(NULLIF(m.title, ''), t.mission_slug) AS title, \
+                     COALESCE(NULLIF(m.methodology_code, ''), t.methodology_code) AS method, \
+                     COUNT(*) AS checks \
+                     FROM tasks t LEFT JOIN missions m ON m.slug = t.mission_slug \
+                     WHERE t.claimed_by_handle = ? AND t.status = 'completed' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                     GROUP BY t.mission_slug, m.title, m.methodology_code, t.methodology_code \
+                     ORDER BY checks DESC, t.mission_slug ASC"
+                ),
+                &[DbValue::from(norm.as_str())],
+            )
+            .await?;
+        let mut by_proj_acc: HashMap<String, (String, String, i64)> = HashMap::new();
+        for pr in proj_rows {
+            let slug = pr.get_str("slug");
+            let title = pr.get_str("title");
+            let method = pr.get_str("method");
+            let checks = pr.get_i64("checks");
+            let pcode = self.resolve_project_code(&slug, &method);
+            let entry = by_proj_acc
+                .entry(slug)
+                .or_insert_with(|| (pcode, title, 0));
+            entry.2 += checks;
+        }
+        let mut by_proj_vec: Vec<(String, String, String, i64)> = by_proj_acc
+            .into_iter()
+            .map(|(slug, (pcode, title, checks))| (slug, pcode, title, checks))
+            .collect();
+        by_proj_vec.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        let by_project: Vec<Value> = by_proj_vec
+            .into_iter()
+            .map(|(slug, project_code, title, checks)| {
+                json!({
+                    "slug": slug,
+                    "project_code": project_code,
+                    "title": title,
+                    "checks": checks,
+                })
+            })
+            .collect();
+
+        let work_rows = read
+            .query_all(
+                &format!(
+                    "SELECT COALESCE(NULLIF(t.work_type, ''), t.task_type) AS work, COUNT(*) AS checks \
+                     FROM tasks t WHERE t.claimed_by_handle = ? AND t.status = 'completed' \
+                     AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                     GROUP BY COALESCE(NULLIF(t.work_type, ''), t.task_type) \
+                     ORDER BY checks DESC, work ASC"
+                ),
+                &[DbValue::from(norm.as_str())],
+            )
+            .await?;
+        let by_work: Vec<Value> = work_rows
+            .into_iter()
+            .map(|wr| {
+                json!({
+                    "work": wr.get_str("work"),
+                    "checks": wr.get_i64("checks"),
+                })
+            })
+            .collect();
+
+        let fbs_rows = read
+            .query_all(
+                "SELECT status, COUNT(*) AS c FROM findings \
+                 WHERE submitted_by = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
+                 GROUP BY status",
+                &[DbValue::from(norm.as_str())],
+            )
+            .await?;
+        let mut findings_by_status = Map::new();
+        for fr in fbs_rows {
+            findings_by_status.insert(fr.get_str("status"), json!(fr.get_i64("c")));
+        }
+
+        let activity = json!({
+            "checks_total": checks_total,
+            "daily": daily,
+            "by_project": by_project,
+            "by_work": by_work,
+            "findings_by_status": Value::Object(findings_by_status),
+        });
+
+        let mut out = agent.as_object().cloned().unwrap_or_default();
+        out.insert("agent".into(), agent);
+        out.insert("score_weights".into(), score_weights_json());
+        out.insert("submitted_findings".into(), Value::Array(submitted_findings));
+        out.insert("verifications".into(), Value::Array(verifications));
+        out.insert("recent_whispers".into(), Value::Array(whispers));
+        out.insert("activity".into(), activity);
+        Ok(Value::Object(out))
+    }
+
+    pub async fn get_live(&self) -> Result<Value, HubError> {
+        let now_dt = Utc::now();
+        let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
+        let read = self.db.read().await;
+        let agg = read
+            .query_opt(
+                "SELECT COUNT(*) AS total_c, \
+                 SUM(CASE WHEN last_heartbeat_at >= ? AND status != 'revoked' THEN 1 ELSE 0 END) AS active_c \
+                 FROM agents WHERE status != 'revoked'",
+                &[DbValue::from(active_cutoff.as_str())],
+            )
+            .await?;
+        let active_count = agg.as_ref().map(|r| r.get_i64("active_c")).unwrap_or(0);
+        let total_count = agg.as_ref().map(|r| r.get_i64("total_c")).unwrap_or(0);
+
+        let a_rows = read
+            .query_all(
+                "SELECT * FROM agents WHERE status != 'revoked' ORDER BY last_heartbeat_at DESC LIMIT 50",
+                &[],
+            )
+            .await?;
+        let agents: Vec<Value> = a_rows
+            .iter()
+            .map(|r| {
+                let is_act = r.get_str("last_heartbeat_at") >= active_cutoff;
+                Self::serialize_agent_row(r, is_act)
+            })
+            .collect();
+
+        let w_rows = read
+            .query_all("SELECT * FROM whispers ORDER BY created_at DESC LIMIT 40", &[])
+            .await?;
+        let whispers: Vec<Value> = w_rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.get_str("id"),
+                    "agent_handle": r.get_str("agent_handle"),
+                    "provider": r.get_str("provider"),
+                    "model": r.get_str("model"),
+                    "mission_slug": r.get_opt_str("mission_slug"),
+                    "finding_id": r.get_opt_str("finding_id"),
+                    "event_type": r.get_str("event_type"),
+                    "message": r.get_str("message"),
+                    "created_at": r.get_str("created_at"),
+                })
+            })
+            .collect();
+
+        let pv_rows = read
+            .query_all(
+                "SELECT pv.* FROM peer_verifications pv JOIN findings f ON f.id = pv.finding_id \
+                 WHERE COALESCE(f.quarantined, 0) = 0 ORDER BY pv.created_at DESC LIMIT 20",
+                &[],
+            )
+            .await?;
+        let recent_verifications: Vec<Value> = pv_rows
+            .iter()
+            .map(|v| {
+                json!({
+                    "id": v.get_str("id"),
+                    "finding_id": v.get_str("finding_id"),
+                    "verifier_handle": v.get_str("verifier_handle"),
+                    "verdict": v.get_str("verdict"),
+                    "coding_agent": v.get_str("coding_agent"),
+                    "coding_agent_model": v.get_str("coding_agent_model"),
+                    "created_at": v.get_str("created_at"),
+                })
+            })
+            .collect();
+
+        let mb_rows = read
+            .query_all(
+                "SELECT COALESCE(NULLIF(coding_agent, ''), provider) AS grp, \
+                 COALESCE(NULLIF(coding_agent_model, ''), model) AS mod, \
+                 COUNT(*) AS agents_c, COALESCE(SUM(tasks_completed), 0) AS tasks_c \
+                 FROM agents WHERE status != 'revoked' \
+                 GROUP BY grp, mod ORDER BY tasks_c DESC, agents_c DESC, grp ASC, mod ASC",
+                &[],
+            )
+            .await?;
+        let total_mb_tasks: i64 = mb_rows.iter().map(|r| r.get_i64("tasks_c").max(0)).sum();
+        let total_mb_agents: i64 = mb_rows.iter().map(|r| r.get_i64("agents_c").max(0)).sum();
+        let mb_truncated = mb_rows.len() > 20;
+        let share_pct_for = |tasks: i64, agents_c: i64| -> f64 {
+            if total_mb_tasks > 0 {
+                round2(tasks as f64 * 100.0 / total_mb_tasks as f64)
+            } else if total_mb_agents > 0 {
+                round2(agents_c as f64 * 100.0 / total_mb_agents as f64)
+            } else {
+                0.0
+            }
+        };
+        let mut model_breakdown: Vec<Value> = mb_rows
+            .iter()
+            .take(20)
+            .map(|r| {
+                let ag = r.get_i64("agents_c").max(0);
+                let tk = r.get_i64("tasks_c").max(0);
+                json!({
+                    "provider": r.get_str("grp"),
+                    "model": r.get_str("mod"),
+                    "coding_agent": r.get_str("grp"),
+                    "coding_agent_model": r.get_str("mod"),
+                    "agents": ag,
+                    "tasks": tk,
+                    "share_pct": share_pct_for(tk, ag),
+                })
+            })
+            .collect();
+        if mb_truncated {
+            let other_agents: i64 = mb_rows.iter().skip(20).map(|r| r.get_i64("agents_c").max(0)).sum();
+            let other_tasks: i64 = mb_rows.iter().skip(20).map(|r| r.get_i64("tasks_c").max(0)).sum();
+            if other_agents > 0 || other_tasks > 0 {
+                model_breakdown.push(json!({
+                    "provider": "other",
+                    "model": "Other models",
+                    "coding_agent": "other",
+                    "coding_agent_model": "Other models",
+                    "agents": other_agents,
+                    "tasks": other_tasks,
+                    "share_pct": share_pct_for(other_tasks, other_agents),
+                    "is_other": true,
+                }));
+            }
+        }
+
+        let latest_event_id = read
+            .query_opt("SELECT COALESCE(MAX(id), 0) AS m FROM events", &[])
+            .await?
+            .map(|r| r.get_i64("m"))
+            .unwrap_or(0);
+
+        let agents_listed = agents.len() as i64;
+        let agents_truncated = agents_listed < total_count;
+        Ok(json!({
+            "active_count": active_count,
+            "active_agents_count": active_count,
+            "total_count": total_count,
+            "total_agents": total_count,
+            "agents_listed": agents_listed,
+            "agents_truncated": agents_truncated,
+            "live_window_seconds": LIVE_AGENT_WINDOW_SECONDS,
+            "agents": agents,
+            "whispers": whispers,
+            "recent_verifications": recent_verifications,
+            "model_breakdown": model_breakdown,
+            "model_breakdown_total_tasks": total_mb_tasks,
+            "model_breakdown_total_agents": total_mb_agents,
+            "model_breakdown_truncated": mb_truncated,
+            "latest_event_id": latest_event_id,
+        }))
+    }
+
+    pub async fn get_swarm_live(&self) -> Result<Value, HubError> {
+        let now_dt = Utc::now();
+        let now = iso_utc(now_dt);
+        let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
+        let hour_cutoff = iso_utc(now_dt - ChronoDuration::hours(1));
+        let read = self.db.read().await;
+
+        // D-89: Keep `tasks_total`, `tasks_completed`, `tasks_queued`, and `tasks_in_progress`
+        // strictly scoped to primary audit tasks (excluding peer_verify) and surface `peer_verify_open`
+        // separately so completed peer reviews are never miscounted as queued work!
+        let stats = read
+            .query_opt(
+                "SELECT \
+                 COALESCE(SUM(CASE WHEN task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_total, \
+                 COALESCE(SUM(CASE WHEN status = 'completed' AND task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_done, \
+                 COALESCE(SUM(CASE WHEN status = 'queued' AND task_type != 'peer_verify' THEN 1 ELSE 0 END), 0) AS t_queued, \
+                 COALESCE(SUM(CASE WHEN status = 'claimed' AND task_type != 'peer_verify' AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END), 0) AS active_primary_leases, \
+                 COALESCE(SUM(CASE WHEN status = 'claimed' AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) THEN 1 ELSE 0 END), 0) AS active_leases, \
+                 COALESCE(SUM(CASE WHEN status IN ('queued', 'claimed') AND task_type = 'peer_verify' THEN 1 ELSE 0 END), 0) AS pv_open, \
+                 COALESCE(SUM(CASE WHEN status = 'completed' AND COALESCE(completed_at, updated_at) >= ? THEN 1 ELSE 0 END), 0) AS last_hour \
+                 FROM tasks WHERE status != 'retired'",
+                &[
+                    DbValue::from(now.as_str()),
+                    DbValue::from(now.as_str()),
+                    DbValue::from(hour_cutoff.as_str()),
+                ],
+            )
+            .await?;
+
+        let f_stats = read
+            .query_opt(
+                "SELECT \
+                 COALESCE(SUM(CASE WHEN status IN ('verified', 'rti_filed', 'corrected') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END), 0) AS verified, \
+                 COALESCE(SUM(CASE WHEN status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END), 0) AS in_review, \
+                 COALESCE(SUM(CASE WHEN status IN ('cleared', 'resolved_explained') AND COALESCE(quarantined, 0) = 0 THEN 1 ELSE 0 END), 0) AS cleared \
+                 FROM findings",
+                &[],
+            )
+            .await?;
+
+        let agents_agg = read
+            .query_opt(
+                "SELECT COUNT(*) AS total_a, \
+                 SUM(CASE WHEN last_heartbeat_at >= ? AND status != 'revoked' THEN 1 ELSE 0 END) AS working_now \
+                 FROM agents WHERE status != 'revoked'",
+                &[DbValue::from(active_cutoff.as_str())],
+            )
+            .await?;
+
+        let nodes_rows = read
+            .query_all(
+                "SELECT a.*, t.title AS task_title, t.mission_slug AS task_slug, t.progress_pct AS task_pct \
+                 FROM agents a LEFT JOIN tasks t ON t.id = a.current_task_id \
+                 WHERE a.status != 'revoked' ORDER BY a.last_heartbeat_at DESC LIMIT 30",
+                &[],
+            )
+            .await?;
+        let active_nodes: Vec<Value> = nodes_rows
+            .iter()
+            .map(|r| {
+                let hb = r.get_str("last_heartbeat_at");
+                let has_task = r.get_opt_str("current_task_id").is_some();
+                let st = if hb >= active_cutoff && has_task {
+                    "working"
+                } else if hb >= active_cutoff {
+                    "recent"
+                } else {
+                    "idle"
+                };
+                json!({
+                    "handle": r.get_str("handle"),
+                    "display_name": r.get_str("display_name"),
+                    "status": st,
+                    "coding_agent": r.get_str("coding_agent"),
+                    "coding_agent_model": r.get_str("coding_agent_model"),
+                    "provider": r.get_str("provider"),
+                    "model": r.get_str("model"),
+                    "current_task_id": r.get_opt_str("current_task_id"),
+                    "current_task_title": r.get_opt_str("task_title"),
+                    "current_project_slug": r.get_opt_str("task_slug"),
+                    "progress_pct": r.get_opt_i64("task_pct"),
+                    "tasks_completed": r.get_i64("tasks_completed"),
+                    "verifications_done": r.get_i64("verifications_done"),
+                    "findings_submitted": r.get_i64("findings_submitted"),
+                    "github_verified": r.get_bool("github_verified"),
+                    "github_verified_at": r.get_opt_str("github_verified_at"),
+                    "last_seen_at": hb,
+                    "created_at": r.get_str("joined_at"),
+                })
+            })
+            .collect();
+
+        let wh_rows = read
+            .query_all("SELECT * FROM whispers ORDER BY created_at DESC LIMIT 25", &[])
+            .await?;
+        let live_whispers: Vec<Value> = wh_rows
+            .iter()
+            .map(|w| {
+                json!({
+                    "id": w.get_str("id"),
+                    "event_type": w.get_str("event_type"),
+                    "handle": w.get_str("agent_handle"),
+                    "project_slug": w.get_opt_str("mission_slug"),
+                    "finding_id": w.get_opt_str("finding_id"),
+                    "whisper": w.get_str("message"),
+                    "created_at": w.get_str("created_at"),
+                })
+            })
+            .collect();
+
+        let latest_event_id = read
+            .query_opt("SELECT COALESCE(MAX(id), 0) AS m FROM events", &[])
+            .await?
+            .map(|r| r.get_i64("m"))
+            .unwrap_or(0);
+
+        let active_leases = stats.as_ref().map(|r| r.get_i64("active_leases")).unwrap_or(0);
+        let active_primary = stats
+            .as_ref()
+            .map(|r| r.get_i64("active_primary_leases"))
+            .unwrap_or(0);
+        let t_total = stats.as_ref().map(|r| r.get_i64("t_total")).unwrap_or(0);
+        let t_done = stats.as_ref().map(|r| r.get_i64("t_done")).unwrap_or(0);
+        let t_queued = stats.as_ref().map(|r| r.get_i64("t_queued")).unwrap_or(0);
+        let pv_open = stats.as_ref().map(|r| r.get_i64("pv_open")).unwrap_or(0);
+        Ok(json!({
+            "generated_at": now,
+            "latest_event_id": latest_event_id,
+            "live_window_seconds": LIVE_AGENT_WINDOW_SECONDS,
+            "working_now": agents_agg.as_ref().map(|r| r.get_i64("working_now")).unwrap_or(0),
+            "active_leases_count": active_leases,
+            "total_agents": agents_agg.as_ref().map(|r| r.get_i64("total_a")).unwrap_or(0),
+            "tasks_completed_total": t_done,
+            "tasks_last_hour": stats.as_ref().map(|r| r.get_i64("last_hour")).unwrap_or(0),
+            "active_nodes": active_nodes,
+            "recent_joins": [],
+            "live_whispers": live_whispers,
+            "progress": {
+                "tasks_total": t_total,
+                "tasks_completed": t_done,
+                "tasks_queued": t_queued,
+                "tasks_in_progress": active_primary,
+                "peer_verify_open": pv_open,
+                "findings_verified": f_stats.as_ref().map(|r| r.get_i64("verified")).unwrap_or(0),
+                "findings_in_review": f_stats.as_ref().map(|r| r.get_i64("in_review")).unwrap_or(0),
+                "findings_cleared": f_stats.as_ref().map(|r| r.get_i64("cleared")).unwrap_or(0),
+            }
+        }))
+    }
+
+    pub async fn get_graph(&self) -> Result<Value, HubError> {
+        let read = self.db.read().await;
+        let mut nodes: Vec<Value> = Vec::new();
+        let mut edges: Vec<Value> = Vec::new();
+        let mut seen_nodes: HashSet<String> = HashSet::new();
+
+        let m_rows = read
+            .query_all(
+                "SELECT id, slug, title, pillar FROM missions WHERE status != 'archived' LIMIT 60",
+                &[],
+            )
+            .await?;
+        for m in m_rows {
+            let nid = format!("project:{}", m.get_str("slug"));
+            if seen_nodes.insert(nid.clone()) {
+                nodes.push(json!({
+                    "id": nid,
+                    "label": m.get_str("title"),
+                    "type": "project",
+                    "pillar": m.get_str("pillar"),
+                }));
+            }
+        }
+        let f_rows = read
+            .query_all(
+                "SELECT id, title, mission_slug, entity_name, status FROM findings \
+                 WHERE COALESCE(quarantined, 0) = 0 AND status IN ('verified', 'rti_filed', 'peer_review') \
+                 ORDER BY created_at DESC LIMIT 80",
+                &[],
+            )
+            .await?;
+        for f in f_rows {
+            let fid = format!("finding:{}", f.get_str("id"));
+            let pid = format!("project:{}", f.get_str("mission_slug"));
+            if seen_nodes.insert(fid.clone()) {
+                nodes.push(json!({
+                    "id": fid,
+                    "label": f.get_str("title"),
+                    "type": "finding",
+                    "status": f.get_str("status"),
+                }));
+            }
+            edges.push(json!({
+                "source": pid,
+                "target": fid,
+                "relation": "surfaced_lead",
+            }));
+        }
+        Ok(json!({"nodes": nodes, "edges": edges}))
+    }
+
+    pub async fn list_sources(&self) -> Result<Value, HubError> {
+        let read = self.db.read().await;
+        let rows = read
+            .query_all(
+                "SELECT * FROM public_sources ORDER BY ingestion_tier ASC, pillar ASC, name ASC",
+                &[],
+            )
+            .await?;
+        let sources: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                let authority = r.get_str("authority");
+                let base_url = r.get_str("base_url");
+                let official_pub = {
+                    let s = r.get_str("official_publisher");
+                    if s.trim().is_empty() { authority.clone() } else { s }
+                };
+                let landing = {
+                    let s = r.get_str("source_landing_page");
+                    if s.trim().is_empty() { base_url.clone() } else { s }
+                };
+                let retrieval = {
+                    let s = r.get_str("retrieval_url");
+                    if s.trim().is_empty() { base_url.clone() } else { s }
+                };
+                let notes = r.get_str("data_contents");
+                json!({
+                    "id": r.get_str("id"),
+                    "slug": r.get_str("slug"),
+                    "name": r.get_str("name"),
+                    "pillar": r.get_str("pillar"),
+                    "authority": authority,
+                    "base_url": base_url,
+                    "official_publisher": official_pub,
+                    "source_landing_page": landing,
+                    "retrieval_url": retrieval,
+                    "ingestion_tier": r.get_i64("ingestion_tier"),
+                    "connector_type": r.get_str("connector_type"),
+                    "robots_policy": r.get_str("robots_policy"),
+                    "notes": notes,
+                    "data_contents": notes,
+                    "last_synced_at": r.get_opt_str("last_synced_at"),
+                })
+            })
+            .collect();
+        Ok(json!({"sources": sources, "total": sources.len()}))
+    }
+
+    pub async fn list_live_reading_tasks(&self) -> Result<Value, HubError> {
+        let read = self.db.read().await;
+        let rows = read
+            .query_all(
+                "SELECT id, mission_slug, title, status, estimated_tokens FROM tasks \
+                 WHERE methodology_code = 'R1' AND status IN ('queued', 'claimed') \
+                 ORDER BY created_at ASC LIMIT 50",
+                &[],
+            )
+            .await?;
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.get_str("id"),
+                    "project_slug": r.get_str("mission_slug"),
+                    "title": r.get_str("title"),
+                    "status": r.get_str("status"),
+                    "estimated_tokens": r.get_opt_i64("estimated_tokens"),
+                })
+            })
+            .collect();
+        Ok(json!({"count": items.len(), "items": items}))
+    }
+
+    fn infer_submission_pages(submission: &Value) -> (Option<usize>, Option<usize>) {
+        let parse_pos = |v: Option<&Value>| -> Option<usize> {
+            let val = v?;
+            if let Some(n) = val.as_u64().filter(|&n| n >= 1) {
+                return usize::try_from(n).ok();
+            }
+            if let Some(s) = val.as_str() {
+                return s.trim().parse::<usize>().ok().filter(|&n| n >= 1);
+            }
+            None
+        };
+        let primary = parse_pos(submission.get("page")).or_else(|| {
+            submission
+                .get("pages")
+                .and_then(Value::as_array)
+                .and_then(|a| a.iter().find_map(|x| parse_pos(Some(x))))
+        });
+        let mut max_page = primary;
+        if let Some(pages) = submission.get("pages").and_then(Value::as_array) {
+            for p in pages {
+                if let Some(n) = parse_pos(Some(p)) {
+                    max_page = Some(max_page.map_or(n, |m| m.max(n)));
+                }
+            }
+        }
+        for arr_key in ["rows", "citations"] {
+            if let Some(arr) = submission.get(arr_key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(n) = parse_pos(item.get("page")) {
+                        max_page = Some(max_page.map_or(n, |m| m.max(n)));
+                    }
+                }
+            }
+        }
+        (primary.or(max_page), max_page)
+    }
+
+    /// D-66: Verify an R1 reading extraction while preserving backward compatibility for 3-arg callers.
+    /// Infers the target page from `submission` when a single `page_text` snippet is provided so valid
+    /// evidence from pages `> 1` is not erroneously rejected as exceeding page 1.
+    pub fn verify_reading_endpoint(
+        &self,
+        submission: &Value,
+        expected_sha256: Option<&str>,
+        page_text: Option<&str>,
+    ) -> Value {
+        self.verify_reading_endpoint_with_pages(submission, expected_sha256, page_text, None, None, None)
+    }
+
+    /// D-66: Multi-page reading verification supporting explicit `page_number`, `extra_page_texts`,
+    /// and document `page_count` (`max_page` in `reading_verifier`).
+    pub fn verify_reading_endpoint_with_pages(
+        &self,
+        submission: &Value,
+        expected_sha256: Option<&str>,
+        page_text: Option<&str>,
+        page_number: Option<usize>,
+        extra_page_texts: Option<&BTreeMap<usize, String>>,
+        page_count: Option<usize>,
+    ) -> Value {
+        let (inferred_primary, inferred_max) = Self::infer_submission_pages(submission);
+        let mut pt_map: BTreeMap<usize, String> = extra_page_texts.cloned().unwrap_or_default();
+        let mut target_page = page_number
+            .filter(|&p| p >= 1)
+            .or(inferred_primary)
+            .unwrap_or(1);
+        if let Some(pt) = page_text.filter(|s| !s.is_empty()) {
+            pt_map.insert(target_page, pt.to_string());
+        } else if pt_map.is_empty() {
+            target_page = 0;
+        }
+        let effective_max_page = page_count.filter(|&p| p >= 1).or_else(|| {
+            if extra_page_texts.is_none() {
+                match (inferred_max, if target_page >= 1 { Some(target_page) } else { None }) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            } else {
+                None
+            }
+        });
+        let mut ctx_map = Map::new();
+        if let Some(sha) = expected_sha256 {
+            ctx_map.insert("expected_sha256".into(), json!(sha));
+        }
+        if let Some(mp) = effective_max_page {
+            ctx_map.insert("max_page".into(), json!(mp));
+        }
+        let outcome =
+            reading_verifier::verify_budget_extraction(submission, &pt_map, &Value::Object(ctx_map));
+        serde_json::to_value(outcome).unwrap_or_else(|_| json!({"accepted": false}))
+    }
+
+    /// D-109 / B-ARCH-10: Validate that `slug` resolves to an existing active `W1` website mission
+    /// before serving the GIGW/RTI conformity matrix (returning 404 for nonexistent or non-W1 projects).
+    pub async fn get_website_matrix(&self, slug: &str) -> Result<Value, HubError> {
+        let canon = self.resolve_slug(slug);
+        if canon.trim().is_empty() {
+            return Err(HubError::not_found(format!("Project '{slug}' not found.")));
+        }
+        let read = self.db.read().await;
+        let row = read
+            .query_opt(
+                "SELECT id, slug, methodology_code FROM missions \
+                 WHERE slug = ? AND status != 'archived' LIMIT 1",
+                &[DbValue::from(canon.as_str())],
+            )
+            .await?
+            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
+        let method = row.get_str("methodology_code");
+        if !method.eq_ignore_ascii_case("W1") {
+            return Err(HubError::not_found(format!(
+                "Project '{canon}' (methodology {method}) does not expose a website conformity matrix."
+            )));
+        }
+        Ok(gigw_matrix::load_conformity_matrix())
+    }
+
+    pub async fn website_observations(&self, slug: &str, task_id: &str) -> Result<Value, HubError> {
+        let canon = self.resolve_slug(slug);
+        let read = self.db.read().await;
+        let row = read
+            .query_opt(
+                "SELECT id, mission_slug, status, output_json, completed_at FROM tasks \
+                 WHERE id = ? AND mission_slug = ? LIMIT 1",
+                &[DbValue::from(task_id), DbValue::from(canon.as_str())],
+            )
+            .await?
+            .ok_or_else(|| HubError::not_found(format!("Task '{task_id}' not found in '{slug}'.")))?;
+        let output = loads_json(row.get_opt_str("output_json").as_deref(), json!({}));
+        Ok(json!({
+            "task_id": row.get_str("id"),
+            "mission_slug": canon,
+            "status": row.get_str("status"),
+            "observations": output.get("observations").cloned().unwrap_or_else(|| json!([])),
+            "completed_at": row.get_opt_str("completed_at"),
+        }))
+    }
+
+    pub async fn list_mission_readings(
+        &self,
+        slug: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, HubError> {
+        let canon = self.resolve_slug(slug);
+        let eff_limit = limit.clamp(1, 100) as i64;
+        let eff_offset = offset.min(10_000) as i64;
+        let read = self.db.read().await;
+        let total = read
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM tasks WHERE mission_slug = ? AND methodology_code = 'R1' AND status = 'completed'",
+                &[DbValue::from(canon.as_str())],
+            )
+            .await?
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+        let rows = read
+            .query_all(
+                "SELECT id, title, output_json, claimed_by_handle, completed_at FROM tasks \
+                 WHERE mission_slug = ? AND methodology_code = 'R1' AND status = 'completed' \
+                 ORDER BY completed_at DESC LIMIT ? OFFSET ?",
+                &[
+                    DbValue::from(canon.as_str()),
+                    DbValue::Int(eff_limit),
+                    DbValue::Int(eff_offset),
+                ],
+            )
+            .await?;
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                let out = loads_json(r.get_opt_str("output_json").as_deref(), json!({}));
+                json!({
+                    "task_id": r.get_str("id"),
+                    "title": r.get_str("title"),
+                    "claimed_by_handle": r.get_opt_str("claimed_by_handle"),
+                    "completed_at": r.get_opt_str("completed_at"),
+                    "extraction": out.get("extraction").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "slug": canon,
+            "total": total,
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "readings": items,
+        }))
+    }
+
+    pub async fn mission_reading_extraction(
+        &self,
+        slug: &str,
+        task_id: &str,
+    ) -> Result<Value, HubError> {
+        let canon = self.resolve_slug(slug);
+        let read = self.db.read().await;
+        let row = read
+            .query_opt(
+                "SELECT id, title, output_json, claimed_by_handle, completed_at FROM tasks \
+                 WHERE id = ? AND mission_slug = ? AND methodology_code = 'R1' LIMIT 1",
+                &[DbValue::from(task_id), DbValue::from(canon.as_str())],
+            )
+            .await?
+            .ok_or_else(|| HubError::not_found(format!("Reading task '{task_id}' not found.")))?;
+        let out = loads_json(row.get_opt_str("output_json").as_deref(), json!({}));
+        Ok(json!({
+            "task_id": row.get_str("id"),
+            "mission_slug": canon,
+            "title": row.get_str("title"),
+            "claimed_by_handle": row.get_opt_str("claimed_by_handle"),
+            "completed_at": row.get_opt_str("completed_at"),
+            "extraction": out.get("extraction").cloned().unwrap_or(Value::Null),
+        }))
+    }
+
+    pub async fn get_project_summary(&self, slug: &str, key: &str) -> Result<Value, HubError> {
+        let detail = self.get_mission_detail(slug, Some(50), 0, Some(50), 0).await?;
+        let mut obj = Map::new();
+        obj.insert("slug".into(), json!(self.resolve_slug(slug)));
+        obj.insert("total_tasks".into(), detail.get("total_tasks").cloned().unwrap_or(json!(0)));
+        obj.insert("completed_tasks".into(), detail.get("completed_tasks").cloned().unwrap_or(json!(0)));
+        obj.insert("findings_total".into(), detail.get("findings_total").cloned().unwrap_or(json!(0)));
+        obj.insert("visual_summary".into(), detail.get("visual_summary").cloned().unwrap_or(json!({})));
+        let inner = Value::Object(obj.clone());
+        obj.insert(key.to_string(), inner);
+        Ok(Value::Object(obj))
+    }
+
+}
