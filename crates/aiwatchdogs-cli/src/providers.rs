@@ -3,13 +3,14 @@
 //! thread-safe + cross-process atomic `BudgetTracker`, and rupee-unit-aware editorial
 //! commentary validation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use aiwatchdogs_core::safety::{lint_lead_neutrality, scrub_pii, validate_safe_http_url_opts};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use futures_util::StreamExt;
 use parking_lot::Mutex;
 use rand::RngCore;
@@ -21,8 +22,8 @@ use thiserror::Error;
 use url::Url;
 
 use crate::config::{
-    load_daily_spend, normalize_hub_origin, reconcile_daily_spend, reserve_daily_spend,
-    LOOPBACK_HOSTS,
+    normalize_hub_origin, reconcile_daily_spend, reserve_daily_spend, try_load_daily_spend,
+    utc_today_iso, LOOPBACK_HOSTS,
 };
 
 pub const RULE_ENGINE_PROVIDER: &str = "rule-engine";
@@ -96,6 +97,21 @@ pub enum ProviderError {
 
     #[error("Failed parsing provider JSON response: {0}")]
     Parse(String),
+}
+
+impl ProviderError {
+    /// Return `true` when the provider already returned HTTP 200 before a stream read failure,
+    /// response-size abort, or outer JSON parse error, meaning the request likely incurred billing.
+    pub fn was_billed_http_200(&self) -> bool {
+        matches!(
+            self,
+            ProviderError::Transient {
+                status: Some(200),
+                ..
+            } | ProviderError::ResponseTooLarge(_)
+                | ProviderError::Parse(_)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,6 +337,68 @@ pub fn detect_best_provider(allow_paid_provider: bool) -> ProviderInfo {
         .unwrap_or_else(rule_engine_provider)
 }
 
+/// Return `true` when `model` is plausibly compatible with `provider`, rejecting stale
+/// cross-provider models (e.g. `deterministic-rust-v1` on a cloud LLM, `claude-*` on Gemini/OpenAI,
+/// `gpt-*` on Anthropic/Gemini, or slash-qualified OpenRouter slugs on Gemini/Anthropic/OpenAI).
+pub fn is_model_compatible_with_provider(provider: &str, model: &str) -> bool {
+    let m = model.trim();
+    if m.is_empty() {
+        return false;
+    }
+    let prov = provider.trim().to_ascii_lowercase();
+    let low = m.to_ascii_lowercase();
+
+    let is_rule_model = low == RULE_ENGINE_MODEL
+        || low.starts_with("deterministic-")
+        || low.starts_with("rule-engine");
+
+    if matches!(
+        prov.as_str(),
+        "" | "rule-engine" | "deterministic" | "cpu" | "offline"
+    ) {
+        return is_rule_model;
+    }
+
+    if is_rule_model {
+        return false;
+    }
+
+    let is_anthropic_model = low.starts_with("claude-");
+    let is_gemini_model = low.starts_with("gemini-") || low.starts_with("models/gemini-");
+    let is_openai_model = low.starts_with("gpt-")
+        || low.starts_with("chatgpt-")
+        || OPENAI_REASONING_RE.is_match(&low);
+    let has_slash = low.contains('/');
+
+    match prov.as_str() {
+        "gemini" => {
+            SAFE_GEMINI_MODEL_RE.is_match(m)
+                && !is_anthropic_model
+                && !is_openai_model
+                && !has_slash
+                && !low.starts_with("llama")
+                && !low.starts_with("mistral")
+                && !low.starts_with("qwen")
+                && !low.starts_with("deepseek")
+        }
+        "anthropic" => {
+            !has_slash
+                && !is_gemini_model
+                && !is_openai_model
+                && !low.starts_with("llama")
+                && !low.starts_with("mistral")
+                && !low.starts_with("qwen")
+                && !low.starts_with("deepseek")
+        }
+        "openai" => !has_slash && !is_anthropic_model && !is_gemini_model,
+        "openrouter" => true,
+        p if is_local_provider_name(p) => {
+            !is_anthropic_model && !is_gemini_model && !is_openai_model
+        }
+        _ => true,
+    }
+}
+
 pub fn resolve_provider_config(
     provider: Option<&str>,
     model: Option<&str>,
@@ -330,7 +408,10 @@ pub fn resolve_provider_config(
     let normalized = provider.unwrap_or("auto").trim().to_ascii_lowercase();
     if normalized.is_empty() || normalized == "auto" {
         let mut chosen = detect_best_provider(allow_paid_provider);
-        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(m) = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_model_compatible_with_provider(&chosen.provider, s))
+        {
             chosen.model = m.to_string();
         }
         return chosen;
@@ -341,7 +422,10 @@ pub fn resolve_provider_config(
         "rule-engine" | "deterministic" | "cpu" | "offline"
     ) {
         let mut base = rule_engine_provider();
-        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(m) = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_model_compatible_with_provider(&normalized, s))
+        {
             base.model = m.to_string();
         }
         return base;
@@ -368,7 +452,7 @@ pub fn resolve_provider_config(
             .unwrap_or(default_base);
         let chosen_model = model
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && is_model_compatible_with_provider(&normalized, s))
             .map(ToString::to_string)
             .unwrap_or_else(|| "llama3.2".to_string());
         let is_loopback = is_loopback_url(&eff_base);
@@ -405,13 +489,15 @@ pub fn resolve_provider_config(
         if spec.provider == normalized {
             let chosen_model = model
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && is_model_compatible_with_provider(spec.provider, s))
                 .map(ToString::to_string)
                 .or_else(|| {
                     env::var(spec.model_env)
                         .ok()
                         .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| {
+                            !s.is_empty() && is_model_compatible_with_provider(spec.provider, s)
+                        })
                 })
                 .unwrap_or_else(|| spec.default_model.to_string());
             let has_key = env::var(spec.api_key_env)
@@ -615,12 +701,21 @@ pub struct BudgetSnapshot {
 struct BudgetInner {
     session_reserved_usd: f64,
     reservations: HashMap<String, f64>,
+    reconciled_reservations: HashSet<String>,
     session_spent_usd: f64,
     daily_spent_usd: f64,
+    active_day: String,
     calls_made: u64,
     calls_blocked: u64,
     hard_stopped: bool,
     stop_reason: Option<String>,
+}
+
+fn is_daily_cap_stop_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some("daily_budget_cap_exceeded" | "daily_budget_cap_reached")
+    )
 }
 
 /// Thread-safe and cross-process atomic USD budget guardrail.
@@ -630,6 +725,7 @@ pub struct BudgetTracker {
     pub allow_paid_provider: bool,
     pub ledger_path: Option<PathBuf>,
     pub date_utc: Option<String>,
+    date_provider: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     inner: Mutex<BudgetInner>,
 }
 
@@ -641,13 +737,43 @@ impl BudgetTracker {
         ledger_path: Option<PathBuf>,
         date_utc: Option<String>,
     ) -> Result<Self, ProviderError> {
+        Self::with_date_provider(
+            session_max_usd,
+            daily_max_usd,
+            allow_paid_provider,
+            ledger_path,
+            date_utc,
+            None,
+        )
+    }
+
+    pub fn with_date_provider(
+        session_max_usd: f64,
+        daily_max_usd: Option<f64>,
+        allow_paid_provider: bool,
+        ledger_path: Option<PathBuf>,
+        date_utc: Option<String>,
+        date_provider: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    ) -> Result<Self, ProviderError> {
         let sess_cap = validate_nonneg_finite_usd(session_max_usd, "session_max_usd")?;
         let day_cap = match daily_max_usd {
             Some(v) => validate_nonneg_finite_usd(v, "daily_max_usd")?,
             None => sess_cap,
         };
+        let active_day = date_utc
+            .clone()
+            .or_else(|| date_provider.as_ref().map(|f| f()))
+            .unwrap_or_else(utc_today_iso);
         let initial_daily = match ledger_path.as_deref() {
-            Some(p) => load_daily_spend(p, date_utc.as_deref()),
+            Some(p) => match try_load_daily_spend(p, Some(&active_day)) {
+                Ok(v) => v,
+                Err(e) if allow_paid_provider => {
+                    return Err(ProviderError::BudgetError(format!(
+                        "Failed loading spend ledger (fail-closed): {e}"
+                    )));
+                }
+                Err(_) => 0.0,
+            },
             None => 0.0,
         };
         Ok(Self {
@@ -656,11 +782,14 @@ impl BudgetTracker {
             allow_paid_provider,
             ledger_path,
             date_utc,
+            date_provider,
             inner: Mutex::new(BudgetInner {
                 session_reserved_usd: 0.0,
                 reservations: HashMap::new(),
+                reconciled_reservations: HashSet::new(),
                 session_spent_usd: 0.0,
                 daily_spent_usd: initial_daily,
+                active_day,
                 calls_made: 0,
                 calls_blocked: 0,
                 hard_stopped: false,
@@ -669,16 +798,72 @@ impl BudgetTracker {
         })
     }
 
+    fn current_day_key(&self) -> String {
+        if let Some(ref d) = self.date_utc {
+            return d.clone();
+        }
+        if let Some(ref provider) = self.date_provider {
+            return provider();
+        }
+        utc_today_iso()
+    }
+
+    /// Clear daily spend and daily-cap `hard_stopped` latch when the UTC date rolls over,
+    /// while preserving session-level hard stops (`session_budget_cap_*`, `zero_budget_enforced`).
+    fn refresh_day_rollover_locked(&self, g: &mut BudgetInner, current_day: &str) {
+        if g.active_day != current_day {
+            g.active_day = current_day.to_string();
+            g.daily_spent_usd = 0.0;
+            g.reconciled_reservations.clear();
+            if g.hard_stopped && is_daily_cap_stop_reason(g.stop_reason.as_deref()) {
+                g.hard_stopped = false;
+                g.stop_reason = None;
+            }
+        }
+    }
+
+    /// Return `true` when paid work is paused solely due to today's daily cap while session budget
+    /// remains available (so a continuous runner can wait for UTC date rollover instead of exiting).
+    pub fn is_daily_cap_stopped(&self) -> bool {
+        if !self.allow_paid_provider || self.session_max_usd <= 0.0 || self.daily_max_usd <= 0.0 {
+            return false;
+        }
+        let current_day = self.current_day_key();
+        let mut g = self.inner.lock();
+        self.refresh_day_rollover_locked(&mut g, &current_day);
+        if g.session_spent_usd >= self.session_max_usd - 1e-12 {
+            return false;
+        }
+        if g.hard_stopped {
+            return is_daily_cap_stop_reason(g.stop_reason.as_deref());
+        }
+        if let Some(ref lp) = self.ledger_path {
+            match try_load_daily_spend(lp, Some(&current_day)) {
+                Ok(v) => {
+                    g.daily_spent_usd = v;
+                    return v >= self.daily_max_usd - 1e-12;
+                }
+                Err(_) => return false,
+            }
+        }
+        g.daily_spent_usd >= self.daily_max_usd - 1e-12
+    }
+
     pub fn has_remaining_budget(&self) -> bool {
         if !self.allow_paid_provider || self.session_max_usd <= 0.0 || self.daily_max_usd <= 0.0 {
             return false;
         }
+        let current_day = self.current_day_key();
         let mut g = self.inner.lock();
+        self.refresh_day_rollover_locked(&mut g, &current_day);
         if g.hard_stopped || g.session_spent_usd >= self.session_max_usd - 1e-12 {
             return false;
         }
         if let Some(ref lp) = self.ledger_path {
-            g.daily_spent_usd = load_daily_spend(lp, self.date_utc.as_deref());
+            match try_load_daily_spend(lp, Some(&current_day)) {
+                Ok(v) => g.daily_spent_usd = v,
+                Err(_) => return false,
+            }
         }
         g.daily_spent_usd < self.daily_max_usd - 1e-12
     }
@@ -694,7 +879,9 @@ impl BudgetTracker {
             return Ok((true, None, None));
         }
         let est = validate_nonneg_finite_usd(estimated_cost_usd, "estimated_cost_usd")?;
+        let current_day = self.current_day_key();
         let mut g = self.inner.lock();
+        self.refresh_day_rollover_locked(&mut g, &current_day);
 
         if !self.allow_paid_provider {
             g.calls_blocked += 1;
@@ -732,7 +919,7 @@ impl BudgetTracker {
                 self.daily_max_usd,
                 &provider_cfg.provider,
                 &provider_cfg.model,
-                self.date_utc.as_deref(),
+                Some(&current_day),
             )
             .map_err(|e| ProviderError::BudgetError(e.to_string()))?;
             g.daily_spent_usd = effective_daily;
@@ -759,6 +946,9 @@ impl BudgetTracker {
     }
 
     /// Release a prior reservation and record actual spend (when `succeeded == true`).
+    ///
+    /// Idempotent per `reservation_id`: repeated reconciliations with the same `reservation_id`
+    /// return `0.0` without double-counting session or daily spend.
     pub fn reconcile_call(
         &self,
         provider_cfg: &ProviderInfo,
@@ -770,7 +960,17 @@ impl BudgetTracker {
         if !is_paid_provider(provider_cfg) {
             return 0.0;
         }
+        let current_day = self.current_day_key();
         let mut g = self.inner.lock();
+        self.refresh_day_rollover_locked(&mut g, &current_day);
+
+        if let Some(rid) = reservation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if g.reconciled_reservations.contains(rid) {
+                return 0.0;
+            }
+            g.reconciled_reservations.insert(rid.to_string());
+        }
+
         let reserved_amt = reservation_id
             .and_then(|rid| g.reservations.remove(rid))
             .unwrap_or(0.0);
@@ -800,9 +1000,11 @@ impl BudgetTracker {
                 &provider_cfg.provider,
                 &provider_cfg.model,
                 succeeded,
-                self.date_utc.as_deref(),
+                Some(&current_day),
             ) {
                 g.daily_spent_usd = updated;
+            } else if succeeded {
+                g.daily_spent_usd = round6(g.daily_spent_usd + charged);
             }
         } else if succeeded {
             g.daily_spent_usd = round6(g.daily_spent_usd + charged);
@@ -820,7 +1022,14 @@ impl BudgetTracker {
     }
 
     pub fn snapshot(&self) -> BudgetSnapshot {
-        let g = self.inner.lock();
+        let current_day = self.current_day_key();
+        let mut g = self.inner.lock();
+        self.refresh_day_rollover_locked(&mut g, &current_day);
+        if let Some(ref lp) = self.ledger_path {
+            if let Ok(v) = try_load_daily_spend(lp, Some(&current_day)) {
+                g.daily_spent_usd = v;
+            }
+        }
         BudgetSnapshot {
             allow_paid_provider: self.allow_paid_provider,
             session_max_usd: round6(self.session_max_usd),
@@ -1196,13 +1405,61 @@ pub fn gemini_generation_config(model_name: &str, eff_max_tokens: u32) -> Value 
 // Streaming Byte-Capped HTTP POST with 429/5xx Backoff
 // ============================================================================
 
-fn parse_retry_after_header(headers: &HeaderMap) -> Option<f64> {
-    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
-    let val = raw.parse::<f64>().ok()?;
-    if !val.is_finite() || val < 0.0 {
+/// Unified RFC 9110 `Retry-After` parser shared by LLM providers and Hub HTTP client.
+///
+/// Supports both non-negative finite delay-seconds (preserving sub-second delays without clamping
+/// to `1.0s`, rejecting negative/NaN/Inf values as `None`) and HTTP-date formats (IMF-fixdate,
+/// RFC 2822, RFC 850, and asctime; past dates return `Some(0.0)`), capped at `max_secs`.
+pub fn parse_retry_after_value(raw: &str, now: DateTime<Utc>, max_secs: f64) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !max_secs.is_finite() || max_secs < 0.0 {
         return None;
     }
-    Some(val.min(MAX_LLM_RETRY_AFTER_SECS))
+    if let Ok(val) = trimmed.parse::<f64>() {
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        return Some(val.min(max_secs));
+    }
+
+    let parsed_utc: Option<DateTime<Utc>> = DateTime::parse_from_rfc2822(trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+        .or_else(|| {
+            NaiveDateTime::parse_from_str(trimmed, "%a, %d %b %Y %H:%M:%S GMT")
+                .ok()
+                .map(|ndt| ndt.and_utc())
+        })
+        .or_else(|| {
+            NaiveDateTime::parse_from_str(trimmed, "%A, %d-%b-%y %H:%M:%S GMT")
+                .ok()
+                .map(|ndt| ndt.and_utc())
+        })
+        .or_else(|| {
+            NaiveDateTime::parse_from_str(trimmed, "%a %b %e %H:%M:%S %Y")
+                .ok()
+                .map(|ndt| ndt.and_utc())
+        });
+
+    let target = parsed_utc?;
+    let delta_secs = (target - now).num_milliseconds() as f64 / 1000.0;
+    if !delta_secs.is_finite() {
+        return None;
+    }
+    if delta_secs <= 0.0 {
+        Some(0.0)
+    } else {
+        Some(delta_secs.min(max_secs))
+    }
+}
+
+pub fn parse_retry_after_header_with_cap(headers: &HeaderMap, max_secs: f64) -> Option<f64> {
+    let raw = headers.get("retry-after")?.to_str().ok()?;
+    parse_retry_after_value(raw, Utc::now(), max_secs)
+}
+
+fn parse_retry_after_header(headers: &HeaderMap) -> Option<f64> {
+    parse_retry_after_header_with_cap(headers, MAX_LLM_RETRY_AFTER_SECS)
 }
 
 fn is_retryable_status(status: u16) -> bool {
@@ -1928,7 +2185,21 @@ pub async fn enrich_finding_summary(
             }
             raw
         }
-        Err(_) => None,
+        Err(err) => {
+            if err.was_billed_http_200() && is_paid_provider(cfg) {
+                let fallback_cost =
+                    calculate_actual_cost_usd(cfg, None, None, true, None, est_cost);
+                actual_cost = budget_tracker.reconcile_call(
+                    cfg,
+                    reservation_id.as_deref(),
+                    est_cost,
+                    Some(fallback_cost),
+                    true,
+                );
+                reconciled = true;
+            }
+            None
+        }
     };
 
     if !reconciled && reservation_id.is_some() {
@@ -2214,6 +2485,210 @@ mod tests {
         assert_eq!(
             resolve_provider_api_key_env("openrouter", None, false),
             Some("OPENROUTER_API_KEY")
+        );
+    }
+
+    #[test]
+    fn d54_incompatible_saved_model_resets_when_switching_providers() {
+        // Switching from rule-engine to any cloud/local provider drops deterministic-rust-v1
+        let gem = resolve_provider_config(Some("gemini"), Some(RULE_ENGINE_MODEL), None, true);
+        assert_eq!(gem.provider, "gemini");
+        assert_ne!(gem.model, RULE_ENGINE_MODEL);
+
+        let ant = resolve_provider_config(Some("anthropic"), Some("gpt-4o-mini"), None, true);
+        assert_eq!(ant.provider, "anthropic");
+        assert_ne!(ant.model, "gpt-4o-mini");
+
+        let oai = resolve_provider_config(
+            Some("openai"),
+            Some("claude-sonnet-4-20250514"),
+            None,
+            true,
+        );
+        assert_eq!(oai.provider, "openai");
+        assert_ne!(oai.model, "claude-sonnet-4-20250514");
+
+        // OpenRouter slash-slug rejected on Gemini (which enforces SAFE_GEMINI_MODEL_RE)
+        let gem2 = resolve_provider_config(
+            Some("gemini"),
+            Some("meta-llama/llama-3.3-70b-instruct"),
+            None,
+            true,
+        );
+        assert_eq!(gem2.provider, "gemini");
+        assert!(!gem2.model.contains('/'));
+
+        // Compatible explicit model is preserved
+        let oai_ok = resolve_provider_config(Some("openai"), Some("gpt-4.1-mini"), None, true);
+        assert_eq!(oai_ok.model, "gpt-4.1-mini");
+
+        // Switching back to rule-engine drops cloud model
+        let re = resolve_provider_config(Some("rule-engine"), Some("gpt-4o-mini"), None, false);
+        assert_eq!(re.model, RULE_ENGINE_MODEL);
+    }
+
+    #[test]
+    fn b_bug_2_parse_retry_after_handles_numbers_negatives_and_http_dates() {
+        let now = DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
+            .expect("now")
+            .with_timezone(&Utc);
+
+        assert_eq!(parse_retry_after_value("0", now, 75.0), Some(0.0));
+        assert_eq!(parse_retry_after_value("0.25", now, 75.0), Some(0.25));
+        assert_eq!(parse_retry_after_value("120", now, 75.0), Some(75.0));
+        assert_eq!(parse_retry_after_value("120", now, 10.0), Some(10.0));
+        assert_eq!(parse_retry_after_value("-5", now, 75.0), None);
+        assert_eq!(parse_retry_after_value("-0.1", now, 75.0), None);
+        assert_eq!(parse_retry_after_value("NaN", now, 75.0), None);
+        assert_eq!(parse_retry_after_value("inf", now, 75.0), None);
+        assert_eq!(parse_retry_after_value("not-a-date", now, 75.0), None);
+
+        // Future IMF-fixdate (+30s)
+        let future = parse_retry_after_value("Thu, 03 Dec 2026 10:00:30 GMT", now, 75.0);
+        assert_eq!(future, Some(30.0));
+        // Capped future IMF-fixdate
+        let capped = parse_retry_after_value("Thu, 03 Dec 2026 10:05:00 GMT", now, 10.0);
+        assert_eq!(capped, Some(10.0));
+        // Past HTTP-date -> 0.0 (immediate retry, not None)
+        let past = parse_retry_after_value("Thu, 03 Dec 2026 09:59:00 GMT", now, 75.0);
+        assert_eq!(past, Some(0.0));
+    }
+
+    #[test]
+    fn d45_daily_budget_hard_stop_resets_on_utc_day_rollover_while_session_cap_persists() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let ledger = tmp.path().join("rollover_ledger.json");
+        let clock = Arc::new(Mutex::new("2026-12-01".to_string()));
+        let clock_cb = Arc::clone(&clock);
+
+        let tracker = BudgetTracker::with_date_provider(
+            1.00,       // session max $1.00
+            Some(0.20), // daily max $0.20
+            true,
+            Some(ledger),
+            None,
+            Some(Arc::new(move || clock_cb.lock().clone())),
+        )
+        .expect("tracker");
+        let paid = resolve_provider_config(Some("openai"), Some("gpt-4o-mini"), None, true);
+
+        // Spend full daily cap ($0.20) on Day 1
+        let (ok1, _, rid1) = tracker.reserve_before_dispatch(&paid, 0.20).expect("res1");
+        assert!(ok1);
+        tracker.reconcile_call(&paid, rid1.as_deref(), 0.20, Some(0.20), true);
+        assert!(!tracker.has_remaining_budget());
+        assert!(tracker.is_daily_cap_stopped());
+        assert!(tracker.snapshot().hard_stopped);
+
+        // Further calls on Day 1 are blocked
+        let (ok_blocked, reason, _) = tracker
+            .reserve_before_dispatch(&paid, 0.05)
+            .expect("blocked");
+        assert!(!ok_blocked);
+        assert!(reason.as_deref().is_some_and(|r| r.contains("daily_budget")));
+
+        // Advance to Day 2 -> daily cap hard_stopped MUST clear automatically!
+        *clock.lock() = "2026-12-02".to_string();
+        assert!(tracker.has_remaining_budget(), "must recover on UTC rollover");
+        assert!(!tracker.is_daily_cap_stopped());
+        assert!(!tracker.snapshot().hard_stopped);
+        assert!((tracker.snapshot().daily_spent_usd - 0.0).abs() < 1e-6);
+
+        let (ok2, _, rid2) = tracker.reserve_before_dispatch(&paid, 0.15).expect("res2");
+        assert!(ok2);
+        tracker.reconcile_call(&paid, rid2.as_deref(), 0.15, Some(0.15), true);
+        assert!((tracker.snapshot().session_spent_usd - 0.35).abs() < 1e-6);
+
+        // Reconciling the same rid2 again MUST NOT double-count (B-BUG-4)
+        let dup = tracker.reconcile_call(&paid, rid2.as_deref(), 0.15, Some(0.15), true);
+        assert_eq!(dup, 0.0);
+        assert!((tracker.snapshot().session_spent_usd - 0.35).abs() < 1e-6);
+        assert_eq!(tracker.snapshot().calls_made, 2);
+
+        // Exhaust session cap ($1.00) -> Day 3 rollover MUST NOT clear session_budget_cap!
+        let tracker_sess = BudgetTracker::with_date_provider(
+            0.20,
+            Some(0.50),
+            true,
+            None,
+            None,
+            Some(Arc::new({
+                let c = Arc::clone(&clock);
+                move || c.lock().clone()
+            })),
+        )
+        .expect("sess tracker");
+        let (ok_s, _, rid_s) = tracker_sess
+            .reserve_before_dispatch(&paid, 0.20)
+            .expect("res s");
+        assert!(ok_s);
+        tracker_sess.reconcile_call(&paid, rid_s.as_deref(), 0.20, Some(0.20), true);
+        assert!(!tracker_sess.is_daily_cap_stopped());
+        *clock.lock() = "2026-12-03".to_string();
+        assert!(
+            !tracker_sess.has_remaining_budget(),
+            "session cap must NOT reset on UTC day rollover"
+        );
+    }
+
+    #[tokio::test]
+    async fn d43_billed_http_200_parse_error_records_fallback_cost() {
+        use axum::routing::post;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    "{not valid json at all",
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = ProviderInfo {
+            provider: "openai-compatible".to_string(),
+            model: "custom-paid-model".to_string(),
+            label: "Mock Paid".to_string(),
+            available: true,
+            is_local: true,
+            zero_cost: false, // treated as paid so BudgetTracker bills it!
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_env: None,
+            detected_models: vec!["custom-paid-model".to_string()],
+        };
+        assert!(is_paid_provider(&cfg));
+
+        let tracker = BudgetTracker::new(1.0, Some(1.0), true, None, None).expect("tracker");
+        let lead = json!({
+            "methodology_code": "M1",
+            "title": "Single bidder pattern observed",
+            "entity_name": "Dept A",
+            "summary": "Observed 100% single-bidder tenders.",
+            "monetary_exposure_inr": 10_000_000.0,
+            "anomaly_metrics": {"single_bid_share": 1.0}
+        });
+
+        let res = enrich_finding_summary(&lead, Some(&cfg), &tracker, Duration::from_secs(5), None)
+            .await;
+        srv.abort();
+
+        assert!(
+            res.actual_cost_usd > 0.0,
+            "HTTP 200 with malformed outer JSON must bill fallback cost, got {}",
+            res.actual_cost_usd
+        );
+        let snap = tracker.snapshot();
+        assert!(
+            snap.session_spent_usd > 0.0 && snap.calls_made == 1,
+            "BudgetTracker must record billed HTTP 200 parse failure: {snap:?}"
         );
     }
 }

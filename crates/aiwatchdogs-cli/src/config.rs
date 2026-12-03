@@ -17,6 +17,7 @@ use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tempfile::Builder as TempfileBuilder;
 use thiserror::Error;
 use url::Url;
@@ -541,11 +542,22 @@ pub fn ensure_private_dir(path: &Path, create: bool) -> Result<PathBuf, ConfigEr
     Ok(path.to_path_buf())
 }
 
+fn looks_like_repo_checkout(path: &Path) -> bool {
+    path.join(".git").exists()
+        || path.join("Cargo.toml").is_file()
+        || path
+            .parent()
+            .is_some_and(|p| p.join(".git").exists() || p.join("Cargo.toml").is_file())
+}
+
 /// Return `true` ONLY when `path` is an AI Watchdogs application-owned config/cache/temp directory.
-/// Never returns `true` for `$HOME`, `/` or arbitrary user project directories.
+/// Never returns `true` for `$HOME`, `/`, git checkouts, or arbitrary user project directories.
 pub fn is_app_owned_config_dir(path: &Path) -> bool {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if resolved.parent().is_none() {
+        return false;
+    }
+    if looks_like_repo_checkout(&resolved) || looks_like_repo_checkout(path) {
         return false;
     }
     if let Some(home) = home_dir_live() {
@@ -554,35 +566,23 @@ pub fn is_app_owned_config_dir(path: &Path) -> bool {
             return false;
         }
     }
-    let app_roots = [
+    let mut app_roots = vec![
         default_config_dir(),
         fallback_temp_agents_dir()
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(fallback_temp_agents_dir),
     ];
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            app_roots.push(expand_tilde_path(trimmed).join("aiwatchdogs"));
+        }
+    }
     for root in app_roots {
         let root_resolved = fs::canonicalize(&root).unwrap_or(root);
         if resolved == root_resolved || resolved.starts_with(&root_resolved) {
             return true;
-        }
-    }
-    if let Some(name) = resolved.file_name().and_then(|s| s.to_str()) {
-        let low = name.to_ascii_lowercase();
-        if low == "aiwatchdogs" || low.starts_with("aiwatchdogs-") {
-            return true;
-        }
-        if low == AGENTS_DIRNAME {
-            if let Some(parent_name) = resolved
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|s| s.to_str())
-            {
-                let plow = parent_name.to_ascii_lowercase();
-                if plow == "aiwatchdogs" || plow.starts_with("aiwatchdogs-") {
-                    return true;
-                }
-            }
         }
     }
     false
@@ -690,10 +690,18 @@ impl Drop for AdvisoryFileLock {
     }
 }
 
+fn effective_parent_dir(target_path: &Path) -> Result<&Path, ConfigError> {
+    match target_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Ok(p),
+        Some(_) => Ok(Path::new(".")),
+        None => Err(ConfigError::InvalidValue(
+            "Target path has no parent directory".into(),
+        )),
+    }
+}
+
 pub fn acquire_file_lock(target_path: &Path) -> Result<AdvisoryFileLock, ConfigError> {
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| ConfigError::InvalidValue("Target path has no parent directory".into()))?;
+    let parent = effective_parent_dir(target_path)?;
     ensure_private_dir_chain(parent, true)?;
     let name = target_path
         .file_name()
@@ -767,9 +775,7 @@ pub fn atomic_write_text_0600(
             )));
         }
     }
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| ConfigError::InvalidValue("Target path has no parent directory".into()))?;
+    let parent = effective_parent_dir(target_path)?;
     ensure_private_dir_chain(parent, true)?;
 
     let prefix = format!(
@@ -1176,6 +1182,14 @@ pub fn find_saved_config_and_path_for_handle(
     handle: &str,
     hub_url: Option<&str>,
 ) -> Option<(AgentConfig, PathBuf)> {
+    find_saved_config_and_path_for_handle_with_mode(handle, hub_url, false)
+}
+
+fn find_saved_config_and_path_for_handle_with_mode(
+    handle: &str,
+    hub_url: Option<&str>,
+    strict_hub: bool,
+) -> Option<(AgentConfig, PathBuf)> {
     let cleaned = clean_handle(Some(handle));
     if cleaned.is_empty() {
         return None;
@@ -1261,13 +1275,29 @@ pub fn find_saved_config_and_path_for_handle(
     }
 
     if let Some(target_hub) = hub_url {
+        let target_origin = normalize_hub_origin(target_hub);
         for (cand, cand_path) in &candidates {
             if config_has_file_token_for_hub(cand, target_hub, &cleaned) {
                 return Some((cand.clone(), cand_path.clone()));
             }
         }
+        if strict_hub {
+            // When an explicit hub is requested, never return a config bound to a different hub origin.
+            for (cand, cand_path) in candidates {
+                if normalize_hub_origin(&cand.hub_url) == target_origin {
+                    return Some((cand, cand_path));
+                }
+            }
+            return None;
+        }
     }
     candidates.into_iter().next()
+}
+
+fn config_matches_hub_origin(cfg: &AgentConfig, hub_url: &str) -> bool {
+    let saved_origin = normalize_hub_origin(&cfg.hub_url);
+    let target_origin = normalize_hub_origin(hub_url);
+    !saved_origin.is_empty() && saved_origin == target_origin
 }
 
 fn select_temp_fallback_config(
@@ -1324,7 +1354,10 @@ pub fn find_saved_config_and_path(
         if let Some(pinned) = explicit_config_path(None) {
             let loaded = load_config(&pinned)?;
             if let Some(ref cfg) = loaded {
-                if !cfg.handle.trim().is_empty() && !cfg.api_token.trim().is_empty() {
+                if !cfg.handle.trim().is_empty()
+                    && !cfg.api_token.trim().is_empty()
+                    && (!explicit_hub || config_matches_hub_origin(cfg, hub_hint))
+                {
                     return Ok(Some((cfg.clone(), Some(pinned))));
                 }
             }
@@ -1337,12 +1370,18 @@ pub fn find_saved_config_and_path(
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| hub_hint.to_string())
             };
+            let candidate_handle = eff_h.or_else(|| {
+                loaded
+                    .as_ref()
+                    .map(|c| c.handle.trim())
+                    .filter(|s| !s.is_empty())
+            });
             let env_tok = resolve_env_api_token(
                 &effective_hub,
-                eff_h.unwrap_or(""),
+                candidate_handle.unwrap_or(""),
                 loaded.as_ref(),
             );
-            if let Some(h) = eff_h {
+            if let Some(h) = candidate_handle {
                 if !env_tok.is_empty() {
                     return Ok(Some((
                         AgentConfig {
@@ -1355,12 +1394,19 @@ pub fn find_saved_config_and_path(
                     )));
                 }
             }
+            if explicit_hub {
+                if let Some(ref cfg) = loaded {
+                    if !config_matches_hub_origin(cfg, hub_hint) {
+                        return Ok(None);
+                    }
+                }
+            }
             return Ok(loaded.map(|c| (c, Some(pinned))));
         }
 
         if let Some(h) = eff_h {
             if let Some((found_cfg, found_path)) =
-                find_saved_config_and_path_for_handle(h, hub_url)
+                find_saved_config_and_path_for_handle_with_mode(h, hub_url, explicit_hub)
             {
                 if !found_cfg.handle.trim().is_empty() && !found_cfg.api_token.trim().is_empty() {
                     return Ok(Some((found_cfg, Some(found_path))));
@@ -1410,7 +1456,7 @@ pub fn find_saved_config_and_path(
         Err(ConfigError::AmbiguousConfig(handles)) => {
             if let Some((gh, _)) = detect_github_handle() {
                 if let Some((gh_cfg, gh_path)) =
-                    find_saved_config_and_path_for_handle(&gh, hub_url)
+                    find_saved_config_and_path_for_handle_with_mode(&gh, hub_url, explicit_hub)
                 {
                     if !gh_cfg.api_token.trim().is_empty() {
                         return Ok(Some((gh_cfg, Some(gh_path))));
@@ -1423,14 +1469,19 @@ pub fn find_saved_config_and_path(
     }
 
     if let Some(ref cfg) = saved {
-        if !cfg.handle.trim().is_empty() && !cfg.api_token.trim().is_empty() {
+        if !cfg.handle.trim().is_empty()
+            && !cfg.api_token.trim().is_empty()
+            && (!explicit_hub || config_matches_hub_origin(cfg, hub_hint))
+        {
             return Ok(Some((cfg.clone(), resolved_path)));
         }
     }
 
     let detected_gh = detect_github_handle().map(|(h, _)| h);
     if let Some(ref gh) = detected_gh {
-        if let Some((gh_cfg, gh_path)) = find_saved_config_and_path_for_handle(gh, hub_url) {
+        if let Some((gh_cfg, gh_path)) =
+            find_saved_config_and_path_for_handle_with_mode(gh, hub_url, explicit_hub)
+        {
             if !gh_cfg.api_token.trim().is_empty() {
                 return Ok(Some((gh_cfg, Some(gh_path))));
             }
@@ -1440,7 +1491,9 @@ pub fn find_saved_config_and_path(
     if let Some((temp_cfg, temp_path)) =
         select_temp_fallback_config(hub_url, detected_gh.as_deref())?
     {
-        return Ok(Some((temp_cfg, Some(temp_path))));
+        if !explicit_hub || config_matches_hub_origin(&temp_cfg, hub_hint) {
+            return Ok(Some((temp_cfg, Some(temp_path))));
+        }
     }
 
     let effective_hub = if explicit_hub {
@@ -1467,6 +1520,13 @@ pub fn find_saved_config_and_path(
         }
     }
 
+    if explicit_hub {
+        if let Some(ref cfg) = saved {
+            if !config_matches_hub_origin(cfg, hub_hint) {
+                return Ok(None);
+            }
+        }
+    }
     Ok(saved.map(|c| (c, resolved_path)))
 }
 
@@ -1500,7 +1560,59 @@ pub fn get_spend_ledger_path(config_path: Option<&Path>) -> PathBuf {
     parent.join(DEFAULT_SPEND_LEDGER_FILENAME)
 }
 
-fn utc_today_iso() -> String {
+/// Resolve a persistent daily spend ledger path for env-only / `--no-save` runs, scoped
+/// deterministically by Hub origin + API token hash (or Hub origin + handle hash when token is empty).
+///
+/// Falls back to the private per-user temp directory when `~/.config/aiwatchdogs` is read-only.
+pub fn get_env_spend_ledger_path(hub_url: &str, handle: &str, api_token: &str) -> PathBuf {
+    let origin = normalize_hub_origin(hub_url);
+    let tok = api_token.trim();
+    let cleaned_h = clean_handle(Some(handle));
+    let mut hasher = Sha256::new();
+    if !tok.is_empty() {
+        hasher.update(b"tok|");
+        hasher.update(origin.as_bytes());
+        hasher.update(b"|");
+        hasher.update(tok.as_bytes());
+    } else {
+        hasher.update(b"hdl|");
+        hasher.update(origin.as_bytes());
+        hasher.update(b"|");
+        hasher.update(cleaned_h.as_bytes());
+    }
+    let digest = hex::encode(hasher.finalize());
+    let key = &digest[..16];
+    let filename = format!("spend_ledger.env-{key}.json");
+
+    let primary_dir = default_config_dir();
+    let dir_writable = if primary_dir.exists() {
+        fs::metadata(&primary_dir)
+            .map(|m| m.is_dir() && !m.permissions().readonly())
+            .unwrap_or(false)
+            && TempfileBuilder::new()
+                .prefix(".awd-ledger-probe.")
+                .tempfile_in(&primary_dir)
+                .is_ok()
+    } else {
+        ensure_private_dir_chain(&primary_dir, true).is_ok()
+            && TempfileBuilder::new()
+                .prefix(".awd-ledger-probe.")
+                .tempfile_in(&primary_dir)
+                .is_ok()
+    };
+
+    if dir_writable {
+        primary_dir.join(filename)
+    } else {
+        fallback_temp_agents_dir()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(fallback_temp_agents_dir)
+            .join(filename)
+    }
+}
+
+pub(crate) fn utc_today_iso() -> String {
     Utc::now().format("%Y-%m-%d").to_string()
 }
 
@@ -1515,44 +1627,109 @@ fn round6(v: f64) -> f64 {
     (v * 1_000_000.0).round() / 1_000_000.0
 }
 
-fn safe_ledger_float(val: Option<&Value>) -> f64 {
+fn parse_ledger_float_strict(
+    val: Option<&Value>,
+    field_name: &str,
+    allow_missing: bool,
+) -> Result<f64, ConfigError> {
     let Some(v) = val else {
-        return 0.0;
+        return if allow_missing {
+            Ok(0.0)
+        } else {
+            Err(ConfigError::InvalidValue(format!(
+                "Corrupt spend ledger: missing required float field '{field_name}'"
+            )))
+        };
     };
     let parsed = match v {
         Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<f64>().ok()
+            }
+        }
         _ => None,
     };
     match parsed {
-        Some(f) if f.is_finite() && f >= 0.0 => f,
-        _ => 0.0,
+        Some(f) if f.is_finite() && f >= 0.0 => Ok(f),
+        _ => Err(ConfigError::InvalidValue(format!(
+            "Corrupt spend ledger: invalid non-negative finite float for '{field_name}': {v}"
+        ))),
     }
 }
 
-fn safe_ledger_u64(val: Option<&Value>) -> u64 {
-    match val {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
-        _ => 0,
+fn parse_ledger_u64_strict(
+    val: Option<&Value>,
+    field_name: &str,
+    allow_missing: bool,
+) -> Result<u64, ConfigError> {
+    let Some(v) = val else {
+        return if allow_missing {
+            Ok(0)
+        } else {
+            Err(ConfigError::InvalidValue(format!(
+                "Corrupt spend ledger: missing required integer field '{field_name}'"
+            )))
+        };
+    };
+    match v {
+        Value::Number(n) => n.as_u64().ok_or_else(|| {
+            ConfigError::InvalidValue(format!(
+                "Corrupt spend ledger: invalid non-negative integer for '{field_name}': {v}"
+            ))
+        }),
+        Value::String(s) => s.trim().parse::<u64>().map_err(|_| {
+            ConfigError::InvalidValue(format!(
+                "Corrupt spend ledger: invalid integer string for '{field_name}': {v}"
+            ))
+        }),
+        _ => Err(ConfigError::InvalidValue(format!(
+            "Corrupt spend ledger: invalid integer type for '{field_name}': {v}"
+        ))),
     }
 }
 
-fn prune_and_sum_reservations(entry: &mut Map<String, Value>, now_ts: f64) -> f64 {
-    let Some(raw_res) = entry.get("reservations").and_then(Value::as_object) else {
-        return 0.0;
+fn prune_and_sum_reservations(
+    entry: &mut Map<String, Value>,
+    now_ts: f64,
+) -> Result<f64, ConfigError> {
+    let Some(raw_res_val) = entry.get("reservations") else {
+        return Ok(0.0);
+    };
+    let Some(raw_res) = raw_res_val.as_object() else {
+        return Err(ConfigError::InvalidValue(
+            "Corrupt spend ledger: 'reservations' must be a JSON object".into(),
+        ));
     };
     let mut active = Map::new();
     let mut total = 0.0;
     for (rid, item) in raw_res {
         let Some(obj) = item.as_object() else {
-            continue;
+            return Err(ConfigError::InvalidValue(format!(
+                "Corrupt spend ledger: reservation '{rid}' must be a JSON object"
+            )));
         };
-        let created = safe_ledger_float(obj.get("created_at"));
-        if created <= 0.0 || (now_ts - created) > RESERVATION_TTL_SECONDS {
+        let created = parse_ledger_float_strict(
+            obj.get("created_at"),
+            &format!("reservations.{rid}.created_at"),
+            false,
+        )?;
+        if created <= 0.0 {
+            return Err(ConfigError::InvalidValue(format!(
+                "Corrupt spend ledger: reservation '{rid}' has non-positive created_at ({created})"
+            )));
+        }
+        let amt = parse_ledger_float_strict(
+            obj.get("amount_usd"),
+            &format!("reservations.{rid}.amount_usd"),
+            false,
+        )?;
+        if (now_ts - created) > RESERVATION_TTL_SECONDS {
             continue;
         }
-        let amt = safe_ledger_float(obj.get("amount_usd"));
         if amt <= 0.0 {
             continue;
         }
@@ -1560,24 +1737,83 @@ fn prune_and_sum_reservations(entry: &mut Map<String, Value>, now_ts: f64) -> f6
         total += amt;
     }
     entry.insert("reservations".to_string(), Value::Object(active));
-    round6(total)
+    Ok(round6(total))
 }
 
-fn read_ledger_dict_locked(path: &Path) -> Map<String, Value> {
-    if is_owned_regular_file(path) {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) {
-                if obj.get("daily").is_some_and(Value::is_object) {
-                    return obj;
-                }
-                obj.insert("daily".to_string(), Value::Object(Map::new()));
-                return obj;
+fn read_ledger_dict_strict(path: &Path) -> Result<Map<String, Value>, ConfigError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut root = Map::new();
+            root.insert("daily".to_string(), Value::Object(Map::new()));
+            return Ok(root);
+        }
+        Err(e) => return Err(ConfigError::Io(e)),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ConfigError::Permission(format!(
+            "Refusing symlink or non-regular spend ledger: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(uid) = current_process_uid() {
+            if meta.uid() != uid {
+                return Err(ConfigError::Permission(format!(
+                    "Refusing spend ledger not owned by current user: {}",
+                    path.display()
+                )));
             }
         }
     }
-    let mut root = Map::new();
-    root.insert("daily".to_string(), Value::Object(Map::new()));
-    root
+    let raw = fs::read_to_string(path)?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+        ConfigError::InvalidValue(format!(
+            "Corrupt spend ledger JSON at {}: {e}",
+            path.display()
+        ))
+    })?;
+    let Value::Object(obj) = parsed else {
+        return Err(ConfigError::InvalidValue(format!(
+            "Corrupt spend ledger at {}: root must be a JSON object",
+            path.display()
+        )));
+    };
+    if !obj.get("daily").is_some_and(Value::is_object) {
+        return Err(ConfigError::InvalidValue(format!(
+            "Corrupt spend ledger at {}: 'daily' must be a JSON object",
+            path.display()
+        )));
+    }
+    Ok(obj)
+}
+
+const MAX_RECONCILED_RESERVATION_IDS_PER_DAY: usize = 2000;
+
+fn prune_reconciled_ids(rec_map: &mut Map<String, Value>) {
+    if rec_map.len() <= MAX_RECONCILED_RESERVATION_IDS_PER_DAY {
+        return;
+    }
+    let mut entries: Vec<(f64, String)> = rec_map
+        .iter()
+        .map(|(k, v)| {
+            let ts = v
+                .as_object()
+                .and_then(|o| o.get("at"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            (ts, k.clone())
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let drop_n = entries
+        .len()
+        .saturating_sub(MAX_RECONCILED_RESERVATION_IDS_PER_DAY);
+    for (_, k) in entries.into_iter().take(drop_n) {
+        rec_map.remove(&k);
+    }
 }
 
 fn prune_old_ledger_days(daily: &mut Map<String, Value>) {
@@ -1619,30 +1855,36 @@ fn random_reservation_id() -> String {
     format!("res-{}", hex::encode(bytes))
 }
 
-/// Load cumulative recorded (+ active non-expired reserved) paid-provider USD spend for a UTC date.
-pub fn load_daily_spend(ledger_path: &Path, date_utc: Option<&str>) -> f64 {
-    if !is_owned_regular_file(ledger_path) {
-        return 0.0;
-    }
+/// Strictly load cumulative recorded (+ active non-expired reserved) paid-provider USD spend
+/// for a UTC date, failing closed (`Err`) on unreadable, non-owned, symlinked, or corrupt ledgers.
+///
+/// Returns `Ok(0.0)` ONLY when the ledger file does not exist yet or has no entry for `date_utc`.
+pub fn try_load_daily_spend(ledger_path: &Path, date_utc: Option<&str>) -> Result<f64, ConfigError> {
+    let root = read_ledger_dict_strict(ledger_path)?;
     let day_key = date_utc.map(ToString::to_string).unwrap_or_else(utc_today_iso);
-    let Ok(raw) = fs::read_to_string(ledger_path) else {
-        return 0.0;
+    let Some(daily) = root.get("daily").and_then(Value::as_object) else {
+        return Err(ConfigError::InvalidValue("Corrupt ledger daily map".into()));
     };
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
-        return 0.0;
+    let Some(entry_val) = daily.get(&day_key) else {
+        return Ok(0.0);
     };
-    let Some(entry) = root
-        .get("daily")
-        .and_then(Value::as_object)
-        .and_then(|d| d.get(&day_key))
-        .and_then(Value::as_object)
-    else {
-        return 0.0;
+    let Some(entry) = entry_val.as_object() else {
+        return Err(ConfigError::InvalidValue(format!(
+            "Corrupt spend ledger day entry for {day_key}: expected JSON object"
+        )));
     };
-    let spent = safe_ledger_float(entry.get("spent_usd"));
+    let spent = parse_ledger_float_strict(entry.get("spent_usd"), "spent_usd", false)?;
     let mut entry_copy = entry.clone();
-    let reserved = prune_and_sum_reservations(&mut entry_copy, now_unix_secs());
-    round6(spent + reserved)
+    let reserved = prune_and_sum_reservations(&mut entry_copy, now_unix_secs())?;
+    Ok(round6(spent + reserved))
+}
+
+/// Load cumulative recorded (+ active non-expired reserved) paid-provider USD spend for a UTC date.
+///
+/// Fails closed (`f64::INFINITY`) on corrupt, unreadable, symlinked, or invalid-float ledgers so
+/// daily spending caps can never be bypassed by ledger corruption.
+pub fn load_daily_spend(ledger_path: &Path, date_utc: Option<&str>) -> f64 {
+    try_load_daily_spend(ledger_path, date_utc).unwrap_or(f64::INFINITY)
 }
 
 /// Atomically reserve estimated paid-provider spend under exclusive `fs2` file lock BEFORE
@@ -1669,29 +1911,34 @@ pub fn reserve_daily_spend(
     let est = round6(estimated_usd);
 
     let _lock = acquire_file_lock(ledger_path)?;
-    let mut root = read_ledger_dict_locked(ledger_path);
+    let mut root = read_ledger_dict_strict(ledger_path)?;
     let daily = root
         .entry("daily".to_string())
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or_else(|| ConfigError::InvalidValue("Corrupt ledger daily map".into()))?;
 
-    let mut entry = daily
-        .get(&day_key)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_else(|| {
+    let (mut entry, is_new_day) = match daily.get(&day_key) {
+        None => {
             let mut m = Map::new();
             m.insert("spent_usd".into(), json!(0.0));
             m.insert("calls".into(), json!(0));
             m.insert("by_provider".into(), Value::Object(Map::new()));
             m.insert("reservations".into(), Value::Object(Map::new()));
-            m
-        });
+            m.insert("reconciled_reservations".into(), Value::Object(Map::new()));
+            (m, true)
+        }
+        Some(Value::Object(obj)) => (obj.clone(), false),
+        Some(_) => {
+            return Err(ConfigError::InvalidValue(format!(
+                "Corrupt spend ledger day entry for {day_key}: expected JSON object"
+            )));
+        }
+    };
 
-    let spent = safe_ledger_float(entry.get("spent_usd"));
+    let spent = parse_ledger_float_strict(entry.get("spent_usd"), "spent_usd", is_new_day)?;
     let now_ts = now_unix_secs();
-    let reserved = prune_and_sum_reservations(&mut entry, now_ts);
+    let reserved = prune_and_sum_reservations(&mut entry, now_ts)?;
     let effective = round6(spent + reserved);
 
     if effective + est > daily_max_usd + 1e-12 {
@@ -1702,23 +1949,30 @@ pub fn reserve_daily_spend(
     let reservations = entry
         .entry("reservations".to_string())
         .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut();
-    if let Some(rmap) = reservations {
-        rmap.insert(
-            res_id.clone(),
-            json!({
-                "amount_usd": est,
-                "created_at": now_ts,
-                "provider": provider,
-                "model": model,
-            }),
-        );
-    }
+        .as_object_mut()
+        .ok_or_else(|| ConfigError::InvalidValue("Corrupt ledger reservations map".into()))?;
+    reservations.insert(
+        res_id.clone(),
+        json!({
+            "amount_usd": est,
+            "created_at": now_ts,
+            "provider": provider,
+            "model": model,
+        }),
+    );
     entry.insert("spent_usd".into(), json!(round6(spent)));
-    let calls = safe_ledger_u64(entry.get("calls"));
+    let calls = parse_ledger_u64_strict(entry.get("calls"), "calls", true)?;
     entry.insert("calls".into(), json!(calls));
-    if !entry.get("by_provider").is_some_and(Value::is_object) {
-        entry.insert("by_provider".into(), Value::Object(Map::new()));
+    match entry.get("by_provider") {
+        None => {
+            entry.insert("by_provider".into(), Value::Object(Map::new()));
+        }
+        Some(Value::Object(_)) => {}
+        Some(_) => {
+            return Err(ConfigError::InvalidValue(
+                "Corrupt spend ledger: 'by_provider' must be a JSON object".into(),
+            ));
+        }
     }
     entry.insert(
         "updated_at".into(),
@@ -1733,6 +1987,9 @@ pub fn reserve_daily_spend(
 }
 
 /// Atomically release a prior spend reservation and record actual spend (when `succeeded`) under lock.
+///
+/// Idempotent per `reservation_id`: retrying `reconcile_daily_spend` with an already-reconciled
+/// reservation ID never double-counts `spent_usd`, `calls`, or `by_provider`.
 pub fn reconcile_daily_spend(
     ledger_path: &Path,
     reservation_id: Option<&str>,
@@ -1742,62 +1999,110 @@ pub fn reconcile_daily_spend(
     succeeded: bool,
     date_utc: Option<&str>,
 ) -> Result<f64, ConfigError> {
+    if succeeded && (!actual_usd.is_finite() || actual_usd < 0.0) {
+        return Err(ConfigError::InvalidValue(format!(
+            "Invalid actual_usd for spend reconciliation: {actual_usd}"
+        )));
+    }
     let day_key = date_utc.map(ToString::to_string).unwrap_or_else(utc_today_iso);
-    let delta = if succeeded && actual_usd.is_finite() && actual_usd >= 0.0 {
-        actual_usd
-    } else {
-        0.0
-    };
+    let delta = if succeeded { actual_usd } else { 0.0 };
 
     let _lock = acquire_file_lock(ledger_path)?;
-    let mut root = read_ledger_dict_locked(ledger_path);
+    let mut root = read_ledger_dict_strict(ledger_path)?;
     let daily = root
         .entry("daily".to_string())
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or_else(|| ConfigError::InvalidValue("Corrupt ledger daily map".into()))?;
 
-    let mut entry = daily
-        .get(&day_key)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_else(|| {
+    let (mut entry, is_new_day) = match daily.get(&day_key) {
+        None => {
             let mut m = Map::new();
             m.insert("spent_usd".into(), json!(0.0));
             m.insert("calls".into(), json!(0));
             m.insert("by_provider".into(), Value::Object(Map::new()));
             m.insert("reservations".into(), Value::Object(Map::new()));
-            m
-        });
+            m.insert("reconciled_reservations".into(), Value::Object(Map::new()));
+            (m, true)
+        }
+        Some(Value::Object(obj)) => (obj.clone(), false),
+        Some(_) => {
+            return Err(ConfigError::InvalidValue(format!(
+                "Corrupt spend ledger day entry for {day_key}: expected JSON object"
+            )));
+        }
+    };
 
-    if let Some(rid) = reservation_id {
+    let prev_spent = parse_ledger_float_strict(entry.get("spent_usd"), "spent_usd", is_new_day)?;
+    let now_ts = now_unix_secs();
+
+    // Check idempotency BEFORE mutating spend/calls if reservation_id was already reconciled.
+    if let Some(rid) = reservation_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rec_val) = entry.get("reconciled_reservations") {
+            let Some(rec_obj) = rec_val.as_object() else {
+                return Err(ConfigError::InvalidValue(
+                    "Corrupt spend ledger: 'reconciled_reservations' must be a JSON object".into(),
+                ));
+            };
+            if rec_obj.contains_key(rid) {
+                let remaining_reserved = prune_and_sum_reservations(&mut entry, now_ts)?;
+                return Ok(round6(prev_spent + remaining_reserved));
+            }
+        }
         if let Some(rmap) = entry.get_mut("reservations").and_then(Value::as_object_mut) {
             rmap.remove(rid);
         }
     }
-    let remaining_reserved = prune_and_sum_reservations(&mut entry, now_unix_secs());
+    let remaining_reserved = prune_and_sum_reservations(&mut entry, now_ts)?;
 
-    let prev_spent = safe_ledger_float(entry.get("spent_usd"));
     let new_spent = if succeeded {
         let ns = round6(prev_spent + delta);
         entry.insert("spent_usd".into(), json!(ns));
-        let prev_calls = safe_ledger_u64(entry.get("calls"));
+        let prev_calls = parse_ledger_u64_strict(entry.get("calls"), "calls", true)?;
         entry.insert("calls".into(), json!(prev_calls.saturating_add(1)));
         let prov_key = format!("{provider}/{model}");
         let by_prov = entry
             .entry("by_provider".to_string())
             .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut();
-        if let Some(bp) = by_prov {
-            let prev_p = safe_ledger_float(bp.get(&prov_key));
-            bp.insert(prov_key, json!(round6(prev_p + delta)));
-        }
+            .as_object_mut()
+            .ok_or_else(|| {
+                ConfigError::InvalidValue(
+                    "Corrupt spend ledger: 'by_provider' must be a JSON object".into(),
+                )
+            })?;
+        let prev_p = parse_ledger_float_strict(
+            by_prov.get(&prov_key),
+            &format!("by_provider.{prov_key}"),
+            true,
+        )?;
+        by_prov.insert(prov_key, json!(round6(prev_p + delta)));
         ns
     } else {
         let ns = round6(prev_spent);
         entry.insert("spent_usd".into(), json!(ns));
         ns
     };
+
+    if let Some(rid) = reservation_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let rec_map = entry
+            .entry("reconciled_reservations".to_string())
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| {
+                ConfigError::InvalidValue(
+                    "Corrupt spend ledger: 'reconciled_reservations' must be a JSON object".into(),
+                )
+            })?;
+        rec_map.insert(
+            rid.to_string(),
+            json!({
+                "at": now_ts,
+                "charged_usd": round6(delta),
+                "succeeded": succeeded,
+            }),
+        );
+        prune_reconciled_ids(rec_map);
+    }
 
     entry.insert(
         "updated_at".into(),
@@ -1809,6 +2114,38 @@ pub fn reconcile_daily_spend(
     let payload = canonicalize_ledger_json(&root)?;
     atomic_write_text_0600(ledger_path, &payload)?;
     Ok(round6(new_spent + remaining_reserved))
+}
+
+/// Atomically add a paid-provider call's USD cost with an explicit idempotency key so retries
+/// never double-count spend.
+pub fn record_daily_spend_idempotent(
+    ledger_path: &Path,
+    idempotency_key: &str,
+    amount_usd: f64,
+    provider: &str,
+    model: &str,
+    date_utc: Option<&str>,
+) -> Result<f64, ConfigError> {
+    let key = idempotency_key.trim();
+    if key.is_empty() {
+        return Err(ConfigError::InvalidValue(
+            "idempotency_key must be non-empty".into(),
+        ));
+    }
+    if !amount_usd.is_finite() || amount_usd < 0.0 {
+        return Err(ConfigError::InvalidValue(format!(
+            "Invalid amount_usd for spend ledger: {amount_usd}"
+        )));
+    }
+    reconcile_daily_spend(
+        ledger_path,
+        Some(key),
+        amount_usd,
+        provider,
+        model,
+        true,
+        date_utc,
+    )
 }
 
 /// Atomically add a paid-provider call's USD cost directly to the daily spend ledger.
@@ -1886,21 +2223,174 @@ mod tests {
     }
 
     #[test]
-    fn atomic_daily_spend_ledger_reserves_reconciles_and_recovers_corrupt_json() {
+    fn d58_does_not_chmod_shared_repo_checkout_named_aiwatchdogs() {
         let tmp = TempDir::new().expect("tempdir");
-        let ledger = tmp.path().join("spend_ledger.json");
-        fs::write(&ledger, "{corrupt json").expect("write corrupt");
+        for dir_name in ["aiwatchdogs", "aiwatchdogs-shared"] {
+            let repo_dir = tmp.path().join(dir_name);
+            fs::create_dir_all(&repo_dir).expect("mkdir");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&repo_dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+            }
+            assert!(
+                !is_app_owned_config_dir(&repo_dir),
+                "shared dir named {dir_name} outside config root must not be treated as app-owned"
+            );
+            let out_file = repo_dir.join("bundle.json");
+            atomic_write_text_0600(&out_file, "{}\n").expect("write bundle");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir_mode = fs::metadata(&repo_dir).expect("meta").permissions().mode() & 0o777;
+                assert_eq!(
+                    dir_mode, 0o755,
+                    "saving into {dir_name} must NOT strip group/other permissions to 0700"
+                );
+            }
+        }
+    }
 
-        let (ok1, eff1, rid1) =
-            reserve_daily_spend(&ledger, 0.30, 0.50, "gemini", "gemini-2.5-flash", Some("2026-12-01"))
-                .expect("reserve 1");
+    #[test]
+    fn d47_effective_parent_dir_handles_bare_filename() {
+        let parent = effective_parent_dir(Path::new("bundle.json")).expect("parent");
+        assert_eq!(parent, Path::new("."));
+        let nested = effective_parent_dir(Path::new("sub/bundle.json")).expect("nested");
+        assert_eq!(nested, Path::new("sub"));
+    }
+
+    #[test]
+    fn d44_b_bug_5_b_bug_6_spend_ledger_fails_closed_on_corrupt_json_unreadable_and_bad_floats() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 1. Corrupt JSON fails closed and does NOT overwrite the corrupt ledger file!
+        let corrupt = tmp.path().join("corrupt_ledger.json");
+        fs::write(&corrupt, "{corrupt json").expect("write corrupt");
+        assert!(try_load_daily_spend(&corrupt, Some("2026-12-01")).is_err());
+        assert!(load_daily_spend(&corrupt, Some("2026-12-01")).is_infinite());
+        assert!(reserve_daily_spend(
+            &corrupt,
+            0.10,
+            0.50,
+            "gemini",
+            "gemini-2.5-flash",
+            Some("2026-12-01")
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(&corrupt).expect("still intact"),
+            "{corrupt json",
+            "corrupt ledger must not be silently overwritten"
+        );
+
+        // 1b. Unreadable (chmod 000) spend ledger fails closed without overwriting!
+        #[cfg(unix)]
+        if current_process_uid().is_some_and(|uid| uid != 0) {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = tmp.path().join("unreadable_ledger.json");
+            fs::write(
+                &unreadable,
+                json!({"daily": {"2026-12-01": {"spent_usd": 0.45, "calls": 1, "by_provider": {}, "reservations": {}}}}).to_string(),
+            )
+            .expect("write unreadable");
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+            assert!(try_load_daily_spend(&unreadable, Some("2026-12-01")).is_err());
+            assert!(load_daily_spend(&unreadable, Some("2026-12-01")).is_infinite());
+            assert!(reserve_daily_spend(
+                &unreadable,
+                0.05,
+                0.50,
+                "openai",
+                "gpt-4o-mini",
+                Some("2026-12-01")
+            )
+            .is_err());
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).expect("restore");
+            assert!(
+                (try_load_daily_spend(&unreadable, Some("2026-12-01")).expect("readable again") - 0.45)
+                    .abs()
+                    < 1e-6,
+                "unreadable ledger must remain intact once permissions are restored"
+            );
+        }
+
+        // 2. Corrupt/negative/non-numeric float fields fail closed (B-BUG-5)
+        for bad_spent in [json!(-0.5), json!("not-a-number"), json!(true), json!(null)] {
+            let bad_float = tmp.path().join("bad_float.json");
+            let doc = json!({
+                "daily": {
+                    "2026-12-01": {
+                        "spent_usd": bad_spent,
+                        "calls": 1,
+                        "by_provider": {},
+                        "reservations": {}
+                    }
+                }
+            });
+            fs::write(&bad_float, doc.to_string()).expect("write bad float");
+            assert!(
+                try_load_daily_spend(&bad_float, Some("2026-12-01")).is_err(),
+                "must fail closed for corrupt spent_usd={bad_spent}"
+            );
+            assert!(
+                reserve_daily_spend(
+                    &bad_float,
+                    0.05,
+                    0.50,
+                    "openai",
+                    "gpt-4o-mini",
+                    Some("2026-12-01")
+                )
+                .is_err(),
+                "reserve must fail closed for corrupt spent_usd={bad_spent}"
+            );
+        }
+
+        // 3. Corrupt reservation entry fails closed instead of silently dropping it
+        let bad_res = tmp.path().join("bad_res.json");
+        fs::write(
+            &bad_res,
+            json!({
+                "daily": {
+                    "2026-12-01": {
+                        "spent_usd": 0.0,
+                        "calls": 0,
+                        "by_provider": {},
+                        "reservations": {
+                            "res-bad": {"created_at": "invalid", "amount_usd": 0.25}
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write bad res");
+        assert!(try_load_daily_spend(&bad_res, Some("2026-12-01")).is_err());
+
+        // 4. Clean new ledger reserves, caps, reconciles, and deduplicates retries (B-BUG-4)
+        let ledger = tmp.path().join("spend_ledger.json");
+        let (ok1, eff1, rid1) = reserve_daily_spend(
+            &ledger,
+            0.30,
+            0.50,
+            "gemini",
+            "gemini-2.5-flash",
+            Some("2026-12-01"),
+        )
+        .expect("reserve 1");
         assert!(ok1);
         assert!((eff1 - 0.30).abs() < 1e-6);
         assert!(rid1.is_some());
 
-        let (ok2, eff2, rid2) =
-            reserve_daily_spend(&ledger, 0.30, 0.50, "gemini", "gemini-2.5-flash", Some("2026-12-01"))
-                .expect("reserve 2 blocked");
+        let (ok2, eff2, rid2) = reserve_daily_spend(
+            &ledger,
+            0.30,
+            0.50,
+            "gemini",
+            "gemini-2.5-flash",
+            Some("2026-12-01"),
+        )
+        .expect("reserve 2 blocked");
         assert!(!ok2);
         assert!((eff2 - 0.30).abs() < 1e-6);
         assert!(rid2.is_none());
@@ -1917,5 +2407,57 @@ mod tests {
         .expect("reconcile");
         assert!((after - 0.12).abs() < 1e-6);
         assert!((load_daily_spend(&ledger, Some("2026-12-01")) - 0.12).abs() < 1e-6);
+
+        // Retrying reconcile_daily_spend with the same reservation_id MUST be idempotent (B-BUG-4)!
+        let retry = reconcile_daily_spend(
+            &ledger,
+            rid1.as_deref(),
+            0.12,
+            "gemini",
+            "gemini-2.5-flash",
+            true,
+            Some("2026-12-01"),
+        )
+        .expect("reconcile retry");
+        assert!(
+            (retry - 0.12).abs() < 1e-6,
+            "retried reconcile must not double-count spend (got {retry})"
+        );
+        let raw_ledger: Value =
+            serde_json::from_str(&fs::read_to_string(&ledger).expect("read")).expect("json");
+        assert_eq!(raw_ledger["daily"]["2026-12-01"]["calls"], 1);
+
+        // record_daily_spend_idempotent deduplicates retries on same key
+        let r1 = record_daily_spend_idempotent(
+            &ledger,
+            "call-abc-1",
+            0.05,
+            "gemini",
+            "gemini-2.5-flash",
+            Some("2026-12-01"),
+        )
+        .expect("idem 1");
+        let r2 = record_daily_spend_idempotent(
+            &ledger,
+            "call-abc-1",
+            0.05,
+            "gemini",
+            "gemini-2.5-flash",
+            Some("2026-12-01"),
+        )
+        .expect("idem 2");
+        assert!((r1 - 0.17).abs() < 1e-6);
+        assert!((r2 - 0.17).abs() < 1e-6);
+    }
+
+    #[test]
+    fn d49_env_spend_ledger_path_is_deterministic_per_token_and_hub() {
+        let p1 = get_env_spend_ledger_path("https://aiwatchdogs.in", "alice", "tok_secret_1");
+        let p2 = get_env_spend_ledger_path("https://www.aiwatchdogs.in/", "bob", "tok_secret_1");
+        let p3 = get_env_spend_ledger_path("https://aiwatchdogs.in", "alice", "tok_secret_2");
+        let p4 = get_env_spend_ledger_path("https://other.example.org", "alice", "tok_secret_1");
+        assert_eq!(p1, p2, "same hub origin + env token must share one ledger");
+        assert_ne!(p1, p3, "distinct env tokens must get distinct ledgers");
+        assert_ne!(p1, p4, "distinct hubs must get distinct ledgers");
     }
 }

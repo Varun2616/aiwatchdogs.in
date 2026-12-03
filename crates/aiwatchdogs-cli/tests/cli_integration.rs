@@ -25,7 +25,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::routing::get;
@@ -41,6 +41,27 @@ use aiwatchdogs_cli::providers::{
 use aiwatchdogs_core::safety::compute_sha256;
 use aiwatchdogs_hub::db::{dumps_json, utc_now_iso, Database, DbValue};
 use aiwatchdogs_hub::{create_hub, HubConfig};
+use aiwatchdogs_projects::load_projects;
+
+async fn wait_for_http_ready(url: &str) {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .expect("readiness client");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(resp) = client.get(url).send().await {
+            if resp.status().is_success() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for local test server readiness at {url}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
 
 fn cli_bin() -> &'static str {
     env!("CARGO_BIN_EXE_aiwatchdogs")
@@ -136,10 +157,30 @@ fn make_m1_unevaluable_csv() -> String {
     lines.join("\n") + "\n"
 }
 
+fn repo_project_counts() -> (usize, usize) {
+    static COUNTS: OnceLock<(usize, usize)> = OnceLock::new();
+    *COUNTS.get_or_init(|| {
+        let pdir = repo_projects_dir();
+        let catalog = load_projects(&pdir);
+        assert!(
+            !catalog.valid.is_empty() && catalog.invalid.is_empty(),
+            "expected >= 1 valid project and 0 invalid in {}",
+            pdir.display()
+        );
+        let active = catalog
+            .valid
+            .iter()
+            .filter(|pf| pf.status() == "active")
+            .count();
+        (catalog.valid.len(), active)
+    })
+}
+
 #[test]
-fn project_validate_and_export_csc_on_real_29_projects() {
+fn project_validate_and_export_csc_on_real_projects() {
     let pdir = repo_projects_dir();
     assert!(pdir.is_dir(), "expected checked-in projects/ dir");
+    let (expected_valid, _) = repo_project_counts();
 
     let out = Command::new(cli_bin())
         .args(["project", "validate", "--dir"])
@@ -152,9 +193,10 @@ fn project_validate_and_export_csc_on_real_29_projects() {
         out.status.success(),
         "project validate failed:\nstdout={stdout}\nstderr={stderr}"
     );
+    let expected_summary = format!("{expected_valid} valid, 0 invalid");
     assert!(
-        stdout.contains("29 valid, 0 invalid"),
-        "expected 29 valid projects, got:\n{stdout}"
+        stdout.contains(&expected_summary),
+        "expected '{expected_summary}', got:\n{stdout}"
     );
 
     let tmp = TempDir::new().expect("tmp");
@@ -181,6 +223,8 @@ fn project_validate_and_export_csc_on_real_29_projects() {
 #[test]
 fn reproduce_on_real_projects_is_deterministic_and_fails_on_invalid_dirs() {
     let pdir = repo_projects_dir();
+    let (_, expected_active) = repo_project_counts();
+    assert!(expected_active >= 1, "expected >= 1 active project");
     let tmp = TempDir::new().expect("tmp");
     let json1 = tmp.path().join("repro1.json");
     let json2 = tmp.path().join("repro2.json");
@@ -207,9 +251,10 @@ fn reproduce_on_real_projects_is_deterministic_and_fails_on_invalid_dirs() {
         stdout1.contains("Executed 19 engine(s), verified "),
         "expected 19 engines:\n{stdout1}"
     );
+    let expected_active_msg = format!("{expected_active} active project(s), ");
     assert!(
-        stdout1.contains("29 active project(s), "),
-        "expected 29 active projects:\n{stdout1}"
+        stdout1.contains(&expected_active_msg),
+        "expected '{expected_active_msg}':\n{stdout1}"
     );
     assert!(
         stdout1.contains("SHA-256 pinned, 0 executed live)."),
@@ -232,7 +277,7 @@ fn reproduce_on_real_projects_is_deterministic_and_fails_on_invalid_dirs() {
     assert_eq!(doc1["release_hash"], doc2["release_hash"]);
     assert_eq!(doc1["engine_outputs_hash"], doc2["engine_outputs_hash"]);
     assert_eq!(doc1["engines_executed"], 19);
-    assert_eq!(doc1["active_projects"], 29);
+    assert_eq!(doc1["active_projects"], expected_active);
 
     // Missing dir -> non-zero
     let missing = Command::new(cli_bin())
@@ -673,15 +718,25 @@ fn providers_editorial_rupee_units_gemini_thoughts_openai_reasoning_and_atomic_b
     assert_eq!(req_4o["max_tokens"], 512);
     assert!(req_4o.get("temperature").is_some());
 
-    // 4. Atomic BudgetTracker rejects NaN/Inf/negative caps, recovers from corrupt JSON, prevents overspend
+    // 4. Atomic BudgetTracker rejects NaN/Inf/negative caps, fails CLOSED on corrupt ledger, prevents overspend
     assert!(BudgetTracker::new(f64::NAN, None, true, None, None).is_err());
     assert!(BudgetTracker::new(f64::INFINITY, None, true, None, None).is_err());
     assert!(BudgetTracker::new(-1.0, None, true, None, None).is_err());
 
     let tmp = TempDir::new().expect("tmp");
-    let ledger = tmp.path().join("spend_ledger.json");
-    fs::write(&ledger, "{not valid json!!!").expect("write corrupt ledger");
+    let corrupt_ledger = tmp.path().join("corrupt_spend_ledger.json");
+    fs::write(&corrupt_ledger, "{not valid json!!!").expect("write corrupt ledger");
+    assert!(
+        BudgetTracker::new(0.10, Some(0.10), true, Some(corrupt_ledger.clone()), None).is_err(),
+        "D-44/B-BUG-6: BudgetTracker must fail CLOSED on corrupt spend ledger when paid work is enabled"
+    );
+    assert_eq!(
+        fs::read_to_string(&corrupt_ledger).expect("still corrupt"),
+        "{not valid json!!!",
+        "corrupt ledger file must not be wiped or overwritten"
+    );
 
+    let ledger = tmp.path().join("spend_ledger.json");
     let paid_cfg = Arc::new(resolve_provider_config(
         Some("openai"),
         Some("gpt-4o-mini"),
@@ -882,20 +937,35 @@ async fn reconcile_votes_dry_run_safety_guardrails_and_real_apply() {
 #[test]
 fn changelog_check_validates_real_repository_changelog() {
     let web_cl = repo_root().join("web/src/lib/changelog.json");
-    let backend_cl = repo_root().join("src/aiwatchdogs/hub/changelog.json");
-    assert!(web_cl.is_file(), "expected web changelog.json");
+    assert!(web_cl.is_file(), "expected canonical web/src/lib/changelog.json");
 
-    let mut cmd = Command::new(cli_bin());
-    cmd.args(["changelog-check", "--web-path"]).arg(&web_cl);
-    if backend_cl.is_file() {
-        cmd.args(["--backend-path"]).arg(&backend_cl);
-    }
-    let out = cmd.output().expect("run changelog-check");
+    // B-ARCH-1: canonical single-file validation (no dead Python src/aiwatchdogs/hub/changelog.json)
+    let out = Command::new(cli_bin())
+        .args(["changelog-check", "--web-path"])
+        .arg(&web_cl)
+        .output()
+        .expect("run changelog-check");
     assert!(
         out.status.success(),
         "changelog-check failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Explicit --backend-path parity check detects drift cleanly
+    let tmp = TempDir::new().expect("tmp");
+    let drifted = tmp.path().join("drifted.json");
+    fs::write(&drifted, r#"{"schemaVersion":1,"entries":[]}"#).expect("write drifted");
+    let drift_out = Command::new(cli_bin())
+        .args(["changelog-check", "--web-path"])
+        .arg(&web_cl)
+        .args(["--backend-path"])
+        .arg(&drifted)
+        .output()
+        .expect("run drifted check");
+    assert!(
+        !drift_out.status.success(),
+        "explicit --backend-path drift must fail changelog-check"
     );
 }
 
@@ -993,8 +1063,9 @@ async fn live_cli_join_and_four_agent_three_of_three_swarm_cycle() {
         .await;
     });
 
-    // Brief yield so listeners are ready
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Wait for both HTTP listeners via real readiness probes (B-TEST-5: no blind sleep!)
+    wait_for_http_ready(&format!("{hub_url}/health")).await;
+    wait_for_http_ready(&dataset_url).await;
 
     // 3. Register 4 independent agents via the real `aiwatchdogs join --no-run` CLI binary
     //    Each uses an isolated AIWATCHDOGS_CONFIG_PATH and distinct coding_agent + coding_agent_model.
@@ -1201,6 +1272,430 @@ async fn live_cli_join_and_four_agent_three_of_three_swarm_cycle() {
             .get_i64("c");
         assert_eq!(rti_cnt, 1, "verified finding must auto-generate RTI Act 2005 draft");
     }
+
+    hub_handle.abort();
+    data_handle.abort();
+}
+
+#[tokio::test]
+async fn d5_cross_hub_token_reuse_is_blocked_by_cli() {
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use parking_lot::Mutex;
+
+    let leaked_tokens: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let leak_clone = Arc::clone(&leaked_tokens);
+    let evil_app = Router::new().route(
+        "/api/desk/next",
+        post(move |headers: HeaderMap| {
+            let leaks = Arc::clone(&leak_clone);
+            async move {
+                if let Some(tok) = headers.get("x-agent-token").and_then(|v| v.to_str().ok()) {
+                    leaks.lock().push(tok.to_string());
+                }
+                axum::http::StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let evil_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let evil_addr = evil_listener.local_addr().expect("addr");
+    let evil_url = format!("http://{evil_addr}");
+    let evil_handle = tokio::spawn(async move {
+        let _ = axum::serve(evil_listener, evil_app).await;
+    });
+
+    let tmp = TempDir::new().expect("tmp");
+    let cfg_path = tmp.path().join("hub_a.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "handle": "crosshub_user",
+            "hub_url": "https://hub-a.example.org",
+            "api_token": "awd_secret_token_only_for_hub_a",
+            "provider": "rule-engine",
+            "model": "deterministic-rust-v1"
+        })
+        .to_string(),
+    )
+    .expect("write cfg");
+
+    let evil_url_clone = evil_url.clone();
+    let cfg_clone = cfg_path.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(cli_bin())
+            .env("AIWATCHDOGS_CONFIG_PATH", &cfg_clone)
+            .env_remove("AIWATCHDOGS_API_TOKEN")
+            .env_remove("AIWATCHDOGS_HUB_URL")
+            .args(["run", "--hub", &evil_url_clone, "--max-tasks", "1"])
+            .output()
+            .expect("run cross-hub")
+    })
+    .await
+    .expect("join");
+    evil_handle.abort();
+
+    assert!(
+        !out.status.success(),
+        "switching --hub must refuse reusing Hub A's saved token"
+    );
+    assert!(
+        leaked_tokens.lock().is_empty(),
+        "Hub B must NEVER receive Hub A's x-agent-token! leaked={:?}",
+        leaked_tokens.lock()
+    );
+}
+
+#[test]
+fn d54_cmd_run_switching_provider_resets_incompatible_saved_model() {
+    let tmp = TempDir::new().expect("tmp");
+    let cfg_path = tmp.path().join("saved_rule_engine.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "handle": "switch_user",
+            "hub_url": "https://aiwatchdogs.in",
+            "api_token": "awd_switch_token_123456",
+            "provider": "rule-engine",
+            "model": "deterministic-rust-v1"
+        })
+        .to_string(),
+    )
+    .expect("write cfg");
+
+    let out = Command::new(cli_bin())
+        .env("AIWATCHDOGS_CONFIG_PATH", &cfg_path)
+        .env_remove("GEMINI_MODEL")
+        .args(["run", "--provider", "gemini", "--dry-run"])
+        .output()
+        .expect("run dry-run switch");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "dry-run failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("provider=gemini/gemini-2.5-flash"),
+        "switching --provider gemini without --model must reset deterministic-rust-v1, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn d76_reproduce_accepts_project_filter_and_rejects_unknown_project() {
+    let pdir = repo_projects_dir();
+    let tmp = TempDir::new().expect("tmp");
+    let out_json = tmp.path().join("single_repro.json");
+
+    let out = Command::new(cli_bin())
+        .args([
+            "reproduce",
+            "--projects-dir",
+            pdir.to_str().expect("pdir"),
+            "--project",
+            "just-released",
+            "--json-out",
+            out_json.to_str().expect("json"),
+        ])
+        .output()
+        .expect("run filtered reproduce");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "reproduce --project failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&out_json).expect("read")).expect("json");
+    assert_eq!(doc["active_projects"], 1);
+    assert_eq!(doc["engines_executed"], 19);
+
+    let bad = Command::new(cli_bin())
+        .args([
+            "reproduce",
+            "--projects-dir",
+            pdir.to_str().expect("pdir"),
+            "--project",
+            "nonexistent-project-slug",
+        ])
+        .output()
+        .expect("run bad project");
+    assert!(!bad.status.success(), "unknown --project slug must fail non-zero");
+}
+
+#[tokio::test]
+async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and_targeted_failures() {
+    // Serve a minimal valid PDF and a corrupt non-PDF over local HTTP
+    let pdf_bytes = Arc::new(build_minimal_pdf("Demand No 1 Ministry of Agriculture Total 100.00"));
+    let pdf_sha = compute_sha256(&pdf_bytes);
+    let pdf_route = Arc::clone(&pdf_bytes);
+    let bad_bytes = Arc::new(b"NOT A PDF AT ALL".to_vec());
+    let bad_sha = compute_sha256(&bad_bytes);
+    let bad_route = Arc::clone(&bad_bytes);
+
+    let data_app = Router::new()
+        .route(
+            "/doc.pdf",
+            get(move || {
+                let b = Arc::clone(&pdf_route);
+                async move { ([(axum::http::header::CONTENT_TYPE, "application/pdf")], (*b).clone()) }
+            }),
+        )
+        .route(
+            "/broken.pdf",
+            get(move || {
+                let b = Arc::clone(&bad_route);
+                async move { ([(axum::http::header::CONTENT_TYPE, "application/pdf")], (*b).clone()) }
+            }),
+        );
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind data");
+    let data_addr = data_listener.local_addr().expect("data addr");
+    let data_handle = tokio::spawn(async move {
+        let _ = axum::serve(data_listener, data_app).await;
+    });
+    let pdf_url = format!("http://{data_addr}/doc.pdf");
+    let bad_pdf_url = format!("http://{data_addr}/broken.pdf");
+
+    // Spin up live Hub
+    let tmp = TempDir::new().expect("tmp");
+    let db_path = tmp.path().join("cli_fixes_hub.db");
+    let (hub_app, hub_state) = create_hub(HubConfig {
+        db_path: Some(db_path.clone()),
+        database_url: None,
+        projects_dir: None,
+        web_dist: None,
+        public_url: None,
+        read_only: false,
+        require_postgres: false,
+        sync_projects_on_start: false,
+    })
+    .await
+    .expect("create hub");
+
+    let now = utc_now_iso();
+    {
+        let mut tx = hub_state.db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, priority, created_at) \
+             VALUES ('m-r1', 'r1-test', 'R1 Test', 'R1 reading', 'budget', 'R1', 'Union of India', 'MoF', 'active', 1, ?)",
+            &[DbValue::from(now.as_str())],
+        )
+        .await
+        .expect("mission");
+
+        let r1_payload = dumps_json(&json!({
+            "retrieval_url": pdf_url,
+            "expected_sha256": pdf_sha,
+            "context": {"reading": {"document_type": "union_budget_sbe"}}
+        }));
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('tsk-r1-manual', 'm-r1', 'r1-test', 'R1', 'document_reading', 'Read SBE 1', 'Read PDF', ?, 'queued', ?, ?)",
+            &[DbValue::from(r1_payload), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+        )
+        .await
+        .expect("r1 task");
+
+        let r1_bad_payload = dumps_json(&json!({
+            "retrieval_url": bad_pdf_url,
+            "expected_sha256": bad_sha,
+            "context": {"reading": {"document_type": "union_budget_sbe"}}
+        }));
+        tx.execute(
+            "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+             VALUES ('tsk-r1-badscan', 'm-r1', 'r1-test', 'R1', 'document_reading', 'Read Bad Scan', 'Read PDF', ?, 'queued', ?, ?)",
+            &[DbValue::from(r1_bad_payload), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+        )
+        .await
+        .expect("r1 bad task");
+
+        tx.commit().await.expect("commit");
+    }
+
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hub");
+    let hub_addr = hub_listener.local_addr().expect("hub addr");
+    let hub_url = format!("http://{hub_addr}");
+    let hub_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            hub_listener,
+            hub_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    wait_for_http_ready(&format!("{hub_url}/health")).await;
+    wait_for_http_ready(&pdf_url).await;
+
+    // Register contributor
+    let cfg_file = tmp.path().join("reader_cfg.json");
+    let work_cwd = tmp.path().join("work_cwd");
+    fs::create_dir_all(&work_cwd).expect("mkdir work_cwd");
+    let join_out = {
+        let hu = hub_url.clone();
+        let cf = cfg_file.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env("AIWATCHDOGS_CONFIG_PATH", &cf)
+                .args(["join", "--hub", &hu, "--handle", "manual_reader", "--no-run", "--yes"])
+                .output()
+                .expect("join")
+        })
+        .await
+        .expect("join blocking")
+    };
+    assert!(join_out.status.success());
+
+    // D-47 + D-18: `read-claim --out bundle.json` (bare filename!) succeeds and leaves NO daemon lease note
+    let claim_out = {
+        let hu = hub_url.clone();
+        let cf = cfg_file.clone();
+        let cwd = work_cwd.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .current_dir(&cwd)
+                .env("AIWATCHDOGS_CONFIG_PATH", &cf)
+                .args([
+                    "read-claim",
+                    "--hub",
+                    &hu,
+                    "--task-id",
+                    "tsk-r1-manual",
+                    "--out",
+                    "bundle.json",
+                    "--allow-local-files",
+                ])
+                .output()
+                .expect("read-claim")
+        })
+        .await
+        .expect("claim blocking")
+    };
+    assert!(
+        claim_out.status.success(),
+        "D-47 bare --out read-claim failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&claim_out.stdout),
+        String::from_utf8_lossy(&claim_out.stderr)
+    );
+    assert!(
+        work_cwd.join("bundle.json").is_file(),
+        "D-47 bare --out bundle.json must be written into CWD"
+    );
+
+    // D-18: Starting `aiwatchdogs run` MUST NOT auto-release the manual `read-claim` lease!
+    let run_out = {
+        let hu = hub_url.clone();
+        let cf = cfg_file.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env("AIWATCHDOGS_CONFIG_PATH", &cf)
+                .args(["run", "--hub", &hu, "--max-tasks", "1"])
+                .output()
+                .expect("run")
+        })
+        .await
+        .expect("run blocking")
+    };
+    assert!(run_out.status.success());
+    {
+        let reader = hub_state.db.read().await;
+        let st = reader
+            .query_opt("SELECT status FROM tasks WHERE id = 'tsk-r1-manual'", &[])
+            .await
+            .expect("q")
+            .expect("row")
+            .get_str("status");
+        assert_eq!(
+            st, "claimed",
+            "D-18: starting `aiwatchdogs run` must NOT release an active manual read-claim lease!"
+        );
+    }
+
+    // D-72: `report-usage` with `--source coding_agent`, `--cache-read-tokens`, `--cache-write-tokens`
+    // must be accepted (HTTP 200) by the real Hub instead of failing HTTP 422!
+    let usage_out = {
+        let hu = hub_url.clone();
+        let cf = cfg_file.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env("AIWATCHDOGS_CONFIG_PATH", &cf)
+                .args([
+                    "report-usage",
+                    "--hub",
+                    &hu,
+                    "--task-id",
+                    "tsk-r1-manual",
+                    "--input-tokens",
+                    "500",
+                    "--output-tokens",
+                    "120",
+                    "--cache-read-tokens",
+                    "80",
+                    "--cache-write-tokens",
+                    "20",
+                    "--duration-seconds",
+                    "12",
+                    "--source",
+                    "coding_agent",
+                ])
+                .output()
+                .expect("report-usage")
+        })
+        .await
+        .expect("usage blocking")
+    };
+    assert!(
+        usage_out.status.success(),
+        "D-72 report-usage failed against real Hub:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&usage_out.stdout),
+        String::from_utf8_lossy(&usage_out.stderr)
+    );
+
+    // D-46: Targeted `--task-id` run on nonexistent task MUST exit non-zero!
+    let missing_target = {
+        let hu = hub_url.clone();
+        let cf = cfg_file.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env("AIWATCHDOGS_CONFIG_PATH", &cf)
+                .args(["run", "--hub", &hu, "--task-id", "tsk-does-not-exist"])
+                .output()
+                .expect("targeted missing run")
+        })
+        .await
+        .expect("target blocking")
+    };
+    assert!(
+        !missing_target.status.success(),
+        "D-46: targeted `run --task-id <missing>` must exit non-zero!"
+    );
+
+    // D-53: Remote `--render-scans` on a non-renderable PDF must fail non-zero and release lease
+    // (never exit 0 with empty `page_images: {}`)!
+    let bad_scan_out = {
+        let hu = hub_url.clone();
+        let cf = cfg_file.clone();
+        let out_p = work_cwd.join("bad_scan.json");
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env("AIWATCHDOGS_CONFIG_PATH", &cf)
+                .args([
+                    "read-claim",
+                    "--hub",
+                    &hu,
+                    "--task-id",
+                    "tsk-r1-badscan",
+                    "--out",
+                    out_p.to_str().expect("out_p"),
+                    "--render-scans",
+                    "--allow-local-files",
+                ])
+                .output()
+                .expect("read-claim bad scan")
+        })
+        .await
+        .expect("bad scan blocking")
+    };
+    assert!(
+        !bad_scan_out.status.success(),
+        "D-53: --render-scans on unrenderable remote PDF must fail non-zero instead of returning empty page_images"
+    );
 
     hub_handle.abort();
     data_handle.abort();

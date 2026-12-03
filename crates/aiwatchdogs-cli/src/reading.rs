@@ -821,8 +821,24 @@ where
                 }
                 text_opt
             }
-            Err(ProviderError::Transient { status, message }) => {
-                if reservation_id.is_some() {
+            Err(err @ ProviderError::Transient { .. }) => {
+                if err.was_billed_http_200() && is_paid_provider(provider_cfg) {
+                    let fallback_cost = calculate_actual_cost_usd(
+                        provider_cfg,
+                        None,
+                        None,
+                        true,
+                        None,
+                        est_cost,
+                    );
+                    let _ = budget_tracker.reconcile_call(
+                        provider_cfg,
+                        reservation_id.as_deref(),
+                        est_cost,
+                        Some(fallback_cost),
+                        true,
+                    );
+                } else if reservation_id.is_some() {
                     budget_tracker.reconcile_call(
                         provider_cfg,
                         reservation_id.as_deref(),
@@ -831,12 +847,29 @@ where
                         false,
                     );
                 }
-                return Err(ReadingError::Transient(ProviderError::Transient {
-                    status,
-                    message,
-                }));
+                return Err(ReadingError::Transient(err));
             }
-            Err(_) => None,
+            Err(err) => {
+                if err.was_billed_http_200() && is_paid_provider(provider_cfg) {
+                    let fallback_cost = calculate_actual_cost_usd(
+                        provider_cfg,
+                        None,
+                        None,
+                        true,
+                        None,
+                        est_cost,
+                    );
+                    total_cost += budget_tracker.reconcile_call(
+                        provider_cfg,
+                        reservation_id.as_deref(),
+                        est_cost,
+                        Some(fallback_cost),
+                        true,
+                    );
+                    reconciled = true;
+                }
+                None
+            }
         };
 
         if !reconciled && reservation_id.is_some() {
@@ -924,8 +957,17 @@ pub fn render_pdf_pages_to_pngs(
     dpi: u32,
     max_pages: usize,
 ) -> Result<BTreeMap<usize, String>, String> {
-    if pages.is_empty() || pdf_bytes.is_empty() || !pdftoppm_available() {
-        return Ok(BTreeMap::new());
+    if pdf_bytes.is_empty() {
+        return Err("Cannot render scan PNGs: PDF byte buffer is empty.".to_string());
+    }
+    if pages.is_empty() {
+        return Err("Cannot render scan PNGs: no target PDF pages specified.".to_string());
+    }
+    if !pdftoppm_available() {
+        return Err(
+            "Cannot render scan PNGs: 'pdftoppm' (poppler-utils) is not available on PATH."
+                .to_string(),
+        );
     }
     if let Ok(meta) = fs::symlink_metadata(out_dir) {
         if meta.file_type().is_symlink() {
@@ -965,11 +1007,16 @@ pub fn render_pdf_pages_to_pngs(
         .take(eff_max_pages)
         .collect();
 
+    if unique_pages.is_empty() {
+        return Err("Cannot render scan PNGs: no valid 1-based page numbers provided.".to_string());
+    }
+
     let tmp_dir = TempDir::new().map_err(|e| format!("Could not create temp dir: {e}"))?;
     let tmp_pdf = tmp_dir.path().join("source.pdf");
     fs::write(&tmp_pdf, pdf_bytes).map_err(|e| format!("Could not write temp PDF: {e}"))?;
 
     let mut rendered = BTreeMap::new();
+    let mut last_err: Option<String> = None;
     for pno in unique_pages {
         let prefix = out_dir.join(format!("page-{pno:03}"));
         let status = Command::new("pdftoppm")
@@ -988,10 +1035,24 @@ pub fn render_pdf_pages_to_pngs(
             .arg(&prefix)
             .output();
 
-        let Ok(out) = status else {
-            continue;
+        let out = match status {
+            Ok(o) => o,
+            Err(e) => {
+                last_err = Some(format!("failed launching pdftoppm for page {pno}: {e}"));
+                continue;
+            }
         };
         if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            last_err = Some(format!(
+                "pdftoppm exited with {} for page {pno}{}",
+                out.status,
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr}")
+                }
+            ));
             continue;
         }
         let png_path = prefix.with_extension("png");
@@ -1006,19 +1067,30 @@ pub fn render_pdf_pages_to_pngs(
             }
         }
     }
+    if rendered.is_empty() {
+        return Err(last_err.unwrap_or_else(|| {
+            "pdftoppm produced no PNG output files for the requested PDF pages.".to_string()
+        }));
+    }
     Ok(rendered)
 }
 
 /// Resolve a writable bundle destination BEFORE rendering scan PNGs, switching to the
 /// private per-user temp directory when CWD is read-only and `--out` was not explicitly supplied.
+///
+/// Always normalizes bare filenames (e.g. `--out bundle.json`, whose `.parent()` is `""`)
+/// against the current working directory so downstream parent-directory operations succeed.
 pub fn resolve_writable_bundle_target(
     requested_out: Option<&Path>,
     default_filename: &str,
 ) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     if let Some(p) = requested_out {
+        if p.parent().is_none_or(|par| par.as_os_str().is_empty()) {
+            return cwd.join(p);
+        }
         return p.to_path_buf();
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // Probe actual writability via a temp probe file so read-only mounts/dirs switch to private temp dir
     // BEFORE render_pdf_pages_to_pngs writes any PNG files!
     let probe = tempfile::Builder::new()
@@ -1050,7 +1122,7 @@ pub fn write_bundle_safely(
             ));
         }
     }
-    if let Some(parent) = target_path.parent() {
+    if let Some(parent) = target_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok(pmeta) = fs::symlink_metadata(parent) {
             if pmeta.file_type().is_symlink() {
                 return Err(format!(
@@ -1269,6 +1341,24 @@ pub fn build_coding_agent_swarm_bundle(
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
 
+    // D-20: Unwrap verified_readings and finding_detail from lease / task.payload when caller
+    // didn't explicitly supply them, so X1 cross-check and peer-verify bundles always carry
+    // verified readings and the full finding object rather than raw task.payload.
+    let unwrapped_readings: Vec<Value> = if !verified_readings.is_empty() {
+        verified_readings.to_vec()
+    } else {
+        lease
+            .get("verified_readings")
+            .or_else(|| payload.get("verified_readings"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let unwrapped_finding: Option<&Value> = finding_detail
+        .filter(|v| v.is_object())
+        .or_else(|| lease.get("finding_detail").filter(|v| v.is_object()))
+        .or_else(|| payload.get("finding").filter(|v| v.is_object()));
+
     let method = task
         .get("methodology_code")
         .or_else(|| payload.get("methodology_code"))
@@ -1402,7 +1492,9 @@ pub fn build_coding_agent_swarm_bundle(
     }
 
     if method == "X1" && task_type == "peer_verify" {
-        let f_obj = finding_detail.and_then(Value::as_object).unwrap_or(&empty_map);
+        let f_obj = unwrapped_finding
+            .and_then(Value::as_object)
+            .unwrap_or(&empty_map);
         let f_sec_sha = f_obj
             .get("secondary_sha256")
             .or_else(|| payload.get("secondary_sha256"))
@@ -1411,6 +1503,7 @@ pub fn build_coding_agent_swarm_bundle(
             .unwrap_or_default();
         let target_fid = task
             .get("target_finding_id")
+            .or_else(|| f_obj.get("id"))
             .or_else(|| payload.get("finding_id"))
             .and_then(Value::as_str)
             .map(str::trim)
@@ -1458,11 +1551,14 @@ pub fn build_coding_agent_swarm_bundle(
         );
         common.insert(
             "finding_to_verify".into(),
-            finding_detail
+            unwrapped_finding
                 .cloned()
                 .unwrap_or_else(|| Value::Object(payload.clone())),
         );
-        common.insert("verified_readings".into(), Value::Array(verified_readings.to_vec()));
+        common.insert(
+            "verified_readings".into(),
+            Value::Array(unwrapped_readings.clone()),
+        );
 
         let mut verif_tmpl = Map::new();
         verif_tmpl.insert(
@@ -1534,22 +1630,24 @@ pub fn build_coding_agent_swarm_bundle(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let sample_r = verified_readings.first();
+    let sample_r = unwrapped_readings.first();
     let sample_tid = sample_r
         .and_then(|r| r.get("task_id"))
         .and_then(Value::as_str)
-        .unwrap_or("<verified Stage 2 reading task_id>");
+        .unwrap_or("<verified Stage 2 reading task_id>")
+        .to_string();
     let sample_sha = sample_r
         .and_then(|r| r.get("document_sha256"))
         .and_then(Value::as_str)
-        .unwrap_or("<64-char SHA-256>");
+        .unwrap_or("<64-char SHA-256>")
+        .to_string();
 
     common.insert("stage".into(), json!("X1_cross_check"));
     common.insert("untrusted_fields".into(), json!(["verified_readings"]));
     common.insert("cross_check_context".into(), Value::Object(cc_ctx));
     common.insert(
         "verified_readings".into(),
-        Value::Array(verified_readings.to_vec()),
+        Value::Array(unwrapped_readings),
     );
     common.insert(
         "submission_template_finding".into(),
@@ -1589,4 +1687,182 @@ pub fn build_coding_agent_swarm_bundle(
         }),
     );
     Value::Object(common)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d47_resolve_writable_bundle_target_normalizes_bare_filename() {
+        let resolved =
+            resolve_writable_bundle_target(Some(Path::new("bundle.json")), "default.json");
+        assert!(
+            resolved.parent().is_some_and(|p| !p.as_os_str().is_empty()),
+            "bare filename must resolve to a path with non-empty parent, got {}",
+            resolved.display()
+        );
+        assert_eq!(resolved.file_name().and_then(|s| s.to_str()), Some("bundle.json"));
+    }
+
+    #[test]
+    fn d53_render_pdf_pages_to_pngs_fails_loudly_on_empty_or_invalid_inputs() {
+        let tmp = TempDir::new().expect("tmp");
+        assert!(render_pdf_pages_to_pngs(&[], &[1], tmp.path(), 150, 5).is_err());
+        assert!(render_pdf_pages_to_pngs(b"%PDF-1.4\n", &[], tmp.path(), 150, 5).is_err());
+        assert!(
+            render_pdf_pages_to_pngs(b"not a valid pdf", &[1], tmp.path(), 150, 5).is_err(),
+            "corrupt PDF must return Err instead of silent empty page_images"
+        );
+    }
+
+    #[test]
+    fn d20_build_coding_agent_swarm_bundle_unwraps_finding_detail_and_verified_readings() {
+        let reading = json!({
+            "task_id": "tsk-r1-001",
+            "document_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "extraction": {"rows": [{"label": "Demand 1", "total": 100.0}]}
+        });
+        let finding = json!({
+            "id": "f-x1-001",
+            "title": "Verified capital underspend in Demand 1",
+            "secondary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "engine_version": "3.0.0",
+            "ruleset_version": "X1-v3"
+        });
+
+        // X1 peer_verify lease with nested payload.finding + lease.verified_readings
+        let pv_lease = json!({
+            "lease_id": "lse-pv-1",
+            "lease_expires_at": "2026-12-03T20:00:00Z",
+            "verified_readings": [reading.clone()],
+            "finding_detail": finding.clone(),
+            "task": {
+                "id": "tsk-pv-1",
+                "task_type": "peer_verify",
+                "methodology_code": "X1",
+                "mission_slug": "test-swarm",
+                "target_finding_id": "f-x1-001",
+                "title": "Peer verify f-x1-001",
+                "payload": {
+                    "finding_id": "f-x1-001",
+                    "finding": finding.clone()
+                }
+            }
+        });
+        let pv_bundle = build_coding_agent_swarm_bundle(
+            &pv_lease,
+            &BTreeMap::new(),
+            None,
+            &BTreeMap::new(),
+            &[],
+            None,
+        );
+        assert_eq!(pv_bundle["stage"], "X1_peer_verify");
+        assert_eq!(pv_bundle["finding_to_verify"]["id"], "f-x1-001");
+        assert_eq!(
+            pv_bundle["untrusted_source_metadata"]["finding_title"],
+            "Verified capital underspend in Demand 1"
+        );
+        assert_eq!(pv_bundle["verified_readings"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            pv_bundle["submission_template"]["verification"]["ruleset_version"],
+            "X1-v3"
+        );
+        assert!(pv_bundle["submission_template"]["verification"]
+            .get("secondary_sha256")
+            .is_some());
+
+        // X1 cross_check lease with task.payload.verified_readings
+        let cc_lease = json!({
+            "lease_id": "lse-cc-1",
+            "task": {
+                "id": "tsk-cc-1",
+                "task_type": "cross_check",
+                "methodology_code": "X1",
+                "mission_slug": "test-swarm",
+                "payload": {
+                    "verified_readings": [reading]
+                }
+            }
+        });
+        let cc_bundle = build_coding_agent_swarm_bundle(
+            &cc_lease,
+            &BTreeMap::new(),
+            None,
+            &BTreeMap::new(),
+            &[],
+            None,
+        );
+        assert_eq!(cc_bundle["stage"], "X1_cross_check");
+        assert_eq!(cc_bundle["verified_readings"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            cc_bundle["submission_template_finding"]["finding"]["evidence_quotes"][0]["reading_task_id"],
+            "tsk-r1-001"
+        );
+    }
+
+    #[tokio::test]
+    async fn d43_run_llm_budget_extraction_bills_fallback_cost_on_http_200_parse_error() {
+        use axum::routing::post;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    "<<<not json>>>",
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = ProviderInfo {
+            provider: "openai-compatible".to_string(),
+            model: "custom-paid-reader".to_string(),
+            label: "Mock Paid Reader".to_string(),
+            available: true,
+            is_local: true,
+            zero_cost: false,
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_env: None,
+            detected_models: vec!["custom-paid-reader".to_string()],
+        };
+        let tracker = BudgetTracker::new(1.0, Some(1.0), true, None, None).expect("tracker");
+        let mut pages = BTreeMap::new();
+        pages.insert(1usize, "Demand No. 1 Total 100.00".to_string());
+        let task = json!({
+            "id": "tsk-r1-bill",
+            "title": "Read Demand 1",
+            "payload": {"context": {"reading": {"document_type": "union_budget_sbe"}}}
+        });
+
+        let res = run_llm_budget_extraction(
+            &task,
+            &pages,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &cfg,
+            &tracker,
+            1,
+            Duration::from_secs(5),
+            None,
+            || false,
+        )
+        .await;
+        srv.abort();
+
+        assert!(res.is_err());
+        let snap = tracker.snapshot();
+        assert!(
+            snap.session_spent_usd > 0.0 && snap.calls_made == 1,
+            "HTTP 200 outer JSON parse error during reading must bill fallback cost: {snap:?}"
+        );
+    }
 }

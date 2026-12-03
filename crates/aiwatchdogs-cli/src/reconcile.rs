@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use aiwatchdogs_core::safety::{contains_pii_in_value, lint_lead_neutrality, scan_forbidden_terms};
+use aiwatchdogs_engines::registry::{is_supported_methodology, list_engines, ENGINE_VERSION};
 use aiwatchdogs_hub::db::{
     dumps_json, loads_json, utc_now_iso, validate_postgres_url, Database, DbRow, DbValue,
 };
@@ -58,6 +59,9 @@ pub struct ReconcileOptions {
     pub i_understand: bool,
     pub allow_production_path: bool,
     pub require_github_verified: Option<bool>,
+    /// Also detect (and in `--apply` mode, supersede + re-queue parent tasks for) stranded
+    /// `peer_review` findings produced under an older engine/ruleset version (A-U3).
+    pub requeue_legacy_versions: bool,
 }
 
 fn require_github_verified_quorum_env() -> bool {
@@ -1018,6 +1022,228 @@ async fn run_reconcile_body(
     }))
 }
 
+/// Detect (and in `apply = true` mode, migrate) unverified `peer_review` findings stranded
+/// by an engine or ruleset version bump (A-U3):
+/// - Cancels their stranded `queued`/`claimed` `peer_verify` tasks.
+/// - Marks the unverified pre-bump finding as `withdrawn` (protecting quarantined or settled rows).
+/// - Re-queues the parent `anomaly_scan` task so current-version agents can re-audit freshly.
+pub async fn reconcile_legacy_version_findings(
+    db: &Database,
+    apply: bool,
+    finding_id_filter: Option<&str>,
+) -> Result<Value, ReconcileError> {
+    let current_rulesets: HashMap<String, String> = list_engines()
+        .into_iter()
+        .filter(|e| is_supported_methodology(&e.code))
+        .map(|e| (e.code.to_ascii_uppercase(), e.ruleset_version))
+        .collect();
+    let clean_fid = finding_id_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let (sql, params): (String, Vec<DbValue>) = if let Some(ref fid) = clean_fid {
+        (
+            "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
+                    status, editorial_status, quarantined \
+             FROM findings \
+             WHERE status = 'peer_review' AND COALESCE(quarantined, 0) = 0 AND id = ? \
+             ORDER BY created_at ASC, id ASC"
+                .to_string(),
+            vec![DbValue::from(fid.as_str())],
+        )
+    } else {
+        (
+            "SELECT id, task_id, methodology_code, engine_version, ruleset_version, \
+                    status, editorial_status, quarantined \
+             FROM findings \
+             WHERE status = 'peer_review' AND COALESCE(quarantined, 0) = 0 \
+             ORDER BY created_at ASC, id ASC"
+                .to_string(),
+            Vec::new(),
+        )
+    };
+
+    if apply {
+        let mut tx = db.tx().await.map_err(|e| ReconcileError::Db(e.to_string()))?;
+        let report = run_legacy_version_reconcile_body(
+            ReconcileConn::Tx(&mut tx),
+            true,
+            &sql,
+            &params,
+            &current_rulesets,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| ReconcileError::Db(e.to_string()))?;
+        Ok(report)
+    } else {
+        let reader = db.read().await;
+        run_legacy_version_reconcile_body(
+            ReconcileConn::Read(&reader),
+            false,
+            &sql,
+            &params,
+            &current_rulesets,
+        )
+        .await
+    }
+}
+
+async fn run_legacy_version_reconcile_body(
+    mut conn: ReconcileConn<'_, '_>,
+    apply: bool,
+    select_sql: &str,
+    select_params: &[DbValue],
+    current_rulesets: &HashMap<String, String>,
+) -> Result<Value, ReconcileError> {
+    let rows = conn.query_all(select_sql, select_params).await?;
+    let now = utc_now_iso();
+
+    let mut stranded_findings: Vec<Value> = Vec::new();
+    let mut cancelled_peer_verify_tasks: usize = 0;
+    let mut requeued_parent_tasks: usize = 0;
+    let mut requeued_parent_ids: BTreeSet<String> = BTreeSet::new();
+
+    for row in &rows {
+        let status = row.get_str("status");
+        let editorial = {
+            let e = row.get_str("editorial_status");
+            if e.is_empty() {
+                "none".to_string()
+            } else {
+                e
+            }
+        };
+        if row.get_bool("quarantined") || is_editorially_settled(&status, &editorial) {
+            continue;
+        }
+        let method = row.get_str("methodology_code").trim().to_ascii_uppercase();
+        let Some(current_rs) = current_rulesets.get(&method) else {
+            continue;
+        };
+        let found_rs = row.get_str("ruleset_version").trim().to_string();
+        let found_ev = row.get_str("engine_version").trim().to_string();
+        let rs_mismatch = !found_rs.is_empty() && !found_rs.eq_ignore_ascii_case(current_rs);
+        let ev_mismatch = !found_ev.is_empty() && !found_ev.eq_ignore_ascii_case(ENGINE_VERSION);
+        if !rs_mismatch && !ev_mismatch {
+            continue;
+        }
+
+        let fid = row.get_str("id");
+        let parent_tid = row
+            .get_opt_str("task_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let open_pv = conn
+            .query_opt(
+                "SELECT COUNT(*) AS c FROM tasks \
+                 WHERE target_finding_id = ? AND task_type = 'peer_verify' \
+                   AND status IN ('queued', 'claimed')",
+                &[DbValue::from(fid.as_str())],
+            )
+            .await?
+            .map(|r| r.get_i64("c").max(0) as usize)
+            .unwrap_or(0);
+
+        let parent_requeueable = if let Some(ref ptid) = parent_tid {
+            if requeued_parent_ids.contains(ptid) {
+                false
+            } else {
+                conn.query_opt(
+                    "SELECT status FROM tasks WHERE id = ? AND task_type = 'anomaly_scan'",
+                    &[DbValue::from(ptid.as_str())],
+                )
+                .await?
+                .is_some_and(|r| r.get_str("status") == "completed")
+            }
+        } else {
+            false
+        };
+
+        if apply {
+            let cancelled = conn
+                .execute(
+                    "UPDATE tasks \
+                     SET status = 'cancelled', lease_id = NULL, lease_expires_at = NULL, updated_at = ? \
+                     WHERE target_finding_id = ? AND task_type = 'peer_verify' \
+                       AND status IN ('queued', 'claimed')",
+                    &[DbValue::from(now.as_str()), DbValue::from(fid.as_str())],
+                )
+                .await? as usize;
+            cancelled_peer_verify_tasks += cancelled;
+
+            conn.execute(
+                "UPDATE findings SET status = 'withdrawn' WHERE id = ? AND status = 'peer_review'",
+                &[DbValue::from(fid.as_str())],
+            )
+            .await?;
+
+            if parent_requeueable {
+                if let Some(ref ptid) = parent_tid {
+                    let updated = conn
+                        .execute(
+                            "UPDATE tasks \
+                             SET status = 'queued', \
+                                 claimed_by_agent_id = NULL, \
+                                 claimed_by_handle = NULL, \
+                                 lease_id = NULL, \
+                                 lease_started_at = NULL, \
+                                 lease_expires_at = NULL, \
+                                 available_at = NULL, \
+                                 excluded_handles_json = '[]', \
+                                 progress_pct = 0, \
+                                 output_json = NULL, \
+                                 settlement_idempotency_key = NULL, \
+                                 settlement_response_json = NULL, \
+                                 claim_request_id = NULL, \
+                                 completed_at = NULL, \
+                                 updated_at = ? \
+                             WHERE id = ? AND task_type = 'anomaly_scan' AND status = 'completed'",
+                            &[DbValue::from(now.as_str()), DbValue::from(ptid.as_str())],
+                        )
+                        .await?;
+                    if updated > 0 {
+                        requeued_parent_ids.insert(ptid.clone());
+                        requeued_parent_tasks += 1;
+                    }
+                }
+            }
+        } else {
+            cancelled_peer_verify_tasks += open_pv;
+            if parent_requeueable {
+                if let Some(ref ptid) = parent_tid {
+                    requeued_parent_ids.insert(ptid.clone());
+                    requeued_parent_tasks += 1;
+                }
+            }
+        }
+
+        stranded_findings.push(json!({
+            "finding_id": fid,
+            "methodology_code": method,
+            "finding_ruleset_version": found_rs,
+            "current_ruleset_version": current_rs,
+            "finding_engine_version": found_ev,
+            "current_engine_version": ENGINE_VERSION,
+            "parent_task_id": parent_tid,
+            "open_peer_verify_tasks": open_pv,
+            "parent_task_requeued": parent_requeueable,
+            "new_status": "withdrawn",
+        }));
+    }
+
+    Ok(json!({
+        "mode": if apply { "apply" } else { "dry_run" },
+        "stranded_findings_count": stranded_findings.len(),
+        "cancelled_peer_verify_tasks": cancelled_peer_verify_tasks,
+        "requeued_parent_tasks": requeued_parent_tasks,
+        "stranded_findings": stranded_findings,
+    }))
+}
+
 /// Top-level CLI entrypoint enforcing every destructive guardrail before opening or mutating a DB.
 pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, ReconcileError> {
     if opts.db_path.is_none() && opts.postgres_url.is_none() {
@@ -1077,14 +1303,26 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
         let db = Database::open(opts.db_path.as_deref(), pg_url.as_deref(), true, false)
             .await
             .map_err(|e| ReconcileError::Db(e.to_string()))?;
-        return reconcile_unsupported_votes(
+        let mut report = reconcile_unsupported_votes(
             &db,
             false,
             opts.handle_filter.as_deref(),
             opts.finding_id_filter.as_deref(),
             opts.require_github_verified,
         )
-        .await;
+        .await?;
+        if opts.requeue_legacy_versions {
+            let legacy = reconcile_legacy_version_findings(
+                &db,
+                false,
+                opts.finding_id_filter.as_deref(),
+            )
+            .await?;
+            if let Some(obj) = report.as_object_mut() {
+                obj.insert("legacy_version_migration".to_string(), legacy);
+            }
+        }
+        return Ok(report);
     }
 
     // Preview read-only first to print exact row counts to stderr before mutating!
@@ -1099,6 +1337,18 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
         opts.require_github_verified,
     )
     .await?;
+    let legacy_preview = if opts.requeue_legacy_versions {
+        Some(
+            reconcile_legacy_version_findings(
+                &preview_db,
+                false,
+                opts.finding_id_filter.as_deref(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     drop(preview_db);
 
     eprintln!(
@@ -1109,18 +1359,38 @@ pub async fn run_reconcile_command(opts: ReconcileOptions) -> Result<Value, Reco
         preview.get("affected_findings_count").and_then(Value::as_u64).unwrap_or(0),
         preview.get("requeued_peer_verify_tasks").and_then(Value::as_u64).unwrap_or(0),
     );
+    if let Some(ref lp) = legacy_preview {
+        eprintln!(
+            "Applying legacy-version migration: stranded_findings={}, cancel_peer_verify={}, requeue_parent_tasks={}",
+            lp.get("stranded_findings_count").and_then(Value::as_u64).unwrap_or(0),
+            lp.get("cancelled_peer_verify_tasks").and_then(Value::as_u64).unwrap_or(0),
+            lp.get("requeued_parent_tasks").and_then(Value::as_u64).unwrap_or(0),
+        );
+    }
 
     let rw_db = Database::open(opts.db_path.as_deref(), pg_url.as_deref(), false, false)
         .await
         .map_err(|e| ReconcileError::Db(e.to_string()))?;
-    reconcile_unsupported_votes(
+    let mut report = reconcile_unsupported_votes(
         &rw_db,
         true,
         opts.handle_filter.as_deref(),
         opts.finding_id_filter.as_deref(),
         opts.require_github_verified,
     )
-    .await
+    .await?;
+    if opts.requeue_legacy_versions {
+        let legacy = reconcile_legacy_version_findings(
+            &rw_db,
+            true,
+            opts.finding_id_filter.as_deref(),
+        )
+        .await?;
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert("legacy_version_migration".to_string(), legacy);
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1139,5 +1409,88 @@ mod tests {
         assert!(is_editorially_settled("peer_review", "restored"));
         assert!(is_editorially_settled("verified", "corrected"));
         assert!(!is_editorially_settled("peer_review", "none"));
+    }
+
+    #[tokio::test]
+    async fn a_u3_reconcile_legacy_version_findings_migrates_pre_v3_and_requeues_parent() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("legacy_a_u3.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-u3', 'u3-proj', 'U3 Test', 'Desc', 'procurement', 'M1', 'Union of India', 'MoF', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("mission");
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, completed_at, created_at, updated_at) \
+                 VALUES ('tsk-parent-v2', 'm-u3', 'u3-proj', 'M1', 'anomaly_scan', 'Scan v2', 'Run M1', '{}', 'completed', ?, ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("parent task");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, engine_version, ruleset_version, status, editorial_status, quarantined, submitted_by, created_at) \
+                 VALUES ('f-legacy-v2', 'm-u3', 'u3-proj', 'procurement', 'tsk-parent-v2', 'M1', 'Legacy finding', 'Legacy summary.', 'Dept', 'Union of India', '2024-25', '2.0.0', 'M1-v2', 'peer_review', 'none', 0, 'author1', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("legacy finding");
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, target_finding_id, status, created_at, updated_at) \
+                 VALUES ('tsk-pv-v2', 'm-u3', 'u3-proj', 'M1', 'peer_verify', 'Verify v2', 'Verify', '{}', 'f-legacy-v2', 'queued', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("pv task");
+            tx.commit().await.expect("commit");
+        }
+
+        // Dry run identifies stranded finding without mutating DB
+        let dry = reconcile_legacy_version_findings(&db, false, None)
+            .await
+            .expect("dry");
+        assert_eq!(dry["stranded_findings_count"], 1);
+        assert_eq!(dry["cancelled_peer_verify_tasks"], 1);
+        assert_eq!(dry["requeued_parent_tasks"], 1);
+
+        // Apply cancels stranded peer_verify, marks finding withdrawn, and re-queues parent task
+        let applied = reconcile_legacy_version_findings(&db, true, None)
+            .await
+            .expect("apply");
+        assert_eq!(applied["stranded_findings_count"], 1);
+        assert_eq!(applied["cancelled_peer_verify_tasks"], 1);
+        assert_eq!(applied["requeued_parent_tasks"], 1);
+
+        let reader = db.read().await;
+        let f_status = reader
+            .query_opt("SELECT status FROM findings WHERE id = 'f-legacy-v2'", &[])
+            .await
+            .expect("q")
+            .expect("row")
+            .get_str("status");
+        assert_eq!(f_status, "withdrawn");
+
+        let pv_status = reader
+            .query_opt("SELECT status FROM tasks WHERE id = 'tsk-pv-v2'", &[])
+            .await
+            .expect("q")
+            .expect("row")
+            .get_str("status");
+        assert_eq!(pv_status, "cancelled");
+
+        let parent_status = reader
+            .query_opt("SELECT status FROM tasks WHERE id = 'tsk-parent-v2'", &[])
+            .await
+            .expect("q")
+            .expect("row")
+            .get_str("status");
+        assert_eq!(parent_status, "queued");
     }
 }
