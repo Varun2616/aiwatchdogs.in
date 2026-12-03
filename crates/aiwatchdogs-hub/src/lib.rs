@@ -495,7 +495,7 @@ fn normalize_ip(raw: &str) -> Option<IpAddr> {
     }
 }
 
-fn is_trusted_proxy_peer(peer_host: Option<&str>) -> bool {
+pub(crate) fn is_trusted_proxy_peer(peer_host: Option<&str>) -> bool {
     let raw_peer = peer_host.unwrap_or("").trim();
     if raw_peer.is_empty() {
         return false;
@@ -547,8 +547,37 @@ fn is_cloudflare_peer(peer_host: Option<&str>) -> bool {
         .any(|net| net.contains(&peer_ip))
 }
 
-fn is_trusted_cloudflare_peer(peer_host: Option<&str>) -> bool {
+pub(crate) fn is_trusted_cloudflare_peer(peer_host: Option<&str>) -> bool {
     is_trusted_proxy_peer(peer_host) || is_cloudflare_peer(peer_host)
+}
+
+/// Return `true` iff the direct TCP peer (or Vercel edge runtime) is authorized to supply
+/// `X-Forwarded-Proto` for HSTS emission and public URL scheme resolution.
+pub fn is_trusted_forwarded_proto_peer(peer: Option<SocketAddr>) -> bool {
+    if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty() {
+        return true;
+    }
+    let peer_str = peer.map(|s| s.ip().to_string());
+    let peer_ref = peer_str.as_deref();
+    (env_truthy("AIWATCHDOGS_TRUST_PROXY") && is_trusted_proxy_peer(peer_ref))
+        || (env_truthy("AIWATCHDOGS_TRUST_CLOUDFLARE") && is_trusted_cloudflare_peer(peer_ref))
+}
+
+/// Return `true` iff the incoming request arrived over HTTPS according to Vercel edge runtime
+/// or an `X-Forwarded-Proto` header from a verified trusted proxy / Cloudflare peer.
+pub fn is_https_request(headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
+    if !std::env::var("VERCEL").unwrap_or_default().trim().is_empty() {
+        return true;
+    }
+    if !is_trusted_forwarded_proto_peer(peer) {
+        return false;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next_back())
+        .map(|s| s.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
 }
 
 fn parse_proxy_client_ip(raw_header: &str, take_last: bool) -> Option<String> {
@@ -624,6 +653,26 @@ impl Default for HubConfig {
     }
 }
 
+/// Health snapshot of startup / background project catalog synchronization (D-77).
+#[derive(Debug, Clone)]
+pub struct CatalogSyncState {
+    pub sync_expected: bool,
+    pub ok: bool,
+    pub synced_count: u64,
+    pub last_error: Option<String>,
+}
+
+impl Default for CatalogSyncState {
+    fn default() -> Self {
+        Self {
+            sync_expected: false,
+            ok: true,
+            synced_count: 0,
+            last_error: None,
+        }
+    }
+}
+
 /// Shared application state cloned cheaply across Axum handlers.
 #[derive(Clone)]
 pub struct HubState {
@@ -632,6 +681,7 @@ pub struct HubState {
     pub desk: Arc<DeskService>,
     pub read_cache: Arc<ReadCache>,
     pub ro_mcp_limiter: Arc<InMemoryRateLimiter>,
+    pub catalog_sync: Arc<Mutex<CatalogSyncState>>,
     pub projects_dir: PathBuf,
     pub web_dist: PathBuf,
     pub public_url: Option<String>,
@@ -640,9 +690,25 @@ pub struct HubState {
 }
 
 impl HubState {
+    /// Snapshot the current project catalog synchronization health.
+    pub fn catalog_health(&self) -> CatalogSyncState {
+        self.catalog_sync.lock().clone()
+    }
+
     /// Resolve a strictly validated public origin for `/join.sh`, `/join.txt`, Atom feeds,
-    /// Markdown links, and SPA canonical tags. Never interpolates untrusted `Host` headers.
+    /// Markdown links, and SPA canonical tags. Never interpolates untrusted `Host` headers
+    /// or untrusted `X-Forwarded-Proto` headers.
     pub fn resolve_public_url(&self, headers: &HeaderMap) -> String {
+        self.resolve_public_url_with_peer(headers, None)
+    }
+
+    /// Resolve a strictly validated public origin, honoring `X-Forwarded-Proto` only when the
+    /// direct peer is a verified trusted proxy (or running on Vercel).
+    pub fn resolve_public_url_with_peer(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<SocketAddr>,
+    ) -> String {
         if let Some(ref configured) = self.public_url {
             let trimmed = configured.trim();
             if !trimmed.is_empty() {
@@ -667,12 +733,14 @@ impl HubState {
         {
             candidates.push(host.to_string());
         }
-        if let Some(fwd) = headers
-            .get("x-forwarded-host")
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(last) = fwd.split(',').map(str::trim).rfind(|s| !s.is_empty()) {
-                candidates.push(last.to_string());
+        if is_trusted_forwarded_proto_peer(peer) {
+            if let Some(fwd) = headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Some(last) = fwd.split(',').map(str::trim).rfind(|s| !s.is_empty()) {
+                    candidates.push(last.to_string());
+                }
             }
         }
 
@@ -690,20 +758,11 @@ impl HubState {
             || CANONICAL_HOSTS.contains(&hostname)
             || configured_vercel_hosts().contains(hostname)
             || team_match
+            || is_https_request(headers, peer)
         {
             "https"
         } else {
-            let fwd_proto = headers
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next_back())
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            if fwd_proto == "https" {
-                "https"
-            } else {
-                "http"
-            }
+            "http"
         };
         normalize_base_url(&format!("{scheme}://{chosen_host}"))
     }
@@ -835,10 +894,28 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
         projects_dir.clone(),
     ));
 
-    if config.sync_projects_on_start && !config.read_only && projects_dir.is_dir() {
-        let on_vercel = !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
-        let has_existing_missions = if on_vercel {
-            db.read()
+    let catalog_sync = Arc::new(Mutex::new(CatalogSyncState {
+        sync_expected: config.sync_projects_on_start && !config.read_only,
+        ok: !(config.sync_projects_on_start && !config.read_only),
+        synced_count: 0,
+        last_error: None,
+    }));
+
+    if config.sync_projects_on_start && !config.read_only {
+        if !projects_dir.is_dir() {
+            let err_msg = format!(
+                "Project catalog directory is missing or unreadable: {}",
+                projects_dir.display()
+            );
+            tracing::error!(projects_dir = %projects_dir.display(), "{err_msg}");
+            let mut st = catalog_sync.lock();
+            st.ok = false;
+            st.synced_count = 0;
+            st.last_error = Some(err_msg);
+        } else {
+            let on_vercel = !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
+            let existing_mission_count = db
+                .read()
                 .await
                 .query_opt(
                     "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1",
@@ -847,53 +924,108 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
                 .await
                 .ok()
                 .flatten()
-                .map(|r| r.get_i64("c") > 0)
-                .unwrap_or(false)
-        } else {
-            false
-        };
+                .map(|r| r.get_i64("c").max(0) as u64)
+                .unwrap_or(0);
 
-        if on_vercel && has_existing_missions {
-            // Hydrate lightweight headers immediately so Vercel's container binds port 80 in <300ms,
-            // while checking/syncing any manifest delta in the background.
-            let hydrated = desk.hydrate_project_headers(&projects_dir);
-            tracing::info!(
-                projects_dir = %projects_dir.display(),
-                hydrated,
-                "Hydrated project headers for fast Vercel cold start; spawning background catalog sync"
-            );
-            let bg_desk = Arc::clone(&desk);
-            let bg_dir = projects_dir.clone();
-            tokio::spawn(async move {
-                match bg_desk.sync_projects_from_dir(&bg_dir).await {
+            if on_vercel && existing_mission_count > 0 {
+                // Hydrate lightweight headers immediately so Vercel's container binds port 80 in <300ms,
+                // while checking/syncing any manifest delta in the background.
+                let hydrated = desk.hydrate_project_headers(&projects_dir);
+                {
+                    let mut st = catalog_sync.lock();
+                    st.ok = true;
+                    st.synced_count = existing_mission_count;
+                    st.last_error = None;
+                }
+                tracing::info!(
+                    projects_dir = %projects_dir.display(),
+                    hydrated,
+                    "Hydrated project headers for fast Vercel cold start; spawning background catalog sync"
+                );
+                let bg_desk = Arc::clone(&desk);
+                let bg_dir = projects_dir.clone();
+                let bg_sync = Arc::clone(&catalog_sync);
+                tokio::spawn(async move {
+                    match bg_desk.sync_projects_from_dir(&bg_dir).await {
+                        Ok(summary) => {
+                            let synced = summary
+                                .get("synced")
+                                .or_else(|| summary.get("projects_synced"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let mut st = bg_sync.lock();
+                            if synced > 0 {
+                                st.synced_count = synced;
+                                st.ok = true;
+                                st.last_error = None;
+                            }
+                            tracing::info!(summary = %summary, "Background project catalog sync finished");
+                        }
+                        Err(e) => {
+                            let mut st = bg_sync.lock();
+                            st.last_error = Some(e.to_string());
+                            if st.synced_count == 0 {
+                                st.ok = false;
+                            }
+                            tracing::warn!(error = %e, "Background project catalog sync failed");
+                        }
+                    }
+                });
+            } else {
+                match desk.sync_projects_from_dir(&projects_dir).await {
                     Ok(summary) => {
-                        tracing::info!(summary = %summary, "Background project catalog sync finished");
+                        let synced = summary
+                            .get("synced")
+                            .or_else(|| summary.get("projects_synced"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let db_count = db
+                            .read()
+                            .await
+                            .query_opt(
+                                "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1",
+                                &[],
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|r| r.get_i64("c").max(0) as u64)
+                            .unwrap_or(0);
+                        let total_loaded = synced.max(db_count);
+                        let mut st = catalog_sync.lock();
+                        if total_loaded == 0 {
+                            let msg = format!(
+                                "Project catalog sync loaded 0 valid projects from {}.",
+                                projects_dir.display()
+                            );
+                            tracing::error!(projects_dir = %projects_dir.display(), "{msg}");
+                            st.ok = false;
+                            st.synced_count = 0;
+                            st.last_error = Some(msg);
+                        } else {
+                            st.ok = true;
+                            st.synced_count = total_loaded;
+                            st.last_error = None;
+                            tracing::info!(
+                                projects_dir = %projects_dir.display(),
+                                synced,
+                                total_loaded,
+                                "Synced project catalog into Hub database"
+                            );
+                        }
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "Background project catalog sync failed");
+                        let msg = e.to_string();
+                        tracing::error!(
+                            projects_dir = %projects_dir.display(),
+                            error = %msg,
+                            "Project catalog sync failed during startup"
+                        );
+                        let mut st = catalog_sync.lock();
+                        st.ok = false;
+                        st.synced_count = 0;
+                        st.last_error = Some(msg);
                     }
-                }
-            });
-        } else {
-            match desk.sync_projects_from_dir(&projects_dir).await {
-                Ok(summary) => {
-                    let synced = summary
-                        .get("synced")
-                        .or_else(|| summary.get("projects_synced"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    tracing::info!(
-                        projects_dir = %projects_dir.display(),
-                        synced,
-                        "Synced project catalog into Hub database"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        projects_dir = %projects_dir.display(),
-                        error = %e,
-                        "Project catalog sync failed during startup"
-                    );
                 }
             }
         }
@@ -914,6 +1046,7 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
         desk,
         read_cache,
         ro_mcp_limiter,
+        catalog_sync,
         projects_dir,
         web_dist,
         public_url: config.public_url,

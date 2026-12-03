@@ -8,13 +8,17 @@ use crate::db::{
     PG_RELEASE_SCAN_ADVISORY_LOCK_KEY,
 };
 use crate::feed::FeedEntry;
-use aiwatchdogs_core::safety::{compute_sha256, scrub_pii, validate_safe_http_url_opts};
+use aiwatchdogs_core::safety::{
+    compute_sha256, is_public_ip, scrub_pii, validate_safe_http_url_opts,
+};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
@@ -24,8 +28,14 @@ pub const NON_ENGLISH_STATUS: &str = "non_english";
 pub const RELEASE_LANGUAGE_RULE_KEY: &str = "release_language_rule";
 pub const RELEASE_LANGUAGE_RULE_VERSION: i64 = 1;
 pub const MAX_FEED_BYTES: usize = 3 * 1024 * 1024;
+pub const MAX_FEED_REDIRECTS: usize = 3;
 pub const MAX_ITEMS_PER_FEED: usize = 200;
 pub const MAX_TITLE_CHARS: usize = 300;
+pub const ALERT_BATCH_LIMIT_PER_CHANNEL: usize = 10;
+pub const MAX_ALERT_ATTEMPTS: u32 = 5;
+pub const ALERT_BACKOFF_BASE_SECS: i64 = 300;
+pub const ALERT_BACKOFF_MAX_SECS: i64 = 3600;
+pub const ALERT_CLAIM_TTL_SECS: i64 = 120;
 pub const USER_AGENT: &str = "AIWatchdogsIndia-ReleaseWatcher/1.0";
 
 pub const RELEASE_CATEGORIES: &[(&str, &str)] = &[
@@ -159,6 +169,68 @@ static BILL_RE: OnceLock<Regex> = OnceLock::new();
 static DATA_RE: OnceLock<Regex> = OnceLock::new();
 static BRACKETED_RE: OnceLock<Regex> = OnceLock::new();
 static CAG_ANCHOR_RE: OnceLock<Regex> = OnceLock::new();
+static SECRET_QUERY_RE: OnceLock<Regex> = OnceLock::new();
+static TELEGRAM_BOT_PATH_RE: OnceLock<Regex> = OnceLock::new();
+static DISCORD_WEBHOOK_RE: OnceLock<Regex> = OnceLock::new();
+static URL_USERINFO_RE: OnceLock<Regex> = OnceLock::new();
+
+fn secret_query_re() -> &'static Regex {
+    SECRET_QUERY_RE.get_or_init(|| {
+        Regex::new(r#"(?i)([?&](?:api[-_]?key|key|token|access_token|secret|auth)=)[^&\s"'<>]+"#)
+            .expect("regex")
+    })
+}
+
+fn telegram_bot_path_re() -> &'static Regex {
+    TELEGRAM_BOT_PATH_RE
+        .get_or_init(|| Regex::new(r"(?i)(/bot)[0-9]{5,16}:[A-Za-z0-9_-]{10,}").expect("regex"))
+}
+
+fn discord_webhook_re() -> &'static Regex {
+    DISCORD_WEBHOOK_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d+/)[^\s"'<>/?#]+"#)
+            .expect("regex")
+    })
+}
+
+fn url_userinfo_re() -> &'static Regex {
+    URL_USERINFO_RE.get_or_init(|| Regex::new(r"(?i)(https?://)[^@\s/]+@").expect("regex"))
+}
+
+/// Strip feed API keys, Discord webhook tokens, Telegram bot tokens, URL userinfo,
+/// and any explicit secret values from an error or diagnostic message before storage or logging.
+pub fn redact_release_secrets(raw: &str, extra_secrets: &[&str]) -> String {
+    let mut out = raw.to_string();
+    for secret in extra_secrets {
+        let s = secret.trim();
+        if s.len() >= 4 {
+            out = out.replace(s, "[REDACTED]");
+        }
+    }
+    out = secret_query_re().replace_all(&out, "${1}[REDACTED]").into_owned();
+    out = telegram_bot_path_re()
+        .replace_all(&out, "${1}[REDACTED]")
+        .into_owned();
+    out = discord_webhook_re()
+        .replace_all(&out, "${1}[REDACTED]")
+        .into_owned();
+    out = url_userinfo_re().replace_all(&out, "${1}[REDACTED]@").into_owned();
+    let trimmed = out.trim();
+    if trimmed.chars().count() > 400 {
+        let mut cut: String = trimmed.chars().take(399).collect();
+        cut.push('…');
+        cut
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Convert a `reqwest::Error` to a safe message with the request URL stripped via `without_url()`
+/// and all credentials/tokens redacted.
+pub fn sanitize_reqwest_error(err: reqwest::Error, extra_secrets: &[&str]) -> String {
+    let stripped = err.without_url().to_string();
+    redact_release_secrets(&stripped, extra_secrets)
+}
 
 fn tag_re() -> &'static Regex {
     TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").expect("regex"))
@@ -491,32 +563,190 @@ fn parse_datagovin(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, 
     Ok(items)
 }
 
-/// Asynchronously scan all configured official feeds with bounded timeouts & size caps.
-pub async fn scan_feeds() -> Vec<FeedScanResult> {
-    let client = match reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return FEEDS
-                .iter()
-                .map(|f| FeedScanResult {
-                    feed_id: f.id.to_string(),
-                    items: Vec::new(),
-                    error: Some(format!("HTTP client error: {e}")),
-                    skipped: false,
-                })
-                .collect();
-        }
-    };
+/// Validate URL policy and resolve DNS via `tokio::net::lookup_host`, requiring EVERY
+/// resolved IP address to pass `is_public_ip` unless `allow_private` is `true` (test-only).
+async fn resolve_and_validate_url(
+    raw_url: &str,
+    require_https: bool,
+    allow_private: bool,
+    secrets: &[&str],
+) -> Result<(Url, String, Vec<SocketAddr>), String> {
+    let cleaned = validate_safe_http_url_opts(raw_url, require_https, allow_private, 2048)
+        .map_err(|e| format!("SSRF blocked: {}", redact_release_secrets(&e, secrets)))?;
+    let parsed = Url::parse(&cleaned)
+        .map_err(|e| format!("Invalid URL: {}", redact_release_secrets(&e.to_string(), secrets)))?;
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "Invalid URL: missing hostname".to_string())?;
+    let host_clean = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .to_ascii_lowercase();
+    let host_nodot = host_clean.trim_end_matches('.').to_string();
+    if host_nodot.is_empty() {
+        return Err("Invalid URL: missing hostname".to_string());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
 
+    if let Ok(ip) = host_nodot.parse::<IpAddr>() {
+        if !allow_private && !is_public_ip(ip) {
+            return Err(format!("SSRF blocked: refused non-public IP address '{ip}'."));
+        }
+        return Ok((parsed, host_nodot, vec![SocketAddr::new(ip, port)]));
+    }
+
+    let lookup_iter = tokio::net::lookup_host((host_nodot.as_str(), port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for '{host_nodot}': {e}"))?;
+
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for addr in lookup_iter {
+        if !allow_private && !is_public_ip(addr.ip()) {
+            return Err(format!(
+                "SSRF blocked: hostname '{host_nodot}' resolved to non-public IP '{}'.",
+                addr.ip()
+            ));
+        }
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    if addrs.is_empty() {
+        return Err(format!("DNS resolution returned no addresses for '{host_nodot}'."));
+    }
+    addrs.sort_by_key(|a| a.is_ipv6());
+    Ok((parsed, host_nodot, addrs))
+}
+
+fn build_pinned_client(
+    parsed: &Url,
+    host_nodot: &str,
+    addrs: &[SocketAddr],
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout.max(Duration::from_millis(50)))
+        .user_agent(USER_AGENT);
+
+    if host_nodot.parse::<IpAddr>().is_err() {
+        if let Some(raw_host) = parsed.host_str() {
+            builder = builder.resolve_to_addrs(raw_host, addrs);
+            if raw_host != host_nodot {
+                builder = builder.resolve_to_addrs(host_nodot, addrs);
+            }
+        } else {
+            builder = builder.resolve_to_addrs(host_nodot, addrs);
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", sanitize_reqwest_error(e, &[])))
+}
+
+/// Perform an SSRF-safe, DNS-pinned GET validating EVERY redirect hop against public IP rules
+/// and streaming the response body with an immediate bounded byte limit (never buffering unbounded data).
+async fn fetch_url_ssrf_safe_bounded(
+    initial_url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    max_redirects: usize,
+    require_https: bool,
+    allow_private: bool,
+    secrets: &[&str],
+) -> Result<Vec<u8>, String> {
+    let mut current_url = initial_url.to_string();
+
+    for hop in 0..=max_redirects {
+        let (parsed, host_nodot, addrs) =
+            resolve_and_validate_url(&current_url, require_https, allow_private, secrets).await?;
+        let client = build_pinned_client(&parsed, &host_nodot, &addrs, timeout)?;
+        let mut resp = client
+            .get(parsed.clone())
+            .send()
+            .await
+            .map_err(|e| format!("Fetch failed: {}", sanitize_reqwest_error(e, secrets)))?;
+
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop >= max_redirects {
+                return Err(format!("Too many redirects (max {max_redirects})"));
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("HTTP {status} redirect missing Location header"))?;
+            let next_url = parsed
+                .join(loc)
+                .map_err(|_| "Invalid redirect Location URL".to_string())?;
+            current_url = next_url.to_string();
+            continue;
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {status}"));
+        }
+
+        if let Some(cl) = resp.content_length() {
+            if cl > max_bytes as u64 {
+                return Err("Response exceeded MAX_FEED_BYTES".to_string());
+            }
+        }
+
+        let init_cap = resp
+            .content_length()
+            .map(|cl| (cl as usize).min(max_bytes).min(64 * 1024))
+            .unwrap_or(0);
+        let mut buf: Vec<u8> = Vec::with_capacity(init_cap);
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Body read failed: {}", sanitize_reqwest_error(e, secrets)))?
+        {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err("Response exceeded MAX_FEED_BYTES".to_string());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        return Ok(buf);
+    }
+
+    Err(format!("Too many redirects (max {max_redirects})"))
+}
+
+/// Perform an SSRF-safe, DNS-pinned JSON POST with redirects disabled (`Policy::none()`).
+async fn post_json_ssrf_safe(
+    target_url: &str,
+    payload: &Value,
+    timeout: Duration,
+    require_https: bool,
+    allow_private: bool,
+    secrets: &[&str],
+) -> Result<u16, String> {
+    let (parsed, host_nodot, addrs) =
+        resolve_and_validate_url(target_url, require_https, allow_private, secrets).await?;
+    let client = build_pinned_client(&parsed, &host_nodot, &addrs, timeout)?;
+    let resp = client
+        .post(parsed)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| sanitize_reqwest_error(e, secrets))?;
+    Ok(resp.status().as_u16())
+}
+
+/// Asynchronously scan all configured official feeds with SSRF-safe DNS-pinned per-hop redirect
+/// validation, bounded streaming reads, and credential-redacted error recording.
+pub async fn scan_feeds() -> Vec<FeedScanResult> {
     let mut handles = Vec::new();
     for feed in FEEDS {
-        let cli = client.clone();
-        handles.push(tokio::spawn(async move { scan_single_feed(&cli, feed).await }));
+        handles.push(tokio::spawn(async move { scan_single_feed(feed).await }));
     }
 
     let mut results = Vec::with_capacity(handles.len());
@@ -528,8 +758,9 @@ pub async fn scan_feeds() -> Vec<FeedScanResult> {
     results
 }
 
-async fn scan_single_feed(client: &reqwest::Client, feed: &ReleaseFeed) -> FeedScanResult {
+async fn scan_single_feed(feed: &ReleaseFeed) -> FeedScanResult {
     let mut url = feed.url.to_string();
+    let mut api_key_secret = String::new();
     if let Some(env_var) = feed.requires_env {
         let val = std::env::var(env_var).unwrap_or_default();
         let trimmed = val.trim();
@@ -541,43 +772,33 @@ async fn scan_single_feed(client: &reqwest::Client, feed: &ReleaseFeed) -> FeedS
                 skipped: true,
             };
         }
+        api_key_secret = trimmed.to_string();
         url = format!("{url}&api-key={trimmed}");
     }
 
-    let resp = match client.get(&url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return FeedScanResult {
-                feed_id: feed.id.to_string(),
-                items: Vec::new(),
-                error: Some(format!("Fetch failed: {e}")),
-                skipped: false,
-            };
-        }
+    let secrets: Vec<&str> = if api_key_secret.is_empty() {
+        Vec::new()
+    } else {
+        vec![api_key_secret.as_str()]
     };
-    if !resp.status().is_success() {
-        return FeedScanResult {
-            feed_id: feed.id.to_string(),
-            items: Vec::new(),
-            error: Some(format!("HTTP {}", resp.status().as_u16())),
-            skipped: false,
-        };
-    }
-    let bytes = match resp.bytes().await {
-        Ok(b) if b.len() <= MAX_FEED_BYTES => b,
-        Ok(_) => {
-            return FeedScanResult {
-                feed_id: feed.id.to_string(),
-                items: Vec::new(),
-                error: Some("Response exceeded MAX_FEED_BYTES".to_string()),
-                skipped: false,
-            };
-        }
+
+    let bytes = match fetch_url_ssrf_safe_bounded(
+        &url,
+        MAX_FEED_BYTES,
+        Duration::from_secs(12),
+        MAX_FEED_REDIRECTS,
+        true,
+        false,
+        &secrets,
+    )
+    .await
+    {
+        Ok(b) => b,
         Err(e) => {
             return FeedScanResult {
                 feed_id: feed.id.to_string(),
                 items: Vec::new(),
-                error: Some(format!("Body read failed: {e}")),
+                error: Some(redact_release_secrets(&e, &secrets)),
                 skipped: false,
             };
         }
@@ -594,7 +815,7 @@ async fn scan_single_feed(client: &reqwest::Client, feed: &ReleaseFeed) -> FeedS
             Err(e) => FeedScanResult {
                 feed_id: feed.id.to_string(),
                 items: Vec::new(),
-                error: Some(e),
+                error: Some(redact_release_secrets(&e, &secrets)),
                 skipped: false,
             },
         },
@@ -614,7 +835,7 @@ async fn scan_single_feed(client: &reqwest::Client, feed: &ReleaseFeed) -> FeedS
             Err(e) => FeedScanResult {
                 feed_id: feed.id.to_string(),
                 items: Vec::new(),
-                error: Some(e),
+                error: Some(redact_release_secrets(&e, &secrets)),
                 skipped: false,
             },
         },
@@ -664,6 +885,7 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
             .is_some();
 
         if let Some(ref err) = res.error {
+            let safe_err = redact_release_secrets(err, &[]);
             tx.execute(
                 "INSERT INTO release_feed_status (feed_id, last_checked_at, last_error, last_new_count, total_items) \
                  VALUES (?, ?, ?, 0, ?) \
@@ -672,7 +894,7 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
                 &[
                     DbValue::from(res.feed_id.as_str()),
                     DbValue::from(now.as_str()),
-                    DbValue::from(err.as_str()),
+                    DbValue::from(safe_err.as_str()),
                     DbValue::Int(prev_total),
                 ],
             )
@@ -681,7 +903,7 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
                 "feed_id": res.feed_id,
                 "ok": false,
                 "new": 0,
-                "error": err,
+                "error": safe_err,
             }));
             continue;
         }
@@ -795,6 +1017,14 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
         .clamp(1, 200);
 
     let mut tx = db.tx().await?;
+    if tx.is_postgres() {
+        let _ = tx
+            .query_opt(
+                "SELECT pg_advisory_xact_lock(?)",
+                &[DbValue::Int(PG_RELEASE_SCAN_ADVISORY_LOCK_KEY)],
+            )
+            .await;
+    }
     let Some(mission) = tx
         .query_opt(
             "SELECT id, slug FROM missions WHERE slug = ? AND status != 'archived'",
@@ -919,8 +1149,98 @@ pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
     }))
 }
 
-/// Deliver alerts to configured Discord / Telegram channels, persisting per-destination delivery state
-/// (`discord_notified_at`, `telegram_notified_at`, `alert_delivery_json`) so failures are cleanly retried.
+#[derive(Debug, Clone, Default)]
+struct ChannelDeliveryState {
+    ok: bool,
+    attempts: u32,
+    dead_letter: bool,
+    next_attempt_at: Option<DateTime<Utc>>,
+    in_flight_until: Option<DateTime<Utc>>,
+}
+
+fn parse_rfc3339_utc(raw: Option<&str>) -> Option<DateTime<Utc>> {
+    raw.and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn parse_channel_state(delivery: &Map<String, Value>, channel: &str) -> ChannelDeliveryState {
+    let Some(obj) = delivery.get(channel).and_then(Value::as_object) else {
+        return ChannelDeliveryState::default();
+    };
+    let ok = obj.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let attempts = obj
+        .get("attempts")
+        .and_then(Value::as_u64)
+        .map(|v| v.min(u32::MAX as u64) as u32)
+        .unwrap_or_else(|| u32::from(!ok && obj.contains_key("at")));
+    let dead_letter = obj
+        .get("dead_letter")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || attempts >= MAX_ALERT_ATTEMPTS;
+    let next_attempt_at = parse_rfc3339_utc(obj.get("next_attempt_at").and_then(Value::as_str));
+    let in_flight_until = parse_rfc3339_utc(obj.get("in_flight_until").and_then(Value::as_str));
+    ChannelDeliveryState {
+        ok,
+        attempts,
+        dead_letter,
+        next_attempt_at,
+        in_flight_until,
+    }
+}
+
+fn is_channel_eligible(
+    notified_at: Option<&str>,
+    st: &ChannelDeliveryState,
+    now: DateTime<Utc>,
+) -> bool {
+    if notified_at.is_some() || st.ok || st.dead_letter || st.attempts >= MAX_ALERT_ATTEMPTS {
+        return false;
+    }
+    if st.in_flight_until.is_some_and(|until| until > now) {
+        return false;
+    }
+    if st.next_attempt_at.is_some_and(|next| next > now) {
+        return false;
+    }
+    true
+}
+
+fn compute_retry_backoff_secs(attempts: u32, base_secs: i64) -> i64 {
+    let shift = attempts.saturating_sub(1).min(6);
+    base_secs
+        .saturating_mul(1_i64 << shift)
+        .clamp(0, ALERT_BACKOFF_MAX_SECS)
+}
+
+#[derive(Debug, Clone)]
+struct ClaimedAlert {
+    id: String,
+    title: String,
+    url: String,
+    publisher: String,
+    claim_discord: bool,
+    claim_telegram: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AlertDeliveryConfig {
+    discord_url: Option<String>,
+    telegram_url: Option<String>,
+    telegram_chat_id: Option<String>,
+    telegram_secret: Option<String>,
+    require_https: bool,
+    allow_private: bool,
+    batch_limit_per_channel: usize,
+    backoff_base_secs: i64,
+    now: DateTime<Utc>,
+}
+
+/// Deliver alerts to configured Discord / Telegram channels with:
+/// - atomic per-channel in-flight lease claiming guarded by advisory/write locking (no duplicate sends),
+/// - non-overwriting `COALESCE(*_notified_at, ?)` updates (committed timestamps can never be clobbered),
+/// - independent per-channel fair FIFO retry scheduling with exponential backoff & dead-letter cap,
+/// - SSRF-safe DNS-pinned HTTP POSTs with redirects disabled and credential-stripped error records.
 pub async fn send_or_retry_alerts(db: &Database) -> Result<Value, DbError> {
     let discord_url = std::env::var("AIWATCHDOGS_DISCORD_WEBHOOK_URL")
         .unwrap_or_default()
@@ -941,86 +1261,467 @@ pub async fn send_or_retry_alerts(db: &Database) -> Result<Value, DbError> {
         return Ok(json!({"discord_sent": 0, "telegram_sent": 0, "configured": false}));
     }
 
-    let pending = {
-        let read = db.read().await;
-        read.query_all(
-            "SELECT id, title, url, publisher, category, discord_notified_at, telegram_notified_at, alert_delivery_json \
-             FROM release_items WHERE status = 'queued' \
-             AND ((? = 1 AND discord_notified_at IS NULL) OR (? = 1 AND telegram_notified_at IS NULL)) \
-             ORDER BY first_seen_at DESC LIMIT 10",
-            &[DbValue::from(has_discord), DbValue::from(has_telegram)],
-        )
-        .await?
+    let cfg = AlertDeliveryConfig {
+        discord_url: has_discord.then_some(discord_url),
+        telegram_url: has_telegram
+            .then(|| format!("https://api.telegram.org/bot{tg_token}/sendMessage")),
+        telegram_chat_id: has_telegram.then_some(tg_chat),
+        telegram_secret: has_telegram.then_some(tg_token),
+        require_https: true,
+        allow_private: false,
+        batch_limit_per_channel: ALERT_BATCH_LIMIT_PER_CHANNEL,
+        backoff_base_secs: ALERT_BACKOFF_BASE_SECS,
+        now: Utc::now(),
     };
+    send_or_retry_alerts_with_config(db, &cfg).await
+}
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let now = utc_now_iso();
+async fn send_or_retry_alerts_with_config(
+    db: &Database,
+    cfg: &AlertDeliveryConfig,
+) -> Result<Value, DbError> {
+    let has_discord = cfg.discord_url.is_some();
+    let has_telegram = cfg.telegram_url.is_some() && cfg.telegram_chat_id.is_some();
+    if !has_discord && !has_telegram {
+        return Ok(json!({"discord_sent": 0, "telegram_sent": 0, "configured": false}));
+    }
+
+    let now = cfg.now;
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let in_flight_until_iso = (now + ChronoDuration::seconds(ALERT_CLAIM_TTL_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let claim_id = format!("clm-{:016x}", rand::random::<u64>());
+    let batch_cap = cfg.batch_limit_per_channel.max(1);
+
+    // Phase 1: Atomically select & lease eligible per-channel items inside a locked DB transaction
+    // so concurrent scans never dispatch duplicate alerts and failing items cannot starve older ones.
+    let mut skipped_backoff = 0usize;
+    let mut dead_lettered = 0usize;
+    let mut claimed_items: Vec<ClaimedAlert> = Vec::new();
+    {
+        let mut tx = db.tx_no_bump().await?;
+        if tx.is_postgres() {
+            let _ = tx
+                .query_opt(
+                    "SELECT pg_advisory_xact_lock(?)",
+                    &[DbValue::Int(PG_RELEASE_SCAN_ADVISORY_LOCK_KEY)],
+                )
+                .await;
+        }
+
+        // Scan queued pending items in FIFO order (oldest first) across bounded pages so
+        // dead-lettered or backed-off items never block older or newer pending deliveries.
+        struct Candidate {
+            id: String,
+            title: String,
+            url: String,
+            publisher: String,
+            first_seen_at: String,
+            delivery: Map<String, Value>,
+            discord_attempts: Option<(u32, i64)>,
+            telegram_attempts: Option<(u32, i64)>,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let page_size: i64 = 200;
+        let max_pages: i64 = 10;
+        for page in 0..max_pages {
+            let rows = tx
+                .query_all(
+                    "SELECT id, title, url, publisher, first_seen_at, \
+                     discord_notified_at, telegram_notified_at, alert_delivery_json \
+                     FROM release_items WHERE status = 'queued' \
+                     AND ((? = 1 AND discord_notified_at IS NULL) OR (? = 1 AND telegram_notified_at IS NULL)) \
+                     ORDER BY first_seen_at ASC, id ASC LIMIT ? OFFSET ?",
+                    &[
+                        DbValue::from(has_discord),
+                        DbValue::from(has_telegram),
+                        DbValue::Int(page_size),
+                        DbValue::Int(page * page_size),
+                    ],
+                )
+                .await?;
+            let fetched = rows.len() as i64;
+            for r in rows {
+                let delivery =
+                    loads_json(r.get_opt_str("alert_delivery_json").as_deref(), json!({}))
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
+                let d_notified = r.get_opt_str("discord_notified_at");
+                let t_notified = r.get_opt_str("telegram_notified_at");
+                let d_state = parse_channel_state(&delivery, "discord");
+                let t_state = parse_channel_state(&delivery, "telegram");
+
+                let d_eligible = has_discord && is_channel_eligible(d_notified.as_deref(), &d_state, now);
+                let t_eligible = has_telegram && is_channel_eligible(t_notified.as_deref(), &t_state, now);
+
+                if has_discord && d_notified.is_none() && !d_eligible {
+                    if d_state.dead_letter || d_state.attempts >= MAX_ALERT_ATTEMPTS {
+                        dead_lettered += 1;
+                    } else if d_state.next_attempt_at.is_some_and(|t| t > now) {
+                        skipped_backoff += 1;
+                    }
+                }
+                if has_telegram && t_notified.is_none() && !t_eligible {
+                    if t_state.dead_letter || t_state.attempts >= MAX_ALERT_ATTEMPTS {
+                        dead_lettered += 1;
+                    } else if t_state.next_attempt_at.is_some_and(|t| t > now) {
+                        skipped_backoff += 1;
+                    }
+                }
+
+                if d_eligible || t_eligible {
+                    candidates.push(Candidate {
+                        id: r.get_str("id"),
+                        title: r.get_str("title"),
+                        url: r.get_str("url"),
+                        publisher: r.get_str("publisher"),
+                        first_seen_at: r.get_str("first_seen_at"),
+                        delivery,
+                        discord_attempts: d_eligible.then_some((
+                            d_state.attempts,
+                            d_state
+                                .next_attempt_at
+                                .map(|dt| dt.timestamp())
+                                .unwrap_or(0),
+                        )),
+                        telegram_attempts: t_eligible.then_some((
+                            t_state.attempts,
+                            t_state
+                                .next_attempt_at
+                                .map(|dt| dt.timestamp())
+                                .unwrap_or(0),
+                        )),
+                    });
+                }
+            }
+            if fetched < page_size {
+                break;
+            }
+        }
+
+        // Fair per-channel prioritization: fresh items (0 attempts) first, then fewest attempts,
+        // then earliest due time, then oldest first_seen_at. Channels are selected independently
+        // so failures on one channel never starve deliveries on the other channel.
+        let mut discord_order: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.discord_attempts.map(|_| i))
+            .collect();
+        discord_order.sort_by(|&a, &b| {
+            let ca = &candidates[a];
+            let cb = &candidates[b];
+            ca.discord_attempts
+                .cmp(&cb.discord_attempts)
+                .then_with(|| ca.first_seen_at.cmp(&cb.first_seen_at))
+                .then_with(|| ca.id.cmp(&cb.id))
+        });
+        let discord_selected: HashSet<usize> =
+            discord_order.into_iter().take(batch_cap).collect();
+
+        let mut telegram_order: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.telegram_attempts.map(|_| i))
+            .collect();
+        telegram_order.sort_by(|&a, &b| {
+            let ca = &candidates[a];
+            let cb = &candidates[b];
+            ca.telegram_attempts
+                .cmp(&cb.telegram_attempts)
+                .then_with(|| ca.first_seen_at.cmp(&cb.first_seen_at))
+                .then_with(|| ca.id.cmp(&cb.id))
+        });
+        let telegram_selected: HashSet<usize> =
+            telegram_order.into_iter().take(batch_cap).collect();
+
+        for (idx, mut cand) in candidates.into_iter().enumerate() {
+            let claim_d = discord_selected.contains(&idx);
+            let claim_t = telegram_selected.contains(&idx);
+            if !claim_d && !claim_t {
+                continue;
+            }
+            if claim_d {
+                let mut obj = cand
+                    .delivery
+                    .get("discord")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                obj.insert("in_flight_until".into(), json!(in_flight_until_iso));
+                obj.insert("claim_id".into(), json!(claim_id));
+                cand.delivery.insert("discord".into(), Value::Object(obj));
+            }
+            if claim_t {
+                let mut obj = cand
+                    .delivery
+                    .get("telegram")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                obj.insert("in_flight_until".into(), json!(in_flight_until_iso));
+                obj.insert("claim_id".into(), json!(claim_id));
+                cand.delivery.insert("telegram".into(), Value::Object(obj));
+            }
+            tx.execute(
+                "UPDATE release_items SET alert_delivery_json = ? WHERE id = ?",
+                &[
+                    DbValue::from(dumps_json(&Value::Object(cand.delivery))),
+                    DbValue::from(cand.id.as_str()),
+                ],
+            )
+            .await?;
+            claimed_items.push(ClaimedAlert {
+                id: cand.id,
+                title: cand.title,
+                url: cand.url,
+                publisher: cand.publisher,
+                claim_discord: claim_d,
+                claim_telegram: claim_t,
+            });
+        }
+
+        tx.commit().await?;
+    }
+
     let mut discord_sent = 0usize;
     let mut telegram_sent = 0usize;
+    let mut newly_dead_lettered = 0usize;
 
-    for r in pending {
-        let id = r.get_str("id");
-        let title = r.get_str("title");
-        let url = r.get_str("url");
-        let publisher = r.get_str("publisher");
-        let msg = format!("[AI Watchdogs India] New release ({publisher}): {title}\n{url}");
-        let mut delivery = loads_json(r.get_opt_str("alert_delivery_json").as_deref(), json!({}))
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
+    // Phase 2 & 3: Dispatch external HTTP POSTs outside any DB lock, then merge outcomes atomically
+    // using COALESCE(*_notified_at, ?) so a successful delivery timestamp can never be overwritten.
+    for item in claimed_items {
+        let msg = format!(
+            "[AI Watchdogs India] New release ({}): {}\n{}",
+            item.publisher, item.title, item.url
+        );
 
-        let mut new_discord_at = r.get_opt_str("discord_notified_at");
-        let mut new_tg_at = r.get_opt_str("telegram_notified_at");
-
-        if has_discord && new_discord_at.is_none() {
-            match client.post(&discord_url).json(&json!({"content": msg})).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    new_discord_at = Some(now.clone());
-                    delivery.insert("discord".into(), json!({"ok": true, "at": now}));
-                    discord_sent += 1;
-                }
-                Ok(resp) => {
-                    delivery.insert("discord".into(), json!({"ok": false, "status": resp.status().as_u16(), "at": now}));
-                }
-                Err(e) => {
-                    delivery.insert("discord".into(), json!({"ok": false, "error": e.to_string(), "at": now}));
-                }
+        let discord_outcome: Option<Result<u16, String>> = if item.claim_discord {
+            if let Some(ref d_url) = cfg.discord_url {
+                let secrets = [d_url.as_str()];
+                Some(
+                    post_json_ssrf_safe(
+                        d_url,
+                        &json!({"content": msg}),
+                        Duration::from_secs(8),
+                        cfg.require_https,
+                        cfg.allow_private,
+                        &secrets,
+                    )
+                    .await,
+                )
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
-        if has_telegram && new_tg_at.is_none() {
-            let tg_url = format!("https://api.telegram.org/bot{tg_token}/sendMessage");
-            match client
-                .post(&tg_url)
-                .json(&json!({"chat_id": tg_chat, "text": msg, "disable_web_page_preview": true}))
-                .send()
-                .await
+        let telegram_outcome: Option<Result<u16, String>> = if item.claim_telegram {
+            if let (Some(ref tg_url), Some(ref tg_chat)) = (&cfg.telegram_url, &cfg.telegram_chat_id)
             {
-                Ok(resp) if resp.status().is_success() => {
-                    new_tg_at = Some(now.clone());
-                    delivery.insert("telegram".into(), json!({"ok": true, "at": now}));
-                    telegram_sent += 1;
+                let mut secrets: Vec<&str> = vec![tg_url.as_str()];
+                if let Some(ref tok) = cfg.telegram_secret {
+                    secrets.push(tok.as_str());
                 }
-                Ok(resp) => {
-                    delivery.insert("telegram".into(), json!({"ok": false, "status": resp.status().as_u16(), "at": now}));
-                }
-                Err(e) => {
-                    delivery.insert("telegram".into(), json!({"ok": false, "error": e.to_string(), "at": now}));
-                }
+                Some(
+                    post_json_ssrf_safe(
+                        tg_url,
+                        &json!({
+                            "chat_id": tg_chat,
+                            "text": msg,
+                            "disable_web_page_preview": true
+                        }),
+                        Duration::from_secs(8),
+                        cfg.require_https,
+                        cfg.allow_private,
+                        &secrets,
+                    )
+                    .await,
+                )
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
         let mut tx = db.tx_no_bump().await?;
+        if tx.is_postgres() {
+            let _ = tx
+                .query_opt(
+                    "SELECT pg_advisory_xact_lock(?)",
+                    &[DbValue::Int(PG_RELEASE_SCAN_ADVISORY_LOCK_KEY)],
+                )
+                .await;
+        }
+        let Some(fresh) = tx
+            .query_opt(
+                "SELECT discord_notified_at, telegram_notified_at, alert_delivery_json \
+                 FROM release_items WHERE id = ?",
+                &[DbValue::from(item.id.as_str())],
+            )
+            .await?
+        else {
+            tx.commit().await?;
+            continue;
+        };
+
+        let existing_d_at = fresh.get_opt_str("discord_notified_at");
+        let existing_t_at = fresh.get_opt_str("telegram_notified_at");
+        let mut delivery =
+            loads_json(fresh.get_opt_str("alert_delivery_json").as_deref(), json!({}))
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+
+        let mut set_discord_at: Option<String> = None;
+        let mut set_telegram_at: Option<String> = None;
+
+        if let Some(outcome) = discord_outcome {
+            if existing_d_at.is_none() {
+                let prev = parse_channel_state(&delivery, "discord");
+                match outcome {
+                    Ok(code) if (200..300).contains(&code) => {
+                        set_discord_at = Some(now_iso.clone());
+                        delivery.insert(
+                            "discord".into(),
+                            json!({
+                                "ok": true,
+                                "at": now_iso,
+                                "attempts": prev.attempts + 1,
+                            }),
+                        );
+                        discord_sent += 1;
+                    }
+                    Ok(code) => {
+                        let attempts = prev.attempts + 1;
+                        let is_dl = attempts >= MAX_ALERT_ATTEMPTS;
+                        if is_dl {
+                            newly_dead_lettered += 1;
+                        }
+                        let next_at = (!is_dl).then(|| {
+                            let delay = compute_retry_backoff_secs(attempts, cfg.backoff_base_secs);
+                            (now + ChronoDuration::seconds(delay))
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        });
+                        delivery.insert(
+                            "discord".into(),
+                            json!({
+                                "ok": false,
+                                "status": code,
+                                "at": now_iso,
+                                "attempts": attempts,
+                                "dead_letter": is_dl,
+                                "next_attempt_at": next_at,
+                            }),
+                        );
+                    }
+                    Err(err_msg) => {
+                        let attempts = prev.attempts + 1;
+                        let is_dl = attempts >= MAX_ALERT_ATTEMPTS;
+                        if is_dl {
+                            newly_dead_lettered += 1;
+                        }
+                        let next_at = (!is_dl).then(|| {
+                            let delay = compute_retry_backoff_secs(attempts, cfg.backoff_base_secs);
+                            (now + ChronoDuration::seconds(delay))
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        });
+                        delivery.insert(
+                            "discord".into(),
+                            json!({
+                                "ok": false,
+                                "error": redact_release_secrets(&err_msg, &[]),
+                                "at": now_iso,
+                                "attempts": attempts,
+                                "dead_letter": is_dl,
+                                "next_attempt_at": next_at,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(outcome) = telegram_outcome {
+            if existing_t_at.is_none() {
+                let prev = parse_channel_state(&delivery, "telegram");
+                match outcome {
+                    Ok(code) if (200..300).contains(&code) => {
+                        set_telegram_at = Some(now_iso.clone());
+                        delivery.insert(
+                            "telegram".into(),
+                            json!({
+                                "ok": true,
+                                "at": now_iso,
+                                "attempts": prev.attempts + 1,
+                            }),
+                        );
+                        telegram_sent += 1;
+                    }
+                    Ok(code) => {
+                        let attempts = prev.attempts + 1;
+                        let is_dl = attempts >= MAX_ALERT_ATTEMPTS;
+                        if is_dl {
+                            newly_dead_lettered += 1;
+                        }
+                        let next_at = (!is_dl).then(|| {
+                            let delay = compute_retry_backoff_secs(attempts, cfg.backoff_base_secs);
+                            (now + ChronoDuration::seconds(delay))
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        });
+                        delivery.insert(
+                            "telegram".into(),
+                            json!({
+                                "ok": false,
+                                "status": code,
+                                "at": now_iso,
+                                "attempts": attempts,
+                                "dead_letter": is_dl,
+                                "next_attempt_at": next_at,
+                            }),
+                        );
+                    }
+                    Err(err_msg) => {
+                        let attempts = prev.attempts + 1;
+                        let is_dl = attempts >= MAX_ALERT_ATTEMPTS;
+                        if is_dl {
+                            newly_dead_lettered += 1;
+                        }
+                        let next_at = (!is_dl).then(|| {
+                            let delay = compute_retry_backoff_secs(attempts, cfg.backoff_base_secs);
+                            (now + ChronoDuration::seconds(delay))
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        });
+                        delivery.insert(
+                            "telegram".into(),
+                            json!({
+                                "ok": false,
+                                "error": redact_release_secrets(&err_msg, &[]),
+                                "at": now_iso,
+                                "attempts": attempts,
+                                "dead_letter": is_dl,
+                                "next_attempt_at": next_at,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+
         tx.execute(
-            "UPDATE release_items SET discord_notified_at = ?, telegram_notified_at = ?, alert_delivery_json = ? WHERE id = ?",
+            "UPDATE release_items \
+             SET discord_notified_at = COALESCE(discord_notified_at, ?), \
+                 telegram_notified_at = COALESCE(telegram_notified_at, ?), \
+                 alert_delivery_json = ? \
+             WHERE id = ?",
             &[
-                DbValue::from(new_discord_at.as_deref()),
-                DbValue::from(new_tg_at.as_deref()),
+                DbValue::from(set_discord_at.as_deref()),
+                DbValue::from(set_telegram_at.as_deref()),
                 DbValue::from(dumps_json(&Value::Object(delivery))),
-                DbValue::from(id.as_str()),
+                DbValue::from(item.id.as_str()),
             ],
         )
         .await?;
@@ -1030,6 +1731,8 @@ pub async fn send_or_retry_alerts(db: &Database) -> Result<Value, DbError> {
     Ok(json!({
         "discord_sent": discord_sent,
         "telegram_sent": telegram_sent,
+        "skipped_backoff": skipped_backoff,
+        "dead_lettered": dead_lettered + newly_dead_lettered,
         "configured": true,
     }))
 }
@@ -1254,5 +1957,375 @@ mod tests {
 
         let listed = list_releases(&db, None, None, 20, 0).await.expect("list");
         assert_eq!(listed["total"], json!(2));
+    }
+
+    #[test]
+    fn d31_bsec2_redacts_feed_discord_and_telegram_credentials() {
+        let feed_err = "error sending request for url (https://api.data.gov.in/lists?format=json&api-key=SUPERSECRETKEY999): timed out";
+        let scrubbed_feed = redact_release_secrets(feed_err, &["SUPERSECRETKEY999"]);
+        assert!(!scrubbed_feed.contains("SUPERSECRETKEY999"), "got {scrubbed_feed}");
+        assert!(scrubbed_feed.contains("[REDACTED]"));
+
+        let discord_err = "POST https://discord.com/api/webhooks/1234567890/AbCdEfGhIjKlMnOpQrStUvWxYz failed";
+        let scrubbed_discord = redact_release_secrets(discord_err, &[]);
+        assert!(!scrubbed_discord.contains("AbCdEfGhIjKlMnOpQrStUvWxYz"), "got {scrubbed_discord}");
+
+        let tg_err = "POST https://api.telegram.org/bot123456789:AAHsecretToken_9999999/sendMessage refused";
+        let scrubbed_tg = redact_release_secrets(tg_err, &[]);
+        assert!(!scrubbed_tg.contains("AAHsecretToken_9999999"), "got {scrubbed_tg}");
+    }
+
+    #[tokio::test]
+    async fn d31_store_results_redacts_secrets_in_db_and_summary() {
+        let db = Database::open_in_memory().await.expect("db");
+        let summary = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "data-gov-in".into(),
+                items: vec![],
+                error: Some("Fetch failed: https://api.data.gov.in/lists?format=json&api-key=TOPSECRET1234".into()),
+                skipped: false,
+            }],
+        )
+        .await
+        .expect("store");
+        let sum_str = summary.to_string();
+        assert!(!sum_str.contains("TOPSECRET1234"), "summary leaked key: {sum_str}");
+
+        let statuses = feed_statuses(&db, false).await.expect("statuses");
+        let st_str = json!(statuses).to_string();
+        assert!(!st_str.contains("TOPSECRET1234"), "DB status leaked key: {st_str}");
+    }
+
+    #[tokio::test]
+    async fn bsec3_ssrf_blocks_private_and_metadata_ips() {
+        let err_loopback = fetch_url_ssrf_safe_bounded(
+            "https://127.0.0.1/feed.xml",
+            MAX_FEED_BYTES,
+            Duration::from_secs(2),
+            MAX_FEED_REDIRECTS,
+            true,
+            false,
+            &[],
+        )
+        .await
+        .expect_err("must block loopback");
+        assert!(err_loopback.to_ascii_lowercase().contains("ssrf") || err_loopback.to_ascii_lowercase().contains("private") || err_loopback.to_ascii_lowercase().contains("public"));
+
+        let err_meta = fetch_url_ssrf_safe_bounded(
+            "https://169.254.169.254/latest/meta-data/",
+            MAX_FEED_BYTES,
+            Duration::from_secs(2),
+            MAX_FEED_REDIRECTS,
+            true,
+            false,
+            &[],
+        )
+        .await
+        .expect_err("must block metadata IP");
+        assert!(!err_meta.is_empty());
+
+        let err_http = fetch_url_ssrf_safe_bounded(
+            "http://example.com/feed.xml",
+            MAX_FEED_BYTES,
+            Duration::from_secs(2),
+            MAX_FEED_REDIRECTS,
+            true,
+            false,
+            &[],
+        )
+        .await
+        .expect_err("must require https");
+        assert!(!err_http.is_empty());
+
+        // Verify redirect hop limit enforcement & that webhook POSTs never follow redirects (Policy::none)
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/loop\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let err_redir = fetch_url_ssrf_safe_bounded(
+            &format!("http://{addr}/start"),
+            MAX_FEED_BYTES,
+            Duration::from_secs(3),
+            2,
+            false,
+            true,
+            &[],
+        )
+        .await
+        .expect_err("must enforce max_redirects");
+        assert!(err_redir.contains("Too many redirects"), "got {err_redir}");
+
+        let post_status = post_json_ssrf_safe(
+            &format!("http://{addr}/webhook"),
+            &json!({"content": "hi"}),
+            Duration::from_secs(3),
+            false,
+            true,
+            &[],
+        )
+        .await
+        .expect("POST must return 302 without following redirect");
+        assert_eq!(post_status, 302);
+    }
+
+    #[tokio::test]
+    async fn d86_bounded_streaming_rejects_oversized_content_length_and_chunked_body() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        // 1. Server advertising oversized Content-Length
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
+        let addr1 = listener1.local_addr().expect("addr1");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener1.accept().await {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\nhello")
+                    .await;
+            }
+        });
+        let err1 = fetch_url_ssrf_safe_bounded(
+            &format!("http://{addr1}/huge"),
+            1024,
+            Duration::from_secs(3),
+            3,
+            false,
+            true,
+            &[],
+        )
+        .await
+        .expect_err("must reject large Content-Length");
+        assert!(err1.contains("MAX_FEED_BYTES"), "got {err1}");
+
+        // 2. Server streaming chunked body exceeding limit without Content-Length
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener2.accept().await {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let chunk = "A".repeat(600);
+                let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                for _ in 0..5 {
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        let err2 = fetch_url_ssrf_safe_bounded(
+            &format!("http://{addr2}/chunked"),
+            1024,
+            Duration::from_secs(3),
+            3,
+            false,
+            true,
+            &[],
+        )
+        .await
+        .expect_err("must abort oversized chunked stream");
+        assert!(err2.contains("MAX_FEED_BYTES"), "got {err2}");
+
+        // 3. Server returning small valid body succeeds
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.expect("bind3");
+        let addr3 = listener3.local_addr().expect("addr3");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener3.accept().await {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                    .await;
+            }
+        });
+        let ok = fetch_url_ssrf_safe_bounded(
+            &format!("http://{addr3}/small"),
+            1024,
+            Duration::from_secs(3),
+            3,
+            false,
+            true,
+            &[],
+        )
+        .await
+        .expect("small ok");
+        assert_eq!(ok, b"hello");
+    }
+
+    #[tokio::test]
+    async fn d83_d85_concurrent_alert_claim_no_duplicates_no_clobber_and_fair_retry_queue() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let db = Database::open_in_memory().await.expect("db");
+        let base_ts = DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .expect("ts")
+            .with_timezone(&Utc);
+
+        // Insert 12 queued release items (2 older + 10 newer)
+        {
+            let mut tx = db.tx().await.expect("tx");
+            for i in 0..12 {
+                let ts = (base_ts + ChronoDuration::minutes(i))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let id = format!("rel-item-{i:02}");
+                let url = format!("https://cag.gov.in/en/audit-report/details/{}", 5000 + i);
+                tx.execute(
+                    "INSERT INTO release_items \
+                     (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+                     VALUES (?, 'cag', 'audit', ?, ?, 'CAG', ?, 'queued')",
+                    &[
+                        DbValue::from(id.as_str()),
+                        DbValue::from(format!("Audit Report {i:02}")),
+                        DbValue::from(url.as_str()),
+                        DbValue::from(ts.as_str()),
+                    ],
+                )
+                .await
+                .expect("insert");
+            }
+            tx.commit().await.expect("commit");
+        }
+
+        // Mock Discord server that FAILS (500) on items 00..=09 and SUCCEEDS (200) on items 10..=11,
+        // and mock Telegram server that ALWAYS succeeds (200) with a brief delay to exercise concurrency.
+        let discord_hits = Arc::new(AtomicUsize::new(0));
+        let telegram_hits = Arc::new(AtomicUsize::new(0));
+
+        let d_listener = TcpListener::bind("127.0.0.1:0").await.expect("d_bind");
+        let d_addr = d_listener.local_addr().expect("d_addr");
+        let d_hits_srv = Arc::clone(&discord_hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = d_listener.accept().await {
+                let hits = Arc::clone(&d_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let ok = req.contains("Audit Report 10") || req.contains("Audit Report 11");
+                    let resp = if ok {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                    } else {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nfail"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let t_listener = TcpListener::bind("127.0.0.1:0").await.expect("t_bind");
+        let t_addr = t_listener.local_addr().expect("t_addr");
+        let t_hits_srv = Arc::clone(&telegram_hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = t_listener.accept().await {
+                let hits = Arc::clone(&t_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let cfg1 = AlertDeliveryConfig {
+            discord_url: Some(format!("http://{d_addr}/discord")),
+            telegram_url: Some(format!("http://{t_addr}/bot123456:SECRETTOKEN999999/sendMessage")),
+            telegram_chat_id: Some("chat-1".into()),
+            telegram_secret: Some("123456:SECRETTOKEN999999".into()),
+            require_https: false,
+            allow_private: true,
+            batch_limit_per_channel: 10,
+            backoff_base_secs: 300,
+            now: base_ts + ChronoDuration::hours(1),
+        };
+
+        // Run TWO overlapping scans concurrently (D-83): total Telegram deliveries across both
+        // concurrent scans for all 12 items must be EXACTLY 12 (zero duplicates!).
+        let (r1, r2) = tokio::join!(
+            send_or_retry_alerts_with_config(&db, &cfg1),
+            send_or_retry_alerts_with_config(&db, &cfg1)
+        );
+        let r1 = r1.expect("r1");
+        let r2 = r2.expect("r2");
+        let total_tg = r1["telegram_sent"].as_u64().unwrap_or(0)
+            + r2["telegram_sent"].as_u64().unwrap_or(0);
+        let total_dc = r1["discord_sent"].as_u64().unwrap_or(0)
+            + r2["discord_sent"].as_u64().unwrap_or(0);
+        assert_eq!(total_tg, 12, "all 12 Telegram alerts delivered with zero duplicates");
+        assert_eq!(telegram_hits.load(Ordering::SeqCst), 12);
+        // Because the 10 failing Discord items (00..09) get backed off immediately on scan 1,
+        // the remaining 2 healthy items (10..11) are NOT starved and succeed on Discord!
+        assert_eq!(total_dc, 2, "healthy Discord items must not be starved by 10 failing items");
+
+        // Verify committed timestamp is preserved and cannot be overwritten on subsequent scans
+        let saved_ts = {
+            let r = db.read().await;
+            r.query_opt(
+                "SELECT discord_notified_at FROM release_items WHERE id = 'rel-item-10'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("row")
+            .get_opt_str("discord_notified_at")
+            .expect("notified_at")
+        };
+
+        // Advance time through remaining retries until items 00..09 reach dead_letter (D-85)
+        for step in 1..=MAX_ALERT_ATTEMPTS {
+            let mut cfg_next = cfg1.clone();
+            cfg_next.now = base_ts + ChronoDuration::hours(1 + (step as i64) * 2);
+            let _ = send_or_retry_alerts_with_config(&db, &cfg_next)
+                .await
+                .expect("retry");
+        }
+        let check_row = {
+            let r = db.read().await;
+            let row0 = r
+                .query_opt(
+                    "SELECT alert_delivery_json FROM release_items WHERE id = 'rel-item-00'",
+                    &[],
+                )
+                .await
+                .expect("q0")
+                .expect("r0");
+            let row10 = r
+                .query_opt(
+                    "SELECT discord_notified_at FROM release_items WHERE id = 'rel-item-10'",
+                    &[],
+                )
+                .await
+                .expect("q10")
+                .expect("r10");
+            (
+                row0.get_str("alert_delivery_json"),
+                row10.get_opt_str("discord_notified_at").unwrap_or_default(),
+            )
+        };
+        let dl_json: Value = serde_json::from_str(&check_row.0).expect("json");
+        assert_eq!(dl_json["discord"]["dead_letter"], json!(true));
+        assert_eq!(dl_json["discord"]["attempts"], json!(MAX_ALERT_ATTEMPTS));
+        assert!(!check_row.0.contains("SECRETTOKEN999999"));
+        assert_eq!(check_row.1, saved_ts, "committed timestamp must never change");
     }
 }

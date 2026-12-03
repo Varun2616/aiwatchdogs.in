@@ -1518,3 +1518,50 @@ pub async fn handle_mcp_post(
         Some(body) => (StatusCode::OK, h, axum::Json(body)).into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_negotiation_and_markdown_route_alignment() {
+        assert!(prefers_markdown(Some("text/markdown")));
+        assert!(prefers_markdown(Some("text/markdown, text/html;q=0.8")));
+        assert!(!prefers_markdown(Some("text/html, text/markdown;q=0.5")));
+        assert!(!prefers_markdown(Some("text/markdown;q=0, text/html")));
+        assert!(!prefers_markdown(None));
+
+        assert_eq!(resolve_spa_markdown_path(""), Some("/index.md".into()));
+        assert_eq!(resolve_spa_markdown_path("projects"), Some("/projects.md".into()));
+        assert_eq!(
+            resolve_spa_markdown_path("projects/empty-benches"),
+            Some("/projects/empty-benches.md".into())
+        );
+        assert_eq!(
+            resolve_spa_markdown_path("findings/fnd-123"),
+            Some("/findings/fnd-123.md".into())
+        );
+        assert_eq!(resolve_spa_markdown_path("a/alice"), Some("/a/alice.md".into()));
+
+        // Multi-segment / unsafe paths rejected cleanly (C-L12)
+        assert_eq!(resolve_spa_markdown_path("findings/foo/bar"), None);
+        assert_eq!(resolve_spa_markdown_path("projects/a/b"), None);
+        assert_eq!(resolve_spa_markdown_path("a/alice/extra"), None);
+        assert_eq!(resolve_spa_markdown_path("findings/foo%2fbar"), None);
+        assert_eq!(resolve_spa_markdown_path("unknown-route"), None);
+    }
+
+    #[test]
+    fn markdown_escaping_and_link_headers() {
+        let cell = md_cell("a | [link](x) `code`", 80);
+        assert!(cell.contains("\\|"));
+        assert!(cell.contains("\\[link\\]"));
+        assert!(cell.contains("\\`code\\`"));
+
+        let link = build_link_header(Some("/projects.md"));
+        assert!(link.contains("</llms.txt>; rel=\"describedby\""));
+        assert!(link.contains("</projects.md>; rel=\"alternate\"; type=\"text/markdown\""));
+        assert!(link.contains("</.well-known/api-catalog>; rel=\"api-catalog\""));
+        assert!(estimate_markdown_tokens("hello world") >= 3);
+    }
+}

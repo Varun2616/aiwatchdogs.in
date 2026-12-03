@@ -22,8 +22,11 @@ use crate::templates::{
     render_robots_txt, render_sitemap_xml,
 };
 use crate::{
-    configured_vercel_hosts, extra_allowed_hosts, is_production_env, is_release_watch_configured,
-    vercel_team_host_re, HubError, HubState, HUB_VERSION,
+    configured_vercel_hosts, extra_allowed_hosts, is_https_request, is_production_env,
+    is_release_watch_configured, vercel_team_host_re, HubError, HubState, HUB_VERSION,
+};
+use aiwatchdogs_core::rti::{
+    apply_editorial_hold_notice, is_finding_under_editorial_hold, DEFAULT_EDITORIAL_HOLD_NOTICE,
 };
 use aiwatchdogs_core::safety::compute_token_digest;
 use aiwatchdogs_core::usage::{UsageReport, MAX_TOKENS};
@@ -45,21 +48,30 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
-pub const READING_VERIFY_MAX_BODY_BYTES: usize = 1024 * 1024;
+pub const READING_VERIFY_MAX_BODY_BYTES: usize = 512 * 1024;
+pub const READING_VERIFY_MAX_PAGE_CHARS: usize = 100_000;
+pub const SPONSOR_PLEDGE_MAX_BODY_BYTES: usize = 16 * 1024;
+pub const MAX_PUBLIC_PLEDGE_INR: f64 = 10_000_000.0;
 pub const PROTOCOL_SUBMIT_MAX_BODY_BYTES: usize = 589_824;
 
 pub const SECURITY_CSP: &str = "default-src 'self'; \
-script-src 'self' https://www.googletagmanager.com; \
-style-src 'self' 'unsafe-inline'; \
+script-src 'self' https://www.googletagmanager.com/gtag/js; \
+script-src-attr 'none'; \
+style-src 'self'; \
+style-src-elem 'self'; \
+style-src-attr 'unsafe-inline'; \
 img-src 'self' data: https://www.google-analytics.com https://www.googletagmanager.com \
 https://github.com https://avatars.githubusercontent.com; \
 font-src 'self'; \
@@ -119,6 +131,16 @@ static HEAD_DESC_RE: OnceLock<Regex> = OnceLock::new();
 static HEAD_OG_DESC_RE: OnceLock<Regex> = OnceLock::new();
 static HEAD_TW_DESC_RE: OnceLock<Regex> = OnceLock::new();
 static HEAD_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
+static RELEASE_SCAN_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static READING_VERIFY_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn release_scan_lock() -> &'static AsyncMutex<()> {
+    RELEASE_SCAN_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn reading_verify_semaphore() -> &'static Arc<Semaphore> {
+    READING_VERIFY_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(4)))
+}
 
 fn protocol_submit_path_re() -> &'static Regex {
     PROTOCOL_SUBMIT_PATH_RE
@@ -194,6 +216,21 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn extract_agent_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(tok) = header_str(headers, "x-agent-token") {
+        return Some(tok);
+    }
+    let auth = header_str(headers, "authorization")?;
+    let (scheme, rest) = auth.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let tok = rest.trim();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
 }
 
 fn json_with_cache(status: StatusCode, body: Value, cache_control: &str) -> Response {
@@ -319,6 +356,8 @@ async fn max_body_size_middleware(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let limit_bytes = if path == "/api/reading/verify" {
         base_max.max(READING_VERIFY_MAX_BODY_BYTES)
+    } else if path == "/api/sponsors/pledge" {
+        base_max.min(SPONSOR_PLEDGE_MAX_BODY_BYTES)
     } else if protocol_submit_path_re().is_match(&path) {
         base_max.max(PROTOCOL_SUBMIT_MAX_BODY_BYTES)
     } else {
@@ -470,15 +509,11 @@ fn build_cors_layer() -> CorsLayer {
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
-    let fwd_proto = req
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    let is_https = fwd_proto == "https"
-        || !std::env::var("VERCEL").unwrap_or_default().trim().is_empty();
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let is_https = is_https_request(req.headers(), peer);
     let corp_val = if public_cross_origin_asset_re().is_match(&path) {
         HeaderValue::from_static("cross-origin")
     } else {
@@ -550,21 +585,31 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
 
 async fn health(State(state): State<HubState>) -> Response {
     let db_ok = state.db.health_check().await;
+    let catalog = state.catalog_health();
+    let catalog_ok = !catalog.sync_expected || catalog.ok;
+    let healthy = db_ok && catalog_ok;
     let release_watch_configured = is_release_watch_configured();
-    let status = if db_ok {
+    let status = if healthy {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
     let payload = if is_production_env() {
         let mut obj = json!({
-            "status": if db_ok { "ok" } else { "degraded" },
+            "status": if healthy { "ok" } else { "degraded" },
             "db_ok": db_ok,
+            "catalog_ok": catalog_ok,
             "release_watch_configured": release_watch_configured,
             "timestamp": utc_now_iso(),
         });
-        if !release_watch_configured {
-            if let Some(m) = obj.as_object_mut() {
+        if let Some(m) = obj.as_object_mut() {
+            if !catalog_ok {
+                m.insert(
+                    "catalog_warning".into(),
+                    json!("Project catalog failed to initialize; check hub startup logs."),
+                );
+            }
+            if !release_watch_configured {
                 m.insert(
                     "release_watch_warning".into(),
                     json!("CRON_SECRET / AIWATCHDOGS_RELEASES_SECRET is missing or < 16 chars; /api/releases/scan returns 503."),
@@ -579,10 +624,13 @@ async fn health(State(state): State<HubState>) -> Response {
             0
         };
         json!({
-            "status": if db_ok { "ok" } else { "degraded" },
+            "status": if healthy { "ok" } else { "degraded" },
             "service": "aiwatchdogs-hub",
             "version": HUB_VERSION,
             "db_ok": db_ok,
+            "catalog_ok": catalog_ok,
+            "catalog_synced_count": catalog.synced_count,
+            "catalog_error": catalog.last_error,
             "db_backend": state.db.backend_name(),
             "backend": state.db.backend_name(),
             "schema_version": schema_ver,
@@ -706,6 +754,9 @@ async fn api_releases_scan_post(
             "This deployment is read-only.",
         ));
     }
+    // Serialize overlapping scan runs on this instance (combined with DB advisory locks &
+    // atomic per-channel in-flight claims in releases.rs for multi-instance deployments).
+    let _scan_guard = release_scan_lock().lock().await;
     let scan_results = releases::scan_feeds().await;
     let mut summary = releases::store_results(&state.db, &scan_results).await?;
     let new_count = summary
@@ -1025,19 +1076,63 @@ async fn build_sse_response(
             .into_response());
     }
 
+    let require_auth = matches!(
+        std::env::var("AIWATCHDOGS_SSE_REQUIRE_AUTH")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    let presented_tok = extract_agent_token(headers);
+    let authenticated = if let Some(tok) = presented_tok {
+        state
+            .desk
+            .authenticate_agent(Some(tok), false)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    } else {
+        false
+    };
+    if require_auth && !authenticated {
+        return Err(HubError::unauthorized(
+            "Authentication required for live SSE stream on this hub.",
+        ));
+    }
+
     let client_ip = state.extract_client_ip(headers, peer);
-    let slot_guard = state.broker.acquire_client_slot(&client_ip).map_err(|e| {
-        let mut err = HubError::new(
-            StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
-            e.message,
-        );
-        err.headers.push(("Retry-After".to_string(), "10".to_string()));
-        err
-    })?;
+    let slot_guard = state
+        .broker
+        .acquire_client_slot_with_tier(&client_ip, authenticated)
+        .map_err(|e| {
+            let mut err = HubError::new(
+                StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
+                e.message,
+            );
+            err.headers.push((
+                "Retry-After".to_string(),
+                e.retry_after_secs.max(1).to_string(),
+            ));
+            err
+        })?;
 
     let eff_keepalive = q.keepalive.map(|v| v.clamp(5.0, 60.0)).unwrap_or(15.0);
-    let max_allowed_dur = if is_vercel { 45.0 } else { 300.0 };
-    let default_dur = if is_vercel { 45.0 } else { 120.0 };
+    let max_allowed_dur = if is_vercel {
+        45.0
+    } else if authenticated {
+        300.0
+    } else {
+        120.0
+    };
+    let default_dur = if is_vercel {
+        45.0
+    } else if authenticated {
+        120.0
+    } else {
+        60.0
+    };
     let eff_max_dur = q
         .max_duration
         .map(|v| v.clamp(0.5, max_allowed_dur))
@@ -1463,11 +1558,58 @@ async fn api_findings_calendar(
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
 
+/// Ensure any finding or RTI draft under editorial hold carries explicit hold flags,
+/// non-empty notice/warning fields, and a prominent `[EDITORIAL HOLD — DO NOT FILE]` banner
+/// directly inside `rti_draft.body_text` so copy/download/API clients never omit the hold notice.
+pub(crate) fn annotate_editorial_hold_rti(finding_val: &mut Value) {
+    let finding_held = is_finding_under_editorial_hold(finding_val);
+    let Some(rti) = finding_val
+        .get_mut("rti_draft")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let rti_status = rti
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_held = finding_held || matches!(rti_status.as_str(), "editorial_hold" | "quarantined");
+    if !is_held {
+        return;
+    }
+
+    let existing_notice = rti
+        .get("editorial_notice")
+        .or_else(|| rti.get("editorial_warning"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let effective_notice = existing_notice
+        .clone()
+        .unwrap_or_else(|| DEFAULT_EDITORIAL_HOLD_NOTICE.to_string());
+
+    rti.insert("editorial_hold".into(), json!(true));
+    rti.insert("filing_blocked".into(), json!(true));
+    rti.insert("editorial_notice".into(), json!(effective_notice));
+    rti.insert("editorial_warning".into(), json!(effective_notice));
+
+    if let Some(body) = rti.get("body_text").and_then(Value::as_str) {
+        let updated = apply_editorial_hold_notice(body, existing_notice.as_deref());
+        let wc = updated.split_whitespace().count();
+        rti.insert("body_text".into(), json!(updated));
+        rti.insert("word_count".into(), json!(wc));
+    }
+}
+
 async fn api_finding_detail(
     State(state): State<HubState>,
     Path(finding_id): Path<String>,
 ) -> Result<Response, HubError> {
-    let val = state.desk.get_finding_detail(&finding_id).await?;
+    let mut val = state.desk.get_finding_detail(&finding_id).await?;
+    annotate_editorial_hold_rti(&mut val);
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
 
@@ -1592,19 +1734,236 @@ async fn api_sponsors(State(state): State<HubState>) -> Result<Response, HubErro
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
 
+const SPONSOR_RESERVED_IMPERSONATION_PATTERNS: &[&str] = &[
+    "government of india",
+    "ministry of ",
+    "prime minister's office",
+    "prime ministers office",
+    "pmo india",
+    "supreme court of india",
+    "reserve bank of india",
+    "election commission of india",
+    "comptroller and auditor general",
+    "ai watchdogs official",
+    "aiwatchdogs official",
+    "ai watchdogs india",
+    "aiwatchdogs india",
+    "official hub admin",
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SponsorPledgeRequest {
+    name: String,
+    #[serde(default, alias = "handle")]
+    handle_or_org: Option<String>,
+    #[serde(default)]
+    amount_inr: Option<f64>,
+    #[serde(default)]
+    in_kind_value_inr: Option<f64>,
+    #[serde(default)]
+    compute_credits_desc: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default, alias = "note")]
+    message: Option<String>,
+}
+
+fn contains_disallowed_control_or_bidi(raw: &str, allow_newlines: bool) -> bool {
+    raw.chars().any(|ch| {
+        let cp = ch as u32;
+        let is_ctrl = if allow_newlines {
+            (cp < 0x20 && !matches!(ch, '\n' | '\r' | '\t')) || cp == 0x7F
+        } else {
+            cp < 0x20 || cp == 0x7F
+        };
+        let is_bidi_or_zw = matches!(
+            cp,
+            0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF
+        );
+        is_ctrl || is_bidi_or_zw
+    })
+}
+
+fn is_reserved_impersonation_name(raw: &str) -> bool {
+    let norm = raw
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    SPONSOR_RESERVED_IMPERSONATION_PATTERNS
+        .iter()
+        .any(|pat| norm.contains(pat))
+}
+
 async fn api_sponsors_pledge(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    raw_body: bytes::Bytes,
 ) -> Result<Response, HubError> {
+    // Origin / cross-site browser CSRF guard
+    if let Some(origin) = header_str(&headers, "origin") {
+        if !is_allowed_cors_origin(origin) {
+            return Err(HubError::forbidden(
+                "Cross-origin sponsor pledges are not permitted from this origin.",
+            ));
+        }
+    }
+    if header_str(&headers, "sec-fetch-site")
+        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+    {
+        return Err(HubError::forbidden(
+            "Cross-site browser sponsor pledges are not permitted.",
+        ));
+    }
+
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
+    // Enforce burst + daily per-IP rate limits BEFORE parsing JSON.
     state
         .desk
-        .check_rate_limit(&format!("sponsor_pledge:{rate_ip}"), 10, 60)
+        .check_rate_limits(
+            &[(format!("sponsor_pledge_burst:{rate_ip}").as_str(), 3)],
+            600,
+        )
         .await?;
-    let val = state.desk.create_sponsor_pledge(&body).await?;
+    state
+        .desk
+        .check_rate_limits(
+            &[(format!("sponsor_pledge_day:{rate_ip}").as_str(), 8)],
+            86_400,
+        )
+        .await?;
+
+    let req: SponsorPledgeRequest = serde_json::from_slice(&raw_body).map_err(|e| {
+        HubError::unprocessable(format!("Invalid sponsor pledge payload: {e}"))
+    })?;
+
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err(HubError::unprocessable(
+            "Sponsor name must be between 1 and 120 characters.",
+        ));
+    }
+    if contains_disallowed_control_or_bidi(name, false) {
+        return Err(HubError::unprocessable(
+            "Sponsor name contains disallowed control or invisible characters.",
+        ));
+    }
+    if is_reserved_impersonation_name(name) {
+        return Err(HubError::unprocessable(
+            "Sponsor name cannot impersonate official government bodies or AI Watchdogs administrators.",
+        ));
+    }
+
+    let handle_or_org = req.handle_or_org.as_deref().map(str::trim).unwrap_or("");
+    if handle_or_org.chars().count() > 100 {
+        return Err(HubError::unprocessable(
+            "handle_or_org must be at most 100 characters.",
+        ));
+    }
+    if contains_disallowed_control_or_bidi(handle_or_org, false) {
+        return Err(HubError::unprocessable(
+            "handle_or_org contains disallowed control or invisible characters.",
+        ));
+    }
+    if is_reserved_impersonation_name(handle_or_org) {
+        return Err(HubError::unprocessable(
+            "handle_or_org cannot impersonate official government bodies or AI Watchdogs administrators.",
+        ));
+    }
+
+    // Anti-impersonation: if handle_or_org matches an active registered contributor handle,
+    // require a matching authenticated agent token.
+    let cand_handle = handle_or_org.trim_start_matches('@').trim();
+    if !cand_handle.is_empty() && !cand_handle.contains(char::is_whitespace) {
+        let existing_handle = {
+            let r = state.db.read().await;
+            r.query_opt(
+                "SELECT handle FROM agents WHERE LOWER(handle) = LOWER(?) AND status != 'revoked' LIMIT 1",
+                &[DbValue::from(cand_handle)],
+            )
+            .await?
+            .map(|row| row.get_str("handle"))
+        };
+        if let Some(matched_handle) = existing_handle {
+            let tok = extract_agent_token(&headers);
+            let authed = state
+                .desk
+                .authenticate_agent(tok, false)
+                .await
+                .ok()
+                .flatten();
+            let owns_handle = authed.as_ref().is_some_and(|a| {
+                a.get_str("handle")
+                    .eq_ignore_ascii_case(&matched_handle)
+            });
+            if !owns_handle {
+                return Err(HubError::forbidden(
+                    "handle_or_org matches a registered contributor handle; authenticate with that agent's token to pledge under it.",
+                ));
+            }
+        }
+    }
+
+    let credits_desc = req
+        .compute_credits_desc
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if credits_desc.chars().count() > 240
+        || contains_disallowed_control_or_bidi(credits_desc, false)
+    {
+        return Err(HubError::unprocessable(
+            "compute_credits_desc must be at most 240 printable characters.",
+        ));
+    }
+
+    let message = req.message.as_deref().map(str::trim).unwrap_or("");
+    if message.chars().count() > 500 || contains_disallowed_control_or_bidi(message, true) {
+        return Err(HubError::unprocessable(
+            "message must be at most 500 printable characters.",
+        ));
+    }
+
+    let url = req.url.as_deref().map(str::trim).unwrap_or("");
+    if url.chars().count() > 512 || contains_disallowed_control_or_bidi(url, false) {
+        return Err(HubError::unprocessable(
+            "url must be at most 512 printable characters.",
+        ));
+    }
+
+    let amount_inr = match req.amount_inr {
+        Some(v) if !v.is_finite() || v < 0.0 || v > MAX_PUBLIC_PLEDGE_INR => {
+            return Err(HubError::unprocessable(format!(
+                "amount_inr must be between 0 and {MAX_PUBLIC_PLEDGE_INR:.0} INR for self-declared pledges."
+            )));
+        }
+        Some(v) => v,
+        None => 0.0,
+    };
+    let in_kind_value_inr = match req.in_kind_value_inr {
+        Some(v) if !v.is_finite() || v < 0.0 || v > MAX_PUBLIC_PLEDGE_INR => {
+            return Err(HubError::unprocessable(format!(
+                "in_kind_value_inr must be between 0 and {MAX_PUBLIC_PLEDGE_INR:.0} INR for self-declared pledges."
+            )));
+        }
+        Some(v) => v,
+        None => 0.0,
+    };
+
+    let clean_body = json!({
+        "name": name,
+        "handle_or_org": handle_or_org,
+        "amount_inr": amount_inr,
+        "in_kind_value_inr": in_kind_value_inr,
+        "compute_credits_desc": credits_desc,
+        "url": if url.is_empty() { Value::Null } else { json!(url) },
+        "message": message,
+    });
+    let val = state.desk.create_sponsor_pledge(&clean_body).await?;
     Ok(json_with_cache(StatusCode::CREATED, val, "no-store"))
 }
 
@@ -1711,36 +2070,100 @@ async fn api_reading_backlog(State(state): State<HubState>) -> Result<Response, 
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadingVerifyRequest {
     submission: Value,
+    #[serde(default)]
     expected_sha256: Option<String>,
+    #[serde(default)]
     page_text: Option<String>,
+    #[serde(default)]
+    page_number: Option<usize>,
+    #[serde(default)]
+    page_texts: Option<BTreeMap<usize, String>>,
+    #[serde(default)]
+    page_count: Option<usize>,
 }
 
 async fn api_reading_verify(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    Json(body): Json<ReadingVerifyRequest>,
+    raw_body: bytes::Bytes,
 ) -> Result<Response, HubError> {
-    if let Some(ref pt) = body.page_text {
-        if pt.chars().count() > 200_000 {
-            return Err(HubError::unprocessable(
-                "page_text exceeds 200,000 characters.",
-            ));
-        }
-    }
+    // 1. Enforce per-IP rate limit and agent authentication BEFORE parsing JSON or scanning text.
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     state
         .desk
-        .check_rate_limit(&format!("reading_verify:{rate_ip}"), 60, 60)
+        .check_rate_limit(&format!("reading_verify_ip:{rate_ip}"), 20, 60)
         .await?;
-    let val = state.desk.verify_reading_endpoint(
-        &body.submission,
-        body.expected_sha256.as_deref(),
-        body.page_text.as_deref(),
-    );
+
+    let tok = extract_agent_token(&headers);
+    let agent = state
+        .desk
+        .authenticate_agent(tok, true)
+        .await?
+        .ok_or_else(|| HubError::unauthorized("Agent authentication required for /api/reading/verify."))?;
+    let aid = agent.get_str("id");
+    state
+        .desk
+        .check_rate_limit(&format!("reading_verify_agent:{aid}"), 30, 60)
+        .await?;
+
+    // 2. Strictly parse and bound input size / character count.
+    let body: ReadingVerifyRequest = serde_json::from_slice(&raw_body).map_err(|e| {
+        HubError::unprocessable(format!("Invalid reading verify payload: {e}"))
+    })?;
+    let _ = (body.page_number, body.page_count);
+
+    let mut total_chars = body
+        .page_text
+        .as_deref()
+        .map(|pt| pt.chars().count())
+        .unwrap_or(0);
+    if let Some(ref map) = body.page_texts {
+        if map.len() > 20 {
+            return Err(HubError::unprocessable(
+                "page_texts cannot contain more than 20 pages.",
+            ));
+        }
+        for txt in map.values() {
+            total_chars = total_chars.saturating_add(txt.chars().count());
+        }
+    }
+    if total_chars > READING_VERIFY_MAX_PAGE_CHARS {
+        return Err(HubError::unprocessable(format!(
+            "page_text exceeds {READING_VERIFY_MAX_PAGE_CHARS} characters."
+        )));
+    }
+
+    // 3. Offload synchronous regex/PII verification off Tokio worker threads under bounded concurrency.
+    let permit = reading_verify_semaphore()
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            let mut err = HubError::service_unavailable(
+                "Reading verifier is busy; please retry shortly.",
+            );
+            err.headers.push(("Retry-After".to_string(), "2".to_string()));
+            err
+        })?;
+    let desk = Arc::clone(&state.desk);
+    let submission = body.submission;
+    let expected_sha256 = body.expected_sha256;
+    let page_text = body.page_text;
+    let val = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        desk.verify_reading_endpoint(
+            &submission,
+            expected_sha256.as_deref(),
+            page_text.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| HubError::internal("Reading verification task failed."))?;
+
     Ok(json_with_cache(StatusCode::OK, val, "no-store"))
 }
 
@@ -2096,6 +2519,7 @@ struct DeskReleaseRequest {
     lease_id: String,
     #[serde(default = "default_released")]
     reason: String,
+    #[serde(default, alias = "note")]
     notes: Option<String>,
 }
 
@@ -2123,7 +2547,49 @@ async fn api_desk_release(
 #[derive(Deserialize)]
 struct DeskUsageRequest {
     task_ids: Vec<String>,
-    usage: UsageReport,
+    usage: Value,
+}
+
+/// Deserialize a `UsageReport` while remaining compatible with CLI usage fields
+/// (`work_type`, `cache_read_tokens`, `cache_write_tokens`, `source: "coding_agent"`)
+/// both before and after `UsageReport` adds native support for those fields (D-72).
+fn parse_usage_report_compat(raw: Value) -> Result<UsageReport, HubError> {
+    if let Ok(mut rep) = serde_json::from_value::<UsageReport>(raw.clone()) {
+        if rep.source.as_deref() == Some("coding_agent") {
+            rep.source = Some("agent".to_string());
+        }
+        return Ok(rep);
+    }
+
+    let Some(mut obj) = raw.as_object().cloned() else {
+        return Err(HubError::unprocessable("usage must be a JSON object."));
+    };
+    if obj
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("coding_agent"))
+    {
+        obj.insert("source".into(), json!("agent"));
+    }
+    let cache_read = obj
+        .remove("cache_read_tokens")
+        .and_then(|v| v.as_u64());
+    let cache_write = obj
+        .remove("cache_write_tokens")
+        .and_then(|v| v.as_u64());
+    if !obj.contains_key("cached_tokens") && !obj.contains_key("cached_input_tokens") {
+        if let Some(total_cached) = match (cache_read, cache_write) {
+            (Some(r), Some(w)) => Some(r.saturating_add(w)),
+            (Some(r), None) => Some(r),
+            (None, Some(w)) => Some(w),
+            (None, None) => None,
+        } {
+            obj.insert("cached_tokens".into(), json!(total_cached));
+        }
+    }
+    let _ = obj.remove("work_type");
+    serde_json::from_value::<UsageReport>(Value::Object(obj))
+        .map_err(|e| HubError::unprocessable(format!("Invalid usage report: {e}")))
 }
 
 async fn api_desk_usage(
@@ -2135,14 +2601,15 @@ async fn api_desk_usage(
     if body.task_ids.is_empty() || body.task_ids.len() > 20 {
         return Err(HubError::unprocessable("task_ids must contain 1..=20 IDs."));
     }
-    body.usage.validate().map_err(HubError::unprocessable)?;
+    let usage = parse_usage_report_compat(body.usage)?;
+    usage.validate().map_err(HubError::unprocessable)?;
     let tok = header_str(&headers, "x-agent-token");
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     enforce_desk_write_rate_limit(&state.desk, &rate_ip, "usage", tok, 120, 300).await?;
     let res = state
         .desk
-        .report_usage(&body.task_ids, &body.usage, tok)
+        .report_usage(&body.task_ids, &usage, tok)
         .await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
@@ -2579,7 +3046,13 @@ fn mime_for_path(path: &StdPath) -> &'static str {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("avif") => "image/avif",
         Some("ico") => "image/x-icon",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("vtt") => "text/vtt; charset=utf-8",
+        Some("pdf") => "application/pdf",
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
         Some("ttf") => "font/ttf",
@@ -2883,9 +3356,139 @@ async fn inject_spa_route_metadata(
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedByteRange {
+    Single { start: u64, end: u64 },
+    Unsatisfiable,
+    Ignore,
+}
+
+/// Parse an RFC 9110 §14.1.2 single `bytes=` Range header for a resource of `total_len` bytes.
+fn parse_single_byte_range(raw_header: &str, total_len: u64) -> ParsedByteRange {
+    let trimmed = raw_header.trim();
+    let Some(spec) = trimmed.strip_prefix("bytes=") else {
+        return ParsedByteRange::Ignore;
+    };
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains(',') {
+        // Multi-range requests fall back to full 200 OK per RFC 9110 §14.2.
+        return ParsedByteRange::Ignore;
+    }
+    let Some((raw_start, raw_end)) = spec.split_once('-') else {
+        return ParsedByteRange::Ignore;
+    };
+    let s = raw_start.trim();
+    let e = raw_end.trim();
+    if s.is_empty() && e.is_empty() {
+        return ParsedByteRange::Ignore;
+    }
+    if total_len == 0 {
+        return ParsedByteRange::Unsatisfiable;
+    }
+
+    if s.is_empty() {
+        let Ok(suffix) = e.parse::<u64>() else {
+            return ParsedByteRange::Ignore;
+        };
+        if suffix == 0 {
+            return ParsedByteRange::Unsatisfiable;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return ParsedByteRange::Single {
+            start,
+            end: total_len - 1,
+        };
+    }
+
+    let Ok(start) = s.parse::<u64>() else {
+        return ParsedByteRange::Ignore;
+    };
+    if start >= total_len {
+        return ParsedByteRange::Unsatisfiable;
+    }
+    if e.is_empty() {
+        return ParsedByteRange::Single {
+            start,
+            end: total_len - 1,
+        };
+    }
+    let Ok(req_end) = e.parse::<u64>() else {
+        return ParsedByteRange::Ignore;
+    };
+    if req_end < start {
+        return ParsedByteRange::Unsatisfiable;
+    }
+    ParsedByteRange::Single {
+        start,
+        end: req_end.min(total_len - 1),
+    }
+}
+
+async fn serve_static_file_with_range(
+    path: &StdPath,
+    method: &Method,
+    req_headers: &HeaderMap,
+    cache_control: Option<&'static str>,
+) -> Option<Response> {
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let meta = file.metadata().await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let total_len = meta.len();
+
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(mime_for_path(path)),
+    );
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(cc) = cache_control {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+    }
+
+    if let Some(range_hdr) = header_str(req_headers, "range") {
+        match parse_single_byte_range(range_hdr, total_len) {
+            ParsedByteRange::Unsatisfiable => {
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                    h.insert(header::CONTENT_RANGE, cr);
+                }
+                return Some((StatusCode::RANGE_NOT_SATISFIABLE, h, Body::empty()).into_response());
+            }
+            ParsedByteRange::Single { start, end } => {
+                let len = end - start + 1;
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+                    h.insert(header::CONTENT_RANGE, cr);
+                }
+                if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
+                    h.insert(header::CONTENT_LENGTH, cl);
+                }
+                if *method == Method::HEAD {
+                    return Some((StatusCode::PARTIAL_CONTENT, h, Body::empty()).into_response());
+                }
+                file.seek(SeekFrom::Start(start)).await.ok()?;
+                let mut slice = Vec::with_capacity((len as usize).min(1024 * 1024));
+                file.take(len).read_to_end(&mut slice).await.ok()?;
+                return Some((StatusCode::PARTIAL_CONTENT, h, slice).into_response());
+            }
+            ParsedByteRange::Ignore => {}
+        }
+    }
+
+    if let Ok(cl) = HeaderValue::from_str(&total_len.to_string()) {
+        h.insert(header::CONTENT_LENGTH, cl);
+    }
+    if *method == Method::HEAD {
+        return Some((StatusCode::OK, h, Body::empty()).into_response());
+    }
+    let mut all = Vec::with_capacity((total_len as usize).min(4 * 1024 * 1024));
+    file.read_to_end(&mut all).await.ok()?;
+    Some((StatusCode::OK, h, all).into_response())
+}
+
 /// Return `true` iff `norm_path` (without leading/trailing slashes) matches a known React SPA route
 /// declared in `web/src/App.tsx`. Unknown paths still serve `index.html` for browser UX, but with
-/// HTTP 404 Not Found instead of 200 OK (M-N12 / L-N10).
+/// HTTP 404 Not Found instead of 200 OK (M-N12 / L-N10 / C-L12).
 fn is_known_spa_route(norm_path: &str) -> bool {
     if matches!(
         norm_path,
@@ -2908,7 +3511,14 @@ fn is_known_spa_route(norm_path: &str) -> bool {
     }
     for prefix in ["projects/", "missions/", "findings/", "a/"] {
         if let Some(rest) = norm_path.strip_prefix(prefix) {
-            if !rest.is_empty() && !rest.contains('/') {
+            let lower = rest.to_ascii_lowercase();
+            let valid_single_seg = !rest.is_empty()
+                && !rest.contains('/')
+                && !rest.contains('\\')
+                && !lower.contains("%2f")
+                && !lower.contains("%5c")
+                && !rest.chars().any(|c| c.is_whitespace() || c.is_control());
+            if valid_single_seg {
                 return true;
             }
         }
@@ -2921,6 +3531,10 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     let raw_path = req.uri().path().to_string();
     let norm_path = raw_path.trim_matches('/');
     let headers = req.headers().clone();
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
 
     if norm_path == "v1" || norm_path.starts_with("v1/") {
         return (
@@ -2957,7 +3571,7 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         return (StatusCode::NOT_FOUND, Json(json!({"detail": "Not found"}))).into_response();
     }
 
-    let base = state.resolve_public_url(&headers);
+    let base = state.resolve_public_url_with_peer(&headers, peer);
 
     // Dynamic `.md` routes (Axum 0.7 matchit does not allow suffix params like `:slug.md`)
     if let Some(rest) = norm_path
@@ -3005,30 +3619,26 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         }
     }
 
-    // Direct static files inside `web/dist`
+    // Direct static files inside `web/dist` (with RFC 9110 Range / 206 support for MP4 & media)
     if let Ok(dist_canon) = state.web_dist.canonicalize() {
         if !norm_path.is_empty() {
             if let Ok(cand) = dist_canon.join(norm_path).canonicalize() {
                 if cand.is_file() && cand.starts_with(&dist_canon) {
-                    if let Ok(bytes) = tokio::fs::read(&cand).await {
-                        let mut h = HeaderMap::new();
-                        h.insert(
-                            header::CONTENT_TYPE,
-                            HeaderValue::from_static(mime_for_path(&cand)),
-                        );
-                        let ext = cand
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.to_ascii_lowercase());
-                        if !matches!(ext.as_deref(), Some("html" | "htm")) {
-                            let cc = if is_unhashed_text_ext(&cand) {
-                                UNHASHED_TEXT_CACHE
-                            } else {
-                                STATIC_FILE_CACHE
-                            };
-                            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
-                        }
-                        return (StatusCode::OK, h, bytes).into_response();
+                    let ext = cand
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    let cache_ctrl = if matches!(ext.as_deref(), Some("html" | "htm")) {
+                        None
+                    } else if is_unhashed_text_ext(&cand) {
+                        Some(UNHASHED_TEXT_CACHE)
+                    } else {
+                        Some(STATIC_FILE_CACHE)
+                    };
+                    if let Some(resp) =
+                        serve_static_file_with_range(&cand, &method, &headers, cache_ctrl).await
+                    {
+                        return resp;
                     }
                 }
             }
@@ -3269,4 +3879,650 @@ pub fn build_router(state: HubState) -> Router {
         .layer(build_cors_layer())
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{create_hub, HubConfig};
+    use axum::body::to_bytes;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    async fn oneshot_req(app: &Router, req: Request) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("body");
+        (status, headers, bytes.to_vec())
+    }
+
+    async fn make_unit_hub(
+        tmp: &TempDir,
+        projects_dir: Option<PathBuf>,
+        web_dist: Option<PathBuf>,
+        sync_projects: bool,
+    ) -> (Router, HubState) {
+        let cfg = HubConfig {
+            db_path: Some(tmp.path().join("router_unit.db")),
+            database_url: None,
+            projects_dir,
+            web_dist,
+            public_url: Some("https://aiwatchdogs.in".to_string()),
+            read_only: false,
+            require_postgres: false,
+            sync_projects_on_start: sync_projects,
+        };
+        create_hub(cfg).await.expect("create_hub")
+    }
+
+    #[test]
+    fn bsec5_barch4_csp_and_security_headers_parity_across_router_caddy_and_vercel() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let caddy_src = std::fs::read_to_string(repo_root.join("Caddyfile")).expect("Caddyfile");
+        let vercel_src =
+            std::fs::read_to_string(repo_root.join("vercel.json")).expect("vercel.json");
+        let vercel_json: Value = serde_json::from_str(&vercel_src).expect("valid vercel.json");
+
+        // Extract CSP from Caddyfile
+        let caddy_csp_re =
+            Regex::new(r#"(?m)^\s*Content-Security-Policy\s+"([^"]+)"\s*$"#).expect("re");
+        let caddy_csp = caddy_csp_re
+            .captures(&caddy_src)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str())
+            .expect("Caddyfile must define Content-Security-Policy");
+
+        // Extract CSP from vercel.json /(.*) header rule
+        let vercel_headers = vercel_json["headers"]
+            .as_array()
+            .expect("headers array")
+            .iter()
+            .find(|r| r.get("source").and_then(Value::as_str) == Some("/(.*)"))
+            .and_then(|r| r.get("headers"))
+            .and_then(Value::as_array)
+            .expect("global vercel headers");
+        let vercel_header = |key: &str| -> Option<&str> {
+            vercel_headers
+                .iter()
+                .find(|h| {
+                    h.get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.eq_ignore_ascii_case(key))
+                })
+                .and_then(|h| h.get("value"))
+                .and_then(Value::as_str)
+        };
+        let vercel_csp = vercel_header("Content-Security-Policy").expect("vercel CSP");
+
+        assert_eq!(SECURITY_CSP, caddy_csp, "router.rs and Caddyfile CSP drifted");
+        assert_eq!(SECURITY_CSP, vercel_csp, "router.rs and vercel.json CSP drifted");
+
+        // Tightened CSP invariants (B-SEC-5 / C-L1)
+        assert!(SECURITY_CSP.contains("script-src 'self' https://www.googletagmanager.com/gtag/js;"));
+        assert!(!SECURITY_CSP.contains("script-src 'self' https://www.googletagmanager.com;"));
+        assert!(SECURITY_CSP.contains("script-src-attr 'none';"));
+        assert!(SECURITY_CSP.contains("style-src 'self';"));
+        assert!(!SECURITY_CSP.contains("style-src 'self' 'unsafe-inline'"));
+        assert!(SECURITY_CSP.contains("style-src-elem 'self';"));
+        assert!(SECURITY_CSP.contains("style-src-attr 'unsafe-inline';"));
+        assert!(SECURITY_CSP.contains("frame-ancestors 'none'"));
+        assert!(SECURITY_CSP.contains("object-src 'none'"));
+
+        // Verify parity for sibling security headers
+        for (key, expected) in [
+            ("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("X-Frame-Options", "DENY"),
+            ("Referrer-Policy", "strict-origin-when-cross-origin"),
+            ("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+            ("Cross-Origin-Opener-Policy", "same-origin"),
+            ("Cross-Origin-Resource-Policy", "same-origin"),
+        ] {
+            assert_eq!(
+                vercel_header(key),
+                Some(expected),
+                "vercel.json mismatch for {key}"
+            );
+            assert!(
+                caddy_src.contains(expected),
+                "Caddyfile missing expected value for {key}: {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bsec11_hsts_not_emitted_for_untrusted_client_x_forwarded_proto() {
+        let tmp = TempDir::new().expect("tmp");
+        let (app, _) = make_unit_hub(&tmp, None, None, false).await;
+
+        // Spoofed X-Forwarded-Proto from untrusted public peer MUST NOT emit HSTS
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut()
+            .insert(ConnectInfo("198.51.100.77:54321".parse::<SocketAddr>().expect("sa")));
+        let (status, headers, _) = oneshot_req(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers.get(header::STRICT_TRANSPORT_SECURITY).is_none(),
+            "untrusted peer must not trigger HSTS via spoofed X-Forwarded-Proto"
+        );
+
+        // No peer info (direct unproxied request) with spoofed X-Forwarded-Proto MUST NOT emit HSTS
+        let req_no_peer = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .expect("req");
+        let (_, headers2, _) = oneshot_req(&app, req_no_peer).await;
+        assert!(headers2.get(header::STRICT_TRANSPORT_SECURITY).is_none());
+
+        // Rightmost comma-separated proto entry wins even for trusted peers: "https, http" -> NOT https
+        let mut hm = HeaderMap::new();
+        hm.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        assert!(!is_https_request(
+            &hm,
+            Some("127.0.0.1:8000".parse().expect("sa"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bsec8_reading_verify_requires_auth_and_enforces_bounds() {
+        let tmp = TempDir::new().expect("tmp");
+        let (app, _) = make_unit_hub(&tmp, None, None, false).await;
+
+        // 1. Unauthenticated request rejected with 401
+        let req_unauth = Request::builder()
+            .method(Method::POST)
+            .uri("/api/reading/verify")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"submission": {}, "page_text": "hello"}).to_string()))
+            .expect("req");
+        let (st_unauth, _, _) = oneshot_req(&app, req_unauth).await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+        // 2. Oversized body (> 512 KiB) rejected with 413
+        let big = "x".repeat(READING_VERIFY_MAX_BODY_BYTES + 1024);
+        let req_big = Request::builder()
+            .method(Method::POST)
+            .uri("/api/reading/verify")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(r#"{{"submission":{{}},"page_text":"{big}"}}"#)))
+            .expect("req");
+        let (st_big, _, _) = oneshot_req(&app, req_big).await;
+        assert_eq!(st_big, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. Register an agent and verify >100k chars rejected (422) while valid payload succeeds (200)
+        let reg_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/agents/register")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "handle": "reader_verifier_1",
+                    "agent": {"harness": "Claude Code", "model": "claude-sonnet-4-6"}
+                })
+                .to_string(),
+            ))
+            .expect("reg");
+        let (st_reg, _, reg_bytes) = oneshot_req(&app, reg_req).await;
+        assert_eq!(st_reg, StatusCode::CREATED);
+        let reg_val: Value = serde_json::from_slice(&reg_bytes).expect("json");
+        let tok = reg_val["api_token"].as_str().expect("token");
+
+        let too_many_chars = "a".repeat(READING_VERIFY_MAX_PAGE_CHARS + 5);
+        let req_long = Request::builder()
+            .method(Method::POST)
+            .uri("/api/reading/verify")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::from(
+                json!({"submission": {}, "page_text": too_many_chars}).to_string(),
+            ))
+            .expect("req");
+        let (st_long, _, _) = oneshot_req(&app, req_long).await;
+        assert_eq!(st_long, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let req_ok = Request::builder()
+            .method(Method::POST)
+            .uri("/api/reading/verify")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::from(
+                json!({"submission": {"rows": []}, "page_text": "Demand 100"}).to_string(),
+            ))
+            .expect("req");
+        let (st_ok, _, _) = oneshot_req(&app, req_ok).await;
+        assert_eq!(st_ok, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn bsec14_sponsors_pledge_hardening_schema_origin_impersonation_and_rate() {
+        let tmp = TempDir::new().expect("tmp");
+        let (app, _) = make_unit_hub(&tmp, None, None, false).await;
+
+        // Register a contributor to test handle anti-impersonation
+        let reg_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/agents/register")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "handle": "verified_alice",
+                    "agent": {"harness": "Codex", "model": "gpt-5.3-codex"}
+                })
+                .to_string(),
+            ))
+            .expect("reg");
+        let (st_reg, _, reg_bytes) = oneshot_req(&app, reg_req).await;
+        assert_eq!(st_reg, StatusCode::CREATED);
+        let alice_tok = serde_json::from_slice::<Value>(&reg_bytes).expect("json")["api_token"]
+            .as_str()
+            .expect("tok")
+            .to_string();
+
+        // 1. Cross-origin browser request rejected (403)
+        let req_origin = Request::builder()
+            .method(Method::POST)
+            .uri("/api/sponsors/pledge")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, "https://attacker.example")
+            .body(Body::from(json!({"name": "Backer", "amount_inr": 1000}).to_string()))
+            .expect("req");
+        assert_eq!(oneshot_req(&app, req_origin).await.0, StatusCode::FORBIDDEN);
+
+        // 2. Unknown fields (tier spoofing) rejected (422)
+        let req_unk = Request::builder()
+            .method(Method::POST)
+            .uri("/api/sponsors/pledge")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"name": "Backer", "amount_inr": 1000, "tier": "founding_grant"}).to_string(),
+            ))
+            .expect("req");
+        assert_eq!(
+            oneshot_req(&app, req_unk).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // 3. Extreme fake amount (> MAX_PUBLIC_PLEDGE_INR) rejected (422)
+        let req_huge_amt = Request::builder()
+            .method(Method::POST)
+            .uri("/api/sponsors/pledge")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"name": "Inflator", "amount_inr": 500_000_000_000.0}).to_string(),
+            ))
+            .expect("req");
+        assert_eq!(
+            oneshot_req(&app, req_huge_amt).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // 4. Official government / admin impersonation rejected (422)
+        let req_gov = Request::builder()
+            .method(Method::POST)
+            .uri("/api/sponsors/pledge")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"name": "Ministry of Finance", "amount_inr": 5000}).to_string(),
+            ))
+            .expect("req");
+        assert_eq!(
+            oneshot_req(&app, req_gov).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // 5. Registered contributor handle impersonation rejected (403) without Alice's token,
+        //    succeeds (201) with Alice's token! Use distinct peer IP so burst limit isn't shared.
+        let mut req_imp = Request::builder()
+            .method(Method::POST)
+            .uri("/api/sponsors/pledge")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"name": "Fake Alice", "handle_or_org": "@verified_alice", "amount_inr": 500})
+                    .to_string(),
+            ))
+            .expect("req");
+        req_imp
+            .extensions_mut()
+            .insert(ConnectInfo("203.0.113.10:12345".parse::<SocketAddr>().expect("sa")));
+        assert_eq!(oneshot_req(&app, req_imp).await.0, StatusCode::FORBIDDEN);
+
+        let mut req_alice = Request::builder()
+            .method(Method::POST)
+            .uri("/api/sponsors/pledge")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+            .body(Body::from(
+                json!({"name": "Real Alice", "handle_or_org": "@verified_alice", "amount_inr": 500})
+                    .to_string(),
+            ))
+            .expect("req");
+        req_alice
+            .extensions_mut()
+            .insert(ConnectInfo("203.0.113.11:12345".parse::<SocketAddr>().expect("sa")));
+        assert_eq!(oneshot_req(&app, req_alice).await.0, StatusCode::CREATED);
+
+        // 6. Burst rate limit triggers 429 on 4th request from same IP
+        let burst_ip: SocketAddr = "203.0.113.77:22222".parse().expect("sa");
+        for i in 0..3 {
+            let mut r = Request::builder()
+                .method(Method::POST)
+                .uri("/api/sponsors/pledge")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"name": format!("Citizen {i}"), "amount_inr": 100}).to_string(),
+                ))
+                .expect("req");
+            r.extensions_mut().insert(ConnectInfo(burst_ip));
+            assert_eq!(oneshot_req(&app, r).await.0, StatusCode::CREATED);
+        }
+        let mut r4 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/sponsors/pledge")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"name": "Citizen 4", "amount_inr": 100}).to_string()))
+            .expect("req");
+        r4.extensions_mut().insert(ConnectInfo(burst_ip));
+        let (st4, h4, _) = oneshot_req(&app, r4).await;
+        assert_eq!(st4, StatusCode::TOO_MANY_REQUESTS);
+        assert!(h4.get(header::RETRY_AFTER).is_some());
+    }
+
+    #[tokio::test]
+    async fn d117_static_mp4_range_requests_and_vtt_mime() {
+        let tmp = TempDir::new().expect("tmp");
+        let dist = tmp.path().join("web_dist");
+        let media = dist.join("media");
+        std::fs::create_dir_all(&media).expect("mkdir");
+        let mp4_bytes: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(media.join("join-the-swarm.mp4"), &mp4_bytes).expect("write mp4");
+        std::fs::write(
+            media.join("join-the-swarm.vtt"),
+            "WEBVTT\n\n00:00.000 --> 00:02.000\nAI Watchdogs India\n",
+        )
+        .expect("write vtt");
+
+        let (app, _) = make_unit_hub(&tmp, None, Some(dist), false).await;
+
+        // Full GET returns 200, video/mp4, Accept-Ranges: bytes
+        let (st_full, h_full, b_full) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/media/join-the-swarm.mp4")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_full, StatusCode::OK);
+        assert_eq!(
+            h_full.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            h_full.get(header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(b_full.len(), 1000);
+
+        // Byte-range GET returns 206 Partial Content with exact slice
+        let (st_206, h_206, b_206) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/media/join-the-swarm.mp4")
+                .header(header::RANGE, "bytes=100-199")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_206, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            h_206.get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes 100-199/1000")
+        );
+        assert_eq!(
+            h_206.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("100")
+        );
+        assert_eq!(b_206, &mp4_bytes[100..=199]);
+
+        // Suffix range returns last 50 bytes
+        let (st_suf, h_suf, b_suf) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/media/join-the-swarm.mp4")
+                .header(header::RANGE, "bytes=-50")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_suf, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            h_suf.get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes 950-999/1000")
+        );
+        assert_eq!(b_suf, &mp4_bytes[950..1000]);
+
+        // Unsatisfiable range returns 416 with bytes */1000
+        let (st_416, h_416, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/media/join-the-swarm.mp4")
+                .header(header::RANGE, "bytes=2000-2500")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_416, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            h_416.get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes */1000")
+        );
+
+        // HEAD returns headers and empty body
+        let (st_head, h_head, b_head) = oneshot_req(
+            &app,
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/media/join-the-swarm.mp4")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_head, StatusCode::OK);
+        assert_eq!(
+            h_head.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("1000")
+        );
+        assert!(b_head.is_empty());
+
+        // WebVTT caption file served as text/vtt
+        let (st_vtt, h_vtt, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/media/join-the-swarm.vtt")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_vtt, StatusCode::OK);
+        assert_eq!(
+            h_vtt.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/vtt; charset=utf-8")
+        );
+    }
+
+    #[tokio::test]
+    async fn cl12_spa_route_validation_rejects_nested_and_encoded_slash_paths() {
+        assert!(is_known_spa_route(""));
+        assert!(is_known_spa_route("findings"));
+        assert!(is_known_spa_route("findings/fnd-123"));
+        assert!(is_known_spa_route("projects/empty-benches"));
+        assert!(is_known_spa_route("missions/police-finances"));
+        assert!(is_known_spa_route("a/citizen_1"));
+
+        assert!(!is_known_spa_route("findings/foo/bar"));
+        assert!(!is_known_spa_route("projects/a/b"));
+        assert!(!is_known_spa_route("missions/a/b"));
+        assert!(!is_known_spa_route("a/alice/extra"));
+        assert!(!is_known_spa_route("findings/foo%2fbar"));
+        assert!(!is_known_spa_route("findings/foo%2Fbar"));
+        assert!(!is_known_spa_route("projects/foo%5cbar"));
+        assert!(!is_known_spa_route("does-not-exist"));
+
+        let tmp = TempDir::new().expect("tmp");
+        let dist = tmp.path().join("web_dist");
+        std::fs::create_dir_all(&dist).expect("mkdir");
+        std::fs::write(dist.join("index.html"), "<!doctype html><html><head><title>App</title></head><body></body></html>")
+            .expect("write");
+        let (app, _) = make_unit_hub(&tmp, None, Some(dist), false).await;
+
+        let (st_ok, _, _) = oneshot_req(
+            &app,
+            Request::builder().uri("/findings/fnd-123").body(Body::empty()).expect("req"),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+
+        let (st_nested, _, _) = oneshot_req(
+            &app,
+            Request::builder().uri("/findings/foo/bar").body(Body::empty()).expect("req"),
+        )
+        .await;
+        assert_eq!(st_nested, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn d71_api_finding_detail_prepends_editorial_hold_notice_and_blocks_filing() {
+        let tmp = TempDir::new().expect("tmp");
+        let (app, state) = make_unit_hub(&tmp, None, None, false).await;
+
+        {
+            let mut tx = state.db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, jurisdiction, ministry_or_authority, status, methodology_code, created_at) \
+                 VALUES ('m-hold', 'hold-proj', 'Hold Project', 'Desc', 'budget', 'Union of India', 'MoF', 'active', 'UB1', '2026-01-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("mission");
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, created_at, updated_at) \
+                 VALUES ('t-hold', 'm-hold', 'hold-proj', 'UB1', 'anomaly_scan', 'T', 'I', '{}', 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("task");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, task_id, pillar, title, summary, entity_name, jurisdiction, fiscal_year, methodology_code, status, editorial_status, submitted_by, created_at) \
+                 VALUES ('fnd-hold-1', 'm-hold', 'hold-proj', 't-hold', 'budget', 'Held Finding', 'Summary', 'Ministry of Finance', 'Union of India', 'FY2024-25', 'UB1', 'verified', 'under_review', 'auditor_a', '2026-01-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("finding");
+            tx.execute(
+                "INSERT INTO rti_drafts (id, finding_id, version, public_authority, cpio_designation, rti_portal_url, jurisdiction_level, filing_channel, fee_note, statutory_sections_json, subject, body_text, word_count, requested_records_json, status, editorial_notice, created_at, updated_at) \
+                 VALUES ('rti-hold-1', 'fnd-hold-1', 1, 'Ministry of Finance', 'CPIO', 'https://rtionline.gov.in', 'union', 'Central', 'Rs 10', '[]', 'Subject', 'To,\nThe CPIO', 3, '[]', 'editorial_hold', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .expect("rti");
+            tx.commit().await.expect("commit");
+        }
+
+        let (st, _, bytes) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/api/findings/fnd-hold-1")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let detail: Value = serde_json::from_slice(&bytes).expect("json");
+        let rti = &detail["rti_draft"];
+        assert_eq!(rti["editorial_hold"], json!(true));
+        assert_eq!(rti["filing_blocked"], json!(true));
+        assert!(rti["editorial_notice"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(rti["body_text"]
+            .as_str()
+            .is_some_and(|b| b.starts_with(aiwatchdogs_core::rti::EDITORIAL_HOLD_BANNER_TAG)));
+    }
+
+    #[tokio::test]
+    async fn d77_health_returns_503_when_catalog_sync_fails() {
+        let tmp = TempDir::new().expect("tmp");
+        let missing_dir = tmp.path().join("does-not-exist");
+        let (app, _) = make_unit_hub(&tmp, Some(missing_dir), None, true).await;
+
+        let (st, _, bytes) = oneshot_req(
+            &app,
+            Request::builder().uri("/health").body(Body::empty()).expect("req"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["status"], json!("degraded"));
+        assert_eq!(body["db_ok"], json!(true));
+        assert_eq!(body["catalog_ok"], json!(false));
+
+        // Empty directory (0 valid manifests) must also report degraded 503
+        let empty_dir = tmp.path().join("empty_projects");
+        std::fs::create_dir_all(&empty_dir).expect("mkdir");
+        let tmp2 = TempDir::new().expect("tmp2");
+        let (app2, _) = make_unit_hub(&tmp2, Some(empty_dir), None, true).await;
+        let (st2, _, bytes2) = oneshot_req(
+            &app2,
+            Request::builder().uri("/health").body(Body::empty()).expect("req"),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::SERVICE_UNAVAILABLE);
+        let body2: Value = serde_json::from_slice(&bytes2).expect("json");
+        assert_eq!(body2["catalog_ok"], json!(false));
+    }
+
+    #[test]
+    fn d72_d103_usage_compat_and_release_note_aliases() {
+        let cli_usage = json!({
+            "source": "coding_agent",
+            "work_type": "extract_data",
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "cache_read_tokens": 400,
+            "cache_write_tokens": 100,
+            "duration_seconds": 15,
+            "tool_calls": 4,
+            "iterations": 2
+        });
+        let rep = parse_usage_report_compat(cli_usage).expect("CLI usage must parse");
+        rep.validate().expect("CLI usage must validate");
+        assert_eq!(rep.source.as_deref(), Some("agent"));
+        assert_eq!(rep.input_tokens, Some(1200));
+        assert_eq!(rep.cached_tokens, Some(500));
+
+        // Unknown arbitrary keys must still be rejected
+        assert!(parse_usage_report_compat(json!({"input_tokens": 10, "evil_key": true})).is_err());
+
+        // Release request accepts both "notes" and "note"
+        let r1: DeskReleaseRequest =
+            serde_json::from_value(json!({"lease_id": "l-1", "notes": "PDF unreadable"}))
+                .expect("notes");
+        let r2: DeskReleaseRequest =
+            serde_json::from_value(json!({"lease_id": "l-1", "note": "PDF unreadable"}))
+                .expect("note");
+        assert_eq!(r1.notes.as_deref(), Some("PDF unreadable"));
+        assert_eq!(r2.notes.as_deref(), Some("PDF unreadable"));
+    }
 }
