@@ -334,11 +334,14 @@ pub fn clean_prison_name(raw: &str) -> String {
     cap_first(&name)
 }
 
-fn case_kind(case_number: &str, contempt: bool) -> &'static str {
+fn case_kind(case_number: &str, contempt: bool, allow_contempt_prefix: bool) -> &'static str {
     if contempt {
         return "contempt petition";
     }
     for (re, kind) in case_kinds() {
+        if *kind == "contempt petition" && !allow_contempt_prefix {
+            continue;
+        }
         if re.is_match(case_number) {
             return kind;
         }
@@ -573,6 +576,7 @@ fn render_overrun(
     if !release.is_empty()
         && release != doc_date
         && m.get("release_verified").and_then(Value::as_bool) == Some(true)
+        && m.get("release_date_verified").and_then(Value::as_bool) != Some(false)
     {
         parts.push(format!("Release is recorded on {release}."));
     }
@@ -679,17 +683,22 @@ fn render_order(
     let direction = text_val(m.get("judicial_direction_summary"));
     let liberty = directs_release(&direction);
     let other_case = other_case_re().is_match(&direction);
-    let contempt = m.get("stage_3_contempt_verified").and_then(Value::as_bool) == Some(true)
-        || !text_val(m.get("contempt_court")).is_empty();
+    let stage_3_flag = m.get("stage_3_contempt_verified").and_then(Value::as_bool);
+    let contempt = stage_3_flag == Some(true);
     let case_number = {
         let a = text_val(m.get("acquittal_case_number"));
-        if a.is_empty() {
+        if a.is_empty() && contempt {
             text_val(m.get("contempt_case_number"))
         } else {
             a
         }
     };
-    let kind = case_kind(&case_number, contempt && order_type == "bail_release_order");
+    let allow_contempt_prefix = stage_3_flag != Some(false);
+    let kind = case_kind(
+        &case_number,
+        contempt && order_type == "bail_release_order",
+        allow_contempt_prefix,
+    );
     let verified = m.get("stage_1_acquittal_verified").and_then(Value::as_bool) != Some(false);
     let courts = if court.is_empty() {
         vec!["A court".to_string()]
@@ -783,7 +792,11 @@ fn render_order(
     }
     let headline = fit(&interleaved);
 
-    let closing = "No extra days in custody are on record.";
+    let closing = if days_opt(m.get("overrun_days")).is_some() {
+        "No verified count of extra days in custody is on record."
+    } else {
+        "No extra days in custody are on record."
+    };
     let court_names = if court.is_empty() {
         vec![String::new()]
     } else {
@@ -859,7 +872,17 @@ pub fn render(finding: &Value) -> (String, String) {
     };
     let prison = clean_prison_name(&text_val(m.get("prison_name")));
     let comp = fmt_inr(m.get("compensation_inr"));
-    let days = days_opt(m.get("overrun_days"));
+    let stage_2_verified = m
+        .get("stage_2_continued_detention_verified")
+        .and_then(Value::as_bool);
+    let overrun_days_verified = m
+        .get("overrun_days_verified")
+        .and_then(Value::as_bool);
+    let days = if stage_2_verified == Some(true) && overrun_days_verified != Some(false) {
+        days_opt(m.get("overrun_days"))
+    } else {
+        None
+    };
 
     let (headline, mut brief) = match days {
         Some(d) => render_overrun(m, &court, &prison, &order_type, d, &comp),
@@ -876,4 +899,190 @@ pub fn render(finding: &Value) -> (String, String) {
         brief.clear();
     }
     (cap_first(&headline), brief)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn d26_bail_release_order_not_labeled_contempt_when_stage_3_false() {
+        // Mirrors checked-in task p10-court-2025-aftab-up-sc-2025-r-0021 (even if contempt_court is populated).
+        let finding = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-WARRANT-TRANSMISSION-DELAY",
+            "jurisdiction": "State:Uttar Pradesh",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "bail_release_order",
+                "acquittal_court": "Supreme Court of India",
+                "acquittal_case_number": "SLP (Crl.) No. 5365/2025",
+                "document_date": "2025-04-29",
+                "prison_name": "District Jail, Ghaziabad (Dasna), Uttar Pradesh",
+                "overrun_days": null,
+                "stage_1_acquittal_verified": true,
+                "stage_2_continued_detention_verified": false,
+                "stage_3_contempt_verified": false,
+                "contempt_court": "Supreme Court of India",
+                "contempt_case_number": "SLP (Crl.) No. 5365/2025",
+                "judicial_direction_summary": "Official signed Supreme Court release order directing bail release."
+            }
+        });
+        let (head, brief) = render(&finding);
+        let combined = format!("{head} {brief}").to_ascii_lowercase();
+        assert!(!head.is_empty());
+        assert!(
+            !combined.contains("contempt"),
+            "stage_3_contempt_verified=false must not label bail order as contempt: head={head:?} brief={brief:?}"
+        );
+
+        // Caveat regression: even with a contempt-like case number prefix, stage_3_contempt_verified=false
+        // must not infer "contempt petition".
+        let prefix_finding = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-RELEASE-ORDER-CONTEMPT-OVERRUN",
+            "jurisdiction": "State:Maharashtra",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "bail_release_order",
+                "acquittal_court": "High Court of Judicature at Bombay",
+                "acquittal_case_number": "CONT.CAS(C) 12/2024",
+                "document_date": "2024-09-20",
+                "overrun_days": null,
+                "stage_3_contempt_verified": false,
+                "contempt_court": "",
+                "judicial_direction_summary": "Court disposed of petition after compliance report."
+            }
+        });
+        let (p_head, p_brief) = render(&prefix_finding);
+        let p_combined = format!("{p_head} {p_brief}").to_ascii_lowercase();
+        assert!(
+            !p_combined.contains("contempt"),
+            "stage_3_contempt_verified=false must not infer contempt petition from case prefix: head={p_head:?} brief={p_brief:?}"
+        );
+
+        // Positive case: verified Stage 3 contempt DOES describe a contempt petition.
+        let verified_contempt = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-RELEASE-ORDER-CONTEMPT-OVERRUN",
+            "jurisdiction": "State:Maharashtra",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "bail_release_order",
+                "acquittal_court": "High Court of Judicature at Bombay",
+                "acquittal_case_number": "WP No. 1441 of 2023",
+                "document_date": "2024-09-20",
+                "overrun_days": null,
+                "stage_3_contempt_verified": true,
+                "contempt_court": "High Court of Judicature at Bombay",
+                "judicial_direction_summary": "Court closed contempt petition after compliance."
+            }
+        });
+        let (v_head, v_brief) = render(&verified_contempt);
+        assert!(v_head.to_ascii_lowercase().contains("contempt"), "got {v_head:?}");
+        assert!(v_brief.to_ascii_lowercase().contains("contempt petition"), "got {v_brief:?}");
+    }
+
+    #[test]
+    fn d27_unverified_overrun_days_not_reported_as_court_established_fact() {
+        // Case A: stage_2_continued_detention_verified is false despite overrun_days=208.
+        let unverified_s2 = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-RELEASE-ORDER-CONTEMPT-OVERRUN",
+            "jurisdiction": "State:Maharashtra",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "bail_release_order",
+                "acquittal_court": "High Court of Judicature at Bombay",
+                "acquittal_case_number": "WP No. 1441 of 2023",
+                "document_date": "2024-09-20",
+                "overrun_days": 208,
+                "stage_2_continued_detention_verified": false,
+                "stage_3_contempt_verified": true,
+                "judicial_direction_summary": "Prison confirmed open-prison transfer."
+            }
+        });
+        let (h1, b1) = render(&unverified_s2);
+        let c1 = format!("{h1} {b1}").to_ascii_lowercase();
+        assert!(!c1.contains("208"), "must not state unverified 208 days: {h1:?} / {b1:?}");
+        assert!(!c1.contains("extra custody"), "must not state extra custody: {h1:?} / {b1:?}");
+        assert!(
+            b1.contains("No verified count of extra days in custody is on record."),
+            "got {b1:?}"
+        );
+
+        // Case B: stage_2 is true, but overrun_days_verified is explicitly false.
+        let unverified_num = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-POST-ACQUITTAL-CONTEMPT-OVERRUN",
+            "jurisdiction": "UT:Jammu and Kashmir",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "detention_quashed",
+                "acquittal_court": "High Court of Jammu & Kashmir and Ladakh",
+                "document_date": "2024-04-04",
+                "overrun_days": 208,
+                "stage_2_continued_detention_verified": true,
+                "overrun_days_verified": false,
+                "stage_3_contempt_verified": false
+            }
+        });
+        let (h2, b2) = render(&unverified_num);
+        assert!(!format!("{h2} {b2}").contains("208"), "got {h2:?} / {b2:?}");
+
+        // Case C: stage_2 is true AND overrun_days_verified is true -> renders verified overrun.
+        let verified = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-POST-ACQUITTAL-CONTEMPT-OVERRUN",
+            "jurisdiction": "UT:Jammu and Kashmir",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "detention_quashed",
+                "acquittal_court": "High Court of Jammu & Kashmir and Ladakh",
+                "document_date": "2024-04-04",
+                "overrun_days": 98,
+                "stage_2_continued_detention_verified": true,
+                "overrun_days_verified": true,
+                "stage_3_contempt_verified": true,
+                "release_verified": true,
+                "release_date": "2024-04-03",
+                "release_date_verified": true
+            }
+        });
+        let (h3, b3) = render(&verified);
+        assert!(h3.contains("98 days of extra custody"), "got {h3:?}");
+        assert!(b3.contains("Release is recorded on 3 Apr 2024."), "got {b3:?}");
+    }
+
+    #[test]
+    fn d3_d14_unverified_release_date_suppressed_and_compensation_excludes_costs() {
+        let finding = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-RELEASE-ORDER-CONTEMPT-OVERRUN",
+            "jurisdiction": "State:Karnataka",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "detention_quashed",
+                "acquittal_court": "High Court of Karnataka",
+                "document_date": "2026-01-23",
+                "overrun_days": 10,
+                "stage_2_continued_detention_verified": true,
+                "overrun_days_verified": true,
+                "stage_3_contempt_verified": true,
+                "release_verified": true,
+                "release_date": "2025-10-24",
+                "release_date_verified": false,
+                "compensation_inr": 200000.0
+            }
+        });
+        let (head, brief) = render(&finding);
+        assert!(head.contains("₹2 lakh"), "got {head:?}");
+        assert!(!head.contains("₹2.5 lakh"), "got {head:?}");
+        assert!(brief.contains("₹2 lakh in compensation"), "got {brief:?}");
+        assert!(
+            !brief.contains("Release is recorded on"),
+            "release_date_verified=false must suppress release date sentence: {brief:?}"
+        );
+    }
 }
