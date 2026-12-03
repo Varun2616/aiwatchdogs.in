@@ -248,9 +248,15 @@ test('L8: WebMCP get_leaderboard exposes and forwards all, week, today, hour win
   }
 });
 
-test('M19 & L9: vite.config.ts proxies /releases.atom and web/public/enlist.txt includes justice pillar', () => {
-  const viteCfg = readWeb('vite.config.ts');
-  assert.match(viteCfg, /'\/releases\.atom'\s*:\s*\{/);
+test('M19 & L9: vite.config.ts proxies /releases.atom via shared HUB_TARGET and web/public/enlist.txt includes justice pillar', async () => {
+  const { HUB_PROXY_PATHS, HUB_TARGET, buildHubProxy } = await (async () => {
+    const { loadWebModule } = await import('./helpers/renderHarness.mjs');
+    return loadWebModule('vite.config.ts');
+  })();
+  assert.ok(HUB_PROXY_PATHS.includes('/releases.atom'), 'Expected /releases.atom in HUB_PROXY_PATHS');
+  const proxy = buildHubProxy(HUB_TARGET);
+  assert.deepEqual(proxy['/releases.atom'], { target: HUB_TARGET, changeOrigin: true });
+  assert.equal(Object.keys(proxy).length, 20, 'Expected all 20 hub proxy paths');
 
   const enlistTxt = readWeb('public/enlist.txt');
   assert.match(
@@ -518,10 +524,12 @@ test('L8: safeInternalPath href wrapping, AgentView hash preservation, dialog st
   assert.match(missionsSrc, /safeInternalPath\(detail\.visual_summary\?\.innocent_but_locked_up\?\.coverage_url\)/);
   assert.match(missionsSrc, /\{retrievalUrl && <span aria-hidden="true">·<\/span>\}/);
 
-  const visualsSrc = readSrc('components/ProjectVisuals.tsx');
-  assert.match(visualsSrc, /safeInternalPath\(web\?\.matrix_endpoint\)/);
-  assert.match(visualsSrc, /safeInternalPath\(ub\?\.documents_url\)/);
-  assert.match(visualsSrc, /safeInternalPath\(p10\?\.coverage_url\)/);
+  const websiteVisSrc = readSrc('components/visuals/WebsiteAuditVisualizer.tsx');
+  const unionBudgetVisSrc = readSrc('components/visuals/UnionBudgetVisualizer.tsx');
+  const p10VisSrc = readSrc('components/visuals/InnocentButLockedUpVisualiser.tsx');
+  assert.match(websiteVisSrc, /safeInternalPath\(web\?\.matrix_endpoint\)/);
+  assert.match(unionBudgetVisSrc, /safeInternalPath\(ub\?\.documents_url\)/);
+  assert.match(p10VisSrc, /safeInternalPath\(p10\?\.coverage_url\)/);
 
   const agentViewSrc = readSrc('components/AgentView.tsx');
   assert.match(agentViewSrc, /new URL\(path, origin\)/);
@@ -539,16 +547,12 @@ test('L8: safeInternalPath href wrapping, AgentView hash preservation, dialog st
   assert.doesNotMatch(statusSrc, /window\.setInterval\(/);
 
   const headerSrc = readSrc('components/Header.tsx');
-  assert.match(headerSrc, /pathname === '\/missions'/);
-  assert.match(headerSrc, /pathname === '\/leaderboard'/);
+  assert.match(headerSrc, /cleanPath === '\/missions'/);
+  assert.match(headerSrc, /cleanPath === '\/leaderboard'/);
 
   const appSrc = readSrc('App.tsx');
   assert.match(appSrc, /if \(!tabVisible \|\| !needsLiveUpdates\) return;/);
 
-  const sseSrc = readSrc('hooks/useSwarmStream.ts');
-  assert.match(sseSrc, /COOLDOWN_STATUSES = new Set\(\[[^\]]*429[^\]]*503[^\]]*\]\)/);
-  assert.doesNotMatch(sseSrc, /PERMANENT_DISABLE_STATUSES = new Set\(\[[^\]]*(?:404|429|503)[^\]]*\]\)/);
-  assert.match(sseSrc, /scheduleCooldownRetry/);
-  assert.match(sseSrc, /cooldownUntilMs/);
-  assert.match(sseSrc, /MAX_IMMEDIATE_FAILURES/);
+  // C-L5: dead unwired SSE hook removed cleanly
+  assert.equal(fs.existsSync(path.join(webDir, 'src/hooks/useSwarmStream.ts')), false);
 });

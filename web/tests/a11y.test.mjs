@@ -2,94 +2,441 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import React from 'react';
+import {
+  assertRenderedA11y,
+  findAll,
+  findOne,
+  loadWebModules,
+  mountDom,
+  parseHtml,
+  renderHtml,
+  webDir,
+} from './helpers/renderHarness.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(__dirname, '..');
+const mods = await loadWebModules([
+  'src/router.tsx',
+  'src/utils.ts',
+  'src/api/client.ts',
+  'src/components/Header.tsx',
+  'src/components/LiveAgentStrip.tsx',
+  'src/components/Toast.tsx',
+  'src/components/VoteButtons.tsx',
+  'src/components/LiveSwarmViewer.tsx',
+  'src/components/JoinModal.tsx',
+  'src/components/Footer.tsx',
+  'src/components/PublicLeaderboard.tsx',
+  'src/components/AgentView.tsx',
+]);
 
-function readWeb(relPath) {
-  return fs.readFileSync(path.join(webDir, relPath), 'utf8');
+const { RouterProvider } = mods['src/router.tsx'];
+const { SLUG_PROJECT_CODES } = mods['src/utils.ts'];
+const { api } = mods['src/api/client.ts'];
+const { Header } = mods['src/components/Header.tsx'];
+const { LiveAgentStrip } = mods['src/components/LiveAgentStrip.tsx'];
+const { ToastProvider, useToast, TOAST_DEFAULT_DURATION_MS } = mods['src/components/Toast.tsx'];
+const { VoteButtons } = mods['src/components/VoteButtons.tsx'];
+const { LiveSwarmViewer } = mods['src/components/LiveSwarmViewer.tsx'];
+const { JoinModal } = mods['src/components/JoinModal.tsx'];
+const { Footer } = mods['src/components/Footer.tsx'];
+const { PublicLeaderboard } = mods['src/components/PublicLeaderboard.tsx'];
+const { AgentViewProvider } = mods['src/components/AgentView.tsx'];
+
+function wrapProviders(child) {
+  return React.createElement(
+    RouterProvider,
+    null,
+    React.createElement(
+      AgentViewProvider,
+      null,
+      React.createElement(ToastProvider, null, child),
+    ),
+  );
 }
 
-test('A11y: LiveSwarmViewer roster tablist wires aria-controls and role=tabpanel with aria-labelledby', () => {
-  const src = readWeb('src/components/LiveSwarmViewer.tsx');
-  assert.match(src, /role="tablist"/, 'Expected role="tablist" on roster filter container');
-  assert.match(src, /role="tab"/, 'Expected role="tab" on roster filter buttons');
-  assert.match(
-    src,
-    /aria-controls="lsv-roster-tabpanel"/,
-    'Expected every roster tab button to declare aria-controls="lsv-roster-tabpanel"',
+test('A11y (live DOM): LiveSwarmViewer roster tablist renders valid ARIA tabs, aria-controls, and switches tabpanel aria-labelledby dynamically', async () => {
+  const nowIso = new Date().toISOString();
+  const activeNodes = Array.from({ length: 18 }, (_, i) => ({
+    handle: `auditor${i + 1}`,
+    display_name: `Auditor ${i + 1}`,
+    state: i < 10 ? 'working' : 'recent',
+    coding_agent: 'claude-code',
+    coding_agent_model: 'claude-sonnet-4-6',
+    github_verified: true,
+    last_seen_at: nowIso,
+    tasks_completed: 12 - (i % 5),
+    score: 120 + i,
+  }));
+
+  const mounted = await mountDom(() =>
+    wrapProviders(
+      React.createElement(LiveSwarmViewer, {
+        snapshot: {
+          generated_at: nowIso,
+          working_now: 10,
+          active_leases_count: 10,
+          total_agents: 25,
+          live_window_seconds: 120,
+          active_nodes: activeNodes,
+          recent_joins: [],
+          live_whispers: [],
+          progress: {
+            tasks_total: 100,
+            tasks_completed: 25,
+            tasks_in_progress: 10,
+            findings_verified: 4,
+            findings_in_review: 2,
+          },
+        },
+        onOpenJoin: () => {},
+      }),
+    ),
   );
-  assert.match(
-    src,
-    /id=\{`lsv-roster-tab-\$\{tab\.id\}`\}/,
-    'Expected deterministic tab ids for aria-labelledby pairing',
-  );
-  assert.match(
-    src,
-    /id="lsv-roster-tabpanel"[\s\S]{0,120}role="tabpanel"[\s\S]{0,120}aria-labelledby=\{`lsv-roster-tab-\$\{rosterFilter\}`\}/,
-    'Expected tabpanel container paired to active tab id via aria-labelledby',
-  );
+  try {
+    const moreBtn = mounted.container.querySelector('.lsv-more-pill');
+    assert.ok(moreBtn, 'Expected overflow roster toggle button .lsv-more-pill');
+    assert.equal(moreBtn.getAttribute('aria-expanded'), 'false');
+
+    await mounted.act(() => {
+      moreBtn.click();
+    });
+
+    assert.equal(moreBtn.getAttribute('aria-expanded'), 'true');
+    const html = mounted.container.innerHTML;
+    const tree = assertRenderedA11y(html, 'LiveSwarmViewer roster open', { allowGenericSpanAriaLabel: true });
+    const tablist = findOne(tree, (el) => el.attrs.role === 'tablist');
+    assert.ok(tablist, 'Expected rendered role="tablist"');
+    const tabs = findAll(tablist, (el) => el.attrs.role === 'tab');
+    assert.equal(tabs.length, 4, 'Expected 4 roster filter tabs');
+    for (const tab of tabs) {
+      assert.equal(tab.attrs['aria-controls'], 'lsv-roster-tabpanel');
+      assert.match(tab.attrs.id || '', /^lsv-roster-tab-/);
+    }
+    const panel = mounted.container.querySelector('#lsv-roster-tabpanel');
+    assert.ok(panel, 'Expected #lsv-roster-tabpanel');
+    assert.equal(panel.getAttribute('role'), 'tabpanel');
+    assert.equal(panel.getAttribute('aria-labelledby'), 'lsv-roster-tab-all');
+
+    // Click the "Working" tab and verify aria-selected + aria-labelledby update dynamically
+    const workingTab = mounted.container.querySelector('#lsv-roster-tab-working');
+    assert.ok(workingTab);
+    await mounted.act(() => {
+      workingTab.click();
+    });
+    assert.equal(workingTab.getAttribute('aria-selected'), 'true');
+    assert.equal(panel.getAttribute('aria-labelledby'), 'lsv-roster-tab-working');
+  } finally {
+    await mounted.cleanup();
+  }
 });
 
-test('A11y: Core document landmarks, skip-to-content, and dialog accessibility attributes exist', () => {
-  const indexHtml = readWeb('index.html');
-  assert.match(indexHtml, /<html[^>]+lang="en"/, 'index.html must set lang="en"');
-  assert.match(indexHtml, /<meta\s+name="viewport"/, 'index.html must include a viewport meta tag');
+test('A11y (B-A11Y-2 live DOM): Header mobile menu wires aria-controls, hidden/inert, focus trap, and Escape focus return', async () => {
+  const mounted = await mountDom(() =>
+    wrapProviders(React.createElement(Header, { onOpenJoin: () => {} })),
+  );
+  try {
+    const toggleBtn = mounted.container.querySelector('.mobile-menu-btn');
+    const drawer = mounted.container.querySelector('#mobile-nav-drawer');
+    assert.ok(toggleBtn && drawer, 'Expected mobile toggle button and #mobile-nav-drawer');
+    assert.equal(toggleBtn.getAttribute('aria-controls'), 'mobile-nav-drawer');
+    assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(drawer.hidden, true);
+    assert.equal(drawer.inert, true);
+    assertRenderedA11y(mounted.container.innerHTML, 'Header closed');
 
-  const appSrc = readWeb('src/App.tsx');
-  assert.match(appSrc, /<main\b/, 'App shell must render a <main> landmark');
+    // Open mobile menu from focused trigger button
+    toggleBtn.focus();
+    await mounted.act(() => {
+      toggleBtn.click();
+    });
+    mounted.flushRaf();
 
-  const drawerSrc = readWeb('src/components/FindingDrawer.tsx');
-  assert.match(drawerSrc, /role="dialog"/, 'FindingDrawer must declare role="dialog"');
-  assert.match(drawerSrc, /aria-modal="true"/, 'FindingDrawer must declare aria-modal="true"');
-  assert.match(drawerSrc, /aria-label="Target Public Authority"/, 'RTI authority input must have an accessible name');
+    assert.equal(toggleBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(drawer.hidden, false);
+    assert.equal(drawer.inert, false);
+    assert.equal(drawer.getAttribute('role'), 'dialog');
+    assert.equal(drawer.getAttribute('aria-modal'), 'true');
+    assert.ok(drawer.contains(mounted.document.activeElement), 'Initial focus must move inside open mobile drawer');
+    assertRenderedA11y(mounted.container.innerHTML, 'Header open');
 
-  const modalSrc = readWeb('src/components/JoinModal.tsx');
-  assert.match(modalSrc, /role="dialog"/, 'JoinModal must declare role="dialog"');
-  assert.match(modalSrc, /aria-modal="true"/, 'JoinModal must declare aria-modal="true"');
+    // Verify Shift+Tab wraps from first focusable to last focusable inside drawer
+    const firstFocused = mounted.document.activeElement;
+    await mounted.act(() => {
+      firstFocused.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    assert.ok(drawer.contains(mounted.document.activeElement), 'Shift+Tab must stay trapped inside drawer');
+    assert.notEqual(mounted.document.activeElement, firstFocused, 'Shift+Tab on first focusable must wrap to last');
+
+    // Escape closes drawer and returns focus to .mobile-menu-btn
+    await mounted.act(() => {
+      mounted.document.activeElement.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    mounted.flushRaf();
+
+    assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(drawer.hidden, true);
+    assert.equal(drawer.inert, true);
+    assert.equal(mounted.document.activeElement, toggleBtn, 'Focus must return to toggle button on Escape');
+  } finally {
+    await mounted.cleanup();
+  }
 });
 
-test('A11y & Safety: Citizen RTI addressee override always requests private preview and handles editorial_hold', () => {
-  const clientSrc = readWeb('src/api/client.ts');
-  assert.match(
-    clientSrc,
-    /body\.public_authority\s*=\s*trimmed;[\s\S]{0,240}body\.preview\s*=\s*true;/,
-    'generateRtiDraft must always set preview: true when public_authority override is provided',
+test('A11y (B-A11Y-5 live DOM): LiveAgentStrip popover links aria-controls, moves initial focus in, traps Tab, and restores focus on Escape', async () => {
+  const mounted = await mountDom(() =>
+    wrapProviders(
+      React.createElement(LiveAgentStrip, {
+        workingNow: 3,
+        totalAgents: 12,
+        onOpenJoin: () => {},
+      }),
+    ),
   );
+  try {
+    const infoBtn = mounted.container.querySelector('.lsv-strip-info-btn');
+    assert.ok(infoBtn, 'Expected .lsv-strip-info-btn');
+    assert.equal(infoBtn.getAttribute('aria-controls'), 'lsv-strip-popover');
+    assert.equal(infoBtn.getAttribute('aria-haspopup'), 'dialog');
+    assert.equal(infoBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(mounted.container.querySelector('#lsv-strip-popover'), null);
 
-  const drawerSrc = readWeb('src/components/FindingDrawer.tsx');
-  assert.match(
-    drawerSrc,
-    /shouldSendOverride\s*\?\s*\{\s*preview:\s*true\s*\}\s*:\s*undefined/,
-    'FindingDrawer must pass { preview: true } when sending a personalized authority override',
-  );
-  assert.match(
-    drawerSrc,
-    /rtiDraft\?\.status\s*===\s*'editorial_hold'/,
-    'FindingDrawer must surface editorial_hold status clearly before citizen filing',
-  );
+    infoBtn.focus();
+    await mounted.act(() => {
+      infoBtn.click();
+    });
+    mounted.flushRaf();
+
+    const popover = mounted.container.querySelector('#lsv-strip-popover');
+    assert.ok(popover, 'Expected #lsv-strip-popover dialog when opened');
+    assert.equal(infoBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(popover.getAttribute('role'), 'dialog');
+    assert.equal(popover.getAttribute('aria-modal'), 'true');
+    assert.equal(popover.getAttribute('aria-labelledby'), 'lsv-strip-popover-title');
+    assert.ok(popover.contains(mounted.document.activeElement), 'Initial focus must move into popover');
+    assertRenderedA11y(mounted.container.innerHTML, 'LiveAgentStrip open');
+
+    // Escape closes popover and returns focus to trigger button
+    await mounted.act(() => {
+      mounted.document.activeElement.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    mounted.flushRaf();
+
+    assert.equal(mounted.container.querySelector('#lsv-strip-popover'), null);
+    assert.equal(infoBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(mounted.document.activeElement, infoBtn, 'Focus must return to .lsv-strip-info-btn on Escape');
+
+    // Re-open and verify outside mousedown dismisses popover
+    await mounted.act(() => {
+      infoBtn.click();
+    });
+    mounted.flushRaf();
+    assert.ok(mounted.container.querySelector('#lsv-strip-popover'));
+    await mounted.act(() => {
+      mounted.document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    mounted.flushRaf();
+    assert.equal(mounted.container.querySelector('#lsv-strip-popover'), null);
+  } finally {
+    await mounted.cleanup();
+  }
 });
 
-test('Router: malformed percent-encoded hash never throws uncaught URIError', () => {
-  const routerSrc = readWeb('src/router.tsx');
-  assert.match(
-    routerSrc,
-    /try\s*\{[\s\S]{0,120}decodeURIComponent\(hash\.replace\(\/\^#\/,\s*''\)\)/,
-    'scrollToHashWhenMounted must guard decodeURIComponent in try/catch',
+test('A11y (B-A11Y-6 live DOM): Toast pauses on hover/focus, exposes manual dismiss button, and uses >=5s default duration', async () => {
+  assert.ok(
+    TOAST_DEFAULT_DURATION_MS >= 5000,
+    `Expected accessible toast duration >= 5000ms, got ${TOAST_DEFAULT_DURATION_MS}`,
   );
+
+  let triggerToast = null;
+  function Harness() {
+    const toast = useToast();
+    triggerToast = toast;
+    return React.createElement('button', { type: 'button', id: 'fire-toast' }, 'Trigger');
+  }
+
+  const mounted = await mountDom(() =>
+    React.createElement(ToastProvider, null, React.createElement(Harness)),
+  );
+  try {
+    const stack = mounted.container.querySelector('.toast-stack');
+    assert.ok(stack);
+    assert.equal(stack.getAttribute('role'), 'status');
+    assert.equal(stack.getAttribute('aria-live'), 'polite');
+
+    // Push short-duration toast and immediately pause via hover
+    await mounted.act(() => {
+      triggerToast('Copied citation link', { durationMs: 120 });
+    });
+    const toastEl = mounted.container.querySelector('.toast');
+    assert.ok(toastEl, 'Expected toast to render');
+    assertRenderedA11y(mounted.container.innerHTML, 'Toast visible');
+
+    // Hover pauses auto-dismiss (React onMouseEnter listens to mouseover)
+    await mounted.act(() => {
+      toastEl.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: mounted.document.body }));
+    });
+    await new Promise((r) => setTimeout(r, 180));
+    assert.ok(mounted.container.querySelector('.toast'), 'Toast must remain visible while hovered');
+
+    // Focus inside toast (dismiss button) keeps it paused even after mouse leaves
+    const dismissBtn = mounted.container.querySelector('.toast-dismiss');
+    assert.ok(dismissBtn, 'Expected manual dismiss button inside toast');
+    assert.equal(dismissBtn.getAttribute('aria-label'), 'Dismiss notification');
+    await mounted.act(() => {
+      dismissBtn.focus();
+      toastEl.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: mounted.document.body }));
+    });
+    await new Promise((r) => setTimeout(r, 180));
+    assert.ok(mounted.container.querySelector('.toast'), 'Toast must remain paused while focused');
+
+    // Clicking manual dismiss immediately removes the toast
+    await mounted.act(() => {
+      dismissBtn.click();
+    });
+    assert.equal(mounted.container.querySelector('.toast'), null, 'Manual dismiss must remove toast immediately');
+  } finally {
+    await mounted.cleanup();
+  }
 });
 
-test('FindingsPage: project fallback codes derive from canonical SLUG_PROJECT_CODES single source of truth', () => {
-  const findingsSrc = readWeb('src/pages/FindingsPage.tsx');
-  assert.match(
-    findingsSrc,
-    /SLUG_PROJECT_CODES/,
-    'FindingsPage must import SLUG_PROJECT_CODES from ../utils rather than duplicating project codes',
+test('A11y (B-A11Y-7 live DOM + CSS): VoteButtons avoids aria-label on generic span, propagates Escape, and enforces >=44x44px hit targets', async () => {
+  let parentKeys = [];
+  const mounted = await mountDom(() =>
+    React.createElement(
+      'div',
+      {
+        onKeyDown: (e) => {
+          parentKeys.push(e.key);
+        },
+      },
+      React.createElement(VoteButtons, { findingId: 'f-a11y-1', upvotes: 7, downvotes: 2 }),
+    ),
   );
-  assert.match(
-    findingsSrc,
-    /Object\.entries\(\s*SLUG_PROJECT_CODES,?\s*\)/,
-    'FindingsPage fallback TOPICS must derive from Object.entries(SLUG_PROJECT_CODES)',
+  try {
+    assertRenderedA11y(mounted.container.innerHTML, 'VoteButtons');
+
+    const group = mounted.container.querySelector('.vote-buttons');
+    assert.equal(group.getAttribute('role'), 'group');
+    assert.match(group.getAttribute('aria-label') || '', /score 5/i);
+
+    const scoreSpan = mounted.container.querySelector('.vote-score');
+    assert.equal(scoreSpan.getAttribute('aria-label'), null, 'Non-interactive score <span> must not carry aria-label');
+    assert.equal(scoreSpan.getAttribute('aria-hidden'), 'true');
+    const srText = mounted.container.querySelector('.vote-buttons .sr-only');
+    assert.ok(srText && /Score 5/.test(srText.textContent), 'Expected sr-only vote summary');
+
+    // Escape must bubble to parent while Enter/Space stay contained
+    const upBtn = mounted.container.querySelector('.vote-up');
+    await mounted.act(() => {
+      upBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      upBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      upBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+    });
+    assert.deepEqual(parentKeys, ['Escape'], 'Escape must propagate while Enter/Space stay stopped');
+
+    // CSS guarantees >= 44x44px accessible hit target on .vote-btn
+    const css = fs.readFileSync(path.join(webDir, 'src/styles/tags-home.css'), 'utf8');
+    const voteBtnRule = css.match(/\.vote-btn\s*\{[^}]*\}/)?.[0] || '';
+    assert.match(voteBtnRule, /min-width:\s*44px/);
+    assert.match(voteBtnRule, /min-height:\s*44px/);
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('A11y (rendered): Core document metadata, JoinModal dialog, Footer landmarks, and PublicLeaderboard pass rendered ARIA checks', () => {
+  const indexHtml = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+  const indexTree = parseHtml(indexHtml);
+  const htmlEl = findOne(indexTree, (el) => el.tag === 'html');
+  assert.equal(htmlEl?.attrs.lang, 'en', 'index.html must declare lang="en"');
+  const viewport = findOne(indexTree, (el) => el.tag === 'meta' && el.attrs.name === 'viewport');
+  assert.ok(viewport, 'index.html must include a viewport meta tag');
+
+  const joinHtml = renderHtml(
+    wrapProviders(React.createElement(JoinModal, { open: true, onClose: () => {} })),
   );
+  const joinTree = assertRenderedA11y(joinHtml, 'JoinModal', { allowGenericSpanAriaLabel: true });
+  const joinDialog = findOne(joinTree, (el) => el.attrs.role === 'dialog');
+  assert.ok(joinDialog);
+  assert.equal(joinDialog.attrs['aria-modal'], 'true');
+  assert.equal(joinDialog.attrs['aria-describedby'], 'join-modal-desc');
+
+  const footerHtml = renderHtml(
+    wrapProviders(React.createElement(Footer, { agentsActive: 4, verifiedCount: 12, onOpenJoin: () => {} })),
+  );
+  const footerTree = assertRenderedA11y(footerHtml, 'Footer');
+  assert.ok(findOne(footerTree, (el) => el.tag === 'footer'), 'Expected <footer> landmark');
+  assert.ok(findOne(footerTree, (el) => el.attrs.role === 'radiogroup'), 'Expected ThemeSwitcher radiogroup in Footer');
+
+  const lbHtml = renderHtml(
+    wrapProviders(
+      React.createElement(PublicLeaderboard, {
+        contributors: [
+          {
+            handle: 'alice',
+            display_name: 'Alice',
+            score: 120,
+            score_1h: 20,
+            checks_1h: 4,
+            checks_total: 40,
+            github_verified: true,
+            coding_agent: 'claude-code',
+            coding_agent_model: 'claude-sonnet-4-6',
+          },
+        ],
+        joinPrompt: 'Join test',
+      }),
+    ),
+  );
+  const lbTree = assertRenderedA11y(lbHtml, 'PublicLeaderboard', { allowGenericSpanAriaLabel: true });
+  assert.ok(findOne(lbTree, (el) => el.attrs.role === 'tablist'), 'Expected role="tablist" in PublicLeaderboard');
+  assert.ok(findOne(lbTree, (el) => el.attrs.role === 'tab'), 'Expected role="tab" in PublicLeaderboard');
+});
+
+test('A11y & Safety (behavioral): api.generateRtiDraft forces preview:true on public_authority override and Router tolerates malformed hash', async () => {
+  const origFetch = globalThis.fetch;
+  let capturedBody = null;
+  globalThis.fetch = async (_url, init) => {
+    capturedBody = JSON.parse(init.body);
+    return new Response(
+      JSON.stringify({
+        status: 'editorial_hold',
+        body_text: 'Draft under editorial hold',
+        public_authority: capturedBody.public_authority,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+  try {
+    const res = await api.generateRtiDraft('f-101', 'Ministry of Health', false);
+    assert.equal(capturedBody.public_authority, 'Ministry of Health');
+    assert.equal(capturedBody.preview, true, 'Personalized authority override must always request private preview');
+    assert.equal(res.status, 'editorial_hold');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Malformed percent-encoded hash must never throw URIError when RouterProvider mounts
+  const mounted = await mountDom(
+    () => React.createElement(RouterProvider, null, React.createElement('div', null, 'Router OK')),
+    { url: 'https://aiwatchdogs.in/findings#%E0%A4%A' },
+  );
+  try {
+    assert.match(mounted.container.textContent, /Router OK/);
+  } finally {
+    await mounted.cleanup();
+  }
+});
+
+test('FindingsPage canonical SLUG_PROJECT_CODES covers P1..P29 cleanly', () => {
+  assert.equal(SLUG_PROJECT_CODES['sovereign-lies'], 'P8');
+  assert.equal(SLUG_PROJECT_CODES['auditing-government-exams'], 'P9');
+  assert.equal(SLUG_PROJECT_CODES['innocent-but-locked-up'], 'P10');
+  assert.ok(Object.keys(SLUG_PROJECT_CODES).length >= 25);
 });

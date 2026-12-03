@@ -1,82 +1,45 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type ProxyOptions } from 'vite';
 import react from '@vitejs/plugin-react';
+
+const runtimeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+export const HUB_TARGET = runtimeEnv?.VITE_HUB_TARGET || 'http://127.0.0.1:8000';
+
+export const HUB_PROXY_PATHS = [
+  '/api',
+  '/v1',
+  '/feed.atom',
+  '/graveyard.atom',
+  '/releases.atom',
+  '/feeds',
+  '/join.txt',
+  '/join.sh',
+  '/enlist.txt',
+  '/health',
+  '/llms.txt',
+  '/llms-full.txt',
+  '/robots.txt',
+  '/sitemap.xml',
+  '/mcp',
+  // Proxy only backend-owned .well-known endpoints so web/public/.well-known/security.txt is served directly.
+  '/.well-known/crowdsourcecompute.json',
+  '/.well-known/api-catalog',
+  '/.well-known/mcp.json',
+  '/.well-known/mcp/server-card.json',
+  '^/.*\\.md$',
+] as const;
+
+export function buildHubProxy(target: string = HUB_TARGET): Record<string, ProxyOptions> {
+  return Object.fromEntries(
+    HUB_PROXY_PATHS.map((route) => [route, { target, changeOrigin: true }]),
+  );
+}
 
 export default defineConfig({
   plugins: [react()],
   server: {
     host: '127.0.0.1',
     port: 5173,
-    proxy: {
-      '/api': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/v1': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/feed.atom': { target: 'http://127.0.0.1:8000', changeOrigin: true },
-      '/graveyard.atom': { target: 'http://127.0.0.1:8000', changeOrigin: true },
-      '/releases.atom': { target: 'http://127.0.0.1:8000', changeOrigin: true },
-      '/feeds': { target: 'http://127.0.0.1:8000', changeOrigin: true },
-      '/join.txt': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/join.sh': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/enlist.txt': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/health': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/llms.txt': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/llms-full.txt': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/robots.txt': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/sitemap.xml': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/mcp': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      // Proxy only backend-owned .well-known endpoints so web/public/.well-known/security.txt is served directly.
-      '/.well-known/crowdsourcecompute.json': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/.well-known/api-catalog': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/.well-known/mcp.json': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/.well-known/mcp/server-card.json': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '^/.*\\.md$': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-    },
+    proxy: buildHubProxy(HUB_TARGET),
   },
   build: {
     outDir: 'dist',

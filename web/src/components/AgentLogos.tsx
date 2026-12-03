@@ -190,12 +190,31 @@ export function harnessModelKey(hm: HarnessModel): string {
   return [hm.harness?.name ?? '', hm.model ?? ''].filter(Boolean).join(' · ');
 }
 
-function HarnessModelContent({ hm, size }: { hm: HarnessModel; size: number }) {
+function HarnessModelContent({
+  hm,
+  size,
+  loading = 'lazy',
+  fetchPriority,
+}: {
+  hm: HarnessModel;
+  size: number;
+  loading?: 'lazy' | 'eager';
+  fetchPriority?: 'high' | 'low' | 'auto';
+}) {
   const { harness, model } = hm;
   return (
     <>
       {harness?.logo ? (
-        <img src={harness.logo.src} alt="" width={size} height={size} className="brand-logo-icon" />
+        <img
+          src={harness.logo.src}
+          alt=""
+          width={size}
+          height={size}
+          loading={loading}
+          decoding="async"
+          fetchPriority={fetchPriority}
+          className="brand-logo-icon"
+        />
       ) : harness && model ? (
         <span className="brand-logo-variant brand-logo-harness">{harness.name}</span>
       ) : null}
@@ -208,14 +227,30 @@ function HarnessModelContent({ hm, size }: { hm: HarnessModel; size: number }) {
   );
 }
 
-export function AgentLogoStack({ size = 24 }: { size?: number }) {
+export function AgentLogoStack({
+  size = 24,
+  loading = 'lazy',
+  fetchPriority,
+}: {
+  size?: number;
+  loading?: 'lazy' | 'eager';
+  fetchPriority?: 'high' | 'low' | 'auto';
+}) {
   const logos = STACK_HARNESS_IDS.map((id) => HARNESSES.find((h) => h.id === id)!).filter((h) => h.src);
   const label = `Works with ${logos.map((l) => l.name).join(', ')} and other coding agents`;
   return (
     <span className="agent-logo-stack" role="img" aria-label={label} title={label}>
       {logos.map((h) => (
         <span key={h.id} className="agent-logo" style={{ width: size, height: size }}>
-          <img src={h.src} alt="" width={Math.round(size * 0.64)} height={Math.round(size * 0.64)} />
+          <img
+            src={h.src}
+            alt=""
+            width={Math.round(size * 0.64)}
+            height={Math.round(size * 0.64)}
+            loading={loading}
+            decoding="async"
+            fetchPriority={fetchPriority}
+          />
         </span>
       ))}
     </span>
@@ -227,17 +262,21 @@ export function AgentBadge({
   agent,
   model,
   size = 16,
+  loading = 'lazy',
+  fetchPriority,
 }: {
   agent?: string | null;
   model?: string | null;
   logoOnly?: boolean;
   size?: number;
+  loading?: 'lazy' | 'eager';
+  fetchPriority?: 'high' | 'low' | 'auto';
 }) {
   const hm = resolveHarnessModel({ codingAgent: agent, codingAgentModel: model });
   if (!hasHarnessModel(hm)) return null;
   return (
     <span className="agent-badge" title={hm.label} aria-label={hm.label}>
-      <HarnessModelContent hm={hm} size={size} />
+      <HarnessModelContent hm={hm} size={size} loading={loading} fetchPriority={fetchPriority} />
     </span>
   );
 }
@@ -251,6 +290,8 @@ export function ProviderModelBadge({
   size = 16,
   inline = false,
   className = '',
+  loading = 'lazy',
+  fetchPriority,
 }: {
   provider?: string | null;
   model?: string | null;
@@ -259,13 +300,15 @@ export function ProviderModelBadge({
   size?: number;
   inline?: boolean;
   className?: string;
+  loading?: 'lazy' | 'eager';
+  fetchPriority?: 'high' | 'low' | 'auto';
 }) {
   const hm = resolveHarnessModel({ codingAgent, codingAgentModel, provider, model });
   if (!hasHarnessModel(hm)) return null;
   const baseClass = inline ? 'brand-logo-inline' : 'brand-logo-pill';
   return (
     <span className={className ? `${baseClass} ${className}` : baseClass} title={hm.label} aria-label={hm.label}>
-      <HarnessModelContent hm={hm} size={size} />
+      <HarnessModelContent hm={hm} size={size} loading={loading} fetchPriority={fetchPriority} />
     </span>
   );
 }

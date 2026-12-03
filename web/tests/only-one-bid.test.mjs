@@ -11,7 +11,8 @@ const webDir = path.resolve(__dirname, '..');
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p7-web-test-'));
 const utilsOut = path.join(tmpDir, 'utils.mjs');
-const visualsOut = path.join(tmpDir, 'ProjectVisuals.mjs');
+const visualsOut = path.join(tmpDir, 'OnlyOneBidVisualiser.mjs');
+const helpersOut = path.join(tmpDir, 'p7Helpers.mjs');
 const clientOut = path.join(tmpDir, 'client.mjs');
 const tagsOut = path.join(tmpDir, 'tags.mjs');
 const webmcpOut = path.join(tmpDir, 'webmcp.mjs');
@@ -59,13 +60,20 @@ await Promise.all([
     outfile: utilsOut,
   }),
   esbuild.build({
-    entryPoints: [path.join(webDir, 'src/components/ProjectVisuals.tsx')],
+    entryPoints: [path.join(webDir, 'src/components/visuals/OnlyOneBidVisualiser.tsx')],
     bundle: true,
     format: 'esm',
     platform: 'neutral',
     jsx: 'automatic',
     outfile: visualsOut,
     plugins: [uiStubPlugin],
+  }),
+  esbuild.build({
+    entryPoints: [path.join(webDir, 'src/components/visuals/p7Helpers.ts')],
+    bundle: true,
+    format: 'esm',
+    platform: 'neutral',
+    outfile: helpersOut,
   }),
   esbuild.build({
     entryPoints: [path.join(webDir, 'src/api/client.ts')],
@@ -91,7 +99,12 @@ await Promise.all([
 ]);
 
 const utilsMod = await import(pathToFileURL(utilsOut).href);
-const visualsMod = await import(pathToFileURL(visualsOut).href);
+const { loadWebModule } = await import('./helpers/renderHarness.mjs');
+const visualsMod = {
+  ...(await import(pathToFileURL(helpersOut).href)),
+  ...(await import(pathToFileURL(visualsOut).href)),
+  ...(await loadWebModule('src/components/ProjectVisuals.tsx')),
+};
 const clientMod = await import(pathToFileURL(clientOut).href);
 const tagsMod = await import(pathToFileURL(tagsOut).href);
 const webmcpMod = await import(pathToFileURL(webmcpOut).href);

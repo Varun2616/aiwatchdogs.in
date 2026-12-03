@@ -290,11 +290,49 @@
   color: var(--ink);
 }
 
+.lsv-strip-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .lsv-strip-popover-title {
   font-size: 11.5px;
   letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--x-6e685d);
+}
+
+.lsv-strip-popover-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-6, 6px);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.lsv-strip-popover-close:hover,
+.lsv-strip-popover-close:focus-visible {
+  color: var(--ink);
+  background: var(--sunk);
+  border-color: var(--rule);
+}
+
+.lsv-strip-popover-close:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.lsv-strip-popover-viewer-link {
+  font-size: 12.5px;
 }
 
 .lsv-strip-popover-body {

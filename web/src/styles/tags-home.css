@@ -555,7 +555,8 @@
 .vote-buttons {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 0;
+  margin: -9px -8px;
   font-size: 12.5px;
   line-height: 1;
   color: var(--ink-3);
@@ -566,26 +567,47 @@
   margin-top: 8px;
 }
 
+/* 44x44px accessible hit target with compact editorial visual button inside (B-A11Y-7). */
 .vote-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 24px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
   padding: 0;
-  border: 1px solid var(--rule);
-  border-radius: 4px;
-  background: none;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
   color: var(--ink-4);
   cursor: pointer;
 }
 
+.vote-btn::before {
+  content: '';
+  position: absolute;
+  inset: 9px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  pointer-events: none;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
 .vote-btn:hover:not(:disabled) {
   color: var(--ink);
+}
+
+.vote-btn:hover:not(:disabled)::before {
   border-color: var(--ink-4);
 }
 
 .vote-btn:focus-visible {
+  outline: none;
+}
+
+.vote-btn:focus-visible::before {
   outline: 2px solid var(--navy-ink);
   outline-offset: 2px;
 }
@@ -597,16 +619,23 @@
 
 .vote-up.is-active {
   color: var(--flag-green-deep);
+}
+
+.vote-up.is-active::before {
   border-color: var(--flag-green-deep);
 }
 
 .vote-down.is-active {
   color: var(--saffron-ink);
+}
+
+.vote-down.is-active::before {
   border-color: var(--saffron-ink);
 }
 
 .vote-score {
-  min-width: 26px;
+  min-width: 24px;
+  margin: 0 -4px;
   text-align: center;
   font-weight: 600;
   color: var(--ink-2);

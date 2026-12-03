@@ -1,76 +1,45 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import * as esbuild from 'esbuild';
+import React from 'react';
+import {
+  assertRenderedA11y,
+  findAll,
+  loadWebModules,
+  renderHtml,
+  webDir,
+} from './helpers/renderHarness.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(__dirname, '..');
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-fixes-test-'));
-const utilsOut = path.join(tmpDir, 'utils.mjs');
-const lbOut = path.join(tmpDir, 'PublicLeaderboard.mjs');
+const mods = await loadWebModules([
+  'src/utils.ts',
+  'src/router.tsx',
+  'src/components/AgentView.tsx',
+  'src/components/Toast.tsx',
+  'src/components/PublicLeaderboard.tsx',
+  'src/components/Footer.tsx',
+  'src/pages/BriefPage.tsx',
+]);
 
-const uiStubPlugin = {
-  name: 'stub-ui-deps',
-  setup(build) {
-    build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
-    build.onResolve({ filter: /^(react|react\/jsx-runtime|lucide-react)$/ }, (args) => ({
-      path: args.path,
-      namespace: 'ui-stub',
-    }));
-    build.onLoad({ filter: /.*/, namespace: 'ui-stub' }, () => ({
-      contents: `
-        const noop = () => null;
-        export default {};
-        export const jsx = noop;
-        export const jsxs = noop;
-        export const Fragment = noop;
-        export const createContext = () => ({ Provider: noop });
-        export const useContext = () => ({});
-        export const useCallback = (fn) => fn;
-        export const useEffect = noop;
-        export const useMemo = (fn) => fn();
-        export const useRef = (v) => ({ current: v });
-        export const useState = (v) => [typeof v === 'function' ? v() : v, noop];
-        export const ExternalLink = noop;
-        export const ArrowRight = noop;
-        export const ChevronDown = noop;
-        export const ChevronUp = noop;
-        export const Sparkles = noop;
-        export const X = noop;
-        export const Check = noop;
-        export const Copy = noop;
-        export const Activity = noop;
-        export const ArrowUpRight = noop;
-        export const Radio = noop;
-        export const Users = noop;
-      `,
-      loader: 'js',
-    }));
-  },
-};
+const utilsMod = mods['src/utils.ts'];
+const { RouterProvider } = mods['src/router.tsx'];
+const { AgentViewProvider } = mods['src/components/AgentView.tsx'];
+const { ToastProvider } = mods['src/components/Toast.tsx'];
+const lbMod = mods['src/components/PublicLeaderboard.tsx'];
+const { Footer } = mods['src/components/Footer.tsx'];
+const { BriefPage } = mods['src/pages/BriefPage.tsx'];
 
-await esbuild.build({
-  entryPoints: [path.join(webDir, 'src/utils.ts')],
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  outfile: utilsOut,
-});
-
-await esbuild.build({
-  entryPoints: [path.join(webDir, 'src/components/PublicLeaderboard.tsx')],
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  outfile: lbOut,
-  plugins: [uiStubPlugin],
-});
-
-const utilsMod = await import(pathToFileURL(utilsOut).href);
-const lbMod = await import(pathToFileURL(lbOut).href);
+function wrapProviders(child) {
+  return React.createElement(
+    RouterProvider,
+    null,
+    React.createElement(
+      AgentViewProvider,
+      null,
+      React.createElement(ToastProvider, null, child),
+    ),
+  );
+}
 
 test('isOfficialGovUrl accepts P11-P21 official CDN and agency domains and rejects spoofed/HTTP hosts', () => {
   const valid = [
@@ -98,7 +67,7 @@ test('isOfficialGovUrl accepts P11-P21 official CDN and agency domains and rejec
   }
 });
 
-test('PublicLeaderboard resolveDefaultSelection never lands on an empty Points · This hour state', () => {
+test('PublicLeaderboard resolveDefaultSelection never lands on an empty Points · This hour state and renders real rows cleanly', () => {
   // Active swarm contributors doing Stage 1/2 checks (checks_1h > 0, score_1h === 0)
   const checksOnly = [
     { handle: 'ahaan-civic', score: 0, score_1h: 0, checks_1h: 25, checks_total: 25 },
@@ -120,25 +89,36 @@ test('PublicLeaderboard resolveDefaultSelection never lands on an empty Points �
   ];
   const selAll = lbMod.resolveDefaultSelection(quietHour, 'points');
   assert.deepEqual(selAll, { metric: 'points', windowMode: 'all', resolvedHour: false });
+
+  // Real React 19 rendered output for PublicLeaderboard
+  const html = renderHtml(
+    wrapProviders(
+      React.createElement(lbMod.PublicLeaderboard, {
+        contributors: checksOnly,
+        joinPrompt: 'Join swarm',
+      }),
+    ),
+  );
+  assert.match(html, /ahaan-civic/);
+  assert.match(html, /varun2616/);
+  assertRenderedA11y(html, 'PublicLeaderboard checksOnly', { allowGenericSpanAriaLabel: true });
 });
 
-test('FindingsPage filters by mission slug (P11-P21 safe), MissionsPage gates reading links, dead files/MCP links removed', () => {
-  const findingsSrc = fs.readFileSync(path.join(webDir, 'src/pages/FindingsPage.tsx'), 'utf8');
-  assert.match(findingsSrc, /mission:\s*topic\s*\|\|\s*undefined/);
-  assert.match(findingsSrc, /key=\{p\.slug\}/);
+test('Rendered Footer and BriefPage omit dead /mcp links, and dead files remain removed', () => {
+  const footerHtml = renderHtml(
+    wrapProviders(React.createElement(Footer, { onOpenJoin: () => {} })),
+  );
+  const footerTree = assertRenderedA11y(footerHtml, 'Footer');
+  const footerMcpLinks = findAll(footerTree, (el) => el.tag === 'a' && el.attrs.href === '/mcp');
+  assert.equal(footerMcpLinks.length, 0, 'Footer must not render dead /mcp links');
 
-  const missionsSrc = fs.readFileSync(path.join(webDir, 'src/pages/MissionsPage.tsx'), 'utf8');
-  assert.match(missionsSrc, /t\.work_type !== 'cross_check' && t\.reading_verified/);
-
-  const footerSrc = fs.readFileSync(path.join(webDir, 'src/components/Footer.tsx'), 'utf8');
-  assert.doesNotMatch(footerSrc, /href="\/mcp"/);
-
-  const briefSrc = fs.readFileSync(path.join(webDir, 'src/pages/BriefPage.tsx'), 'utf8');
-  assert.doesNotMatch(briefSrc, /href="\/mcp"/);
+  const briefHtml = renderHtml(
+    wrapProviders(React.createElement(BriefPage, { onOpenJoin: () => {} })),
+  );
+  const briefTree = assertRenderedA11y(briefHtml, 'BriefPage');
+  const briefMcpLinks = findAll(briefTree, (el) => el.tag === 'a' && el.attrs.href === '/mcp');
+  assert.equal(briefMcpLinks.length, 0, 'BriefPage must not render dead /mcp links');
 
   assert.equal(fs.existsSync(path.join(webDir, 'src/components/ObservatoryMap.tsx')), false);
-});
-
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  assert.equal(fs.existsSync(path.join(webDir, 'src/hooks/useSwarmStream.ts')), false);
 });

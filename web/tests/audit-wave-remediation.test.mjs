@@ -93,11 +93,14 @@ const bundleTargets = [
   ['progress', 'src/lib/progress.ts', false],
   ['webmcp', 'src/lib/webmcp.ts', false],
   ['router', 'src/router.tsx', true],
-  ['useSwarmStream', 'src/hooks/useSwarmStream.ts', true],
   ['FindingDrawer', 'src/components/FindingDrawer.tsx', true],
   ['ContributorProfileView', 'src/components/ContributorProfileView.tsx', true],
   ['ReleasesPage', 'src/pages/ReleasesPage.tsx', true],
-  ['ProjectVisuals', 'src/components/ProjectVisuals.tsx', true],
+  ['p6Helpers', 'src/components/visuals/p6Helpers.ts', false],
+  ['p7Helpers', 'src/components/visuals/p7Helpers.ts', false],
+  ['p8Helpers', 'src/components/visuals/p8Helpers.ts', false],
+  ['p9Helpers', 'src/components/visuals/p9Helpers.ts', false],
+  ['p10Helpers', 'src/components/visuals/p10Helpers.ts', false],
   ['App', 'src/App.tsx', true],
 ];
 
@@ -132,15 +135,28 @@ test.after(() => {
    GROUP 1 & 2: vite.config.ts & package.json
    ============================================================================ */
 
-test('G1-G2: vite.config.ts scopes /.well-known proxies (never shadows security.txt), adds SEO/v1 proxies, and package.json sets Node >=22.12 + test script', () => {
-  const viteSrc = readWeb('vite.config.ts');
+test('G1-G2: vite.config.ts scopes /.well-known proxies (never shadows security.txt), adds SEO/v1 proxies via single HUB_TARGET, and package.json sets Node >=22.12 + test script', async () => {
+  const { loadWebModule } = await import('./helpers/renderHarness.mjs');
+  const viteMod = await loadWebModule('vite.config.ts');
+  const proxy = viteMod.buildHubProxy(viteMod.HUB_TARGET);
+
   // Must NOT proxy bare '/.well-known' which shadows web/public/.well-known/security.txt
-  assert.doesNotMatch(viteSrc, /'\/\.well-known'\s*:/);
-  assert.match(viteSrc, /'\/\.well-known\/crowdsourcecompute\.json'\s*:/);
-  assert.match(viteSrc, /'\/v1'\s*:/);
-  assert.match(viteSrc, /'\/llms-full\.txt'\s*:/);
-  assert.match(viteSrc, /'\/robots\.txt'\s*:/);
-  assert.match(viteSrc, /'\/sitemap\.xml'\s*:/);
+  assert.equal('/.well-known' in proxy, false);
+  for (const route of [
+    '/.well-known/crowdsourcecompute.json',
+    '/v1',
+    '/llms-full.txt',
+    '/robots.txt',
+    '/sitemap.xml',
+  ]) {
+    assert.ok(route in proxy, `Expected proxy entry for ${route}`);
+    assert.equal(proxy[route].target, viteMod.HUB_TARGET);
+    assert.equal(proxy[route].changeOrigin, true);
+  }
+  // Ensure target literal is not repeated across 20 keys (B-PERF-8)
+  const viteSrc = readWeb('vite.config.ts');
+  const literalHits = viteSrc.match(/http:\/\/127\.0\.0\.1:8000/g) ?? [];
+  assert.equal(literalHits.length, 1, 'Expected http://127.0.0.1:8000 to appear only once in HUB_TARGET');
 
   const pkg = JSON.parse(readWeb('package.json'));
   assert.equal(pkg.engines?.node, '>=22.12.0');
@@ -271,27 +287,32 @@ test('G3: computePollLiveStatus & isSwarmSnapshotFresher enforce honest live sta
 
 test('G4: ProjectVisuals routes P1 explicitly to BudgetAuditVisualizer and S1/R1/X1 to SourceDiscoveryVisualizer without P1 Police copy', () => {
   const visualsSrc = readWeb('src/components/ProjectVisuals.tsx');
-  // Explicit P1 dispatch and dedicated SourceDiscoveryVisualizer
+  // Explicit lazy P1 dispatch and dedicated SourceDiscoveryVisualizer
   assert.match(visualsSrc, /code === 'P1'/);
-  assert.match(visualsSrc, /function SourceDiscoveryVisualizer/);
-  // Extract SourceDiscoveryVisualizer body and ensure zero P1 police hardcoding
-  const start = visualsSrc.indexOf('function SourceDiscoveryVisualizer');
-  const end = visualsSrc.indexOf('function BudgetAuditVisualizer', start);
-  assert.ok(start > 0 && end > start, 'Expected SourceDiscoveryVisualizer before BudgetAuditVisualizer');
-  const s1Body = visualsSrc.slice(start, end);
+  assert.match(visualsSrc, /LazyBudgetAuditVisualizer/);
+  assert.match(visualsSrc, /LazySourceDiscoveryVisualizer/);
+  const s1Body = readWeb('src/components/visuals/SourceDiscoveryVisualizer.tsx');
   assert.doesNotMatch(s1Body, /MH 2055|Coverage by force category|20% variance threshold/i);
 
   // P9 scorecard explicitly notes share of selected checks, not exam-wide national rate
-  assert.match(visualsSrc, /Selected Checks/);
-  assert.match(visualsSrc, /not an exam-wide national disruption rate/i);
+  const p9Src = readWeb('src/components/visuals/AuditingGovernmentExamsVisualiser.tsx');
+  assert.match(p9Src, /Selected Checks/);
+  assert.match(p9Src, /not an exam-wide national disruption rate/i);
 
   // P6 empty state avoids empty smart quotes when ministryQuery is empty
-  assert.match(visualsSrc, /ministryQuery\.trim\(\)/);
-  assert.match(visualsSrc, /No ministries match the selected status filter\./);
+  const p6Src = readWeb('src/components/visuals/ParliamentsToDoListVisualizer.tsx');
+  assert.match(p6Src, /ministryQuery\.trim\(\)/);
+  assert.match(p6Src, /No ministries match the selected status filter\./);
 });
 
 test('G4: P10 state/Union cross-filter matches prefixed state:/ut: and Union rows, and W1/P6-P10 helpers tolerate malformed visual_summary payloads', () => {
-  const pv = mods.ProjectVisuals;
+  const pv = {
+    ...mods.p6Helpers,
+    ...mods.p7Helpers,
+    ...mods.p8Helpers,
+    ...mods.p9Helpers,
+    ...mods.p10Helpers,
+  };
 
   const courts = [
     { court_name: 'Allahabad HC', court_tier: 'high_court', state_ut: 'state:Uttar Pradesh', tasks: 10 },
@@ -808,9 +829,18 @@ test('G8: Accessibility fixes (LiveSwarmViewer, JoinModal, no nested interactive
   const calSrc = readWeb('src/components/FindingsCalendar.tsx');
   assert.doesNotMatch(calSrc, /role="grid"/);
 
-  const visualsSrc = readWeb('src/components/ProjectVisuals.tsx');
-  assert.doesNotMatch(visualsSrc, /<button[\s\S]{0,200}role="listitem"/);
-  assert.doesNotMatch(visualsSrc, /role="grid"/);
+  const visualsFiles = [
+    'src/components/ProjectVisuals.tsx',
+    ...fs
+      .readdirSync(path.join(webDir, 'src/components/visuals'))
+      .filter((f) => f.endsWith('.tsx'))
+      .map((f) => `src/components/visuals/${f}`),
+  ];
+  for (const rel of visualsFiles) {
+    const visualsSrc = readWeb(rel);
+    assert.doesNotMatch(visualsSrc, /<button[\s\S]{0,200}role="listitem"/, `Found button role=listitem in ${rel}`);
+    assert.doesNotMatch(visualsSrc, /role="grid"/, `Found role=grid in ${rel}`);
+  }
 
   // Verify WCAG AA contrast (>= 4.5:1) for .lsv-hub-count (--x-7ee081 on --x-181715) in light and dark mode
   const tokensCss = readWeb('src/styles/tokens.css');
@@ -972,7 +1002,7 @@ test('G9: utils.ts formatters handle UTC date-only, empty dates, negatives, Infi
   assert.equal(resolveReleaseAuditStage({ task_id: null, task_status: null }), null);
 });
 
-test('G9: theme-init.js handles stale chunk errors; useDialogFocus handles position:fixed; useSwarmStream handles all S1/R1 events and null JSON', () => {
+test('G9: theme-init.js handles stale chunk errors; useDialogFocus handles position:fixed; dead useSwarmStream removed (C-L5)', () => {
   const themeInit = readWeb('public/theme-init.js');
   assert.match(themeInit, /vite:preloadError/);
   assert.match(themeInit, /unhandledrejection/);
@@ -981,27 +1011,7 @@ test('G9: theme-init.js handles stale chunk errors; useDialogFocus handles posit
   assert.match(dialogSrc, /style\.position === 'fixed'/);
   assert.match(dialogSrc, /dialogPanels/);
 
-  const { SSE_EVENTS, sseEventToWhisper } = mods.useSwarmStream;
-  for (const evt of [
-    'source_discovery_verified',
-    'document_reading_verified',
-    'reading_routed_second_model',
-    'finding_flagged_for_review',
-    'sponsor_added',
-    'cleared',
-  ]) {
-    assert.ok(SSE_EVENTS.includes(evt), `Expected SSE_EVENTS to include ${evt}`);
-    const w = sseEventToWhisper({
-      type: evt,
-      data: { actor_name: 'AgentX', title: 'Item', domain: 'gov.in', mission_slug: 'test-mission', finding_id: 12 },
-      timestamp: '2026-04-01T10:00:00Z',
-    });
-    assert.ok(w && w.message.length > 0, `Expected sseEventToWhisper to produce message for ${evt}`);
-  }
-  const sseSrc = readWeb('src/hooks/useSwarmStream.ts');
-  assert.match(sseSrc, /parseSseJsonPayload/);
-  assert.match(sseSrc, /last_event_id/);
-  assert.match(sseSrc, /outcome:\s*'aborted'/);
+  assert.equal(fs.existsSync(path.join(webDir, 'src/hooks/useSwarmStream.ts')), false);
 
   // Verify deferred URL.revokeObjectURL in utils.ts
   const utilsSrc = readWeb('src/utils.ts');

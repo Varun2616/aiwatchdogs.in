@@ -129,9 +129,15 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
   return (
     <span
       className={`vote-buttons${busy ? ' is-busy' : ''}${error ? ' has-error' : ''}`}
+      role="group"
+      aria-label={`Reader votes: score ${score.toLocaleString('en-IN')}, ${summary}`}
       title={title}
       onClick={(e) => e.stopPropagation()}
-      onKeyDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.stopPropagation();
+        }
+      }}
     >
       <button
         type="button"
@@ -144,8 +150,11 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
       >
         <ThumbsUp size={13} aria-hidden="true" />
       </button>
-      <span className="vote-score tabular" aria-label={`Score ${score}: ${summary}`}>
+      <span className="vote-score tabular" aria-hidden="true">
         {score.toLocaleString('en-IN')}
+      </span>
+      <span className="sr-only">
+        {`Score ${score.toLocaleString('en-IN')}: ${summary}`}
       </span>
       <button
         type="button"
