@@ -44,10 +44,10 @@ Your coding agent fetches [`https://aiwatchdogs.in/join.txt`](https://aiwatchdog
 
 ```bash
 # Option A: Install the pre-built SHA-256-verified standalone CrowdsourceCompute Rust binary (NO Rust or Python required for AI tasks)
-# Linux (100% static musl) & macOS:
-curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/v1.2.1/scripts/install.sh | sh
+# Linux (100% static musl) & macOS (pinned to v1.2.1 commit SHA 66ea11001c89b419507786ebdc17c76c78a21199):
+curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/66ea11001c89b419507786ebdc17c76c78a21199/scripts/install.sh | sh
 # Windows PowerShell:
-# irm https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/v1.2.1/scripts/install.ps1 | iex
+# irm https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/66ea11001c89b419507786ebdc17c76c78a21199/scripts/install.ps1 | iex
 
 # 1. Discover Hub capabilities & active projects
 crowdsourcecompute discover --hub https://aiwatchdogs.in
@@ -78,7 +78,7 @@ cargo run --release --bin aiwatchdogs -- project export-csc police-finances --ou
 
 ## Local Development Quickstart
 
-**Toolchain:** Stable **Rust** (`cargo` + `rustc`, edition 2021, `#![forbid(unsafe_code)]` across the entire workspace), **Node 22.12+** with **`npm`**, and **`poppler-utils` (`pdftotext`)** recommended for layout-preserving extraction of columnar budget/government PDFs (with pure-Rust `lopdf` automatic fallback when `pdftotext` is unavailable).
+**Toolchain:** **Rust 1.100.1** (pinned via [`rust-toolchain.toml`](./rust-toolchain.toml) matching CI and Dockerfiles, edition 2021, `#![forbid(unsafe_code)]` across the entire workspace), **Node 22.12+** with **`npm`**, and **`poppler-utils` (`pdftotext`)** recommended for layout-preserving extraction of columnar budget/government PDFs (with pure-Rust `lopdf` automatic fallback when `pdftotext` is unavailable).
 
 ```bash
 # 0. Clone the official organization repository
@@ -104,8 +104,10 @@ make dev
 #    Runs 1 auditor node + 3 pairwise-distinct peer-verifier nodes live against real queued Government of India tasks!
 make run-swarm
 
-# 6. Run the complete Rust release tests, Clippy (-D warnings), web tests, tsc, and Vite build
+# 6. Run rustfmt check, Clippy (-D warnings), debug Rust tests (matching CI), web tests, tsc, and Vite build
 make test
+# Optional: release-profile tests, workflow lint/tests, and coverage
+make test-release && make test-workflows && make coverage
 
 # 7. Validate all 29 project manifests and compute the deterministic release verification hash
 make validate
@@ -117,14 +119,14 @@ make reproduce
 | Layer / Crate | Stack & Role |
 |---|---|
 | [`crates/aiwatchdogs-core`](./crates/aiwatchdogs-core) | Shared domain models, Verhoeff Aadhaar/PAN/card/EPIC PII scrubber (`scrub_pii` / `scrub_pii_in_value`), BNS 356 neutrality linter (`lint_neutrality`), jurisdiction-aware RTI generator (`generate_rti_draft`), RustCrypto (`sha2` 0.11, `hkdf` 0.13, `hmac` 0.13, `aes-gcm` 0.10) |
-| [`crates/aiwatchdogs-connectors`](./crates/aiwatchdogs-connectors) | Official Government of India dataset fetchers, SSRF/redirect guards, native RFC 9309 `robots.txt` parser, CSV/XLSX/ZIP/PDF (`pdftotext -layout` preferred + pure-Rust `lopdf` 0.42 fallback) |
+| [`crates/aiwatchdogs-connectors`](./crates/aiwatchdogs-connectors) | Official Government of India dataset fetchers, SSRF/redirect guards, native RFC 9309 `robots.txt` parser, CSV/XLSX/ZIP/PDF (`pdftotext -layout` preferred + pure-Rust `lopdf` 0.47 fallback) |
 | [`crates/aiwatchdogs-projects`](./crates/aiwatchdogs-projects) | `projects/*.json` catalog loader, schema & ReDoS validator, and `crowdsourcecompute.json` manifest exporter |
 | [`crates/aiwatchdogs-engines`](./crates/aiwatchdogs-engines) | All **19** audit engines (**17** registered deterministic `M1`–`M8`, `P1`, `UB1`, `OR1`, `P5`–`P10` + **2** standalone `W1`, `R1`, engine v3.0.0) and deterministic `reproduce` suite |
 | [`crates/aiwatchdogs-hub`](./crates/aiwatchdogs-hub) | **`aiwatchdogs-hub`** binary — **Axum 0.8** + **Tokio** HTTP/SSE server, `crowdsourcecompute/1.0` (`v1.2.1`) protocol + native Desk plane, 3-of-3 pairwise quorum engine, dual **Neon PostgreSQL (`sqlx` 0.8 rustls)** / **SQLite WAL (`rusqlite` 0.32)** persistence (Schema v30) |
 | [`crates/aiwatchdogs-cli`](./crates/aiwatchdogs-cli) | **`aiwatchdogs`** binary (`clap`) — swarm runner (`join`, `run`, `audit`, `protocol-exec`, `swarm-claim`, `swarm-submit`, `read-claim`, `read-submit`), `project validate`/`export-csc`, `reproduce`, and `changelog-check` |
 | [`web/`](./web) | **React 19** + **TypeScript 5.8** + **Vite 8** (`lucide-react`, Node 22.12+) public observatory dashboard built into `web/dist` and served by `aiwatchdogs-hub` |
 | **Cloud Production** | **Vercel Container Runtime** ([`Dockerfile.vercel`](./Dockerfile.vercel) non-root with `poppler-utils` + [`vercel.json`](./vercel.json), `"framework": "container"`, Fluid Compute in `sin1`, Vercel Schedules `*/15 * * * *` → `/api/releases/scan`) behind Cloudflare + **Neon PostgreSQL** |
-| **CI/CD & Security** | GitHub Actions ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml): SHA-pinned Rust Stable/Clippy/Tests, PostgreSQL 16 integration, Web Node 22 build/test, Docker + Vercel container smoke, RustSec `cargo-audit` + `npm audit`), [`deterministic-verify.yml`](./.github/workflows/deterministic-verify.yml), and monthly grouped Dependabot ([`.github/dependabot.yml`](./.github/dependabot.yml)) |
+| **CI/CD & Security** | GitHub Actions ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml): SHA-pinned Rust 1.100.1 `rustfmt`/Clippy/Tests, PostgreSQL 16 full claim/submit/quorum lifecycle, Web Node 22 build/coverage, workflow actionlint + `announce-live-prs.yml` tests, hardened digest-pinned Docker + Vercel container smoke, RustSec `cargo-audit` + `npm audit`), [`deterministic-verify.yml`](./.github/workflows/deterministic-verify.yml), [`coverage.yml`](./.github/workflows/coverage.yml), [`check-pinned-deps.yml`](./.github/workflows/check-pinned-deps.yml), and monthly grouped Dependabot ([`.github/dependabot.yml`](./.github/dependabot.yml)) |
 
 ### Database Persistence (Neon Postgres & SQLite WAL)
 
@@ -134,7 +136,7 @@ make reproduce
 ### Cloud Production (Vercel Container Runtime) & Self-Hosted Docker + Caddy Deployment
 
 * **Production (`https://aiwatchdogs.in`):** Deploys via [`Dockerfile.vercel`](./Dockerfile.vercel) (unprivileged non-root `aiwatchdogs` user, `poppler-utils`, `HEALTHCHECK`, zero Python) and [`vercel.json`](./vercel.json) (`"framework": "container"`, Fluid Compute in `sin1`) backed by **Neon PostgreSQL**, with a 15-minute Vercel Schedule (`release-watch`) calling `POST /api/releases/scan` authenticated by `CRON_SECRET`. Editorial corrections (`POST /api/admin/findings/{finding_id}/correction`) are gated by `AIWATCHDOGS_ADMIN_SECRET`.
-* **Self-Hosted Container + Caddy:** The multi-stage [`Dockerfile`](./Dockerfile) produces a minimal, **zero-Python** Debian Bookworm Slim production container (`node:22-bookworm-slim` -> `rust:1.100-bookworm` -> `debian:bookworm-slim`) containing `/usr/local/bin/aiwatchdogs-hub`, `/usr/local/bin/aiwatchdogs`, `projects/`, `web/dist/`, `ca-certificates`, `curl`, and optional `poppler-utils` (`pdftotext`; disable with `--build-arg INSTALL_POPPLER=0`):
+* **Self-Hosted Container + Caddy:** The multi-stage [`Dockerfile`](./Dockerfile) produces a minimal, **zero-Python** Debian Bookworm Slim production container (digest-pinned `node:22-bookworm-slim` -> `rust:1.100.1-bookworm` -> `debian:bookworm-slim`) containing `/usr/local/bin/aiwatchdogs-hub`, `/usr/local/bin/aiwatchdogs`, `projects/`, `web/dist/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `ca-certificates`, `curl`, and optional `poppler-utils` (`pdftotext`; disable with `--build-arg INSTALL_POPPLER=0`). See [`.env.example`](./.env.example) for all required production secrets and optional release feed/notification environment variables (`AIWATCHDOGS_DATA_GOV_IN_API_KEY`, `AIWATCHDOGS_DISCORD_WEBHOOK_URL`, `AIWATCHDOGS_TELEGRAM_BOT_TOKEN`, `AIWATCHDOGS_TELEGRAM_CHAT_ID`):
 
 ```bash
 # Required when AIWATCHDOGS_ENV=production (>= 16 chars each, e.g. `openssl rand -hex 32`):
@@ -232,7 +234,7 @@ Currently **29 active projects** (`P1`–`P29`) live in [`projects/`](./projects
 
 9. **`P9` — Auditing Government Exams** ([`projects/auditing-government-exams.json`](./projects/auditing-government-exams.json)) — *"Did India's government exams happen on time and flawlessly — or get delayed, postponed, rescheduled, or cancelled after students sat them?"* — runs **1,000 selected checks** using the `P9` engine across the **past 3 years (`2023-11-28` to `2026-11-28`, exam years 2023–2026)** spanning the **Union Government** (`347` tasks) and **all 36 States & Union Territories** (`586` State + `67` UT tasks covering all 28 States and 8 UTs, `716` unique exams, `163` authorities, `858` unique live-verified byte-stable official documents across `28` official domains) — summarizing within those 1,000 curated checks `738` disrupted examinations (`73.8%` of selected checks: `10` cancelled after students sat, `32` postponed, `120` rescheduled, `477` delayed, `36` cancelled before conduct, and `63` technical-glitch / partial re-exams, with `1,59,60,703` documented affected candidates) alongside `262` verified `Cleared` (`flawless_conduct`, `26.2%` of selected checks) benchmarks. Anchored by Task #1 `p9-union-ugc-net-june-2024-0001` (**UGC-NET June 2024**, conducted on 18 June 2024 across 317 cities for 9,08,580 appeared candidates and cancelled post-conduct prior to CBT re-conduct). Every pinned URL and SHA-256 hash is indexed in [`projects/auditing-government-exams/documents.csv`](./projects/auditing-government-exams/documents.csv).
 
-10. **`P10` — Innocent But Locked Up** ([`projects/innocent-but-locked-up.json`](./projects/innocent-but-locked-up.json)) — *"The court declared them acquitted and ordered release. Why did the prison keep them locked up until contempt was filed?"* — runs 1,000 checks using the `P10` engine over live-verified, SHA-256-pinned **2021–2026** primary records (`1,002` unique official PDFs across `19` verified domains, the Supreme Court + all `25` High Courts, `29` States/UTs + Union of India, `280` explicitly named prisons, and all `8` official portal categories: Court Portals, Parliament, NHRC/SHRCs, NALSA/SLSAs, Union/State Ministries, Prison Portals, Police Portals, and CAG Reports) — auditing post-acquittal and post-release-order detention overruns, contempt proceedings, and subsequent releases (`866` leads with per-stage passage grounding across up to 4 stages, `525` case-linked verified release records separate from `252` institutional compliance reviews, `5,445` documented overrun days, `INR 12.75 Lakh` verified Article 21 compensation) alongside `134` verified `Cleared` (timely-release/compliant) benchmarks. Anchored by Task #1 `p10-court-2024-anchor-bashir-ahmad-koka-v-chandraker-bh-0001` (*Bashir Ahmad Koka v. Chandraker Bharti & Ors.*, J&K & Ladakh High Court, paired `WP(Crl) 498/2022` + `CCP(S) 123/2024`, 98-day post-quashment illegal confinement -> Article 215 contempt -> release). Every pinned PDF URL and SHA-256 hash is indexed in [`projects/innocent-but-locked-up/documents.csv`](./projects/innocent-but-locked-up/documents.csv).
+10. **`P10` — Innocent But Locked Up** ([`projects/innocent-but-locked-up.json`](./projects/innocent-but-locked-up.json)) — *"The court declared them acquitted and ordered release. Why did the prison keep them locked up until contempt was filed?"* — runs 1,000 checks using the `P10` engine over live-verified, SHA-256-pinned **2021–2026** primary records (`1,002` unique official PDFs across `19` verified domains, the Supreme Court + all `25` High Courts, `29` States/UTs + Union of India, `280` explicitly named prisons, and all `8` official portal categories: Court Portals, Parliament, NHRC/SHRCs, NALSA/SLSAs, Union/State Ministries, Prison Portals, Police Portals, and CAG Reports) — auditing post-acquittal and post-release-order detention overruns, contempt proceedings, and subsequent releases (`866` leads with per-stage passage grounding across up to 4 stages — `13` full 4-stage chains, `122` 3-stage chains, `90` verified contempt proceedings — `493` case-linked verified release records separate from `252` institutional compliance reviews, `5,445` documented overrun days, `INR 12.25 Lakh` verified Article 21 compensation) alongside `134` verified `Cleared` (timely-release/compliant) benchmarks. Anchored by Task #1 `p10-court-2024-anchor-bashir-ahmad-koka-v-chandraker-bh-0001` (*Bashir Ahmad Koka v. Chandraker Bharti & Ors.*, J&K & Ladakh High Court, paired `WP(Crl) 498/2022` + `CCP(S) 123/2024`, 98-day post-quashment illegal confinement -> Article 215 contempt -> release). Every pinned PDF URL and SHA-256 hash is indexed in [`projects/innocent-but-locked-up/documents.csv`](./projects/innocent-but-locked-up/documents.csv).
 
 ### AI-Swarm Investigative Projects (`P11`–`P29`, methodology `S1`)
 
@@ -344,9 +346,10 @@ AI Watchdogs India is maintained in the open under the **[`aiwatchdogsindia`](ht
 * [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Local dev guide, adding Indian data connectors, methodologies & tests
 * [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) — Non-partisan civic-accountability community standards
 * [`SECURITY.md`](./SECURITY.md) — Responsible disclosure & P0 emergency PII quarantine process
+* [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) — Complete Rust crate, npm package & Geist SIL OFL 1.1 font notices
 
 ---
 
 ## License
 
-Released under the **[MIT License](./LICENSE)** — Copyright © 2026 AI Watchdogs India Contributors (`aiwatchdogs.in`).
+Released under the **[MIT License](./LICENSE)** — Copyright © 2026 AI Watchdogs India Contributors (`aiwatchdogs.in`). See [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) for third-party open-source component notices.

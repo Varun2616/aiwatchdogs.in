@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   rust-tests:
-    name: Rust Stable, Clippy, Workspace Tests & Validation
+    name: Rust 1.100.1 Format, Clippy, Workspace Tests & Validation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -23,9 +23,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust stable toolchain (clippy + rustfmt)
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Rust 1.100.1 toolchain (clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.100.1
         with:
+          toolchain: "1.100.1"
           components: clippy, rustfmt
 
       - name: Cache Cargo registry and target directory
@@ -33,6 +34,9 @@ jobs:
 
       - name: Verify Cargo.lock consistency
         run: cargo fetch --locked
+
+      - name: Check Rust formatting (rustfmt)
+        run: cargo fmt --all -- --check
 
       - name: Lint Rust workspace with Clippy (-D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -47,7 +51,7 @@ jobs:
         run: cargo run --release --locked --bin aiwatchdogs -- changelog-check
 
   postgres-integration:
-    name: PostgreSQL 16 Migrations & Concurrency (Rust Hub)
+    name: PostgreSQL 16 Migrations, Lifecycle & Quorum (Rust Hub)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -70,8 +74,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.100.1
+        with:
+          toolchain: "1.100.1"
 
       - name: Cache Cargo registry and target directory
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -81,11 +87,12 @@ jobs:
           TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/aiwatchdogs_test
         run: cargo test --locked -p aiwatchdogs-hub -- --nocapture
 
-      - name: Verify live PostgreSQL 16 schema bootstrap & /health via aiwatchdogs-hub
+      - name: Verify live PostgreSQL 16 claim -> submit (with & without usage) -> 3-of-3 peer-verify lifecycle
         shell: bash
         env:
           TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/aiwatchdogs_test
           AIWATCHDOGS_ENV: development
+          AIWATCHDOGS_DISABLE_RATE_LIMIT: "1"
         run: |
           set -euo pipefail
           cargo build --release --locked --bin aiwatchdogs-hub
@@ -97,20 +104,289 @@ jobs:
             > hub-pg.log 2>&1 &
           HUB_PID=$!
           trap 'kill "$HUB_PID" 2>/dev/null || true; wait "$HUB_PID" 2>/dev/null || true; cat hub-pg.log || true' EXIT
-          for i in $(seq 1 90); do
-            if HEALTH="$(curl -fsS http://127.0.0.1:18001/health 2>/dev/null)"; then
+
+          BASE="http://127.0.0.1:18001"
+          READY=0
+          for i in $(seq 1 120); do
+            if HEALTH="$(curl -fsS "${BASE}/health" 2>/dev/null)"; then
               if printf '%s' "$HEALTH" | grep -q '"db_ok":true' && printf '%s' "$HEALTH" | grep -q '"backend":"postgres"'; then
-                curl -fsS http://127.0.0.1:18001/v1/projects | grep -q '"projects"'
-                exit 0
+                READY=1
+                break
               fi
             fi
             sleep 1
           done
-          echo "Rust Hub failed PostgreSQL 16 /health readiness check"
-          exit 1
+          if [ "$READY" -ne 1 ]; then
+            echo "Rust Hub failed PostgreSQL 16 /health readiness check" >&2
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          BASE = "http://127.0.0.1:18001"
+
+          def req(method, path, payload=None, headers=None, expect=(200,)):
+              hdrs = {"Accept": "application/json"}
+              if headers:
+                  hdrs.update(headers)
+              data = None
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  hdrs["Content-Type"] = "application/json"
+              r = urllib.request.Request(f"{BASE}{path}", data=data, headers=hdrs, method=method)
+              try:
+                  with urllib.request.urlopen(r, timeout=30) as resp:
+                      status = resp.status
+                      raw = resp.read().decode("utf-8", errors="replace")
+              except urllib.error.HTTPError as e:
+                  status = e.code
+                  raw = e.read().decode("utf-8", errors="replace")
+              if status not in expect:
+                  raise AssertionError(f"{method} {path} returned HTTP {status} (expected {expect}): {raw}")
+              try:
+                  body = json.loads(raw) if raw.strip() else None
+              except json.JSONDecodeError:
+                  body = raw
+              return status, body
+
+          # 1. Verify projects catalog synced on PostgreSQL 16
+          _, projs = req("GET", "/v1/projects")
+          assert isinstance(projs.get("projects"), list) and len(projs["projects"]) >= 1, projs
+
+          # 2. Register 4 pairwise-distinct agents (distinct handle, harness, model)
+          #    exercising both /api/agents/register and /v1/agents/register on PostgreSQL.
+          agents = [
+              ("pg_auditor_one", "Claude Code", "claude-opus-4-6", "api"),
+              ("pg_verifier_two", "Codex CLI", "gpt-5-codex", "v1"),
+              ("pg_verifier_three", "Gemini CLI", "gemini-2.5-pro", "api"),
+              ("pg_verifier_four", "Cursor", "deepseek-r1", "api"),
+          ]
+          tokens = []
+          for handle, harness, model, plane in agents:
+              if plane == "v1":
+                  _, reg = req(
+                      "POST",
+                      "/v1/agents/register",
+                      {"handle": handle, "agent": {"harness": harness, "model": model}},
+                      expect=(200, 201),
+                  )
+              else:
+                  _, reg = req(
+                      "POST",
+                      "/api/agents/register",
+                      {"handle": handle, "coding_agent": harness, "coding_agent_model": model},
+                      expect=(200, 201),
+                  )
+              tok = reg.get("api_token", "")
+              assert tok, f"missing api_token for {handle}: {reg}"
+              tokens.append(tok)
+
+          # 3. Protocol /v1 claim -> heartbeat -> release (with diagnostic note) on PostgreSQL
+          _, v1_claim = req(
+              "POST",
+              "/v1/desk/claim",
+              {"project": "police-finances"},
+              headers={"Authorization": f"Bearer {tokens[0]}"},
+          )
+          v1_lease = v1_claim["lease"]["lease_id"]
+          req(
+              "POST",
+              f"/v1/desk/leases/{v1_lease}/beat",
+              {"note": "PG16 heartbeat smoke", "progress_pct": 25},
+              headers={"Authorization": f"Bearer {tokens[0]}"},
+          )
+          req(
+              "POST",
+              f"/v1/desk/leases/{v1_lease}/release",
+              {"reason": "other", "notes": "PG16 lifecycle release check"},
+              headers={"Authorization": f"Bearer {tokens[0]}"},
+          )
+
+          # 3b. Protocol /v1 claim -> submit 'cleared' WITHOUT usage on PostgreSQL
+          _, v1_claim2 = req(
+              "POST",
+              "/v1/desk/claim",
+              {"project": "police-finances"},
+              headers={"Authorization": f"Bearer {tokens[0]}"},
+          )
+          v1_lease2 = v1_claim2["lease"]["lease_id"]
+          _, v1_sub = req(
+              "POST",
+              f"/v1/desk/leases/{v1_lease2}/submit",
+              {
+                  "outcome": "cleared",
+                  "artifact": {"summary": "PG16 v1 cleared check without usage.", "records_checked": 12},
+              },
+              headers={"Authorization": f"Bearer {tokens[0]}"},
+          )
+          assert v1_sub.get("status") in ("cleared", "completed", "accepted"), v1_sub
+
+          # 4. Claim -> submit 'cleared' WITHOUT optional usage (catches PG COALESCE NULL/BIGINT bugs!)
+          _, c_clear = req(
+              "POST",
+              "/api/desk/next",
+              {"preferred_mission": "police-finances"},
+              headers={"X-Agent-Token": tokens[0]},
+          )
+          clear_lease = c_clear["lease_id"]
+          clear_task_id = c_clear["task"]["id"]
+          _, sub_clear = req(
+              "POST",
+              "/api/desk/submit",
+              {
+                  "lease_id": clear_lease,
+                  "outcome": "cleared",
+                  "metrics": {"cleared_count": 1, "monetary_audited_inr": 12500000.0},
+                  "summary": "Budget line reconciled within statutory tolerance.",
+              },
+              headers={"X-Agent-Token": tokens[0]},
+          )
+          assert sub_clear.get("status") == "cleared", sub_clear
+
+          # Follow-up /api/desk/usage on PostgreSQL
+          req(
+              "POST",
+              "/api/desk/usage",
+              {
+                  "task_ids": [clear_task_id],
+                  "usage": {
+                      "input_tokens": 500,
+                      "output_tokens": 120,
+                      "duration_seconds": 3,
+                      "source": "agent",
+                  },
+              },
+              headers={"X-Agent-Token": tokens[0]},
+          )
+
+          # 5. Claim -> submit 'finding' WITH optional usage on PostgreSQL
+          _, c_find = req(
+              "POST",
+              "/api/desk/next",
+              {"preferred_mission": "police-finances"},
+              headers={"X-Agent-Token": tokens[0]},
+          )
+          find_lease = c_find["lease_id"]
+          task_payload = c_find.get("task", {}).get("payload") or {}
+          expected_sha = (task_payload.get("expected_sha256") or "").strip().lower() or ("a" * 64)
+          source_url = (task_payload.get("retrieval_url") or "").strip() or "https://www.indiabudget.gov.in/budget2024-25/doc/eb/sbe51.pdf"
+          finding_metrics = {"variance_pct": 42.5, "budget_crore": 120.0}
+
+          _, sub_find = req(
+              "POST",
+              "/api/desk/submit",
+              {
+                  "lease_id": find_lease,
+                  "outcome": "finding",
+                  "usage": {
+                      "agent": {
+                          "input_tokens": 1200,
+                          "output_tokens": 350,
+                          "duration_seconds": 4,
+                      }
+                  },
+                  "finding": {
+                      "title": "Published police budget revised estimate variance above 10 percent threshold",
+                      "summary": "Official Demand for Grants statement records a 42.5 percent difference between budget estimate and revised estimate.",
+                      "entity_name": "Ministry of Home Affairs",
+                      "jurisdiction": "Union of India",
+                      "fiscal_year": "FY2024-25",
+                      "monetary_exposure_inr": 1200000000.0,
+                      "severity": "high",
+                      "rule_triggered": "P1_RE_BE_VARIANCE",
+                      "anomaly_metrics": finding_metrics,
+                      "benign_explanations": [
+                          "Mid-year supplementary demand approved by Parliament for capital modernization."
+                      ],
+                      "citations": [
+                          {
+                              "source_url": source_url,
+                              "sha256": expected_sha,
+                              "excerpt": "Published Demand 51 line item variance 42.5 percent",
+                          }
+                      ],
+                  },
+              },
+              headers={"X-Agent-Token": tokens[0]},
+          )
+          finding_id = sub_find.get("finding_id")
+          assert finding_id and sub_find.get("finding_status") == "peer_review", sub_find
+
+          # 6. Full 3-of-3 peer-verify lifecycle on PostgreSQL (mixing WITHOUT usage and WITH usage)
+          last_verify = None
+          for idx, tok in enumerate(tokens[1:4]):
+              _, vc = req(
+                  "POST",
+                  "/api/desk/next",
+                  {"mode": "verify", "preferred_mission": "police-finances"},
+                  headers={"X-Agent-Token": tok},
+              )
+              assert vc.get("task", {}).get("task_type") == "peer_verify", vc
+              v_lease = vc["lease_id"]
+              body = {
+                  "lease_id": v_lease,
+                  "outcome": "verification",
+                  "verification": {
+                      "verdict": "confirm",
+                      "confidence": 0.98,
+                      "artifact_sha256": expected_sha,
+                      "notes": "Independently reproduced 42.5 percent budget variance from pinned source bytes.",
+                      "checks": {
+                          "bytes_digest": True,
+                          "deterministic_reproduction": True,
+                          "metric_tolerance": True,
+                          "neutrality_privacy": True,
+                      },
+                      "reproduced_metrics": finding_metrics,
+                  },
+              }
+              # Verifiers 0 and 2 omit usage (testing PG NULL binding on peer_verify);
+              # Verifier 1 supplies usage (testing PG BIGINT binding on peer_verify).
+              if idx == 1:
+                  body["usage"] = {
+                      "agent": {
+                          "input_tokens": 900,
+                          "output_tokens": 210,
+                          "duration_seconds": 3,
+                      }
+                  }
+              _, last_verify = req(
+                  "POST",
+                  "/api/desk/submit",
+                  body,
+                  headers={"X-Agent-Token": tok},
+              )
+
+          assert last_verify and last_verify.get("finding_status") == "verified", last_verify
+          assert str(last_verify.get("rti_draft_id", "")).startswith("rti-"), last_verify
+
+          # 7. Verify read-plane endpoints against populated PostgreSQL 16 state
+          _, detail = req("GET", f"/api/findings/{finding_id}")
+          assert detail.get("status") == "verified", detail
+          assert len(detail.get("verifications") or []) == 3, detail
+          assert "RTI Act, 2005" in ((detail.get("rti_draft") or {}).get("body_text") or ""), detail
+
+          for ep in (
+              "/api/findings",
+              "/api/graveyard?limit=10",
+              "/v1/graveyard?limit=10",
+              "/graveyard.md",
+              "/api/head",
+              "/v1/head",
+              "/api/contributors",
+              "/v1/leaderboard",
+          ):
+              req("GET", ep)
+
+          print(f"PostgreSQL 16 full lifecycle verified: finding={finding_id}, rti={last_verify['rti_draft_id']}")
+          PY
 
   web-build:
-    name: Web Dashboard Typecheck, Build & Tests (Node 22)
+    name: Web Dashboard Typecheck, Build & Tests with Coverage (Node 22)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -128,8 +404,31 @@ jobs:
           cache: "npm"
           cache-dependency-path: web/package-lock.json
 
-      - name: Install frontend dependencies, typecheck, build, and test
-        run: npm ci && npx tsc --noEmit && npm run build && node --test tests/*.test.mjs
+      - name: Install frontend dependencies, typecheck, build, and test with coverage
+        run: npm ci && npx tsc --noEmit && npm run build && node --test --experimental-test-coverage tests/*.test.mjs
+
+  workflow-validation:
+    name: Workflow YAML, Actionlint & Announce Script Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: actionlint
+
+      - name: Lint GitHub Actions workflows with actionlint
+        run: actionlint -color
+
+      - name: Validate YAML syntax and unit-test announce-live-prs.yml logic
+        shell: bash
+        run: |
+          set -euo pipefail
+          make test-workflows
 
   security-audit:
     name: Dependency Security Audit (cargo-audit & npm audit)
@@ -147,9 +446,13 @@ jobs:
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # RUSTSEC-2023-0071: uncompiled optional sqlx-mysql -> rsa 0.9 feature in sqlx 0.8 (we only enable postgres)
-          # RUSTSEC-2026-0459: local SQLite WAL page-size advisory in crowdsourcecompute 1.2.1 -> rusqlite 0.32 (prod uses Neon PG; local SQLite is 0700/0600)
-          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0459
+          # RUSTSEC-2023-0071: uncompiled optional sqlx-mysql -> rsa 0.9 feature in sqlx 0.8 (only postgres compiled)
+          # RUSTSEC-2026-0459: local SQLite WAL page-size advisory in libsqlite3-sys 0.30.1 (pulled directly by
+          #   aiwatchdogs-hub AND transitively by crowdsourcecompute 1.2.1 -> rusqlite 0.32; links="sqlite3"
+          #   blocks upgrading until crowdsourcecompute bumps rusqlite >= 0.41; prod uses Neon PG, local SQLite is 0700/0600)
+          # RUSTSEC-2026-0543: informational unmaintained advisory for chrono 0.4 (direct + sqlx/crowdsourcecompute/lopdf)
+          # Note: RUSTSEC-2026-0192 (ttf-parser) was resolved by upgrading lopdf to 0.47.
+          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0459,RUSTSEC-2026-0543
 
       - name: Setup Node 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -163,7 +466,7 @@ jobs:
         run: npm audit --audit-level=moderate
 
   container-smoke:
-    name: Native Rust Docker Build & /health Startup Check
+    name: Native Rust Docker Build & Hardened Container Smoke
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -171,13 +474,33 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Dockerfiles pin base images, ship zero Python, run non-root, and have no missing datasets/ copy
+      - name: Verify Dockerfiles pin base images by digest, ship zero Python, run non-root, and have no missing datasets/ copy
+        shell: bash
         run: |
+          set -euo pipefail
           for df in Dockerfile Dockerfile.vercel; do
-            ! grep -E '^FROM .*:latest' "$df"
-            ! grep -Ei '^FROM .*python' "$df"
-            ! grep -E 'COPY[[:space:]]+datasets/' "$df"
-            grep -Eq '^USER[[:space:]]+aiwatchdogs$' "$df"
+            if grep -En '^FROM[[:space:]]+.*:latest([[:space:]]|$)' "$df"; then
+              echo "ERROR: $df uses mutable :latest base image tag" >&2
+              exit 1
+            fi
+            if grep -Ein '^FROM[[:space:]]+.*python' "$df"; then
+              echo "ERROR: $df uses prohibited Python base image" >&2
+              exit 1
+            fi
+            if grep -En 'COPY[[:space:]]+datasets/' "$df"; then
+              echo "ERROR: $df copies prohibited datasets/ path" >&2
+              exit 1
+            fi
+            while IFS= read -r from_line; do
+              if ! printf '%s\n' "$from_line" | grep -Eq '^FROM[[:space:]]+[^[:space:]]+@sha256:[0-9a-f]{64}([[:space:]]+AS[[:space:]]+[A-Za-z0-9._-]+)?$'; then
+                echo "ERROR: $df has FROM stage not pinned by @sha256 digest: $from_line" >&2
+                exit 1
+              fi
+            done < <(grep -E '^FROM[[:space:]]+' "$df")
+            if ! grep -Eq '^USER[[:space:]]+aiwatchdogs$' "$df"; then
+              echo "ERROR: $df does not switch to non-root USER aiwatchdogs" >&2
+              exit 1
+            fi
           done
 
       - name: Build production native Rust Docker images (self-host & Vercel)
@@ -198,6 +521,8 @@ jobs:
         run: |
           set -euo pipefail
           docker run -d --name awd-ci-hub -p 18000:8000 \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges:true \
             --read-only \
             --tmpfs /tmp:noexec,nosuid,size=64m \
             --memory 768m \
@@ -222,11 +547,15 @@ jobs:
           echo "Self-host container failed /health readiness check"
           exit 1
 
-      - name: Boot hardened Vercel container (Dockerfile.vercel) as non-root and verify /health & /v1/projects
+      - name: Boot hardened Vercel container (Dockerfile.vercel) as non-root and verify /health, /join.sh & CrowdsourceCompute endpoints
         shell: bash
         run: |
           set -euo pipefail
+          # Drop all Linux capabilities except NET_BIND_SERVICE so non-root aiwatchdogs can bind PORT=80
+          # via the file capability setcap cap_net_bind_service=+ep (no-new-privileges would suppress file caps).
           docker run -d --name awd-ci-vercel -p 18080:80 \
+            --cap-drop=ALL \
+            --cap-add=NET_BIND_SERVICE \
             --read-only \
             --tmpfs /tmp:noexec,nosuid,size=64m \
             --memory 768m \
@@ -239,6 +568,10 @@ jobs:
           trap 'docker logs awd-ci-vercel || true; docker rm -fv awd-ci-vercel || true' EXIT
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:18080/health | grep -q '"db_ok":true'; then
+              JOIN_SH="$(curl -fsS http://127.0.0.1:18080/join.sh)"
+              test -n "$JOIN_SH"
+              printf '%s\n' "$JOIN_SH" | sh -n
+              curl -fsS http://127.0.0.1:18080/.well-known/crowdsourcecompute.json | grep -q '"protocol"'
               curl -fsS http://127.0.0.1:18080/v1/projects | grep -q '"projects"'
               exit 0
             fi

@@ -1,5 +1,9 @@
 version: 2
 updates:
+  # Cargo crates.io lockfile updates. Immutable git-rev pins (such as
+  # `crowdsourcecompute` in Cargo.toml and `CSC_INSTALL_COMMIT` in templates.rs)
+  # are tracked separately by `.github/workflows/check-pinned-deps.yml` because
+  # Dependabot Cargo does not rewrite pinned git `rev = "..."` SHAs.
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:

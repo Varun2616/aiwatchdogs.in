@@ -12,10 +12,10 @@ Before contributing, please read:
 ## 1. Local Development Setup
 
 ### Prerequisites
-* **Stable Rust toolchain** (`rustc` + `cargo`, tested on **Rust 1.100+**, `#![forbid(unsafe_code)]` across all crates).
+* **Pinned Rust toolchain** (`rust-toolchain.toml` pins **Rust 1.100.1** with `clippy` and `rustfmt`, matching CI and `Dockerfile` / `Dockerfile.vercel`; `#![forbid(unsafe_code)]` across all crates).
 * **Node.js 22.12+** (tested on **Node 22/26**) and **`npm`** — *do not use `pnpm`, `yarn`, or `bun`.*
 * **Recommended:** `poppler-utils` (`pdftotext`) for layout-preserving extraction of columnar budget and government PDFs (pure-Rust `lopdf` is built in as a fallback).
-* **Optional:** Docker + Docker Compose for container verification; PostgreSQL 16 (for testing production migrations/concurrency); an opt-in frontier cloud API key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY`) if testing optional editorial interpretation.
+* **Optional:** Docker + Docker Compose for container verification; PostgreSQL 16 (for testing production migrations/concurrency); copy [`.env.example`](./.env.example) to `.env.local` (`chmod 600 .env.local`) for local secrets or opt-in frontier cloud API keys (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY`).
 
 ### Install & Run Locally
 
@@ -27,8 +27,10 @@ cd aiwatchdogs.in
 # 1. Fetch locked Rust workspace dependencies and install web npm dependencies
 make install
 
-# 2. Run the full Rust release test suite, Clippy (-D warnings), web tests, tsc, and Vite build
+# 2. Run rustfmt check, Clippy (-D warnings), debug Rust tests (matching CI), web tests, tsc, and Vite build
 make test
+# Optional: also run release-profile Rust tests, workflow checks, and coverage
+make test-release && make test-workflows && make coverage
 
 # 3. Start the native Rust Coordinator Hub (port 8000) and Vite dev dashboard (port 5173)
 make dev
@@ -48,6 +50,9 @@ make run-swarm
 .
 ├── Cargo.toml                       # Native Rust 6-crate workspace manifest
 ├── Cargo.lock                       # Locked Rust dependency graph (verified via `cargo fetch --locked`)
+├── rust-toolchain.toml              # Pinned Rust 1.100.1 toolchain (matches CI & Dockerfiles)
+├── .env.example                     # Documented environment variable template (placeholders only)
+├── THIRD_PARTY_NOTICES.md           # Third-party license inventory (Rust crates, npm deps, OFL fonts)
 ├── crates/
 │   ├── aiwatchdogs-core/
 │   │   ├── src/models.rs            # Shared domain structs & provenance models
@@ -158,17 +163,21 @@ Fill out the pull request template checklist (deterministic math, BNS Sec 356 ne
 Every contribution should pass all local checks cleanly:
 
 ```bash
-# 1. Verify locked Cargo graph, Clippy (-D warnings), and full Rust test suite
+# 1. Verify locked Cargo graph, rustfmt, Clippy (-D warnings), and debug Rust test suite (matches CI)
 cargo fetch --locked
+cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+# Optional release-profile parity check:
 cargo test --locked --workspace --release
 
-# 2. Validate project manifests and changelog parity
+# 2. Validate project manifests, changelog parity, and GitHub workflows
 cargo run --release --locked --bin aiwatchdogs -- project validate
 cargo run --release --locked --bin aiwatchdogs -- changelog-check
+make test-workflows
 
-# 3. Frontend tests, TypeScript check & production bundle build
-cd web && npm ci && npm test && npx tsc --noEmit && npm run build
+# 3. Frontend tests (with coverage), TypeScript check & production bundle build
+cd web && npm ci && node --test --experimental-test-coverage tests/*.test.mjs && npx tsc --noEmit && npm run build
 
 # 4. Optional: verify Docker container build & DB healthcheck
 make docker-up
@@ -179,6 +188,18 @@ When adding inline test fixtures:
 
 ---
 
-## 6. License
+## 6. Repository Size, Project Manifests & Git Hygiene
 
-By contributing to AI Watchdogs India, you agree that your contributions will be licensed under the [MIT License](./LICENSE).
+Several deterministic project manifests in `projects/` are intentionally large JSON files (`union-budget-unspent-funds.json` ~19.6 MB, `only-one-bid.json` ~17.4 MB, `one-road-two-bills.json` ~16.7 MB, `sovereign-lies.json` ~4.5 MB). They are kept in-repo so anyone can run `aiwatchdogs project validate` and `aiwatchdogs reproduce` offline without Git LFS credentials or external storage drift.
+
+To keep clones, diffs, and build contexts lean:
+* [`.gitattributes`](./.gitattributes) marks `projects/*.json` as `-diff linguist-generated=true` and binary media (`*.mp4`, `*.png`, `*.woff2`, `*.pdf`) as `binary` so PR diffs stay readable and line endings stay consistent (`eol=lf`).
+* **Do not** commit raw database files or backups (`*.db`, `*.sqlite*`, `*.sql`, `*.dump*`, `*.backup*`, `pg_dump*`) — all are excluded across `.gitignore`, `.dockerignore`, and `.vercelignore`.
+* **Avoid adding new multi-MB binary blobs directly to git.** Prefer external SHA-256-pinned official URLs in `projects/<slug>/documents.csv` (or coordinate Git LFS migration with maintainers before adding binary assets above ~5 MB).
+* **History immutability:** Historical pre-Rust Python blobs remain in git history (delta-compressed to ~22 MiB in `.git/objects/pack/`) so published commit SHAs, audit citations, and release fingerprints remain immutable. Run `git gc --prune=now` locally if your working clone accumulates loose objects; never force-rewrite `main`.
+
+---
+
+## 7. License & Third-Party Notices
+
+By contributing to AI Watchdogs India, you agree that your contributions will be licensed under the [MIT License](./LICENSE). Third-party Rust crate, npm package, and SIL OFL 1.1 font attributions are maintained in [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).

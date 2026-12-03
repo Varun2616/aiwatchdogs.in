@@ -29,6 +29,15 @@ data/
 *.sqlite
 *.sqlite3
 
+# Database dumps & backups
+*.sql
+*.dump
+*.dump.*
+*.backup
+*.backup.*
+pg_dump*
+*pg_dump*
+
 # Secrets & environment overrides
 .env
 .env.*

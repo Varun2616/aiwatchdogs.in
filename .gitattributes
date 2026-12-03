@@ -1,0 +1,15 @@
+# Enforce consistent LF line endings across platforms
+* text=auto eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Large checked-in deterministic project manifests (intentional in-repo audit pins)
+# Hide multi-MB generated manifests from default diff/language stats; see CONTRIBUTING.md for hygiene policy.
+projects/*.json -diff linguist-generated=true
+
+# Binary media & font assets
+*.mp4 binary
+*.png binary
+*.woff2 binary
+*.pdf binary

@@ -1,0 +1,125 @@
+name: Check Pinned Upstream Dependencies
+
+# Dependabot Cargo cannot bump immutable git commit `rev = "..."` pins in Cargo.toml
+# (or installer pins in templates.rs). This weekly check tracks upstream
+# aiwatchdogsindia/crowdsourcecompute HEAD, latest release tag, and rusqlite upgrade readiness.
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      fail_on_drift:
+        description: "Fail the workflow if pinned crowdsourcecompute rev lags upstream main"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-pinned-deps-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-crowdsourcecompute-pin:
+    name: Check Pinned crowdsourcecompute Git SHA & rusqlite Upgrade Readiness
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Compare pinned crowdsourcecompute commits against upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAIL_ON_DRIFT: ${{ inputs.fail_on_drift || 'false' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          cargo_toml = open("Cargo.toml", encoding="utf-8").read()
+          m_cargo = re.search(
+              r'crowdsourcecompute\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]{40})"',
+              cargo_toml,
+          )
+          if not m_cargo:
+              print("ERROR: could not find 40-char crowdsourcecompute rev in Cargo.toml", file=sys.stderr)
+              sys.exit(1)
+          cargo_rev = m_cargo.group(1)
+
+          templates_rs = open("crates/aiwatchdogs-hub/src/templates.rs", encoding="utf-8").read()
+          m_tpl = re.search(r'CSC_INSTALL_COMMIT:\s*&str\s*=\s*"([0-9a-f]{40})"', templates_rs)
+          tpl_rev = m_tpl.group(1) if m_tpl else None
+
+          def gh_api(endpoint):
+              out = subprocess.check_output(["gh", "api", endpoint], text=True)
+              return json.loads(out)
+
+          head_commit = gh_api("repos/aiwatchdogsindia/crowdsourcecompute/commits/main")
+          upstream_sha = head_commit["sha"]
+          upstream_date = head_commit["commit"]["committer"]["date"]
+          upstream_msg = head_commit["commit"]["message"].splitlines()[0]
+
+          latest_tag = "none"
+          try:
+              rel = gh_api("repos/aiwatchdogsindia/crowdsourcecompute/releases/latest")
+              latest_tag = rel.get("tag_name") or "none"
+          except subprocess.CalledProcessError:
+              pass
+
+          upstream_cargo = subprocess.check_output(
+              [
+                  "gh",
+                  "api",
+                  "-H",
+                  "Accept: application/vnd.github.raw+json",
+                  "repos/aiwatchdogsindia/crowdsourcecompute/contents/Cargo.toml",
+              ],
+              text=True,
+          )
+          m_rusqlite = re.search(r'rusqlite\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', upstream_cargo)
+          upstream_rusqlite = m_rusqlite.group(1) if m_rusqlite else "unknown"
+
+          drift = cargo_rev != upstream_sha
+          summary_lines = [
+              "### Pinned Upstream Dependency Check (`crowdsourcecompute`)",
+              "",
+              f"- `Cargo.toml` pinned `rev`: `{cargo_rev}`",
+              f"- `templates.rs` `CSC_INSTALL_COMMIT`: `{tpl_rev or 'not found'}`",
+              f"- Upstream `main` HEAD: `{upstream_sha}` ({upstream_date}) — {upstream_msg}",
+              f"- Upstream latest release tag: `{latest_tag}`",
+              f"- Upstream `rusqlite` requirement: `{upstream_rusqlite}` (needs `>= 0.41` to unblock RUSTSEC-2026-0459)",
+          ]
+          if drift:
+              summary_lines.append("")
+              summary_lines.append(
+                  f"> **Update available:** `Cargo.toml` pin `{cargo_rev[:12]}` lags upstream `main` `{upstream_sha[:12]}`."
+              )
+              print(f"::warning::crowdsourcecompute pin {cargo_rev[:12]} lags upstream main {upstream_sha[:12]}")
+          else:
+              summary_lines.append("")
+              summary_lines.append("`Cargo.toml` pin matches upstream `main` HEAD.")
+
+          if tpl_rev and tpl_rev != cargo_rev:
+              summary_lines.append(
+                  f"- Note: `CSC_INSTALL_COMMIT` (`{tpl_rev[:12]}`) differs from `Cargo.toml` rev (`{cargo_rev[:12]}`)."
+              )
+
+          summary_text = "\n".join(summary_lines) + "\n"
+          print(summary_text)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(summary_text)
+
+          if drift and os.environ.get("FAIL_ON_DRIFT", "").lower() == "true":
+              sys.exit(1)
+          PY

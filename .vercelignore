@@ -15,6 +15,13 @@ data
 *.db
 *.db-*
 *.sqlite*
+*.sql
+*.dump
+*.dump.*
+*.backup
+*.backup.*
+pg_dump*
+*pg_dump*
 *.log
 *.pem
 *.key
