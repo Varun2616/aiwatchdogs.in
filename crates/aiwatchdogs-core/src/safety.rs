@@ -2911,7 +2911,8 @@ pub fn is_strict_production_env() -> bool {
 }
 
 fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    let mut mac =
+        <HmacSha256 as hmac::KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(msg);
     let result = mac.finalize().into_bytes();
     let mut out = [0u8; 32];
