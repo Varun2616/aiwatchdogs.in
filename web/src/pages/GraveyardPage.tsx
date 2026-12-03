@@ -137,7 +137,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
       const nextUrl = `${pathname}${qs ? `?${qs}` : ''}${hash || ''}`;
       const currentUrl = `${pathname}${searchRef.current}${hash || ''}`;
       if (nextUrl !== currentUrl) {
-        navigate(nextUrl, { replace: true });
+        navigate(nextUrl, { replace: true, preserveScroll: true });
       }
     },
     [pathname, hash, navigate],

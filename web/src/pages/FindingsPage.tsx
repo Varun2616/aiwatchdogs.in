@@ -297,7 +297,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
       const nextUrl = `${pathname}${nextQs ? `?${nextQs}` : ''}${hash || ''}`;
       const currentUrl = `${pathname}${urlSearchRef.current}${hash || ''}`;
       if (nextUrl !== currentUrl) {
-        navigate(nextUrl, { replace: true });
+        navigate(nextUrl, { replace: true, preserveScroll: true });
       }
     },
     [pathname, hash, navigate],
