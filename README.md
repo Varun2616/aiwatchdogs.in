@@ -124,7 +124,7 @@ make reproduce
 | [`crates/aiwatchdogs-cli`](./crates/aiwatchdogs-cli) | **`aiwatchdogs`** binary (`clap`) — swarm runner (`join`, `run`, `audit`, `protocol-exec`, `swarm-claim`, `swarm-submit`, `read-claim`, `read-submit`), `project validate`/`export-csc`, `reproduce`, and `changelog-check` |
 | [`web/`](./web) | **React 19** + **TypeScript 5.8** + **Vite 8** (`lucide-react`, Node 22.12+) public observatory dashboard built into `web/dist` and served by `aiwatchdogs-hub` |
 | **Cloud Production** | **Vercel Container Runtime** ([`Dockerfile.vercel`](./Dockerfile.vercel) non-root with `poppler-utils` + [`vercel.json`](./vercel.json), `"framework": "container"`, Fluid Compute in `sin1`, Vercel Schedules `*/15 * * * *` → `/api/releases/scan`) behind Cloudflare + **Neon PostgreSQL** |
-| **CI/CD & Security** | GitHub Actions ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml): SHA-pinned Rust Stable/Clippy/Tests, PostgreSQL 16 integration, Web Node 22 build/test, Docker + Vercel container smoke, RustSec `cargo-audit` + `npm audit`), [`deterministic-verify.yml`](./.github/workflows/deterministic-verify.yml), and weekly grouped Dependabot ([`.github/dependabot.yml`](./.github/dependabot.yml)) |
+| **CI/CD & Security** | GitHub Actions ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml): SHA-pinned Rust Stable/Clippy/Tests, PostgreSQL 16 integration, Web Node 22 build/test, Docker + Vercel container smoke, RustSec `cargo-audit` + `npm audit`), [`deterministic-verify.yml`](./.github/workflows/deterministic-verify.yml), and monthly grouped Dependabot ([`.github/dependabot.yml`](./.github/dependabot.yml)) |
 
 ### Database Persistence (Neon Postgres & SQLite WAL)
 

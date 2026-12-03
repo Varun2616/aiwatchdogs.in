@@ -3,39 +3,33 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 3
-    rebase-strategy: "auto"
-    versioning-strategy: "auto"
+      interval: "monthly"
+    open-pull-requests-limit: 1
+    rebase-strategy: "disabled"
+    versioning-strategy: "lockfile-only"
     groups:
-      cargo-minor-patch:
+      cargo-lockfile:
         patterns:
           - "*"
-        update-types:
-          - "minor"
-          - "patch"
 
   - package-ecosystem: "npm"
     directory: "/web"
     schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 3
-    rebase-strategy: "auto"
-    versioning-strategy: "increase-if-necessary"
+      interval: "monthly"
+    open-pull-requests-limit: 1
+    rebase-strategy: "disabled"
+    versioning-strategy: "lockfile-only"
     groups:
-      npm-minor-patch:
+      npm-lockfile:
         patterns:
           - "*"
-        update-types:
-          - "minor"
-          - "patch"
 
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 2
-    rebase-strategy: "auto"
+      interval: "monthly"
+    open-pull-requests-limit: 1
+    rebase-strategy: "disabled"
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
@@ -50,9 +44,9 @@ updates:
   - package-ecosystem: "docker-compose"
     directory: "/"
     schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 2
-    rebase-strategy: "auto"
+      interval: "monthly"
+    open-pull-requests-limit: 1
+    rebase-strategy: "disabled"
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
@@ -67,9 +61,9 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 2
-    rebase-strategy: "auto"
+      interval: "monthly"
+    open-pull-requests-limit: 1
+    rebase-strategy: "disabled"
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
