@@ -18,6 +18,7 @@ import type {
   MissionTask,
   ProjectTaskPage,
   ProjectTaskStatusFilter,
+  ProjectVisualSummary,
 } from '../types';
 import {
   METHODOLOGY_DESCRIPTIONS,
@@ -72,6 +73,49 @@ const TASK_TABLE_PAGE_SIZE = 25;
 const FINDINGS_PAGE_SIZE = 6;
 const MAX_TASK_SEARCH_LENGTH = 120;
 
+function isPopulatedSummaryObject(val: unknown): boolean {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0);
+}
+
+/**
+ * Determine whether `visualSummary` carries the methodology-specific measurement
+ * sub-object required to render domain charts without fabricating zeros for missing data.
+ */
+export function hasMethodologyVisualSummary(
+  methodologyCode: string | undefined,
+  visualSummary: ProjectVisualSummary | undefined,
+): boolean {
+  const code = (visualSummary?.methodology_code || methodologyCode || '').toUpperCase();
+  if (code === 'P1' || code === 'S1' || code === 'R1' || code === 'X1' || !code) {
+    return true;
+  }
+  if (!visualSummary || visualSummary.has_summary_data === false) {
+    return false;
+  }
+  switch (code) {
+    case WEBSITE_METHOD:
+      return isPopulatedSummaryObject(visualSummary.website_audit);
+    case UNION_BUDGET_METHOD:
+      return isPopulatedSummaryObject(visualSummary.union_budget);
+    case ONE_ROAD_METHOD:
+      return isPopulatedSummaryObject(visualSummary.one_road_two_bills);
+    case ONE_TEACHER_METHOD:
+      return isPopulatedSummaryObject(visualSummary.one_teacher_five_grades);
+    case PARLIAMENT_METHOD:
+      return isPopulatedSummaryObject(visualSummary.parliaments_to_do_list);
+    case ONLY_ONE_BID_METHOD:
+      return isPopulatedSummaryObject(visualSummary.only_one_bid);
+    case SOVEREIGN_LIES_METHOD:
+      return isPopulatedSummaryObject(visualSummary.sovereign_lies);
+    case AUDITING_EXAMS_METHOD:
+      return isPopulatedSummaryObject(visualSummary.auditing_government_exams);
+    case INNOCENT_BUT_LOCKED_UP_METHOD:
+      return isPopulatedSummaryObject(visualSummary.innocent_but_locked_up);
+    default:
+      return true;
+  }
+}
+
 function webMcpFormAttrs(toolname: string, tooldescription: string): Record<string, string> {
   return { toolname, tooldescription };
 }
@@ -96,6 +140,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
   const [pillarFilter, setPillarFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
 
   const [copiedProjectSlug, setCopiedProjectSlug] = useState<string | null>(null);
   const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
@@ -164,7 +209,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
     return () => {
       cancelled = true;
     };
-  }, [slug, refreshTick, navigate]);
+  }, [slug, refreshTick, retryTick, navigate]);
 
   useEffect(() => {
     setTaskFilterRequest(null);
@@ -236,6 +281,8 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
 
     const projectAllAgents = activeDetail?.contributors_all ?? [];
     const projectHourAgents = activeDetail?.contributors_hour ?? [];
+    const projectTodayAgents = activeDetail?.contributors_today ?? [];
+    const projectTenMinAgents = activeDetail?.contributors_10m ?? [];
     const projectJoinPrompt = activeDetail
       ? buildProjectJoinPrompt(activeDetail.slug, activeDetail.methodology_code)
       : buildCanonicalJoinPrompt();
@@ -259,19 +306,30 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
           methodInfo ||
           activeDetail.statutory_anchors.length > 0),
     );
+    const seenTableSourceKeys = new Set(
+      (activeDetail?.sources ?? []).map((s) => (s.base_url || s.name || '').trim().toLowerCase()).filter(Boolean),
+    );
+    const uniqueProjectSources = (activeDetail?.project_sources ?? []).filter((src) => {
+      const urlKey = (src.url || '').trim().toLowerCase();
+      const nameKey = (src.name || '').trim().toLowerCase();
+      return !(urlKey && seenTableSourceKeys.has(urlKey)) && !(nameKey && seenTableSourceKeys.has(nameKey));
+    });
     const projectSourcesCount =
-      (activeDetail?.project_sources?.length ?? 0) + (activeDetail?.sources?.length ?? 0);
+      uniqueProjectSources.length + (activeDetail?.sources?.length ?? 0);
 
     const allFindings = activeDetail?.findings ?? [];
     const totalProjectFindings = activeDetail
-      ? Math.max(
-          allFindings.length,
-          (activeDetail.verified_findings_count ?? 0) +
-            (activeDetail.peer_review_count ?? 0) +
-            (activeDetail.cleared_count ?? 0),
-        )
+      ? activeDetail.findings_total != null
+        ? Math.max(allFindings.length, activeDetail.findings_total)
+        : Math.max(
+            allFindings.length,
+            (activeDetail.verified_findings_count ?? 0) +
+              (activeDetail.peer_review_count ?? 0),
+          )
       : allFindings.length;
-    const findingsTruncated = totalProjectFindings > allFindings.length;
+    const findingsTruncated = Boolean(
+      activeDetail?.findings_truncated || totalProjectFindings > allFindings.length,
+    );
     const visibleFindings = showAllFindings
       ? allFindings
       : allFindings.slice(0, FINDINGS_PAGE_SIZE);
@@ -286,7 +344,23 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
         </div>
 
         {loading && !activeDetail && <div className="state-banner">Loading project…</div>}
-        {error && <div className="state-banner">Could not load project: {error}</div>}
+        {error && (
+          <div className="state-banner" role="alert">
+            <div
+              className="state-banner-row"
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
+            >
+              <span>Could not load project: {error}</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                onClick={() => setRetryTick((n) => n + 1)}
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
 
         {detail && activeDetail && (
           <div className="project-detail-stack">
@@ -536,6 +610,8 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
               subtitle={projectLeaderboardSubtitle}
               allTimeAgents={projectAllAgents}
               hourAgents={projectHourAgents}
+              todayAgents={projectTodayAgents}
+              tenMinAgents={projectTenMinAgents}
               joinPrompt={projectJoinPrompt}
               joinButtonLabel="Join the effort: copy one line"
               joinHelperText={
@@ -565,13 +641,43 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
             />
 
             {/* 4. INTERACTIVE RESULTS VISUALISER */}
-            <ProjectResultsVisualizer
-              mission={detail}
-              visualSummary={detail.visual_summary}
-              findings={detail.findings}
-              onSelectFinding={onSelectFinding}
-              onFilterTasks={handleFilterTasks}
-            />
+            {hasMethodologyVisualSummary(detail.methodology_code, detail.visual_summary) ? (
+              <ProjectResultsVisualizer
+                mission={detail}
+                visualSummary={detail.visual_summary}
+                findings={detail.findings}
+                onSelectFinding={onSelectFinding}
+                onFilterTasks={handleFilterTasks}
+              />
+            ) : (
+              <section className="card card-pad pv-results" aria-label="Project measurements summary">
+                <div className="pv-results-head">
+                  <div className="pv-results-title-wrap">
+                    <span className="kicker">
+                      Live results · {getWorkTypeTag(undefined, detail.methodology_code).label}
+                    </span>
+                    <h2 className="pv-results-title">Detailed measurements not yet reported</h2>
+                  </div>
+                  <div className="pv-summary-pills tabular">
+                    <span className="tag-mono">Domain metrics: — (unreported)</span>
+                    <span className="tag-mono">
+                      {detail.completed_tasks.toLocaleString('en-IN')} / {detail.total_tasks.toLocaleString('en-IN')} tasks completed
+                    </span>
+                    {totalProjectFindings > 0 && (
+                      <span className="tag-mono">
+                        {totalProjectFindings.toLocaleString('en-IN')}{' '}
+                        {totalProjectFindings === 1 ? 'finding' : 'findings'} recorded
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <p style={{ margin: '10px 0 0', fontSize: 13.5, color: 'var(--ink-3)' }}>
+                  Detailed methodology aggregates for this project were not included in this hub
+                  snapshot. Unreported measurements are shown as &ldquo;—&rdquo; rather than zero.
+                  Browse individual findings and tasks below for verified record-level figures.
+                </p>
+              </section>
+            )}
 
             {/* 5. FINDINGS & AUDIT LEADS (P1 / Budget Audits when findings exist) */}
             {!isWebsiteAudit && allFindings.length > 0 && (
@@ -677,10 +783,10 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                       <span>Official sources &amp; public portals ({projectSourcesCount})</span>
                     </summary>
                     <div className="project-disclosure-body">
-                      {detail.project_sources && detail.project_sources.length > 0 && (
+                      {uniqueProjectSources.length > 0 && (
                         <div className="project-detail-scope">
                           <ul>
-                            {detail.project_sources.map((src) => {
+                            {uniqueProjectSources.map((src) => {
                               const safeSrcUrl = safeExternalUrl(src.url);
                               return (
                                 <li key={src.url || src.name}>
@@ -719,9 +825,9 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
                                 {detail.sources.map((s) => {
                                   const safeBaseUrl = safeExternalUrl(s.base_url);
                                   return (
-                                    <tr key={s.slug || s.name}>
+                                    <tr key={s.slug || s.base_url || s.name}>
                                       <td style={{ fontWeight: 600 }}>{s.name}</td>
-                                      <td>{s.authority}</td>
+                                      <td>{s.authority || '—'}</td>
                                       <td>
                                         <span className="tag-mono">Tier {s.ingestion_tier}</span>
                                       </td>
@@ -836,7 +942,23 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
         )}
 
         {loading && <div className="state-banner">Loading projects…</div>}
-        {error && <div className="state-banner">Could not load projects: {error}</div>}
+        {error && (
+          <div className="state-banner" role="alert">
+            <div
+              className="state-banner-row"
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
+            >
+              <span>Could not load projects: {error}</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                onClick={() => setRetryTick((n) => n + 1)}
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="project-index-list">
           <ListProjectRow nextCode={!loading && !error ? nextCode : undefined} variant="paper" />
@@ -1178,10 +1300,21 @@ interface TaskPickerProps {
   claimableTasks: MissionTask[];
   /** Every open task on the project (may exceed `claimableTasks` for a large project). */
   openTotal: number;
-  /** True when `claimableTasks` is only the first slice of the open tasks. */
+  /** True when `claimableTasks` is only a slice of the open tasks. */
   capped: boolean;
   copiedTaskId: string | null;
   onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<void>;
+  /** Optional server-backed open-task pagination/search for large projects (>200 tasks). */
+  serverBacked?: boolean;
+  loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
+  searchValue?: string;
+  onSearchChange?: (value: string) => void;
+  page?: number;
+  pageSize?: number;
+  totalMatching?: number;
+  onPageChange?: (nextPage: number) => void;
 }
 
 /** Quick "pick any task to run" bar (declarative WebMCP tool). */
@@ -1192,18 +1325,32 @@ function TaskPicker({
   capped,
   copiedTaskId,
   onCopyTask,
+  serverBacked = false,
+  loading = false,
+  error = null,
+  onRetry,
+  searchValue,
+  onSearchChange,
+  page = 0,
+  pageSize = PICKER_MAX_OPTIONS,
+  totalMatching,
+  onPageChange,
 }: TaskPickerProps) {
-  const [pickerQuery, setPickerQuery] = useState('');
+  const [localQuery, setLocalQuery] = useState('');
   const [pickedTaskId, setPickedTaskId] = useState('');
 
+  const pickerQuery = serverBacked ? (searchValue ?? '') : localQuery;
+  const setPickerQuery = serverBacked ? (onSearchChange ?? (() => {})) : setLocalQuery;
+
   const filteredTasks = useMemo(() => {
+    if (serverBacked) return claimableTasks;
     const pq = pickerQuery.trim().toLowerCase();
     if (!pq) return claimableTasks;
     return claimableTasks.filter(
       (t) =>
         (t.title ?? '').toLowerCase().includes(pq) || String(t.id).toLowerCase().includes(pq),
     );
-  }, [claimableTasks, pickerQuery]);
+  }, [claimableTasks, pickerQuery, serverBacked]);
 
   const effectivePickedId =
     pickedTaskId && filteredTasks.some((t) => String(t.id) === pickedTaskId)
@@ -1217,7 +1364,16 @@ function TaskPicker({
     : '';
   const isPickedCopied = Boolean(pickedTask && copiedTaskId === String(pickedTask.id));
 
-  if (claimableTasks.length === 0) return null;
+  if (claimableTasks.length === 0 && openTotal <= 0 && !pickerQuery.trim() && !loading && !error) {
+    return null;
+  }
+
+  const matchingCount = serverBacked ? (totalMatching ?? openTotal) : filteredTasks.length;
+  const totalPickerPages = Math.max(1, Math.ceil(matchingCount / pageSize));
+  const sliceStart = serverBacked ? page * pageSize + 1 : 1;
+  const sliceEnd = serverBacked ? page * pageSize + filteredTasks.length : filteredTasks.length;
+  const showFilterInput = serverBacked || (!capped && claimableTasks.length > PICKER_MAX_OPTIONS);
+  const showHint = capped || (serverBacked && matchingCount > pageSize);
 
   return (
     <form
@@ -1235,7 +1391,7 @@ function TaskPicker({
       <label htmlFor="project-task-picker-select" className="project-task-picker-label">
         Pick any task to run ({openTotal.toLocaleString('en-IN')} open)
       </label>
-      {!capped && claimableTasks.length > PICKER_MAX_OPTIONS && (
+      {showFilterInput && (
         <input
           type="search"
           className="input-field project-task-picker-filter"
@@ -1251,11 +1407,14 @@ function TaskPicker({
         name="task_id"
         className="project-task-picker-select"
         value={effectivePickedId}
+        disabled={loading && filteredTasks.length === 0}
         onChange={(e) => setPickedTaskId(e.target.value)}
-        aria-describedby={capped ? 'project-task-picker-hint' : undefined}
+        aria-describedby={showHint ? 'project-task-picker-hint' : undefined}
         {...webMcpFieldAttrs(`Open task ID to claim on ${detail.slug}`)}
       >
-        {filteredTasks.length === 0 ? (
+        {loading && filteredTasks.length === 0 ? (
+          <option value="">Loading open tasks…</option>
+        ) : filteredTasks.length === 0 ? (
           <option value="">No matching open tasks</option>
         ) : (
           filteredTasks.map((t) => (
@@ -1278,12 +1437,56 @@ function TaskPicker({
             : 'Copy one line'
         }
       />
-      {capped && (
-        <p id="project-task-picker-hint" className="project-task-picker-hint">
-          This menu lists the first {claimableTasks.length.toLocaleString('en-IN')} of{' '}
-          {openTotal.toLocaleString('en-IN')} open tasks. Use the search below to find any other
-          task and copy its line from the table.
-        </p>
+      {error && (
+        <div className="state-banner" role="alert" style={{ gridColumn: '1 / -1', marginTop: 6 }}>
+          <div
+            className="state-banner-row"
+            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}
+          >
+            <span>Could not load open tasks for quick picker: {error}</span>
+            {onRetry && (
+              <button type="button" className="btn btn-secondary btn-xs" onClick={onRetry}>
+                Retry
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {showHint && !error && (
+        <div
+          id="project-task-picker-hint"
+          className="project-task-picker-hint"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}
+        >
+          <span>
+            {serverBacked && filteredTasks.length > 0
+              ? `Showing open tasks ${sliceStart.toLocaleString('en-IN')}–${sliceEnd.toLocaleString('en-IN')} of ${matchingCount.toLocaleString('en-IN')}${pickerQuery.trim() ? ' matching' : ''}.`
+              : `This menu lists ${filteredTasks.length.toLocaleString('en-IN')} of ${openTotal.toLocaleString('en-IN')} open tasks. Search above or use the task table below to pick any task.`}
+          </span>
+          {serverBacked && onPageChange && totalPickerPages > 1 && (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={loading || page <= 0}
+                onClick={() => onPageChange(Math.max(0, page - 1))}
+              >
+                Prev {pageSize}
+              </button>
+              <span className="font-mono tabular" style={{ fontSize: 11.5 }}>
+                {page + 1}/{totalPickerPages}
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={loading || page + 1 >= totalPickerPages}
+                onClick={() => onPageChange(page + 1)}
+              >
+                Next {pageSize}
+              </button>
+            </span>
+          )}
+        </div>
       )}
       {pickedPrompt && (
         <div className="project-task-picker-cmd">
@@ -1339,7 +1542,9 @@ function TaskRow({
         {detail.methodology_code === WEBSITE_METHOD && (
           <div className="project-task-links">
             {retrievalUrl && (
-              <a href={retrievalUrl}>Assigned sites (CSV)</a>
+              <a href={retrievalUrl} target="_blank" rel="noopener noreferrer">
+                Assigned sites (CSV)
+              </a>
             )}
             {t.status === 'completed' && (
               <>
@@ -1776,6 +1981,27 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   const [result, setResult] = useState<ProjectTaskPage | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [taskRetryTick, setTaskRetryTick] = useState(0);
+
+  // Server-backed open task picker so projects with >200 tasks never lose the picker
+  // once the first 200 tasks are completed or claimed.
+  const [pickerQuery, setPickerQuery] = useState('');
+  const [debouncedPickerQuery, setDebouncedPickerQuery] = useState('');
+  const [pickerPage, setPickerPage] = useState(0);
+  const [pickerResult, setPickerResult] = useState<ProjectTaskPage | null>(null);
+  const [pickerLoading, setPickerLoading] = useState(false);
+  const [pickerError, setPickerError] = useState<string | null>(null);
+  const [pickerRetryTick, setPickerRetryTick] = useState(0);
+
+  useEffect(() => {
+    const trimmed = pickerQuery.trim();
+    if (trimmed === debouncedPickerQuery) return;
+    const id = window.setTimeout(() => {
+      setDebouncedPickerQuery(trimmed);
+      setPickerPage(0);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(id);
+  }, [pickerQuery, debouncedPickerQuery]);
 
   useEffect(() => {
     if (!filterRequest) return;
@@ -1824,13 +2050,58 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [detail, status, debouncedQuery, page]);
+  }, [detail, status, debouncedQuery, page, taskRetryTick]);
 
-  const openTotal = sc?.queued ?? detail.queued_tasks ?? 0;
-  const claimableTasks = useMemo(
+  const openTotal = result?.counts.open ?? sc?.queued ?? detail.queued_tasks ?? 0;
+
+  useEffect(() => {
+    if (openTotal <= 0 && !debouncedPickerQuery) {
+      setPickerResult(null);
+      setPickerError(null);
+      setPickerLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setPickerLoading(true);
+    setPickerError(null);
+    api
+      .getProjectTasks(
+        detail.slug,
+        {
+          status: 'open',
+          q: debouncedPickerQuery,
+          kind: 'all',
+          offset: pickerPage * PICKER_MAX_OPTIONS,
+          limit: PICKER_MAX_OPTIONS,
+        },
+        controller.signal,
+      )
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        if (res.tasks.length === 0 && pickerPage > 0 && res.total > 0) {
+          setPickerPage(0);
+          return;
+        }
+        setPickerResult(res);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setPickerError(err instanceof Error ? err.message : 'Could not load open tasks');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setPickerLoading(false);
+      });
+    return () => controller.abort();
+  }, [detail.slug, detail.completed_tasks, openTotal, debouncedPickerQuery, pickerPage, pickerRetryTick]);
+
+  const inlineClaimable = useMemo(
     () => inlineTasks.filter((t) => t.status === 'queued').slice(0, PICKER_MAX_OPTIONS),
     [inlineTasks],
   );
+  const claimableTasks = pickerResult ? pickerResult.tasks : inlineClaimable;
+  const effectiveOpenTotal = Math.max(openTotal, pickerResult?.counts.open ?? 0, claimableTasks.length);
+  const pickerMatchingTotal = pickerResult ? pickerResult.total : effectiveOpenTotal;
 
   const tabCounts: Record<ProjectTaskStatusFilter, number> = result?.counts ?? {
     all: sc?.total ?? detail.total_tasks,
@@ -1859,10 +2130,23 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
       <TaskPicker
         detail={detail}
         claimableTasks={claimableTasks}
-        openTotal={Math.max(openTotal, claimableTasks.length)}
-        capped={openTotal > claimableTasks.length}
+        openTotal={effectiveOpenTotal}
+        capped={pickerMatchingTotal > claimableTasks.length}
         copiedTaskId={copiedTaskId}
         onCopyTask={onCopyTask}
+        serverBacked={true}
+        loading={pickerLoading}
+        error={pickerError}
+        onRetry={() => setPickerRetryTick((n) => n + 1)}
+        searchValue={pickerQuery}
+        onSearchChange={(q) => {
+          setPickerQuery(q);
+          setPickerPage(0);
+        }}
+        page={pickerPage}
+        pageSize={PICKER_MAX_OPTIONS}
+        totalMatching={pickerMatchingTotal}
+        onPageChange={setPickerPage}
       />
 
       {/* STATUS TABS + SERVER-SIDE SEARCH (Declarative WebMCP search tool) */}
@@ -1940,7 +2224,20 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
             {error ? (
               <tr className="project-task-empty-row">
                 <td colSpan={6} className="not-reported project-task-empty">
-                  Could not load tasks: {error}
+                  <div
+                    role="alert"
+                    className="state-banner-row"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', justifyContent: 'center' }}
+                  >
+                    <span>Could not load tasks: {error}</span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      onClick={() => setTaskRetryTick((n) => n + 1)}
+                    >
+                      Retry
+                    </button>
+                  </div>
                 </td>
               </tr>
             ) : !result ? (

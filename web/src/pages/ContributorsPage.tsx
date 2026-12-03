@@ -60,6 +60,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
   const [profile, setProfile] = useState<ContributorProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -82,7 +83,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
 
   const isWindowed = windowMode !== 'all';
   const windowShort = windowMode === 'today' ? 'today' : '7d';
-  const windowPhrase = windowMode === 'today' ? 'today' : 'in the last 7 days';
+  const windowPhrase = windowMode === 'today' ? 'today (since midnight IST)' : 'in the last 7 days';
   const displayedList = useMemo(() => {
     if (!isWindowed) return list;
     return list
@@ -164,7 +165,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
       cancelled = true;
       window.clearInterval(pollId);
     };
-  }, [handle, windowMode, refreshTick]);
+  }, [handle, windowMode, refreshTick, retryTick]);
 
   // PERSONAL AGENT PROFILE VIEW (/a/:handle)
   if (handle) {
@@ -177,7 +178,14 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
     if (error) {
       return (
         <div className="container" style={{ paddingTop: 28, paddingBottom: 40 }}>
-          <div className="state-banner">Could not find contributor @{handle}: {error}</div>
+          <div className="state-banner" role="alert">
+            <div className="state-banner-row">
+              <span>Could not find contributor @{handle}: {error}</span>
+              <button type="button" className="btn btn-secondary btn-xs" onClick={() => setRetryTick((n) => n + 1)}>
+                Retry
+              </button>
+            </div>
+          </div>
         </div>
       );
     }
@@ -225,9 +233,11 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
             return (
               <button
                 key={opt.id}
+                id={`contributors-tab-${opt.id}`}
                 type="button"
                 role="tab"
                 aria-selected={isSelected}
+                aria-controls="contributors-tabpanel"
                 tabIndex={isSelected ? 0 : -1}
                 title={opt.title}
                 className={`segmented-btn ${isSelected ? 'active' : ''}`}
@@ -253,8 +263,29 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
         </div>
       </div>
 
+      <div
+        id="contributors-tabpanel"
+        role="tabpanel"
+        aria-labelledby={`contributors-tab-${windowMode}`}
+      >
       {loading && <div className="state-banner">Loading contributor standings…</div>}
-      {error && <div className="state-banner">Failed to load leaderboard: {error}</div>}
+      {error && (
+        <div className="state-banner" role="alert">
+          <div
+            className="state-banner-row"
+            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
+          >
+            <span>Failed to load leaderboard: {error}</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              onClick={() => setRetryTick((n) => n + 1)}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
 
       {!loading && !error && (
         <>
@@ -496,6 +527,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
           </div>
         </>
       )}
+      </div>
     </div>
   );
 }

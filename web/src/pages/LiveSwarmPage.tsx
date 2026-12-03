@@ -37,6 +37,7 @@ export function LiveSwarmPage({
   const [live, setLive] = useState<LiveData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [tabVisible, setTabVisible] = useState(() =>
     typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
@@ -89,7 +90,7 @@ export function LiveSwarmPage({
       cancelled = true;
       window.clearInterval(pollId);
     };
-  }, [refreshTick]);
+  }, [refreshTick, retryTick]);
 
   const agents = live?.agents ?? [];
   const whispers = useMemo(() => {
@@ -118,12 +119,23 @@ export function LiveSwarmPage({
   // (different harnesses, "claude-opus-5-5" vs "Claude Opus 5.5") and unreadable values pile up as
   // "Unknown". This card is about model diversity, so group by the readable model name alone and fold
   // everything without a model we can name into one "Model not reported" row at the end.
-  const breakdown = useMemo(() => {
+  const { breakdown, totalTasksAcrossModels, totalNodesAcrossModels } = useMemo(() => {
     const groups = new Map<
       string,
-      { key: string; agents: number; tasks: number }
+      { key: string; label: string; agents: number; tasks: number; isOther?: boolean }
     >();
+    let otherBucket: { key: string; label: string; agents: number; tasks: number; isOther: true } | null = null;
+
     for (const item of live?.model_breakdown ?? []) {
+      const rawName = (item.coding_agent_model || item.model || item.provider || '').trim().toLowerCase();
+      if (rawName === 'other' || rawName === 'other models') {
+        if (!otherBucket) {
+          otherBucket = { key: '__other__', label: 'Other models', agents: 0, tasks: 0, isOther: true };
+        }
+        otherBucket.agents += item.agents || 0;
+        otherBucket.tasks += item.tasks || 0;
+        continue;
+      }
       const key =
         resolveHarnessModel({
           codingAgent: item.coding_agent,
@@ -131,22 +143,46 @@ export function LiveSwarmPage({
           provider: item.provider,
           model: item.model,
         }).model ?? '';
-      const g = groups.get(key) ?? { key, agents: 0, tasks: 0 };
+      const g = groups.get(key) ?? { key, label: key, agents: 0, tasks: 0 };
       g.agents += item.agents || 0;
       g.tasks += item.tasks || 0;
       groups.set(key, g);
     }
-    const named = [...groups.values()].filter((g) => g.key).sort((a, b) => b.tasks - a.tasks || b.agents - a.agents);
+
+    const named = [...groups.values()]
+      .filter((g) => g.key)
+      .sort((a, b) => b.tasks - a.tasks || b.agents - a.agents);
     const unnamed = groups.get('');
-    return unnamed && (unnamed.tasks > 0 || unnamed.agents > 0) ? [...named, unnamed] : named;
-  }, [live?.model_breakdown]);
-  // Share is by completed tasks: a model whose nodes did no work gets 0%, however many nodes it has.
-  // Only when no task has been completed at all does the bar fall back to node counts.
-  const totalTasksAcrossModels = breakdown.reduce((acc, m) => acc + (m.tasks || 0), 0);
-  const totalNodesAcrossModels = Math.max(
-    1,
-    breakdown.reduce((acc, m) => acc + (m.agents || 0), 0),
-  );
+    const rows = unnamed && (unnamed.tasks > 0 || unnamed.agents > 0) ? [...named, unnamed] : [...named];
+    if (otherBucket && (otherBucket.tasks > 0 || otherBucket.agents > 0)) {
+      rows.push(otherBucket);
+    }
+
+    const sumTasks = rows.reduce((acc, m) => acc + (m.tasks || 0), 0);
+    const sumAgents = rows.reduce((acc, m) => acc + (m.agents || 0), 0);
+    const globalTasks = Math.max(sumTasks, live?.model_breakdown_total_tasks ?? 0);
+    const globalAgents = Math.max(sumAgents, live?.model_breakdown_total_agents ?? 0);
+
+    // If the hub returned >20 groups without an explicit "Other" rollup row, include the
+    // remaining tail explicitly so shares use the true fleet-wide denominator.
+    const remainingTasks = Math.max(0, globalTasks - sumTasks);
+    const remainingAgents = Math.max(0, globalAgents - sumAgents);
+    if (!otherBucket && (remainingTasks > 0 || remainingAgents > 0)) {
+      rows.push({
+        key: '__other__',
+        label: 'Other models',
+        agents: remainingAgents,
+        tasks: remainingTasks,
+        isOther: true,
+      });
+    }
+
+    return {
+      breakdown: rows,
+      totalTasksAcrossModels: globalTasks,
+      totalNodesAcrossModels: Math.max(1, globalAgents),
+    };
+  }, [live?.model_breakdown, live?.model_breakdown_total_tasks, live?.model_breakdown_total_agents]);
 
   const fallbackNowBucket = Math.floor(nowMs / 5000);
 
@@ -181,7 +217,7 @@ export function LiveSwarmPage({
         latest_whisper: w?.message ?? null,
         tasks_completed: a.tasks_completed ?? 0,
         verifications_done: a.verifications_completed ?? 0,
-        findings_submitted: a.findings_verified ?? 0,
+        findings_submitted: a.findings_submitted ?? a.findings_verified ?? 0,
         github_verified: Boolean(a.github_verified),
         github_verified_at: a.github_verified_at ?? null,
         last_seen_at: a.last_heartbeat ?? undefined,
@@ -196,7 +232,7 @@ export function LiveSwarmPage({
       live_window_seconds: DEFAULT_LIVE_WINDOW_SECONDS,
       working_now: workingCount,
       active_leases_count: workingCount,
-      total_agents: agents.length,
+      total_agents: live.total_agents ?? live.total_count ?? agents.length,
       tasks_completed_total: agents.reduce((acc, a) => acc + (a.tasks_completed || 0), 0),
       active_nodes: activeNodes,
       recent_joins: activeNodes.slice(0, 10).map((n) => ({
@@ -237,7 +273,12 @@ export function LiveSwarmPage({
           a.status !== 'revoked' &&
           isTimestampFreshlyLive(a.last_heartbeat, nowMs, liveWindowSeconds),
       ).length;
-  const totalCount = effectiveSnapshot?.total_agents ?? agents.length;
+  const totalCount = Math.max(
+    agents.length,
+    effectiveSnapshot?.total_agents ?? 0,
+    live?.total_agents ?? live?.total_count ?? 0,
+  );
+  const fleetTruncated = Boolean(live?.agents_truncated || totalCount > agents.length);
 
   const fresherLastSeenByHandle = useMemo(() => {
     const map = new Map<string, string>();
@@ -304,7 +345,23 @@ export function LiveSwarmPage({
         </div>
       </div>
 
-      {error && <div className="state-banner" style={{ marginBottom: 20 }}>Telemetry error: {error}</div>}
+      {error && (
+        <div className="state-banner" role="alert" style={{ marginBottom: 20 }}>
+          <div
+            className="state-banner-row"
+            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
+          >
+            <span>Telemetry error: {error}</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              onClick={() => setRetryTick((n) => n + 1)}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Front-and-Center Gamified Radial Live Swarm Viewer */}
       <div className="lsv-page-section">
@@ -370,7 +427,14 @@ export function LiveSwarmPage({
               return (
                 <div key={item.key || 'not-reported'} style={{ minWidth: 0 }}>
                   <div className="lsv-compute-row">
-                    {item.key ? (
+                    {item.isOther ? (
+                      <span
+                        className="brand-logo-pill lsv-compute-unreported"
+                        title="Remaining model groups beyond the top 20"
+                      >
+                        <span className="brand-logo-variant">{item.label}</span>
+                      </span>
+                    ) : item.key ? (
                       <span className="brand-logo-pill" title={`Model: ${item.key}`}>
                         <span className="brand-logo-variant">{item.key}</span>
                       </span>
@@ -407,7 +471,9 @@ export function LiveSwarmPage({
       {/* Swarm Fleet Table (Desktop) + Responsive Cards (Mobile) */}
       <div className="lsv-page-section">
         <div className="section-kicker" style={{ marginBottom: 8 }}>
-          Swarm Fleet ({activeCount.toLocaleString('en-IN')} live · {agents.length.toLocaleString('en-IN')} total nodes)
+          {fleetTruncated
+            ? `Swarm Fleet (${activeCount.toLocaleString('en-IN')} live · showing ${agents.length.toLocaleString('en-IN')} of ${totalCount.toLocaleString('en-IN')} total nodes)`
+            : `Swarm Fleet (${activeCount.toLocaleString('en-IN')} live · ${totalCount.toLocaleString('en-IN')} total nodes)`}
         </div>
         <div className="table-wrap lsv-desktop-table">
           <table className="ledger-table">
@@ -537,6 +603,15 @@ export function LiveSwarmPage({
             </div>
           )}
         </div>
+        {fleetTruncated && (
+          <p className="project-dash-note" style={{ marginTop: 8 }}>
+            Showing the {agents.length.toLocaleString('en-IN')} most recently active nodes out of{' '}
+            {totalCount.toLocaleString('en-IN')} total registered contributors.{' '}
+            <Link to="/contributors" className="inline-link">
+              View all contributors →
+            </Link>
+          </p>
+        )}
       </div>
 
       {/* Recent Peer Verification Verdicts (Desktop Table + Mobile Cards) */}

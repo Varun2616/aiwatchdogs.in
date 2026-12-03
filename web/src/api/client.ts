@@ -8,6 +8,8 @@ import type {
   FindingItem,
   FindingProvenance,
   GraphData,
+  GraveyardCause,
+  GraveyardEntry,
   GraveyardResponse,
   HeadData,
   JustInItem,
@@ -443,6 +445,14 @@ export function normalizeRtiDraft(raw: Record<string, unknown> | null | undefine
     requested_records: asArray<string>(raw.requested_records ?? raw.requested_records_json),
     status: raw.status ? String(raw.status) : 'draft',
     editorial_warning: optStr(raw.editorial_notice ?? raw.editorial_warning ?? raw.correction_notice),
+    editorial_hold:
+      raw.editorial_hold !== undefined
+        ? Boolean(raw.editorial_hold)
+        : String(raw.status || '') === 'editorial_hold',
+    filing_blocked:
+      raw.filing_blocked !== undefined
+        ? Boolean(raw.filing_blocked)
+        : String(raw.status || '') === 'editorial_hold',
     is_preview: raw.is_preview !== undefined ? Boolean(raw.is_preview) : undefined,
     persisted: raw.persisted !== undefined ? Boolean(raw.persisted) : undefined,
     version: optNum(raw.version) ?? undefined,
@@ -761,10 +771,14 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
       return name ? { name, handle: String(p.handle || ''), url: String(p.url || '') } : undefined;
     })(),
     project_sources: asArray<Record<string, unknown>>(raw.project_sources)
-      .map((s) => ({ name: String(s.name || ''), publisher: s.publisher ? String(s.publisher) : undefined, url: String(s.url || '') }))
+      .map((s) => ({
+        name: String(s.name || ''),
+        publisher: optStr(s.publisher ?? s.authority ?? s.official_publisher) ?? undefined,
+        url: String(s.url || s.base_url || s.retrieval_url || ''),
+      }))
       .filter((s) => s.name && s.url),
     project_scope: (() => {
-      const sc = asRecord(raw.project_scope);
+      const sc = asRecord(raw.project_scope ?? raw.scope_meta);
       return { scope: asArray<string>(sc.scope), out_of_scope: asArray<string>(sc.out_of_scope) };
     })(),
     enlisted_pr_url: optStr(raw.enlisted_pr_url) ?? undefined,
@@ -789,7 +803,13 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
     rungs: raw.rungs ? asArray<Record<string, unknown>>(raw.rungs).map(normalizeRung) : undefined,
     sources: raw.sources ? asArray<Record<string, unknown>>(raw.sources).map(normalizeSource) : undefined,
     findings: raw.findings ? asArray<Record<string, unknown>>(raw.findings).map(normalizeFinding) : undefined,
+    findings_total: optNum(raw.findings_total) ?? undefined,
+    findings_listed: optNum(raw.findings_listed) ?? undefined,
+    findings_offset: optNum(raw.findings_offset) ?? undefined,
+    findings_truncated:
+      raw.findings_truncated !== undefined ? Boolean(raw.findings_truncated) : undefined,
     tasks: raw.tasks ? asArray<Record<string, unknown>>(raw.tasks).map(normalizeTask) : undefined,
+    tasks_total: optNum(raw.tasks_total) ?? undefined,
     tasks_listed: optNum(raw.tasks_listed) ?? undefined,
     tasks_truncated: raw.tasks_truncated !== undefined ? Boolean(raw.tasks_truncated) : undefined,
     contributors_all: raw.contributors_all
@@ -797,6 +817,12 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
       : undefined,
     contributors_hour: raw.contributors_hour
       ? asArray<Record<string, unknown>>(raw.contributors_hour).map(normalizeAgent)
+      : undefined,
+    contributors_today: raw.contributors_today
+      ? asArray<Record<string, unknown>>(raw.contributors_today).map(normalizeAgent)
+      : undefined,
+    contributors_10m: raw.contributors_10m
+      ? asArray<Record<string, unknown>>(raw.contributors_10m).map(normalizeAgent)
       : undefined,
     visual_summary:
       raw.visual_summary && typeof raw.visual_summary === 'object' && !Array.isArray(raw.visual_summary)
@@ -806,9 +832,11 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
 }
 
 export function normalizeTask(t: Record<string, unknown>): MissionTask {
+  const payload = asRecord(t.payload);
+  const readingStatus = optStr(t.reading_verification_status);
   return {
     id: (t.id ?? '') as string | number,
-    retrieval_url: optStr(t.retrieval_url) ?? undefined,
+    retrieval_url: optStr(t.retrieval_url ?? payload.retrieval_url) ?? undefined,
     task_type: String(t.task_type || 'anomaly_scan'),
     methodology_code: optStr(t.methodology_code) ?? undefined,
     role: optStr(t.role) ?? (String(t.task_type) === 'peer_verify' ? 'peer_verifier' : 'auditor'),
@@ -818,9 +846,9 @@ export function normalizeTask(t: Record<string, unknown>): MissionTask {
     claimed_by_handle: (t.claimed_by_handle || null) as string | null,
     attempt_count: Number(t.attempt_count ?? t.retry_count ?? 0),
     created_at: t.created_at ? String(t.created_at) : undefined,
-    work_type: optStr(t.work_type) ?? undefined,
-    reading_verification_status: optStr(t.reading_verification_status) ?? null,
-    reading_verified: t.reading_verified === true,
+    work_type: optStr(t.work_type ?? t.type) ?? undefined,
+    reading_verification_status: readingStatus,
+    reading_verified: t.reading_verified === true || readingStatus === 'verified',
     estimated_tokens: optNum(t.estimated_tokens) ?? undefined,
     estimate_basis: optStr(t.estimate_basis) ?? undefined,
     usage: t.usage ? normalizeUsage(asRecord(t.usage)) : undefined,
@@ -847,16 +875,81 @@ export function normalizeSource(raw: Record<string, unknown>): PublicSource {
     slug: String(raw.slug || ''),
     name: String(raw.name || ''),
     pillar: String(raw.pillar || 'budget'),
-    authority: String(raw.authority || ''),
-    official_publisher: optStr(raw.official_publisher) ?? undefined,
+    authority: String(raw.authority || raw.publisher || raw.official_publisher || ''),
+    official_publisher: optStr(raw.official_publisher ?? raw.publisher) ?? undefined,
     source_landing_page: optStr(raw.source_landing_page) ?? undefined,
     mirror_name: optStr(raw.mirror_name) ?? undefined,
-    base_url: String(raw.base_url || raw.retrieval_url || ''),
+    base_url: String(raw.base_url || raw.retrieval_url || raw.url || ''),
     ingestion_tier: Number(raw.ingestion_tier ?? 1),
     connector_type: String(raw.connector_type || 'http'),
     robots_policy: raw.robots_policy ? String(raw.robots_policy) : 'strict-polite',
     notes: String(raw.data_contents || raw.format_access || raw.notes || ''),
     last_synced_at: raw.last_synced_at ? String(raw.last_synced_at) : null,
+  };
+}
+
+export function normalizeGraveyardCause(rawCause: unknown, status?: unknown): GraveyardCause {
+  const c = String(rawCause ?? '').trim().toLowerCase();
+  if (c === 'false_positive' || c === 'retracted_false_positive') return 'false_positive';
+  if (c === 'editorial_retraction' || c === 'retracted') return 'editorial_retraction';
+  if (c === 'peer_dispute' || c === 'disputed') return 'peer_dispute';
+  if (c === 'withdrawn_review' || c === 'withdrawn') return 'withdrawn_review';
+  const st = String(status ?? '').trim().toLowerCase();
+  if (st === 'retracted_false_positive') return 'false_positive';
+  if (st === 'retracted') return 'editorial_retraction';
+  if (st === 'disputed') return 'peer_dispute';
+  return 'withdrawn_review';
+}
+
+export function defaultGraveyardCauseLabel(cause: GraveyardCause): string {
+  switch (cause) {
+    case 'false_positive':
+      return 'False positive';
+    case 'editorial_retraction':
+      return 'Retracted';
+    case 'peer_dispute':
+      return 'Peer dispute';
+    case 'withdrawn_review':
+      return 'Withdrawn for review';
+  }
+}
+
+function normalizeContributorActivity(raw: unknown): ContributorActivity | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const daily = asArray<Record<string, unknown>>(obj.daily)
+    .map((d) => ({
+      date: String(d.date ?? '').trim(),
+      checks: Math.max(0, Number(d.checks ?? 0) || 0),
+      points: Math.max(0, Number(d.points ?? 0) || 0),
+    }))
+    .filter((d) => d.date.length > 0);
+  const by_project = asArray<Record<string, unknown>>(obj.by_project)
+    .map((p) => ({
+      slug: String(p.slug ?? ''),
+      project_code: String(p.project_code ?? ''),
+      title: String(p.title ?? p.slug ?? ''),
+      checks: Math.max(0, Number(p.checks ?? 0) || 0),
+    }))
+    .filter((p) => p.slug.length > 0 || p.title.length > 0);
+  const by_work = asArray<Record<string, unknown>>(obj.by_work)
+    .map((w) => ({
+      work: String(w.work ?? ''),
+      checks: Math.max(0, Number(w.checks ?? 0) || 0),
+    }))
+    .filter((w) => w.work.length > 0);
+  const rawStatuses = asRecord(obj.findings_by_status);
+  const findings_by_status: Record<string, number> = {};
+  for (const [k, v] of Object.entries(rawStatuses)) {
+    const n = optNum(v);
+    if (n != null && n > 0) findings_by_status[k] = n;
+  }
+  return {
+    checks_total: optNum(obj.checks_total) ?? undefined,
+    daily,
+    by_project,
+    by_work,
+    findings_by_status,
   };
 }
 
@@ -1131,13 +1224,23 @@ export const api = {
       const m = raw.mission as Record<string, unknown>;
       return normalizeMission({
         ...m,
+        project_scope: raw.project_scope ?? m.project_scope ?? raw.scope_meta ?? m.scope_meta,
+        project_sources: raw.project_sources ?? m.project_sources,
+        enlisted_pr_url: raw.enlisted_pr_url ?? m.enlisted_pr_url,
         sources: raw.sources ?? m.sources,
         findings: raw.findings ?? m.findings,
+        findings_total: raw.findings_total ?? m.findings_total,
+        findings_listed: raw.findings_listed ?? m.findings_listed,
+        findings_offset: raw.findings_offset ?? m.findings_offset,
+        findings_truncated: raw.findings_truncated ?? m.findings_truncated,
         tasks: raw.tasks ?? m.tasks,
+        tasks_total: raw.tasks_total ?? m.tasks_total,
         tasks_listed: raw.tasks_listed ?? m.tasks_listed,
         tasks_truncated: raw.tasks_truncated ?? m.tasks_truncated,
         contributors_all: raw.contributors_all ?? m.contributors_all,
         contributors_hour: raw.contributors_hour ?? m.contributors_hour,
+        contributors_today: raw.contributors_today ?? m.contributors_today,
+        contributors_10m: raw.contributors_10m ?? m.contributors_10m,
         visual_summary: raw.visual_summary ?? m.visual_summary,
       });
     }
@@ -1365,8 +1468,21 @@ export const api = {
 
   async getLive(): Promise<LiveData> {
     const raw = await fetchJson<Record<string, unknown>>('/api/live');
+    const agents = asArray<Record<string, unknown>>(raw.agents).map(normalizeAgent);
+    const totalAgents = optNum(raw.total_agents ?? raw.total_count);
+    const agentsListed = optNum(raw.agents_listed) ?? agents.length;
+    const agentsTruncated =
+      raw.agents_truncated !== undefined
+        ? Boolean(raw.agents_truncated)
+        : totalAgents != null
+          ? totalAgents > agentsListed
+          : false;
     return {
-      agents: asArray<Record<string, unknown>>(raw.agents).map(normalizeAgent),
+      agents,
+      total_count: optNum(raw.total_count ?? raw.total_agents) ?? undefined,
+      total_agents: totalAgents ?? undefined,
+      agents_listed: agentsListed,
+      agents_truncated: agentsTruncated,
       whispers: asArray<Record<string, unknown>>(raw.whispers).map(normalizeWhisper),
       recent_verifications: asArray<Record<string, unknown>>(raw.recent_verifications).map(
         normalizeVerification,
@@ -1380,6 +1496,12 @@ export const api = {
         tasks: Number(m.tasks ?? m.tasks_completed ?? 0),
         share_pct: m.share_pct !== undefined ? Number(m.share_pct) : undefined,
       })),
+      model_breakdown_total_tasks: optNum(raw.model_breakdown_total_tasks) ?? undefined,
+      model_breakdown_total_agents: optNum(raw.model_breakdown_total_agents) ?? undefined,
+      model_breakdown_truncated:
+        raw.model_breakdown_truncated !== undefined
+          ? Boolean(raw.model_breakdown_truncated)
+          : undefined,
       latest_event_id: optNum(raw.latest_event_id) ?? undefined,
     };
   },
@@ -1463,6 +1585,8 @@ export const api = {
         tasks_total: Number(p.tasks_total ?? 0),
         tasks_completed: Number(p.tasks_completed ?? 0),
         tasks_in_progress: Number(p.tasks_in_progress ?? 0),
+        tasks_queued: optNum(p.tasks_queued) ?? undefined,
+        peer_verify_open: optNum(p.peer_verify_open) ?? undefined,
         findings_verified: Number(p.findings_verified ?? 0),
         findings_in_review: Number(p.findings_in_review ?? 0),
       },
@@ -1497,7 +1621,7 @@ export const api = {
       recent_whispers: asArray<Record<string, unknown>>(raw.recent_whispers ?? raw.whispers).map(
         normalizeWhisper,
       ),
-      activity: raw.activity ? (asRecord(raw.activity) as unknown as ContributorActivity) : undefined,
+      activity: normalizeContributorActivity(raw.activity),
     };
   },
 
@@ -1588,6 +1712,12 @@ export const api = {
         pledged_inr: Number(sum.pledged_inr ?? 0),
         received_cash_inr: Number(sum.received_cash_inr ?? 0),
         in_kind_compute_inr: Number(sum.in_kind_compute_inr ?? 0),
+        committed_compute_inr: Number(
+          sum.committed_compute_inr ?? raw.committed_compute_inr ?? sum.unreviewed_in_kind_pledged_inr ?? 0,
+        ),
+        fulfilled_compute_inr: Number(
+          sum.fulfilled_compute_inr ?? raw.fulfilled_compute_inr ?? 0,
+        ),
         committed_compute_usd: Number(sum.committed_compute_usd ?? raw.committed_compute_usd ?? 0),
         fulfilled_compute_usd: Number(sum.fulfilled_compute_usd ?? raw.fulfilled_compute_usd ?? 0),
         total_outflow_inr: Number(sum.total_outflow_inr ?? 0),
@@ -1610,6 +1740,7 @@ export const api = {
       name: String(s.name ?? ''),
       handle_or_org: optStr(s.handle_or_org) ?? undefined,
       tier: String(s.tier ?? 'citizen_backer'),
+      tier_label: optStr(s.tier_label) ?? undefined,
       amount_inr: Number(s.amount_inr ?? 0),
       in_kind_value_inr: Number(s.in_kind_value_inr ?? 0),
       compute_credits_desc: optStr(s.compute_credits_desc) ?? undefined,
@@ -1629,6 +1760,12 @@ export const api = {
       total_pledged_inr: Number(raw.total_pledged_inr ?? 0),
       received_cash_inr: Number(raw.received_cash_inr ?? 0),
       in_kind_compute_inr: Number(raw.in_kind_compute_inr ?? 0),
+      committed_compute_inr: Number(
+        raw.committed_compute_inr ?? raw.unreviewed_in_kind_pledged_inr ?? 0,
+      ),
+      fulfilled_compute_inr: Number(
+        raw.fulfilled_compute_inr ?? raw.in_kind_compute_inr ?? 0,
+      ),
       unreviewed_in_kind_pledged_inr: Number(raw.unreviewed_in_kind_pledged_inr ?? 0),
       committed_compute_usd: Number(raw.committed_compute_usd ?? 0),
       fulfilled_compute_usd: Number(raw.fulfilled_compute_usd ?? 0),
@@ -1666,14 +1803,60 @@ export const api = {
       `/api/graveyard${qs ? `?${qs}` : ''}`,
       { signal: options?.signal },
     );
-    const entries = asArray<GraveyardResponse['entries'][number]>(raw.entries);
+    const rawEntries = asArray<Record<string, unknown>>(raw.entries ?? raw.items);
+    const entries: GraveyardEntry[] = rawEntries.map((e) => {
+      const status = String(e.status ?? '');
+      const cause = normalizeGraveyardCause(e.cause, status);
+      const missionSlug = String(e.mission_slug ?? '');
+      return {
+        id: String(e.id ?? e.finding_id ?? ''),
+        title: String(e.title ?? ''),
+        status,
+        cause,
+        cause_label: optStr(e.cause_label) ?? defaultGraveyardCauseLabel(cause),
+        methodology_code: String(e.methodology_code ?? ''),
+        entity_name: String(e.entity_name ?? ''),
+        jurisdiction: String(e.jurisdiction ?? ''),
+        fiscal_year: String(e.fiscal_year ?? ''),
+        monetary_exposure_inr_cr: Number(e.monetary_exposure_inr_cr ?? 0),
+        mission_slug: missionSlug,
+        project_title: optStr(e.project_title) ?? missionSlug,
+        proposed_at: String(e.proposed_at ?? e.created_at ?? ''),
+        ended_at: String(e.ended_at ?? e.proposed_at ?? e.created_at ?? ''),
+        lived_seconds: Number(e.lived_seconds ?? 0),
+        claimed: String(e.claimed ?? e.summary ?? ''),
+        cause_detail: String(e.cause_detail ?? e.summary ?? ''),
+        source_evidence_url: optStr(e.source_evidence_url) ?? null,
+        survived: String(e.survived ?? ''),
+        confirm_count: Number(e.confirm_count ?? 0),
+        dispute_count: Number(e.dispute_count ?? 0),
+        corrections_count: Number(e.corrections_count ?? 0),
+        rti_on_hold: Boolean(e.rti_on_hold),
+      };
+    });
+    const serverProjects = asArray<Record<string, unknown>>(raw.projects)
+      .map((p) => ({
+        slug: String(p.slug ?? '').trim(),
+        title: String(p.title ?? p.slug ?? '').trim(),
+      }))
+      .filter((p) => p.slug.length > 0);
+    const projects =
+      serverProjects.length > 0
+        ? serverProjects
+        : Array.from(
+            new Map(
+              entries
+                .filter((e) => e.mission_slug)
+                .map((e) => [e.mission_slug, { slug: e.mission_slug, title: e.project_title || e.mission_slug }]),
+            ).values(),
+          );
     return {
       total: Number(raw.total ?? entries.length),
       offset: Number(raw.offset ?? params.offset ?? 0),
       limit: Number(raw.limit ?? params.limit ?? 24),
       has_more: Boolean(raw.has_more),
       counts_by_cause: (raw.counts_by_cause as Record<string, number>) || {},
-      projects: asArray<{ slug: string; title: string }>(raw.projects),
+      projects,
       entries,
     };
   },
@@ -1795,6 +1978,7 @@ export function deriveLiveSwarmSnapshot(
       tasks_total: tasksCompleted + tasksQueued + activeSet.size,
       tasks_completed: tasksCompleted,
       tasks_in_progress: activeSet.size,
+      tasks_queued: tasksQueued,
       findings_verified: stats?.findings_verified ?? 0,
       findings_in_review: stats?.findings_peer_review ?? 0,
     },

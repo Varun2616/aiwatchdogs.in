@@ -603,7 +603,7 @@ export interface VisualOnlyOneBidAuthority {
   authority: string;
   authority_key?: string;
   jurisdiction?: string;
-  jurisdiction_level?: 'central' | 'state' | string;
+  jurisdiction_level?: 'central' | 'state' | 'unresolved' | string;
   portal?: string;
   tasks: number;
   done?: number;
@@ -657,7 +657,7 @@ export interface VisualOnlyOneBidAnchorCase {
   portal?: string;
   authority: string;
   jurisdiction?: string;
-  jurisdiction_level?: 'central' | 'state' | string;
+  jurisdiction_level?: 'central' | 'state' | 'unresolved' | string;
   tender_id?: string;
   ocid?: string;
   tender_title?: string;
@@ -1430,6 +1430,7 @@ export interface VisualInnocentButLockedUp {
 
 export interface ProjectVisualSummary {
   methodology_code: string;
+  has_summary_data?: boolean;
   status_counts: VisualStatusCounts;
   budget_audit?: VisualBudgetAudit;
   website_audit?: VisualWebsiteAudit;
@@ -1488,7 +1489,17 @@ export interface MissionItem {
   rungs?: MissionRung[];
   sources?: PublicSource[];
   findings?: FindingItem[];
+  /** Authoritative total non-quarantined findings for the project (may exceed `findings.length`). */
+  findings_total?: number;
+  /** Number of findings in the inline `findings` array. */
+  findings_listed?: number;
+  /** Offset of the inline `findings` slice. */
+  findings_offset?: number;
+  /** True when more findings exist beyond the inline `findings` slice. */
+  findings_truncated?: boolean;
   tasks?: MissionTask[];
+  /** Authoritative total non-retired tasks for the project. */
+  tasks_total?: number;
   /** Number of tasks in the inline `tasks` array. */
   tasks_listed?: number;
   /** True when `tasks` holds only the first slice of a large project's tasks. */
@@ -1503,6 +1514,8 @@ export interface MissionItem {
   token_summary?: TokenSummary;
   contributors_all?: AgentRecord[];
   contributors_hour?: AgentRecord[];
+  contributors_today?: AgentRecord[];
+  contributors_10m?: AgentRecord[];
   visual_summary?: ProjectVisualSummary;
 }
 
@@ -1681,7 +1694,7 @@ export interface RtiDraft {
   cpio_designation: string;
   rti_portal_url: string;
   jurisdiction?: string;
-  jurisdiction_level?: 'central' | 'state' | string;
+  jurisdiction_level?: 'central' | 'state' | 'unresolved' | string;
   state_name?: string | null;
   central_portal_warning?: string | null;
   fee_note?: string;
@@ -1693,6 +1706,8 @@ export interface RtiDraft {
   requested_records: string[];
   status?: string;
   editorial_warning?: string | null;
+  editorial_hold?: boolean;
+  filing_blocked?: boolean;
   is_preview?: boolean;
   persisted?: boolean;
   version?: number;
@@ -1839,6 +1854,10 @@ export interface HeadData {
 
 export interface LiveData {
   agents: AgentRecord[];
+  total_count?: number;
+  total_agents?: number;
+  agents_listed?: number;
+  agents_truncated?: boolean;
   whispers: WhisperItem[];
   recent_verifications: PeerVerification[];
   model_breakdown: Array<{
@@ -1850,6 +1869,9 @@ export interface LiveData {
     tasks: number;
     share_pct?: number;
   }>;
+  model_breakdown_total_tasks?: number;
+  model_breakdown_total_agents?: number;
+  model_breakdown_truncated?: boolean;
   latest_event_id?: number;
 }
 
@@ -1908,6 +1930,8 @@ export interface LiveSwarmProgress {
   tasks_total: number;
   tasks_completed: number;
   tasks_in_progress: number;
+  tasks_queued?: number;
+  peer_verify_open?: number;
   findings_verified: number;
   findings_in_review: number;
   findings_cleared?: number;
@@ -1995,6 +2019,8 @@ export interface TreasurySummary {
   pledged_inr: number;
   received_cash_inr: number;
   in_kind_compute_inr: number;
+  committed_compute_inr?: number;
+  fulfilled_compute_inr?: number;
   committed_compute_usd: number;
   fulfilled_compute_usd: number;
   total_outflow_inr: number;
@@ -2033,6 +2059,7 @@ export interface SponsorItem {
   name: string;
   handle_or_org?: string;
   tier: string;
+  tier_label?: string;
   amount_inr: number;
   in_kind_value_inr: number;
   compute_credits_desc?: string;
@@ -2049,6 +2076,8 @@ export interface SponsorsResponse {
   total_pledged_inr: number;
   received_cash_inr: number;
   in_kind_compute_inr: number;
+  committed_compute_inr?: number;
+  fulfilled_compute_inr?: number;
   unreviewed_in_kind_pledged_inr: number;
   committed_compute_usd: number;
   fulfilled_compute_usd: number;

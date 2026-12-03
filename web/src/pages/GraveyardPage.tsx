@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from '../api/client';
+import { api, normalizeGraveyardCause } from '../api/client';
 import { FINDING_TAGS, getFindingTag } from '../lib/tags';
 import { Link, useRouter } from '../router';
 import type { GraveyardCause, GraveyardEntry } from '../types';
@@ -75,7 +75,7 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
           </Link>
         </span>
         <span className="pulse-status" title={tag.description}>
-          {entry.cause_label}
+          {entry.cause_label || tag.label}
         </span>
         {evidence && (
           <a href={evidence} target="_blank" rel="noopener noreferrer" className="pulse-source">
@@ -87,16 +87,61 @@ function GraveItem({ entry, onSelect }: { entry: GraveyardEntry; onSelect: (id: 
   );
 }
 
-export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPageProps) {
-  const { search, hash } = useRouter();
+const VALID_CAUSE_KEYS = new Set<string>([
+  'false_positive',
+  'editorial_retraction',
+  'peer_dispute',
+  'withdrawn_review',
+  'retracted',
+  'disputed',
+  'withdrawn',
+]);
 
-  const [cause, setCause] = useState<'' | GraveyardCause>('');
+function parseCauseParam(qs: string): '' | GraveyardCause {
+  const raw = (new URLSearchParams(qs).get('cause') || '').trim().toLowerCase();
+  if (!raw || !VALID_CAUSE_KEYS.has(raw)) return '';
+  return normalizeGraveyardCause(raw);
+}
+
+export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPageProps) {
+  const { pathname, search, hash, navigate } = useRouter();
+
+  const [cause, setCause] = useState<'' | GraveyardCause>(() => parseCauseParam(search));
   const [project, setProject] = useState<string>(() => {
     const fromSearch = new URLSearchParams(search).get('project');
     if (fromSearch) return fromSearch;
     const fromHash = new URLSearchParams((hash || '').replace(/^#/, '')).get('project');
     return fromHash || '';
   });
+  const searchRef = useRef(search);
+  searchRef.current = search;
+
+  useEffect(() => {
+    const urlCause = parseCauseParam(search);
+    setCause((prev) => (prev === urlCause ? prev : urlCause));
+    const urlProject =
+      new URLSearchParams(search).get('project') ||
+      new URLSearchParams((hash || '').replace(/^#/, '')).get('project') ||
+      '';
+    setProject((prev) => (prev === urlProject ? prev : urlProject));
+  }, [search, hash]);
+
+  const syncGraveyardUrl = useCallback(
+    (nextCause: '' | GraveyardCause, nextProject: string) => {
+      const sp = new URLSearchParams(searchRef.current);
+      if (nextCause) sp.set('cause', nextCause);
+      else sp.delete('cause');
+      if (nextProject) sp.set('project', nextProject);
+      else sp.delete('project');
+      const qs = sp.toString();
+      const nextUrl = `${pathname}${qs ? `?${qs}` : ''}${hash || ''}`;
+      const currentUrl = `${pathname}${searchRef.current}${hash || ''}`;
+      if (nextUrl !== currentUrl) {
+        navigate(nextUrl, { replace: true, preserveScroll: true });
+      }
+    },
+    [pathname, hash, navigate],
+  );
   const [entries, setEntries] = useState<GraveyardEntry[]>([]);
   const [projects, setProjects] = useState<Array<{ slug: string; title: string }>>([]);
   const [total, setTotal] = useState(0);
@@ -205,7 +250,11 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
           <select
             className="select-field pulse-status-filter"
             value={project}
-            onChange={(e) => setProject(e.target.value)}
+            onChange={(e) => {
+              const nextProject = e.target.value;
+              setProject(nextProject);
+              syncGraveyardUrl(cause, nextProject);
+            }}
             aria-label="Filter the graveyard by project"
           >
             <option value="">All projects</option>
@@ -218,7 +267,11 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
           <select
             className="select-field pulse-status-filter"
             value={cause}
-            onChange={(e) => setCause(e.target.value as '' | GraveyardCause)}
+            onChange={(e) => {
+              const nextCause = e.target.value as '' | GraveyardCause;
+              setCause(nextCause);
+              syncGraveyardUrl(nextCause, project);
+            }}
             aria-label="Filter the graveyard by cause"
           >
             {CAUSE_OPTIONS.map((opt) => (
@@ -236,7 +289,23 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
           : `${total.toLocaleString('en-IN')} retired lead${total === 1 ? '' : 's'}${filtered ? ' match' : ''}`}
       </p>
 
-      {error && <div className="state-banner">Failed to load the graveyard: {error}</div>}
+      {error && (
+        <div className="state-banner" role="alert">
+          <div
+            className="state-banner-row"
+            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
+          >
+            <span>Failed to load the graveyard: {error}</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              onClick={() => void loadPage(0, false)}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
 
       {!loading && !error && entries.length === 0 && (
         <div className="state-banner">

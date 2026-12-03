@@ -53,6 +53,20 @@ const JoinModal = lazy(() =>
 const STALE_POLL_RECONNECT_MS = 120_000;
 const STALE_POLL_OFFLINE_MS = 300_000;
 
+/**
+ * Strictly match a single non-empty path segment after a dynamic prefix
+ * (e.g. `/findings/:id`, `/projects/:slug`, `/missions/:slug`, `/a/:handle`),
+ * rejecting multi-segment paths such as `/findings/foo/bar` to match server routing.
+ */
+export function matchSingleSegment(cleanPath: string, prefix: string): string | null {
+  if (!cleanPath.startsWith(prefix)) return null;
+  const rest = cleanPath.slice(prefix.length);
+  if (!rest || rest.includes('/') || rest.includes('\\')) return null;
+  const decoded = safeDecodeURIComponent(rest);
+  if (!decoded || decoded.includes('/') || decoded.includes('\\')) return null;
+  return decoded;
+}
+
 export function mergeWhispersNewestFirst(
   existing: WhisperItem[],
   incoming: WhisperItem[],
@@ -224,6 +238,8 @@ function AppShell() {
 
   const headSeqRef = useRef(0);
   const swarmSeqRef = useRef(0);
+  const savedScrollRef = useRef<{ y: number; pathname: string } | null>(null);
+  const prevSelectedFindingIdRef = useRef<string | number | null>(null);
 
   useEffect(() => {
     const onVis = () => setTabVisible(document.visibilityState !== 'hidden');
@@ -290,28 +306,44 @@ function AppShell() {
       setSelectedFindingId(fid);
       return;
     }
-    if (cleanPath.startsWith('/findings/')) {
-      const pathFid = safeDecodeURIComponent(cleanPath.slice('/findings/'.length));
-      if (pathFid) {
-        setSelectedFindingId(pathFid);
-        return;
-      }
+    const pathFid = matchSingleSegment(cleanPath, '/findings/');
+    if (pathFid) {
+      setSelectedFindingId(pathFid);
+      return;
     }
     setSelectedFindingId(null);
   }, [search, cleanPath]);
 
+  // Restore saved list scroll position when the finding drawer closes on the same page (including browser Back).
+  useEffect(() => {
+    const hadFinding = prevSelectedFindingIdRef.current != null;
+    prevSelectedFindingIdRef.current = selectedFindingId;
+    if (hadFinding && selectedFindingId == null && savedScrollRef.current != null) {
+      const saved = savedScrollRef.current;
+      savedScrollRef.current = null;
+      if (saved.pathname !== pathname) return;
+      const raf = window.requestAnimationFrame(() => {
+        window.scrollTo({ top: saved.y, behavior: 'instant' as ScrollBehavior });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [selectedFindingId, pathname]);
+
   const handleSelectFinding = useCallback(
     (id: string | number) => {
       const idStr = String(id);
+      if (selectedFindingId == null && typeof window !== 'undefined') {
+        savedScrollRef.current = { y: window.scrollY, pathname };
+      }
       setSelectedFindingId(idStr);
       const sp = new URLSearchParams(search);
       if (sp.get('finding') === idStr) return;
       sp.set('finding', idStr);
       const qs = sp.toString();
-      const basePath = cleanPath.startsWith('/findings/') ? '/findings' : pathname || '/';
-      navigate(`${basePath}?${qs}${hash || ''}`);
+      const basePath = matchSingleSegment(cleanPath, '/findings/') ? '/findings' : pathname || '/';
+      navigate(`${basePath}?${qs}${hash || ''}`, { preserveScroll: true });
     },
-    [cleanPath, hash, navigate, pathname, search],
+    [cleanPath, hash, navigate, pathname, search, selectedFindingId],
   );
 
   // CDN-cached periodic refresh while visible on live routes (zero open SSE DB pollers)
@@ -409,12 +441,13 @@ function AppShell() {
       );
     }
 
-    if (cleanPath.startsWith('/projects/') || cleanPath.startsWith('/missions/')) {
-      const slug = safeDecodeURIComponent(cleanPath.replace(/^\/(projects|missions)\//, ''));
+    const projectSlug =
+      matchSingleSegment(cleanPath, '/projects/') ?? matchSingleSegment(cleanPath, '/missions/');
+    if (projectSlug) {
       return (
         <Suspense fallback={<PageFallback />}>
           <MissionsPage
-            slug={slug}
+            slug={projectSlug}
             onSelectFinding={handleSelectFinding}
             refreshTick={refreshTick}
           />
@@ -422,7 +455,7 @@ function AppShell() {
       );
     }
 
-    if (cleanPath === '/findings' || cleanPath.startsWith('/findings/')) {
+    if (cleanPath === '/findings' || matchSingleSegment(cleanPath, '/findings/') !== null) {
       return (
         <Suspense fallback={<PageFallback />}>
           <FindingsPage onSelectFinding={handleSelectFinding} refreshTick={refreshTick} />
@@ -463,12 +496,12 @@ function AppShell() {
       );
     }
 
-    if (cleanPath.startsWith('/a/')) {
-      const handle = safeDecodeURIComponent(cleanPath.slice('/a/'.length));
+    const agentHandle = matchSingleSegment(cleanPath, '/a/');
+    if (agentHandle) {
       return (
         <Suspense fallback={<PageFallback />}>
           <ContributorsPage
-            handle={handle}
+            handle={agentHandle}
             onSelectFinding={handleSelectFinding}
             refreshTick={refreshTick}
           />
@@ -527,6 +560,9 @@ function AppShell() {
 
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
       <Header onOpenJoin={() => setJoinOpen(true)} />
 
       {headError && (
@@ -554,7 +590,7 @@ function AppShell() {
         </div>
       )}
 
-      <main className="app-main">
+      <main id="main-content" className="app-main" tabIndex={-1}>
         {renderPage()}
       </main>
 
@@ -576,10 +612,13 @@ function AppShell() {
                 sp.delete('finding');
               }
               const qs = sp.toString();
-              if (cleanPath.startsWith('/findings/')) {
-                navigate(`/findings${qs ? `?${qs}` : ''}${hash || ''}`);
+              if (matchSingleSegment(cleanPath, '/findings/') !== null) {
+                navigate(`/findings${qs ? `?${qs}` : ''}${hash || ''}`, { preserveScroll: true });
               } else if (hadFindingParam) {
-                navigate(`${pathname}${qs ? `?${qs}` : ''}${hash || ''}`, { replace: true });
+                navigate(`${pathname}${qs ? `?${qs}` : ''}${hash || ''}`, {
+                  replace: true,
+                  preserveScroll: true,
+                });
               }
             }}
             onDismiss={() => setSelectedFindingId(null)}

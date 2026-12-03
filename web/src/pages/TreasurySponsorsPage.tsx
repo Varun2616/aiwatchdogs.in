@@ -28,11 +28,19 @@ function formatUsd(amount: number | null | undefined): string {
   return `$${Math.round(amount).toLocaleString('en-US')}`;
 }
 
-function tierLabel(tier: string): string {
-  switch ((tier || '').toLowerCase()) {
+export function tierLabel(tier: string, explicitLabel?: string): string {
+  const custom = (explicitLabel || '').trim();
+  if (custom) return custom;
+  switch ((tier || '').trim().toLowerCase()) {
     case 'featured':
     case 'headline':
       return 'Featured Compute Sponsor';
+    case 'institutional_compute':
+      return 'Institutional Compute Sponsor';
+    case 'founding_grant':
+      return 'Founding Grant';
+    case 'patron':
+      return 'Patron';
     case 'institutional':
     case 'partner':
       return 'Institutional Backer';
@@ -55,7 +63,7 @@ function SponsorCard({ sponsor }: { sponsor: SponsorItem }) {
             sponsor.name
           )}
         </div>
-        <span className="tag-mono">{tierLabel(sponsor.tier)}</span>
+        <span className="tag-mono">{tierLabel(sponsor.tier, sponsor.tier_label)}</span>
       </div>
 
       {sponsor.handle_or_org && (
@@ -105,6 +113,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
   const [loading, setLoading] = useState(true);
   const [ledgerLoading, setLedgerLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
 
   // Sponsor pledge form state
   const [name, setName] = useState('');
@@ -161,7 +170,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [ledgerPage]);
+  }, [ledgerPage, retryTick]);
 
   const handlePledgeSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -215,8 +224,20 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
   };
 
   const summary = treasury?.summary;
+  const committedInr =
+    summary?.committed_compute_inr ??
+    sponsors?.committed_compute_inr ??
+    sponsors?.unreviewed_in_kind_pledged_inr ??
+    0;
+  const fulfilledInr =
+    summary?.fulfilled_compute_inr ??
+    sponsors?.fulfilled_compute_inr ??
+    sponsors?.in_kind_compute_inr ??
+    0;
   const committedUsd = summary?.committed_compute_usd ?? sponsors?.committed_compute_usd ?? 0;
   const fulfilledUsd = summary?.fulfilled_compute_usd ?? sponsors?.fulfilled_compute_usd ?? 0;
+  const showCommittedInr = committedInr > 0 || committedUsd <= 0;
+  const showFulfilledInr = fulfilledInr > 0 || fulfilledUsd <= 0;
   const receivedCashInr = summary?.received_cash_inr ?? sponsors?.received_cash_inr ?? 0;
   const pledgedInr = summary?.pledged_inr ?? sponsors?.total_pledged_inr ?? 0;
   const inKindInrTotal = summary?.in_kind_compute_inr ?? sponsors?.in_kind_compute_inr ?? 0;
@@ -300,7 +321,19 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
 
       {error && (
         <div className="state-banner" role="alert" style={{ marginBottom: 18 }}>
-          Could not load live treasury figures: {error}
+          <div
+            className="state-banner-row"
+            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
+          >
+            <span>Could not load live treasury figures: {error}</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              onClick={() => setRetryTick((n) => n + 1)}
+            >
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
@@ -308,21 +341,35 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
       <section aria-label="Treasury summary figures" style={{ marginBottom: 24 }}>
         <div className="grid-4" style={{ gap: 12 }}>
           <div className="card card-pad-sm">
-            <div className="kicker" style={{ fontSize: 10.5 }}>Committed Compute (USD)</div>
+            <div className="kicker" style={{ fontSize: 10.5 }}>
+              {showCommittedInr ? 'Committed Compute (INR)' : 'Committed Compute (USD)'}
+            </div>
             <div className="font-mono tabular" style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>
-              {loading ? '…' : formatUsd(committedUsd)}
+              {loading
+                ? '…'
+                : showCommittedInr
+                  ? formatInrExact(committedInr)
+                  : formatUsd(committedUsd)}
             </div>
             <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>
               Pledged grants not yet fully drawn
+              {showCommittedInr && committedUsd > 0 ? ` · ${formatUsd(committedUsd)}` : ''}
             </div>
           </div>
           <div className="card card-pad-sm">
-            <div className="kicker" style={{ fontSize: 10.5 }}>Fulfilled Compute (USD)</div>
+            <div className="kicker" style={{ fontSize: 10.5 }}>
+              {showFulfilledInr ? 'Fulfilled Compute (INR)' : 'Fulfilled Compute (USD)'}
+            </div>
             <div className="font-mono tabular" style={{ fontSize: 22, fontWeight: 700, marginTop: 4, color: 'var(--ep-verified-fg)' }}>
-              {loading ? '…' : formatUsd(fulfilledUsd)}
+              {loading
+                ? '…'
+                : showFulfilledInr
+                  ? formatInrExact(fulfilledInr)
+                  : formatUsd(fulfilledUsd)}
             </div>
             <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>
               Reconciled &amp; delivered credits
+              {showFulfilledInr && fulfilledUsd > 0 ? ` · ${formatUsd(fulfilledUsd)}` : ''}
             </div>
           </div>
           <div className="card card-pad-sm">

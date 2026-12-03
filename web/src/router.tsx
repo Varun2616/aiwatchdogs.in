@@ -5,7 +5,7 @@ interface RouterContextValue {
   pathname: string;
   search: string;
   hash: string;
-  navigate: (to: string, opts?: { replace?: boolean }) => void;
+  navigate: (to: string, opts?: { replace?: boolean; preserveScroll?: boolean }) => void;
 }
 
 const RouterContext = createContext<RouterContextValue>({
@@ -62,6 +62,8 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
     search: window.location.search || '',
     hash: window.location.hash || '',
   }));
+  const locRef = useRef(loc);
+  locRef.current = loc;
   const hashTimerRef = useRef<number | null>(null);
   const hashRafRef = useRef<number | null>(null);
 
@@ -109,13 +111,16 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const onPop = () => {
-      setLoc({
-        pathname: window.location.pathname || '/',
-        search: window.location.search || '',
-        hash: window.location.hash || '',
-      });
-      if (window.location.hash) {
-        scrollToHashWhenMounted(window.location.hash);
+      const prev = locRef.current;
+      const nextPathname = window.location.pathname || '/';
+      const nextSearch = window.location.search || '';
+      const nextHash = window.location.hash || '';
+      locRef.current = { pathname: nextPathname, search: nextSearch, hash: nextHash };
+      setLoc({ pathname: nextPathname, search: nextSearch, hash: nextHash });
+      if (nextHash && (nextPathname !== prev.pathname || nextHash !== prev.hash)) {
+        scrollToHashWhenMounted(nextHash);
+      } else {
+        cancelPendingHashScroll();
       }
     };
     window.addEventListener('popstate', onPop);
@@ -129,7 +134,7 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
   }, [cancelPendingHashScroll, scrollToHashWhenMounted]);
 
   const navigate = useCallback(
-    (to: string, opts?: { replace?: boolean }) => {
+    (to: string, opts?: { replace?: boolean; preserveScroll?: boolean }) => {
       const resolved = resolveLinkTarget(to, window.location.href);
       if (!resolved.href || resolved.isExternal) {
         return;
@@ -144,16 +149,26 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       const prevPathname = window.location.pathname || '/';
+      const prevHash = window.location.hash || '';
       const nextPathname = url.pathname || '/';
-      const nextUrl = nextPathname + url.search + url.hash;
+      const nextSearch = url.search || '';
+      const nextHash = url.hash || '';
+      const nextUrl = nextPathname + nextSearch + nextHash;
       if (opts?.replace) {
         window.history.replaceState({}, '', nextUrl);
       } else {
         window.history.pushState({}, '', nextUrl);
       }
-      setLoc({ pathname: nextPathname, search: url.search || '', hash: url.hash || '' });
-      if (url.hash) {
-        scrollToHashWhenMounted(url.hash);
+      locRef.current = { pathname: nextPathname, search: nextSearch, hash: nextHash };
+      setLoc({ pathname: nextPathname, search: nextSearch, hash: nextHash });
+      if (opts?.preserveScroll) {
+        cancelPendingHashScroll();
+      } else if (nextHash) {
+        if (opts?.replace && nextPathname === prevPathname && nextHash === prevHash) {
+          cancelPendingHashScroll();
+        } else {
+          scrollToHashWhenMounted(nextHash);
+        }
       } else if (!(opts?.replace && nextPathname === prevPathname)) {
         cancelPendingHashScroll();
         window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });

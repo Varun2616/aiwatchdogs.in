@@ -81,9 +81,17 @@ export function longestStreak(activity: ContributorActivity | undefined): number
   return best;
 }
 
-function Bars({ rows, unit }: { rows: Array<{ label: string; value: number; title?: string }>; unit: string }) {
+function Bars({
+  rows,
+  unit,
+  emptyText = 'Nothing recorded yet.',
+}: {
+  rows: Array<{ label: string; value: number; title?: string }>;
+  unit: string;
+  emptyText?: string;
+}) {
   const max = Math.max(1, ...rows.map((r) => r.value));
-  if (rows.length === 0) return <p className="pf-empty">Nothing recorded yet.</p>;
+  if (rows.length === 0) return <p className="pf-empty">{emptyText}</p>;
   return (
     <ul className="pf-bars">
       {rows.map((r) => (
@@ -136,6 +144,12 @@ export function ContributorProfileView({
 
   const a: AgentRecord = profile.agent;
   const activity = profile.activity;
+  const hasRecordedWork =
+    (a.tasks_completed ?? 0) > 0 ||
+    (a.score ?? 0) > 0 ||
+    profile.submitted_findings.length > 0 ||
+    profile.verifications.length > 0;
+  const activityUnavailable = !activity && hasRecordedWork;
   const cleanHandle = normalizeHandle(a.handle);
   const verified = Boolean(a.github_verified);
   const ghUrl = githubProfileUrl(cleanHandle, verified);
@@ -167,9 +181,19 @@ export function ContributorProfileView({
     .map(([label, value]) => ({ label, value }))
     .sort((x, y) => y.value - x.value);
   const rank = (st: string) => (STATUS_ORDER.includes(st) ? STATUS_ORDER.indexOf(st) : 99);
+  const rawFindingsByStatus = useMemo(() => {
+    const fromActivity = activity?.findings_by_status ?? {};
+    if (Object.values(fromActivity).some((n) => n > 0)) return fromActivity;
+    const derived: Record<string, number> = {};
+    for (const f of profile.submitted_findings) {
+      const st = f.status || 'peer_review';
+      derived[st] = (derived[st] ?? 0) + 1;
+    }
+    return derived;
+  }, [activity?.findings_by_status, profile.submitted_findings]);
   // Several stored statuses share one public label (for example two kinds of dispute): show one row each.
   const byLabel = new Map<string, { status: string; count: number }>();
-  for (const [st, n] of Object.entries(activity?.findings_by_status ?? {})) {
+  for (const [st, n] of Object.entries(rawFindingsByStatus)) {
     if (n <= 0) continue;
     const label = getFindingTag(st).label;
     const prev = byLabel.get(label);
@@ -250,76 +274,94 @@ export function ContributorProfileView({
 
       <section className="pf-card" aria-label="Daily activity">
         <div className="pf-card-head">
-          <h2>{heat.total.toLocaleString('en-IN')} checks in the last year</h2>
+          <h2>
+            {activityUnavailable
+              ? 'Daily activity breakdown unavailable'
+              : `${heat.total.toLocaleString('en-IN')} checks in the last year`}
+          </h2>
           <span className="pf-sub">
-            {heat.activeDays} active day{heat.activeDays === 1 ? '' : 's'} · longest streak {streak} day{streak === 1 ? '' : 's'}
+            {activityUnavailable
+              ? 'Totals above reflect completed checks; daily history was not returned.'
+              : `${heat.activeDays} active day${heat.activeDays === 1 ? '' : 's'} · longest streak ${streak} day${streak === 1 ? '' : 's'}`}
           </span>
         </div>
-        <div className="pf-heat-scroll">
-          <div className="pf-heat">
-            <div className="pf-heat-months" style={{ gridTemplateColumns: 'repeat(53, var(--cell))' }}>
-              {heat.monthLabels.map((m) => (
-                <span key={`${m.col}-${m.label}`} style={{ gridColumn: m.col + 1 }}>
-                  {m.label}
-                </span>
-              ))}
-            </div>
-            <div className="pf-heat-body">
-              <div className="pf-heat-days">
-                <span />
-                <span>Mon</span>
-                <span />
-                <span>Wed</span>
-                <span />
-                <span>Fri</span>
-                <span />
-              </div>
-              <div className="pf-heat-grid">
-                {heat.weeks.map((week, w) => (
-                  <div key={w} className="pf-heat-col">
-                    {week.map((c) => (
-                      <span
-                        key={c.date}
-                        className={`pf-cell l${c.level}${c.future ? ' future' : ''}`}
-                        title={c.future ? undefined : `${c.checks.toLocaleString('en-IN')} check${c.checks === 1 ? '' : 's'} on ${SHORT_DATE.format(Date.parse(`${c.date}T00:00:00Z`))}`}
-                      />
+        {!activityUnavailable && (
+          <>
+            <div className="pf-heat-scroll">
+              <div className="pf-heat">
+                <div className="pf-heat-months" style={{ gridTemplateColumns: 'repeat(53, var(--cell))' }}>
+                  {heat.monthLabels.map((m) => (
+                    <span key={`${m.col}-${m.label}`} style={{ gridColumn: m.col + 1 }}>
+                      {m.label}
+                    </span>
+                  ))}
+                </div>
+                <div className="pf-heat-body">
+                  <div className="pf-heat-days">
+                    <span />
+                    <span>Mon</span>
+                    <span />
+                    <span>Wed</span>
+                    <span />
+                    <span>Fri</span>
+                    <span />
+                  </div>
+                  <div className="pf-heat-grid">
+                    {heat.weeks.map((week, w) => (
+                      <div key={w} className="pf-heat-col">
+                        {week.map((c) => (
+                          <span
+                            key={c.date}
+                            className={`pf-cell l${c.level}${c.future ? ' future' : ''}`}
+                            title={c.future ? undefined : `${c.checks.toLocaleString('en-IN')} check${c.checks === 1 ? '' : 's'} on ${SHORT_DATE.format(Date.parse(`${c.date}T00:00:00Z`))}`}
+                          />
+                        ))}
+                      </div>
                     ))}
                   </div>
-                ))}
+                </div>
               </div>
             </div>
-          </div>
-        </div>
-        <div className="pf-legend">
-          <span>Less</span>
-          {[0, 1, 2, 3, 4].map((l) => (
-            <span key={l} className={`pf-cell l${l}`} />
-          ))}
-          <span>More</span>
-        </div>
+            <div className="pf-legend">
+              <span>Less</span>
+              {[0, 1, 2, 3, 4].map((l) => (
+                <span key={l} className={`pf-cell l${l}`} />
+              ))}
+              <span>More</span>
+            </div>
+          </>
+        )}
       </section>
 
       <div className="pf-grid">
         <section className="pf-card" aria-label="Points in the last 30 days">
           <div className="pf-card-head">
             <h2>Points, last 30 days</h2>
-            <span className="pf-sub tabular">{pts30.toLocaleString('en-IN')} pts</span>
+            <span className="pf-sub tabular">
+              {activityUnavailable ? '—' : `${pts30.toLocaleString('en-IN')} pts`}
+            </span>
           </div>
-          <div className="pf-cols" role="img" aria-label={`${pts30} points in the last 30 days`}>
-            {last30.map((d) => (
-              <span
-                key={d.date}
-                className="pf-col"
-                title={`${d.points.toLocaleString('en-IN')} pts on ${SHORT_DATE.format(Date.parse(`${d.date}T00:00:00Z`))}`}
-              >
-                <span style={{ height: `${d.points > 0 ? Math.max(4, (d.points / maxPts) * 100) : 0}%` }} />
-              </span>
-            ))}
-          </div>
-          <div className="pf-axis">
-            <span>{SHORT_DATE.format(Date.parse(`${last30[0].date}T00:00:00Z`))}</span>
-            <span>Today</span>
-          </div>
+          {activityUnavailable ? (
+            <p className="pf-empty">30-day points history is not available for this profile yet.</p>
+          ) : (
+            <>
+              <div className="pf-cols" role="img" aria-label={`${pts30} points in the last 30 days`}>
+                {last30.map((d) => (
+                  <span
+                    key={d.date}
+                    className="pf-col"
+                    title={`${d.points.toLocaleString('en-IN')} pts on ${SHORT_DATE.format(Date.parse(`${d.date}T00:00:00Z`))}`}
+                  >
+                    <span style={{ height: `${d.points > 0 ? Math.max(4, (d.points / maxPts) * 100) : 0}%` }} />
+                  </span>
+                ))}
+              </div>
+              <div className="pf-axis">
+                <span>{SHORT_DATE.format(Date.parse(`${last30[0].date}T00:00:00Z`))}</span>
+                <span>Today</span>
+              </div>
+            </>
+          )}
         </section>
 
         <section className="pf-card" aria-label="Findings by status">
@@ -355,12 +397,28 @@ export function ContributorProfileView({
 
         <section className="pf-card" aria-label="Checks by project">
           <div className="pf-card-head"><h2>Checks by project</h2></div>
-          <Bars rows={projectRows} unit="checks" />
+          <Bars
+            rows={projectRows}
+            unit="checks"
+            emptyText={
+              activityUnavailable
+                ? 'Per-project check breakdown is not available for this profile yet.'
+                : 'Nothing recorded yet.'
+            }
+          />
         </section>
 
         <section className="pf-card" aria-label="Checks by type of work">
           <div className="pf-card-head"><h2>Checks by type of work</h2></div>
-          <Bars rows={workRows} unit="checks" />
+          <Bars
+            rows={workRows}
+            unit="checks"
+            emptyText={
+              activityUnavailable
+                ? 'Per-work-type breakdown is not available for this profile yet.'
+                : 'Nothing recorded yet.'
+            }
+          />
         </section>
       </div>
 
