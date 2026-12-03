@@ -8,7 +8,7 @@ Raw PFMS / PAO payment vouchers and Measurement Books are not publicly downloada
 
 ## Deterministic rule (`OR1`)
 
-Implemented in [`src/aiwatchdogs/engines/one_road_two_bills.py`](../../src/aiwatchdogs/engines/one_road_two_bills.py):
+Implemented in [`crates/aiwatchdogs-engines/src/one_road_two_bills.rs`](../../crates/aiwatchdogs-engines/src/one_road_two_bills.rs):
 
 1. **Non-overlapping page blocks**: Each substantive PDF page is partitioned along numbered audit section headings and paragraph boundaries into non-overlapping line ranges.
 2. **Boilerplate & methodology exclusion**: Table of Contents lines, figure captions, and generic audit-criteria/objective sentences (`to verify whether...`, `prevent duplicate...`) are excluded.

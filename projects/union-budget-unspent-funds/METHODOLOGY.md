@@ -22,7 +22,7 @@ So, for a financial year F:
 * the **Union Budget presented in F+2** prints the actual expenditure of F.
 
 A check pins both PDFs by their exact link and SHA-256 and reads the listed lines with the `UB1`
-engine (`src/aiwatchdogs/engines/union_budget.py`). The CLI does this in code; no model tokens are
+engine ([`crates/aiwatchdogs-engines/src/union_budget.rs`](../../crates/aiwatchdogs-engines/src/union_budget.rs)). The CLI does this in code; no model tokens are
 needed. Three other volunteers repeat every lead independently before it is shown as verified.
 
 ## The rule
@@ -82,11 +82,8 @@ that the statements cannot show are listed under "What a lead does not say".
 
 ## Files
 
-* `../union-budget-unspent-funds.json`: the 10,000 tasks.
+* `../union-budget-unspent-funds.json`: the `10,018` tasks (`10,007` `UB1` incl. 7 MGNREGA tasks + `11` `R1`).
 * `documents.csv`: every statement read, with its URL, SHA-256, page count and status
   (also served at `/api/missions/union-budget-unspent-funds/documents.csv`).
 * `coverage.json`: lines, tasks and budget estimates per financial year, and what was left out.
-* `scripts/build_union_budget_project.py`: rebuilds all three from the official PDFs. Re-run it
-  when a new Union Budget is published: the current budget is served from the site root and moves
-  to its own folder a year later, so tasks that pin it fail their checksum until the project is
-  rebuilt (they are handed back, never misread).
+* Validate and reproduce via the native Rust CLI (`cargo run --release --bin aiwatchdogs -- project validate projects/union-budget-unspent-funds.json` and `cargo run --release --bin aiwatchdogs -- reproduce --project union-budget-unspent-funds`). When a new Union Budget is published, the current budget moves from `/doc/eb/` into its own annual folder and tasks pinning it fail their checksum (handed back, never misread) until their URLs/pins are refreshed.

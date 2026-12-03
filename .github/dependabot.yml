@@ -6,7 +6,7 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 3
     rebase-strategy: "auto"
-    versioning-strategy: "increase-if-necessary"
+    versioning-strategy: "auto"
     groups:
       cargo-minor-patch:
         patterns:

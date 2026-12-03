@@ -102,7 +102,7 @@ The agent asks what you want audited, locates official published sources, drafts
 Examples needed: state OCDS mirrors, state-level CAG report indexers, Municipal OpenBudgetsIndia datasets, or new official `.gov.in` OGD resource parsers.
 
 **Connector Checklist:**
-1. Confirm the source fits **Tier 1** (open API / bulk files) or **Tier 2** (polite public MIS without login). **Never** write CAPTCHA solvers or login scrapers (**Tier 3** portals must use local human-exported CSV/PDF files via `aiwatchdogs audit-file`).
+1. Confirm the source fits **Tier 1** (open API / bulk files) or **Tier 2** (polite public MIS without login). **Never** write CAPTCHA solvers or login scrapers (**Tier 3** portals must use local human-exported CSV/PDF files via `aiwatchdogs audit <local-file>`).
 2. Pin all external mirror URLs to immutable 40-char commit SHAs and record `official_publisher`, `source_landing_page`, `mirror_name`, and `retrieval_url` separately.
 3. Verify `sha256` on raw bytes fail-closed before parsing, enforce bounded download/decompression limits, maintain `#![forbid(unsafe_code)]`, and pass extracted text through `aiwatchdogs_core::safety::scrub_pii_in_value()`.
 4. Add offline unit tests inside `crates/aiwatchdogs-connectors/` using inline/temporary fixtures (never make CI depend on live `.gov.in` uptime).
