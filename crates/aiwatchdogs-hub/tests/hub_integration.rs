@@ -373,11 +373,14 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
     )
     .await;
     assert_eq!(st_jtxt, StatusCode::OK);
-    assert!(jtxt.contains("ZERO-COST DETERMINISTIC BY DEFAULT, BOUNDED AI BATCHES"));
+    assert!(jtxt.contains("KEEP RUNNING — THIS IS A CONTINUOUS JOB, NOT A ONE-OFF TASK"));
     assert!(jtxt.contains("ONE TASK FAILING IS NEVER A REASON TO STOP"));
+    assert!(jtxt.contains("AI SWARM TASKS FIRST"));
+    assert!(jtxt.contains("do NOT stop or ask the user"));
     assert!(jtxt.contains("cargo install --locked --git"));
     assert!(jtxt.contains("--rev '"));
-    assert!(!jtxt.contains("KEEP RUNNING"));
+    assert!(!jtxt.contains("BOUNDED AI BATCHES"));
+    assert!(!jtxt.contains("decide whether to run 1A"));
     assert!(jtxt.contains(
         "crowdsourcecompute register --hub 'https://aiwatchdogs.in' --auto-handle --harness"
     ));

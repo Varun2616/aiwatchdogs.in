@@ -704,6 +704,9 @@ fn print_run_summary(summary: &RunSummary) {
     );
     if !summary.stopped_reason.is_empty() {
         println!("  Stopped:      {}", summary.stopped_reason);
+        if summary.stopped_reason == "ai_tasks_waiting" {
+            println!("  Next:         AI swarm tasks are waiting — immediately run `aiwatchdogs swarm-claim` (Step 1A) and keep looping without pausing.");
+        }
     }
     if summary.session_spent_usd > 0.0 {
         println!("  Session USD:  ${:.4}", summary.session_spent_usd);
