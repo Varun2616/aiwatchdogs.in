@@ -74,8 +74,6 @@ fn pdftotext_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
-static ALPHA_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[A-Za-z]").expect("valid static regex"));
 static ALPHA3_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z]{3,}").expect("valid static regex"));
 static NUM_RE: LazyLock<Regex> =
@@ -89,7 +87,7 @@ static CGA_FY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static regex")
 });
 static CGA_UPTO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)Actuals[@\s]*upto\s+([A-Za-z]+)[,\s]+(20\d{2})").expect("valid static regex")
+    Regex::new(r"(?i)Actuals[@\s]*up\s*to\s+([A-Za-z]+)[,\s]+(20\d{2})").expect("valid static regex")
 });
 static WB_AWARDED_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:awarded|successful)\s+(?:bidder(?:\(s\)|s)?|firm(?:/individual|s)?|consultant(?:\(s\)|s)?|contractor(?:\(s\)|s)?|supplier(?:\(s\)|s)?)\s*[:|-]*")
@@ -283,14 +281,18 @@ pub fn is_xlsx_zip_bytes(raw_bytes: &[u8]) -> bool {
     has_content_types && has_xl_prefix
 }
 
-/// Detect `,`, `;`, or `\t` delimiter across the first logical CSV record, ignoring quoted fields.
-pub fn sniff_csv_delimiter_from_sample(sample: &str) -> u8 {
-    let bytes = sample.as_bytes();
+fn count_record_delims(bytes: &[u8], start: usize) -> (usize, usize, usize, usize) {
+    let mut i = start;
+    while i < bytes.len() && matches!(bytes[i], b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return (0, 0, 0, i);
+    }
     let mut in_quotes = false;
     let mut comma = 0usize;
     let mut semi = 0usize;
     let mut tab = 0usize;
-    let mut i = 0usize;
 
     while i < bytes.len() {
         let ch = bytes[i];
@@ -313,14 +315,50 @@ pub fn sniff_csv_delimiter_from_sample(sample: &str) -> u8 {
         }
         i += 1;
     }
+    (comma, semi, tab, i)
+}
+
+/// Detect `,`, `;`, or `\t` delimiter across the first logical CSV record, ignoring quoted fields
+/// (and validating 2-column semicolon-delimited CSVs against subsequent rows when present).
+pub fn sniff_csv_delimiter_from_sample(sample: &str) -> u8 {
+    let bytes = sample.as_bytes();
+    let (comma, semi, tab, mut next_idx) = count_record_delims(bytes, 0);
 
     if semi >= 2 && semi > comma && semi >= tab {
-        b';'
-    } else if tab >= 1 && tab > comma && tab > semi {
-        b'\t'
-    } else {
-        b','
+        return b';';
     }
+    if tab >= 1 && tab > comma && tab > semi {
+        return b'\t';
+    }
+    if semi == 1 && comma == 0 && tab == 0 {
+        let mut saw_subsequent = false;
+        let mut subsequent_semi = 0usize;
+        for _ in 0..4 {
+            while next_idx < bytes.len() && matches!(bytes[next_idx], b'\r' | b'\n') {
+                next_idx += 1;
+            }
+            if next_idx >= bytes.len() {
+                break;
+            }
+            let rec_start = next_idx;
+            let (c2, s2, _t2, end_idx) = count_record_delims(bytes, rec_start);
+            next_idx = end_idx;
+            if bytes[rec_start..end_idx]
+                .iter()
+                .all(|b| b.is_ascii_whitespace())
+            {
+                continue;
+            }
+            saw_subsequent = true;
+            if s2 >= 1 && s2 >= c2 {
+                subsequent_semi += 1;
+            }
+        }
+        if !saw_subsequent || subsequent_semi > 0 {
+            return b';';
+        }
+    }
+    b','
 }
 
 /// Return `true` for leading `#` metadata banner/comment lines, and `false` for real CSV headers
@@ -423,7 +461,11 @@ pub fn looks_like_csv_bytes(raw_bytes: &[u8]) -> bool {
         return matching >= 1;
     }
     rows[0].iter().all(|c| c.trim().len() <= 80)
-        && rows[0].iter().filter(|c| ALPHA_RE.is_match(c)).count() >= 1
+        && rows[0]
+            .iter()
+            .filter(|c| c.chars().any(char::is_alphabetic))
+            .count()
+            >= 1
 }
 
 /// Sniff dataset format from magic bytes, `Content-Type`, URL/path extension, canonical URL hint,
@@ -1598,17 +1640,6 @@ pub fn parse_jsonl_bytes(
 
         if let Some(Value::Array(releases)) = obj.get("releases") {
             detected_format = "ocds_jsonl".to_string();
-            let pub_name = obj
-                .get("publisher")
-                .and_then(Value::as_object)
-                .map(|p| val_to_str(p.get("name")))
-                .filter(|s| !s.is_empty());
-            let explicit_jur = val_to_str(obj.get("jurisdiction"));
-            let jur = if !explicit_jur.is_empty() {
-                explicit_jur
-            } else {
-                infer_ocds_jurisdiction(source_ref, pub_name.as_deref())
-            };
             let uri = val_to_str(obj.get("uri"));
             let su = val_to_str(obj.get("source_url"));
             let meta_url = if !uri.is_empty() {
@@ -1617,6 +1648,19 @@ pub fn parse_jsonl_bytes(
                 Some(su)
             } else {
                 None
+            };
+            let explicit_jur = val_to_str(obj.get("jurisdiction"));
+            let jur = if !explicit_jur.is_empty() {
+                explicit_jur
+            } else {
+                let from_source = infer_ocds_jurisdiction(source_ref, None);
+                if from_source != "Union of India" {
+                    from_source
+                } else if let Some(ref mu) = meta_url {
+                    infer_ocds_jurisdiction(mu, None)
+                } else {
+                    from_source
+                }
             };
             let pkg_meta = build_package_meta(
                 source_ref,
@@ -1784,17 +1828,6 @@ pub fn parse_json_bytes(
                     "OCDS release package exceeds maximum allowed row cap ({max_parse_rows})."
                 )));
             }
-            let pub_name = obj
-                .get("publisher")
-                .and_then(Value::as_object)
-                .map(|p| val_to_str(p.get("name")))
-                .filter(|s| !s.is_empty());
-            let explicit_jur = val_to_str(obj.get("jurisdiction"));
-            let jur = if !explicit_jur.is_empty() {
-                explicit_jur
-            } else {
-                infer_ocds_jurisdiction(source_ref, pub_name.as_deref())
-            };
             let uri = val_to_str(obj.get("uri"));
             let su = val_to_str(obj.get("source_url"));
             let meta_url = if !uri.is_empty() {
@@ -1803,6 +1836,19 @@ pub fn parse_json_bytes(
                 Some(su)
             } else {
                 None
+            };
+            let explicit_jur = val_to_str(obj.get("jurisdiction"));
+            let jur = if !explicit_jur.is_empty() {
+                explicit_jur
+            } else {
+                let from_source = infer_ocds_jurisdiction(source_ref, None);
+                if from_source != "Union of India" {
+                    from_source
+                } else if let Some(ref mu) = meta_url {
+                    infer_ocds_jurisdiction(mu, None)
+                } else {
+                    from_source
+                }
             };
             let package_meta = build_package_meta(
                 source_ref,
@@ -1839,17 +1885,6 @@ pub fn parse_json_bytes(
                         "OCDS record package exceeds maximum allowed row cap ({max_parse_rows})."
                     )));
                 }
-                let pub_name = obj
-                    .get("publisher")
-                    .and_then(Value::as_object)
-                    .map(|p| val_to_str(p.get("name")))
-                    .filter(|s| !s.is_empty());
-                let explicit_jur = val_to_str(obj.get("jurisdiction"));
-                let jur = if !explicit_jur.is_empty() {
-                    explicit_jur
-                } else {
-                    infer_ocds_jurisdiction(source_ref, pub_name.as_deref())
-                };
                 let uri = val_to_str(obj.get("uri"));
                 let su = val_to_str(obj.get("source_url"));
                 let meta_url = if !uri.is_empty() {
@@ -1858,6 +1893,19 @@ pub fn parse_json_bytes(
                     Some(su)
                 } else {
                     None
+                };
+                let explicit_jur = val_to_str(obj.get("jurisdiction"));
+                let jur = if !explicit_jur.is_empty() {
+                    explicit_jur
+                } else {
+                    let from_source = infer_ocds_jurisdiction(source_ref, None);
+                    if from_source != "Union of India" {
+                        from_source
+                    } else if let Some(ref mu) = meta_url {
+                        infer_ocds_jurisdiction(mu, None)
+                    } else {
+                        from_source
+                    }
                 };
                 let package_meta = build_package_meta(
                     source_ref,
@@ -2519,59 +2567,117 @@ pub fn is_access_denied_block_page(raw_bytes: &[u8], snippet_lower: &str) -> boo
     false
 }
 
-fn month_num(m3: &str) -> i32 {
+fn month_num(m3: &str) -> Option<i32> {
     match m3 {
-        "JAN" => 1,
-        "FEB" => 2,
-        "MAR" => 3,
-        "APR" => 4,
-        "MAY" => 5,
-        "JUN" => 6,
-        "JUL" => 7,
-        "AUG" => 8,
-        "SEP" => 9,
-        "OCT" => 10,
-        "NOV" => 11,
-        "DEC" => 12,
-        _ => 3,
+        "JAN" => Some(1),
+        "FEB" => Some(2),
+        "MAR" => Some(3),
+        "APR" => Some(4),
+        "MAY" => Some(5),
+        "JUN" => Some(6),
+        "JUL" => Some(7),
+        "AUG" => Some(8),
+        "SEP" => Some(9),
+        "OCT" => Some(10),
+        "NOV" => Some(11),
+        "DEC" => Some(12),
+        _ => None,
     }
 }
 
-fn extract_table_rows_scraper(
+struct HtmlTableRow {
+    cells: Vec<String>,
+    all_th: bool,
+    in_thead: bool,
+}
+
+fn is_html_table_header_row(row: &HtmlTableRow) -> bool {
+    if row.cells.len() < 2 {
+        return false;
+    }
+    let alpha_cells = row
+        .cells
+        .iter()
+        .filter(|c| c.chars().any(char::is_alphabetic))
+        .count();
+    if row.all_th || row.in_thead {
+        alpha_cells >= 1
+    } else {
+        alpha_cells >= 2
+    }
+}
+
+fn extract_tables_scraper(
     html_str: &str,
     max_rows: usize,
     source_ref: &str,
-) -> Result<Vec<Vec<String>>, ConnectorError> {
+) -> Result<Vec<Vec<HtmlTableRow>>, ConnectorError> {
+    static TABLE_SEL: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("table").expect("valid table selector"));
     static TR_SEL: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("tr").expect("valid tr selector"));
 
     let doc = Html::parse_document(html_str);
-    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut tables: Vec<Vec<HtmlTableRow>> = Vec::new();
+    let mut total_rows: usize = 0;
     const MAX_CELL_CHARS: usize = 8192;
 
-    for tr in doc.select(&TR_SEL) {
-        let mut cells: Vec<String> = Vec::new();
-        // Collect direct td/th children (avoiding nested-table cell duplication)
-        for child in tr.children() {
-            if let Some(el) = ElementRef::wrap(child) {
-                let tag = el.value().name();
-                if tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th") {
-                    let raw_text: String = el.text().collect();
-                    let bounded = truncate_chars(&raw_text, MAX_CELL_CHARS);
-                    cells.push(collapse_ws(&bounded));
+    for table in doc.select(&TABLE_SEL) {
+        let table_id = table.id();
+        let mut table_rows: Vec<HtmlTableRow> = Vec::new();
+        for tr in table.select(&TR_SEL) {
+            // Only collect <tr> elements whose nearest enclosing <table> is this table.
+            let owner_table_id = tr
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .find(|anc| anc.value().name().eq_ignore_ascii_case("table"))
+                .map(|anc| anc.id());
+            if owner_table_id != Some(table_id) {
+                continue;
+            }
+            let in_thead = tr
+                .parent()
+                .and_then(ElementRef::wrap)
+                .is_some_and(|p| p.value().name().eq_ignore_ascii_case("thead"));
+
+            let mut cells: Vec<String> = Vec::new();
+            let mut th_count: usize = 0;
+            // Collect direct td/th children (avoiding nested-table cell duplication)
+            for child in tr.children() {
+                if let Some(el) = ElementRef::wrap(child) {
+                    let tag = el.value().name();
+                    let is_th = tag.eq_ignore_ascii_case("th");
+                    let is_td = tag.eq_ignore_ascii_case("td");
+                    if is_td || is_th {
+                        if is_th {
+                            th_count += 1;
+                        }
+                        let raw_text: String = el.text().collect();
+                        let bounded = truncate_chars(&raw_text, MAX_CELL_CHARS);
+                        cells.push(collapse_ws(&bounded));
+                    }
                 }
             }
-        }
-        if cells.iter().any(|c| !c.is_empty()) {
-            if rows.len() >= max_rows {
-                return Err(ConnectorError::RowLimitExceeded(format!(
-                    "HTML table in {source_ref} exceeds maximum row cap ({max_rows})."
-                )));
+            if cells.iter().any(|c| !c.is_empty()) {
+                if total_rows >= max_rows {
+                    return Err(ConnectorError::RowLimitExceeded(format!(
+                        "HTML table in {source_ref} exceeds maximum row cap ({max_rows})."
+                    )));
+                }
+                total_rows += 1;
+                let all_th = !cells.is_empty() && th_count == cells.len();
+                table_rows.push(HtmlTableRow {
+                    cells,
+                    all_th,
+                    in_thead,
+                });
             }
-            rows.push(cells);
+        }
+        if !table_rows.is_empty() {
+            tables.push(table_rows);
         }
     }
-    Ok(rows)
+    Ok(tables)
 }
 
 /// Extract structured tables (CGA monthly accounts or generic HTML tables) from official HTML pages.
@@ -2582,7 +2688,11 @@ pub fn parse_html_bytes(
 ) -> Result<ParsedFormatTuple, ConnectorError> {
     let text = String::from_utf8_lossy(raw_bytes);
     let preview = truncate_chars(&text, 8192);
-    let rows_cells = extract_table_rows_scraper(&text, max_parse_rows, source_ref)?;
+    let tables = extract_tables_scraper(&text, max_parse_rows, source_ref)?;
+    let rows_cells: Vec<&Vec<String>> = tables
+        .iter()
+        .flat_map(|t| t.iter().map(|r| &r.cells))
+        .collect();
 
     let header_probe: String = rows_cells
         .iter()
@@ -2592,31 +2702,40 @@ pub fn parse_html_bytes(
         .join(" ");
 
     let fy_caps = CGA_FY_RE.captures(&header_probe);
+
+    let mut months_elapsed_fy: Option<i32> = None;
+    let mut report_month_label: Option<String> = None;
+    let mut parsed_upto_ym: Option<(i32, i32)> = None;
+    if let Some(c) = CGA_UPTO_RE.captures(&header_probe) {
+        let m_word = c[1].trim();
+        let m_key: String = m_word.chars().take(3).collect::<String>().to_ascii_uppercase();
+        if let Some(cal_month) = month_num(&m_key) {
+            let mut titled = m_word.to_ascii_lowercase();
+            if let Some(first) = titled.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            report_month_label = Some(format!("{titled} {}", &c[2]));
+            months_elapsed_fy = Some(if cal_month >= 4 {
+                cal_month - 3
+            } else {
+                cal_month + 9
+            });
+            if let Ok(yr) = c[2].parse::<i32>() {
+                parsed_upto_ym = Some((yr, cal_month));
+            }
+        }
+    }
+
     let fy_label = if let Some(ref c) = fy_caps {
         let end = &c[2];
         let suffix = &end[end.len().saturating_sub(2)..];
         format!("FY {}-{suffix}", &c[1])
+    } else if let Some((yr, cal_month)) = parsed_upto_ym {
+        let fy_start = if cal_month >= 4 { yr } else { yr - 1 };
+        format!("FY {fy_start}-{:02}", (fy_start + 1).rem_euclid(100))
     } else {
-        "FY 2024-25".to_string()
+        "Unspecified".to_string()
     };
-
-    let mut months_elapsed_fy: i32 = 12;
-    let mut report_month_label = "March".to_string();
-    if let Some(c) = CGA_UPTO_RE.captures(&header_probe) {
-        let m_word = c[1].trim();
-        let m_key: String = m_word.chars().take(3).collect::<String>().to_ascii_uppercase();
-        let cal_month = month_num(&m_key);
-        let mut titled = m_word.to_ascii_lowercase();
-        if let Some(first) = titled.get_mut(0..1) {
-            first.make_ascii_uppercase();
-        }
-        report_month_label = format!("{titled} {}", &c[2]);
-        months_elapsed_fy = if cal_month >= 4 {
-            cal_month - 3
-        } else {
-            cal_month + 9
-        };
-    }
 
     let is_cga = source_ref.to_ascii_lowercase().contains("cga")
         || (fy_caps.is_some()
@@ -2727,8 +2846,19 @@ pub fn parse_html_bytes(
                     .map(Value::Number)
                     .unwrap_or(Value::Null),
             );
-            rec.insert("months_elapsed_fy".into(), Value::Number(months_elapsed_fy.into()));
-            rec.insert("report_period".into(), Value::String(report_month_label.clone()));
+            rec.insert(
+                "months_elapsed_fy".into(),
+                months_elapsed_fy
+                    .map(|m| Value::Number(m.into()))
+                    .unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "report_period".into(),
+                report_month_label
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
             rec.insert("fiscal_year".into(), Value::String(fy_label.clone()));
             rec.insert("jurisdiction".into(), Value::String("Union of India".into()));
             rec.insert("source_url".into(), Value::String(source_url.clone()));
@@ -2741,38 +2871,39 @@ pub fn parse_html_bytes(
     }
 
     let mut generic_records = Vec::new();
-    let mut headers: Vec<String> = Vec::new();
-    for (idx, cells) in rows_cells.iter().enumerate() {
-        let row_no = idx + 1;
-        if headers.is_empty()
-            && cells.len() >= 3
-            && cells.iter().filter(|c| ALPHA_RE.is_match(c)).count() >= 2
-        {
-            headers = cells
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    if c.is_empty() {
-                        format!("col_{i}")
-                    } else {
-                        c.clone()
-                    }
-                })
-                .collect();
-            continue;
-        }
-        if !headers.is_empty() && cells.len() == headers.len() {
-            let mut row_map = Map::new();
-            for (h, c) in headers.iter().zip(cells.iter()) {
-                row_map.insert(h.clone(), Value::String(c.clone()));
+    let mut global_row_no: usize = 0;
+    for table_rows in &tables {
+        let mut headers: Vec<String> = Vec::new();
+        for row in table_rows {
+            global_row_no += 1;
+            let cells = &row.cells;
+            if headers.is_empty() && is_html_table_header_row(row) {
+                headers = cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        if c.is_empty() {
+                            format!("col_{i}")
+                        } else {
+                            c.clone()
+                        }
+                    })
+                    .collect();
+                continue;
             }
-            row_map
-                .entry("source_url".to_string())
-                .or_insert_with(|| Value::String(source_url.clone()));
-            row_map
-                .entry("source_row_index".to_string())
-                .or_insert_with(|| Value::Number((row_no as u64).into()));
-            generic_records.push(row_map);
+            if !headers.is_empty() && cells.len() == headers.len() {
+                let mut row_map = Map::new();
+                for (h, c) in headers.iter().zip(cells.iter()) {
+                    row_map.insert(h.clone(), Value::String(c.clone()));
+                }
+                row_map
+                    .entry("source_url".to_string())
+                    .or_insert_with(|| Value::String(source_url.clone()));
+                row_map
+                    .entry("source_row_index".to_string())
+                    .or_insert_with(|| Value::Number((global_row_no as u64).into()));
+                generic_records.push(row_map);
+            }
         }
     }
 
@@ -3521,5 +3652,164 @@ mod tests {
         assert_eq!(cga_recs[0].get("fiscal_year"), Some(&json!("FY 2024-25")));
         assert_eq!(cga_recs[0].get("months_elapsed_fy"), Some(&json!(10)));
         assert_eq!(cga_recs[0].get("be_crore"), Some(&json!(3700000.0)));
+    }
+
+    #[test]
+    fn cga_unrecognized_dates_do_not_default_to_march_2025_d19() {
+        // 1. Missing both FY and month headers -> fiscal_year=Unspecified, report_period=null, months_elapsed_fy=null
+        let cga_nodate = b"<table><tr><td>Heads</td><td>BE</td><td>Actuals</td><td>%</td></tr>\
+            <tr><td>1</td><td>Revenue Expenditure</td><td>37,00,000</td><td>18,50,000</td><td>50.00%</td><td>49.00%</td></tr></table>";
+        let (recs1, _, _) =
+            parse_html_bytes(cga_nodate, "https://cga.nic.in/monthly-unknown.html", 100).unwrap();
+        assert_eq!(recs1.len(), 1);
+        assert_eq!(recs1[0].get("fiscal_year"), Some(&json!("Unspecified")));
+        assert_eq!(recs1[0].get("report_period"), Some(&Value::Null));
+        assert_eq!(recs1[0].get("months_elapsed_fy"), Some(&Value::Null));
+
+        // 2. Valid FY but unrecognized month token -> MUST NOT fall back to March / 12 months
+        let cga_bad_month = b"<table><tr><td>Budget Estimates 2025-26</td><td>Actuals upto Smarch, 2025</td><td>%</td><td>COPPY**</td></tr>\
+            <tr><td>1</td><td>Revenue Expenditure</td><td>40,00,000</td><td>20,00,000</td><td>50.00%</td><td>48.00%</td></tr></table>";
+        let (recs2, _, _) =
+            parse_html_bytes(cga_bad_month, "https://cga.nic.in/monthly-bad.html", 100).unwrap();
+        assert_eq!(recs2.len(), 1);
+        assert_eq!(recs2[0].get("fiscal_year"), Some(&json!("FY 2025-26")));
+        assert_eq!(recs2[0].get("report_period"), Some(&Value::Null));
+        assert_eq!(recs2[0].get("months_elapsed_fy"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn ocds_publisher_name_never_used_as_jurisdiction_d48() {
+        // 1. Release package JSON: publisher.name="CivicDataLab" with Assam source_ref -> State:Assam
+        let rel_pkg = serde_json::to_vec(&json!({
+            "publisher": {"name": "CivicDataLab"},
+            "releases": [{"ocid": "ocds-p1", "tender": {"id": "T1"}}]
+        }))
+        .unwrap();
+        let parsed_assam = parse_json_bytes(
+            &rel_pkg,
+            "https://raw.githubusercontent.com/CivicDataLab/assam-tenders-data/main/tenders.json",
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_assam.records[0].get("jurisdiction"),
+            Some(&json!("State:Assam"))
+        );
+
+        // Generic URL with publisher.name="National Informatics Centre" -> Union of India (NOT publisher name!)
+        let parsed_generic = parse_json_bytes(
+            &serde_json::to_vec(&json!({
+                "publisher": {"name": "National Informatics Centre"},
+                "releases": [{"ocid": "ocds-p2", "tender": {"id": "T2"}}]
+            }))
+            .unwrap(),
+            "https://data.example.org/tenders.json",
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_generic.records[0].get("jurisdiction"),
+            Some(&json!("Union of India"))
+        );
+
+        // 2. Record package JSON
+        let rec_pkg = serde_json::to_vec(&json!({
+            "publisher": {"name": "Open Contracting Publisher"},
+            "records": [{"ocid": "ocds-r1", "compiledRelease": {"ocid": "ocds-r1", "tender": {"id": "TR1"}}}]
+        }))
+        .unwrap();
+        let parsed_rec = parse_json_bytes(&rec_pkg, "https://data.example.org/recs.json", 100).unwrap();
+        assert_eq!(
+            parsed_rec.records[0].get("jurisdiction"),
+            Some(&json!("Union of India"))
+        );
+
+        // 3. JSONL release package
+        let jsonl_pkg = format!(
+            "{}\n",
+            json!({
+                "publisher": {"name": "CivicDataLab"},
+                "releases": [{"ocid": "ocds-l1", "tender": {"id": "TL1"}}]
+            })
+        );
+        let (jsonl_recs, _, _) =
+            parse_jsonl_bytes(jsonl_pkg.as_bytes(), "https://data.example.org/pkg.jsonl", 100).unwrap();
+        assert_eq!(
+            jsonl_recs[0].get("jurisdiction"),
+            Some(&json!("Union of India"))
+        );
+    }
+
+    #[test]
+    fn html_parses_independent_tables_two_column_and_hindi_headers_d50_d55() {
+        let html = r#"
+            <html><body>
+              <table>
+                <thead><tr><th>Dept</th><th>Scheme</th><th>Budget</th></tr></thead>
+                <tbody><tr><td>PWD</td><td>Roads</td><td>100</td></tr></tbody>
+              </table>
+              <table>
+                <thead><tr><th>Vendor</th><th>Contract</th><th>Amount</th></tr></thead>
+                <tbody><tr><td>Alpha Co</td><td>C-01</td><td>500</td></tr></tbody>
+              </table>
+              <table>
+                <tr><td>State</td><td>Allocation</td></tr>
+                <tr><td>Kerala</td><td>250</td></tr>
+              </table>
+              <table>
+                <tr><th>विभाग</th><th>बजट</th></tr>
+                <tr><td>स्वास्थ्य</td><td>750</td></tr>
+              </table>
+            </body></html>
+        "#;
+        let (recs, _, fmt) = parse_html_bytes(html.as_bytes(), "https://portal.gov.in/report.html", 100).unwrap();
+        assert_eq!(fmt, "html_table");
+        assert_eq!(recs.len(), 4, "must extract 1 data row from each of the 4 independent tables");
+
+        // Table 1
+        assert_eq!(recs[0].get("Dept"), Some(&json!("PWD")));
+        assert_eq!(recs[0].get("Scheme"), Some(&json!("Roads")));
+        assert_eq!(recs[0].get("Budget"), Some(&json!("100")));
+
+        // Table 2 (same 3-column width, MUST use its OWN headers, NOT Table 1's!)
+        assert_eq!(recs[1].get("Vendor"), Some(&json!("Alpha Co")));
+        assert_eq!(recs[1].get("Contract"), Some(&json!("C-01")));
+        assert_eq!(recs[1].get("Amount"), Some(&json!("500")));
+        assert!(recs[1].get("Dept").is_none());
+
+        // Table 3 (2-column English table, NOT dropped!)
+        assert_eq!(recs[2].get("State"), Some(&json!("Kerala")));
+        assert_eq!(recs[2].get("Allocation"), Some(&json!("250")));
+
+        // Table 4 (2-column Hindi/Devanagari-only headers, NOT dropped!)
+        assert_eq!(recs[3].get("विभाग"), Some(&json!("स्वास्थ्य")));
+        assert_eq!(recs[3].get("बजट"), Some(&json!("750")));
+    }
+
+    #[test]
+    fn two_column_semicolon_csv_sniffed_and_parsed_d57() {
+        let csv_bytes = b"buyer;amount_inr\nAssam PWD;500000\nKerala Health;750000\n";
+        assert_eq!(
+            sniff_csv_delimiter_from_sample(std::str::from_utf8(csv_bytes).unwrap()),
+            b';'
+        );
+        assert_eq!(
+            infer_format(csv_bytes, "primary-source", "", ""),
+            "csv",
+            "extensionless 2-column semicolon CSV must sniff as csv"
+        );
+        let (rows, _) = parse_csv_bytes(csv_bytes, "two_col.csv", 100).expect("parse ok");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("buyer"), Some(&json!("Assam PWD")));
+        assert_eq!(rows[0].get("amount_inr"), Some(&json!("500000")));
+        assert_eq!(rows[1].get("buyer"), Some(&json!("Kerala Health")));
+        assert_eq!(rows[1].get("amount_inr"), Some(&json!("750000")));
+
+        // Quoted commas inside a 2-column semicolon CSV must still sniff semicolon
+        let quoted_semi = b"\"Dept, State\";Amount\n\"PWD, Assam\";900\n";
+        let (qrows, _) = parse_csv_bytes(quoted_semi, "quoted.csv", 100).expect("parse quoted ok");
+        assert_eq!(qrows.len(), 1);
+        assert_eq!(qrows[0].get("Dept, State"), Some(&json!("PWD, Assam")));
+        assert_eq!(qrows[0].get("Amount"), Some(&json!("900")));
     }
 }

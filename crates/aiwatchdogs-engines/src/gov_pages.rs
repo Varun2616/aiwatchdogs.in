@@ -305,7 +305,7 @@ pub struct ParsedPage {
     has_search_control: bool,
     has_feedback_form: bool,
     table_count: usize,
-    has_semantic_table_markup: bool,
+    semantic_table_count: usize,
     label_for_ids: HashSet<String>,
     element_text_by_id: HashMap<String, String>,
     has_hindi_lang_element: bool,
@@ -506,7 +506,8 @@ impl ParsedPage {
     pub fn parse(html: &str) -> Result<Self, &'static str> {
         let doc = Html::parse_document(html);
         let mut page = Self::default();
-        page.walk_element(doc.root_element(), false, false);
+        let mut table_stack: Vec<Option<bool>> = Vec::new();
+        page.walk_element(doc.root_element(), false, false, &mut table_stack);
 
         page.body = collapse_ws(&page.text_chunks.join(" "));
         page.title_text = collapse_ws(&page.title_chunks.join(" "));
@@ -524,7 +525,13 @@ impl ParsedPage {
         Ok(page)
     }
 
-    fn walk_element(&mut self, elem: ElementRef<'_>, in_title: bool, in_label_with_text: bool) {
+    fn walk_element(
+        &mut self,
+        elem: ElementRef<'_>,
+        in_title: bool,
+        in_label_with_text: bool,
+        table_stack: &mut Vec<Option<bool>>,
+    ) {
         let el = elem.value();
         let tag = el.name();
 
@@ -755,14 +762,22 @@ impl ParsedPage {
             }
         }
 
-        // Tables
-        if tag == "table" {
-            self.table_count += 1;
+        // Tables: track semantic header markup per data table (nested-table safe; ignore layout tables)
+        let is_table = tag == "table";
+        if is_table {
+            let is_layout_table = el.attr("role").is_some_and(|r| {
+                r.split_whitespace().any(|tok| {
+                    tok.eq_ignore_ascii_case("presentation") || tok.eq_ignore_ascii_case("none")
+                })
+            });
+            table_stack.push(if is_layout_table { None } else { Some(false) });
         } else if matches!(tag, "th" | "thead" | "caption")
             || (matches!(tag, "td" | "th")
                 && el.attr("scope").is_some_and(|s| !s.trim().is_empty()))
         {
-            self.has_semantic_table_markup = true;
+            if let Some(Some(has_sem)) = table_stack.last_mut() {
+                *has_sem = true;
+            }
         }
 
         // Anchors
@@ -790,10 +805,19 @@ impl ParsedPage {
                 }
                 Node::Element(_) => {
                     if let Some(child_el) = ElementRef::wrap(child) {
-                        self.walk_element(child_el, child_in_title, child_in_label);
+                        self.walk_element(child_el, child_in_title, child_in_label, table_stack);
                     }
                 }
                 _ => {}
+            }
+        }
+
+        if is_table {
+            if let Some(Some(has_sem)) = table_stack.pop() {
+                self.table_count += 1;
+                if has_sem {
+                    self.semantic_table_count += 1;
+                }
             }
         }
     }
@@ -1220,6 +1244,96 @@ pub fn robots_has_visit_time(robots_body: &str, user_agent: &str) -> bool {
     }
 }
 
+enum CspFrameAncestors {
+    Absent,
+    Restrictive,
+    Permissive,
+}
+
+fn is_restrictive_frame_ancestor_source(token: &str) -> bool {
+    let tok = token.trim().to_ascii_lowercase();
+    if tok.is_empty() {
+        return false;
+    }
+    if tok == "'none'" || tok == "'self'" {
+        return true;
+    }
+    if tok.starts_with('\'') || tok.ends_with('\'') {
+        return false;
+    }
+    if tok == "*" || tok.starts_with("*:") || tok.ends_with(':') {
+        return false;
+    }
+    let without_scheme = if let Some(idx) = tok.find("://") {
+        let scheme = &tok[..idx];
+        if scheme.is_empty()
+            || !scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return false;
+        }
+        &tok[idx + 3..]
+    } else {
+        tok.as_str()
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let host = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return false;
+        };
+        &authority[..=end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() || host == "*" {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix("*.") {
+        let labels: Vec<&str> = rest.split('.').collect();
+        return !rest.contains('*')
+            && labels.len() >= 2
+            && labels.iter().all(|l| !l.is_empty());
+    }
+    !host.contains('*')
+}
+
+fn inspect_csp_frame_ancestors(csp: &str) -> CspFrameAncestors {
+    let mut saw_directive = false;
+    for policy in csp.split(',') {
+        for raw_dir in policy.split(';') {
+            let mut parts = raw_dir.split_whitespace();
+            let Some(name) = parts.next() else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case("frame-ancestors") {
+                continue;
+            }
+            saw_directive = true;
+            let sources: Vec<&str> = parts.collect();
+            if !sources.is_empty()
+                && sources
+                    .iter()
+                    .all(|s| is_restrictive_frame_ancestor_source(s))
+            {
+                return CspFrameAncestors::Restrictive;
+            }
+            break;
+        }
+    }
+    if saw_directive {
+        CspFrameAncestors::Permissive
+    } else {
+        CspFrameAncestors::Absent
+    }
+}
+
 fn header_security_checks(headers: &HashMap<String, String>, home_url: &str) -> [(&'static str, &'static str); 4] {
     let https_ok = home_url.starts_with("https://");
     let hsts_val = headers
@@ -1241,9 +1355,13 @@ fn header_security_checks(headers: &HashMap<String, String>, home_url: &str) -> 
         .unwrap_or_default();
     let csp = headers
         .get("content-security-policy")
-        .map(|v| v.to_ascii_lowercase())
-        .unwrap_or_default();
-    let clickjack_ok = matches!(xfo.as_str(), "deny" | "sameorigin") || csp.contains("frame-ancestors");
+        .map(String::as_str)
+        .unwrap_or("");
+    let clickjack_ok = match inspect_csp_frame_ancestors(csp) {
+        CspFrameAncestors::Restrictive => true,
+        CspFrameAncestors::Permissive => false,
+        CspFrameAncestors::Absent => matches!(xfo.as_str(), "deny" | "sameorigin"),
+    };
 
     let server_hdr = headers.get("server").map(String::as_str).unwrap_or("");
     let powered_hdr = headers.get("x-powered-by").map(String::as_str).unwrap_or("");
@@ -1300,7 +1418,7 @@ struct EvalState {
     any_email: bool,
     gov_email: bool,
     table_count: usize,
-    table_semantic: bool,
+    semantic_table_count: usize,
     rti_exempt: bool,
     contact_found: bool,
     contact_url: Option<String>,
@@ -1346,7 +1464,7 @@ impl EvalState {
         };
 
         let table_count = home.table_count;
-        let table_semantic = home.has_semantic_table_markup;
+        let semantic_table_count = home.semantic_table_count;
         let content_type = home_headers
             .get("content-type")
             .map(String::as_str)
@@ -1394,7 +1512,7 @@ impl EvalState {
             if table_count == 0 {
                 "not_applicable"
             } else {
-                obs(table_semantic)
+                obs(semantic_table_count == table_count)
             },
         );
         put("gov_domain_canonical", obs(canonical_host_ok));
@@ -1485,7 +1603,7 @@ impl EvalState {
             any_email: home_any_email,
             gov_email: home_gov_email,
             table_count,
-            table_semantic,
+            semantic_table_count,
             rti_exempt,
             contact_found,
             contact_url,
@@ -1550,11 +1668,11 @@ impl EvalState {
                 .insert("open_data_link".into(), json!("observed"));
         }
         self.table_count += sub.table_count;
-        self.table_semantic = self.table_semantic || sub.has_semantic_table_markup;
+        self.semantic_table_count += sub.semantic_table_count;
         if self.table_count > 0 {
             self.checks.insert(
                 "data_table_headers".into(),
-                json!(if self.table_semantic {
+                json!(if self.semantic_table_count == self.table_count {
                     "observed"
                 } else {
                     "not_observed"
@@ -2301,5 +2419,148 @@ mod tests {
             Some(W1_CHECKS.len())
         );
         assert!(validate_website_report(&res).is_ok());
+    }
+
+    #[test]
+    fn data_table_headers_requires_all_data_tables_across_pages_d37() {
+        // 1. One semantic table + one headerless table on same page -> not_observed
+        let html_mixed = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ministry Portal</title></head>
+            <body><main>
+                <p>Official public information portal of the Ministry of Statistics for citizen review.</p>
+                <table><thead><tr><th>Scheme</th><th>Budget</th></tr></thead><tbody><tr><td>A</td><td>10</td></tr></tbody></table>
+                <table><tr><td>Row 1</td><td>Value 1</td></tr></table>
+            </main></body></html>
+        "#;
+        let res_mixed = observe_html_pages(
+            "stats.gov.in",
+            &[("https://stats.gov.in/".to_string(), html_mixed.to_string(), utf8_hdrs())],
+        );
+        assert_eq!(res_mixed["checks"]["data_table_headers"], "not_observed");
+
+        // 2. Outer headerless data table containing an inner semantic table -> not_observed
+        let html_nested = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ministry Portal</title></head>
+            <body><main>
+                <p>Official public information portal of the Ministry of Statistics for citizen review.</p>
+                <table><tr><td><table><tr><th>Col</th></tr><tr><td>Val</td></tr></table></td></tr></table>
+            </main></body></html>
+        "#;
+        let res_nested = observe_html_pages(
+            "stats.gov.in",
+            &[("https://stats.gov.in/".to_string(), html_nested.to_string(), utf8_hdrs())],
+        );
+        assert_eq!(res_nested["checks"]["data_table_headers"], "not_observed");
+
+        // 3. Semantic table on homepage + headerless table on contact subpage -> not_observed
+        let pages_sub = vec![
+            (
+                "https://stats.gov.in/".to_string(),
+                r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ministry Portal</title></head>
+                   <body><main>
+                       <p>Official public information portal of the Ministry of Statistics for citizen review.</p>
+                       <a href="/contact/">Contact us</a>
+                       <table><tr><th>Dept</th><th>Count</th></tr><tr><td>X</td><td>5</td></tr></table>
+                   </main></body></html>"#
+                    .to_string(),
+                utf8_hdrs(),
+            ),
+            (
+                "https://stats.gov.in/contact/".to_string(),
+                r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Contact Us</title></head>
+                   <body><main>
+                       <p>Contact directory for officers of the Ministry of Statistics and Programme Implementation.</p>
+                       <table><tr><td>Officer</td><td>011-23001234</td></tr></table>
+                   </main></body></html>"#
+                    .to_string(),
+                utf8_hdrs(),
+            ),
+        ];
+        let res_sub = observe_html_pages("stats.gov.in", &pages_sub);
+        assert_eq!(res_sub["checks"]["data_table_headers"], "not_observed");
+
+        // 4. All data tables have headers (plus a layout table with role="presentation") -> observed
+        let html_all_good = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ministry Portal</title></head>
+            <body><main>
+                <p>Official public information portal of the Ministry of Statistics for citizen review.</p>
+                <table role="presentation"><tr><td>Layout cell</td></tr></table>
+                <table><tr><th>Scheme</th><th>Budget</th></tr><tr><td>A</td><td>10</td></tr></table>
+                <table><caption>State Breakdown</caption><tr><td scope="row">Kerala</td><td>20</td></tr></table>
+            </main></body></html>
+        "#;
+        let res_good = observe_html_pages(
+            "stats.gov.in",
+            &[("https://stats.gov.in/".to_string(), html_all_good.to_string(), utf8_hdrs())],
+        );
+        assert_eq!(res_good["checks"]["data_table_headers"], "observed");
+    }
+
+    #[test]
+    fn csp_frame_ancestors_rejects_wildcards_and_schemes_d41() {
+        let html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Department Portal</title></head>
+            <body><main><p>Official government portal providing statutory disclosures and public citizen services.</p></main></body></html>"#;
+
+        let check_sec = |csp: &str, xfo: Option<&str>| -> Value {
+            let mut hdrs = vec![
+                ("content-type".to_string(), "text/html; charset=utf-8".to_string()),
+                ("x-content-type-options".to_string(), "nosniff".to_string()),
+                ("content-security-policy".to_string(), csp.to_string()),
+            ];
+            if let Some(x) = xfo {
+                hdrs.push(("x-frame-options".to_string(), x.to_string()));
+            }
+            let res = observe_html_pages(
+                "dept.gov.in",
+                &[("https://dept.gov.in/".to_string(), html.to_string(), hdrs)],
+            );
+            res["checks"]["security_headers"].clone()
+        };
+
+        // Permissive / wildcard / scheme-only / fake substring CSPs must FAIL clickjacking check
+        for bad_csp in [
+            "frame-ancestors *",
+            "frame-ancestors 'self' *",
+            "frame-ancestors http: https:",
+            "frame-ancestors https:",
+            "frame-ancestors https://*",
+            "frame-ancestors https://*.com",
+            "frame-ancestors",
+            "default-src 'self'; report-uri https://dept.gov.in/frame-ancestors",
+            "frame-ancestors *; frame-ancestors 'none'",
+        ] {
+            assert_eq!(
+                check_sec(bad_csp, None),
+                json!("not_observed"),
+                "permissive CSP '{bad_csp}' must not pass security_headers"
+            );
+        }
+
+        // Permissive CSP frame-ancestors overrides X-Frame-Options: DENY in modern browsers!
+        assert_eq!(
+            check_sec("frame-ancestors *", Some("DENY")),
+            json!("not_observed")
+        );
+
+        // Restrictive CSP frame-ancestors directives pass cleanly
+        for good_csp in [
+            "frame-ancestors 'none'",
+            "frame-ancestors 'self'",
+            "default-src 'self'; frame-ancestors 'self' https://portal.gov.in",
+            "frame-ancestors https://*.gov.in",
+            "frame-ancestors *, frame-ancestors 'none'",
+        ] {
+            assert_eq!(
+                check_sec(good_csp, None),
+                json!("observed"),
+                "restrictive CSP '{good_csp}' must pass security_headers"
+            );
+        }
+
+        // CSP without frame-ancestors still falls back to X-Frame-Options: DENY
+        assert_eq!(
+            check_sec("default-src 'self'", Some("DENY")),
+            json!("observed")
+        );
     }
 }

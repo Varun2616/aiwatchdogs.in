@@ -1,12 +1,12 @@
 //! SSRF-safe public dataset connectors, compression-safe archives,
-//! PDF/CSV/XLSX/XML/HTML/OCDS parsers, Kerala Finance connector, and pre-cache PII gate.
+//! PDF/CSV/XLSX/XML/HTML/OCDS parsers, data-driven portal index connector, and pre-cache PII gate.
 
 pub mod decompress;
 pub mod formats;
 pub mod http;
-pub mod kerala;
 pub mod loader;
 pub mod ocds;
+pub mod portal_index;
 
 use thiserror::Error;
 
@@ -91,12 +91,11 @@ pub use http::{
     DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_REDIRECTS, DEFAULT_POLITE_INTERVAL_SECS,
     DEFAULT_TIMEOUT_SECS, MAX_ROBOTS_BYTES, USER_AGENT,
 };
-pub use kerala::{
-    fetch_kerala_budget_documents, fetch_kerala_budget_documents_from_url,
-    load_kerala_budget_document, parse_kerala_budget_documents, parse_kerala_fiscal_year,
-    resolve_kerala_budget_download_url, validate_kerala_doc_id, validate_kerala_finance_url,
-    KeralaBudgetDocument, KERALA_BUDGET_JURISDICTION, KERALA_BUDGET_LANDING_URL,
-    KERALA_BUDGET_PUBLISHER, KERALA_BUDGET_VIEWER_PATH, KERALA_FINANCE_HOSTS, MAX_INDEX_BYTES,
+pub use portal_index::{
+    default_portal_polite_interval, fetch_portal_documents, fetch_portal_documents_from_url,
+    load_portal_document, parse_portal_documents, parse_portal_fiscal_year,
+    resolve_portal_download_url, validate_portal_doc_id, validate_portal_url, PortalDocument,
+    PortalIndexConfig, DEFAULT_MAX_INDEX_BYTES, DEFAULT_MAX_INDEX_REDIRECTS,
 };
 pub use loader::{
     load_dataset, load_dataset_from_bytes, normalize_company_name, LoadDatasetOptions,

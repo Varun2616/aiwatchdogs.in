@@ -38,7 +38,8 @@ use crate::formats::{
     DEFAULT_MAX_PDF_CHARS, DEFAULT_MAX_PDF_PAGES,
 };
 use crate::http::{
-    fetch_url_with_validator, FetchOptions, DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_TIMEOUT_SECS,
+    fetch_url_with_validator, FetchOptions, DEFAULT_MAX_DOWNLOAD_BYTES,
+    DEFAULT_POLITE_INTERVAL_SECS, DEFAULT_TIMEOUT_SECS,
 };
 use crate::ocds::{infer_ocds_jurisdiction, is_http_url, to_float_safe, to_int_opt, val_to_str};
 use crate::ConnectorError;
@@ -134,6 +135,8 @@ pub struct LoadDatasetOptions {
     pub file_format: Option<String>,
     pub allow_private_urls: bool,
     pub require_https: bool,
+    pub respect_robots: bool,
+    pub min_request_interval: Duration,
     pub allow_pdftotext_fallback: Option<bool>,
 }
 
@@ -161,6 +164,8 @@ impl Default for LoadDatasetOptions {
             file_format: None,
             allow_private_urls: false,
             require_https: true,
+            respect_robots: true,
+            min_request_interval: Duration::from_secs_f64(DEFAULT_POLITE_INTERVAL_SECS),
             allow_pdftotext_fallback: None,
         }
     }
@@ -458,16 +463,22 @@ pub(crate) fn read_validated_disk_cache(
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(DEFAULT_CACHE_TTL_SECONDS);
     let pinned = expected_sha256.is_some_and(|s| SHA256_PIN_RE.is_match(s.trim()));
-    if ttl_secs > 0 && !meta.fetched_at.is_empty() && !pinned {
-        if let Ok(ft) = DateTime::parse_from_rfc3339(&meta.fetched_at) {
-            let age = Utc::now()
-                .signed_duration_since(ft.with_timezone(&Utc))
-                .num_seconds();
-            if age > ttl_secs as i64 {
-                unlink_quiet(&data_cache);
-                unlink_quiet(&meta_cache);
-                return Ok(None);
+    if ttl_secs > 0 && !pinned {
+        let ttl_i64 = i64::try_from(ttl_secs).unwrap_or(i64::MAX);
+        // Fail closed on empty, unparsable, expired, or future-dated fetched_at timestamps.
+        let expired_or_invalid = match DateTime::parse_from_rfc3339(meta.fetched_at.trim()) {
+            Ok(ft) => {
+                let age = Utc::now()
+                    .signed_duration_since(ft.with_timezone(&Utc))
+                    .num_seconds();
+                age < 0 || age > ttl_i64
             }
+            Err(_) => true,
+        };
+        if expired_or_invalid {
+            unlink_quiet(&data_cache);
+            unlink_quiet(&meta_cache);
+            return Ok(None);
         }
     }
 
@@ -2732,6 +2743,8 @@ where
                     .map(|s| Duration::from_secs_f64(s.max(0.05))),
                 require_https: opts.require_https,
                 allow_private: opts.allow_private_urls,
+                respect_robots: opts.respect_robots,
+                min_request_interval: opts.min_request_interval,
                 ..Default::default()
             };
             let fetched = fetch_url_with_validator(source_ref, &fetch_opts, url_validator).await?;
@@ -2975,6 +2988,8 @@ where
             file_format: None,
             allow_private_urls: opts.allow_private_urls,
             require_https: opts.require_https,
+            respect_robots: opts.respect_robots,
+            min_request_interval: opts.min_request_interval,
             allow_pdftotext_fallback: opts.allow_pdftotext_fallback,
         };
 
@@ -3115,13 +3130,22 @@ mod tests {
                 let b = body.clone();
                 tokio::spawn(async move {
                     let mut req_buf = [0u8; 2048];
-                    let _ = sock.read(&mut req_buf).await;
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        b.len()
-                    );
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(&b).await;
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    if req.starts_with("GET /robots.txt ") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            b.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&b).await;
+                    }
                     let _ = sock.shutdown().await;
                 });
             }
@@ -3252,15 +3276,16 @@ mod tests {
 
         let mut ctx = Map::new();
         ctx.insert("max_rows".into(), json!(1));
-        let opts = LoadDatasetOptions {
-            expected_sha256: Some(digest.clone()),
-            use_cache: true,
-            cache_dir: Some(cdir.clone()),
-            context: ctx,
-            allow_private_urls: true,
-            require_https: false,
-            ..Default::default()
-        };
+            let opts = LoadDatasetOptions {
+                expected_sha256: Some(digest.clone()),
+                use_cache: true,
+                cache_dir: Some(cdir.clone()),
+                context: ctx,
+                allow_private_urls: true,
+                require_https: false,
+                min_request_interval: Duration::ZERO,
+                ..Default::default()
+            };
 
         let ds = load_dataset(&url, &opts).await.expect("load ok");
         assert_eq!(ds.records.len(), 1);
@@ -3354,6 +3379,7 @@ mod tests {
                 cache_dir: Some(cdir.clone()),
                 allow_private_urls: true,
                 require_https: false,
+                min_request_interval: Duration::ZERO,
                 ..Default::default()
             };
             let _ = load_dataset(&url, &opts).await.expect("loads ok");
@@ -3545,6 +3571,7 @@ mod tests {
                 cache_dir: Some(cdir.clone()),
                 allow_private_urls: true,
                 require_https: false,
+                min_request_interval: Duration::ZERO,
                 ..Default::default()
             };
             let _ = load_dataset(&url, &opts).await.expect("loads ok");
@@ -3655,5 +3682,118 @@ mod tests {
         // Unpinned entry older than TTL expires and is evicted!
         let unpinned = read_validated_disk_cache(url, None, 10_000, &cdir).unwrap();
         assert!(unpinned.is_none());
+    }
+
+    #[test]
+    fn disk_cache_ttl_fails_closed_on_empty_corrupt_and_future_fetched_at_bbug7() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cdir = tmp.path().join("private_cache_ttl");
+        let body = b"k,v\n1,2\n";
+        let sha = compute_sha256(body);
+
+        for (label, bad_ts) in [
+            ("empty", "".to_string()),
+            ("corrupt", "not-a-valid-rfc3339-timestamp".to_string()),
+            (
+                "future",
+                (Utc::now() + chrono::Duration::seconds(300))
+                    .to_rfc3339_opts(SecondsFormat::Secs, true),
+            ),
+        ] {
+            let url = format!("https://portal.gov.in/ttl-{label}.csv");
+            persist_raw_cache_if_clean(&url, body, "text/csv", &sha, &bad_ts, false, &url, &cdir);
+            let url_hash = compute_sha256(url.as_bytes());
+            assert!(
+                cdir.join(format!("{url_hash}.bin")).exists(),
+                "precondition: cache file created for {label}"
+            );
+
+            // SHA-256-pinned read intentionally bypasses TTL
+            let pinned_hit = read_validated_disk_cache(&url, Some(&sha), 10_000, &cdir)
+                .expect("pinned read ok");
+            assert!(
+                pinned_hit.is_some(),
+                "pinned entry should still hit for {label}"
+            );
+
+            // Unpinned read MUST fail closed and evict both files!
+            let unpinned = read_validated_disk_cache(&url, None, 10_000, &cdir)
+                .expect("unpinned read ok");
+            assert!(
+                unpinned.is_none(),
+                "unpinned entry with {label} fetched_at MUST fail closed"
+            );
+            assert!(
+                !cdir.join(format!("{url_hash}.bin")).exists(),
+                "unpinned {label} .bin must be evicted"
+            );
+            assert!(
+                !cdir.join(format!("{url_hash}.meta.json")).exists(),
+                "unpinned {label} .meta.json must be evicted"
+            );
+        }
+
+        // Valid fresh timestamp still hits for unpinned read!
+        let ok_url = "https://portal.gov.in/ttl-fresh.csv";
+        let now = utc_now_iso();
+        persist_raw_cache_if_clean(ok_url, body, "text/csv", &sha, &now, false, ok_url, &cdir);
+        let fresh_hit = read_validated_disk_cache(ok_url, None, 10_000, &cdir)
+            .expect("fresh read ok")
+            .expect("fresh unpinned entry must hit");
+        assert_eq!(fresh_hit.bytes, body);
+    }
+
+    #[tokio::test]
+    async fn load_dataset_options_default_enforces_robots_and_polite_spacing_d52() {
+        let def = LoadDatasetOptions::default();
+        assert!(
+            def.respect_robots,
+            "LoadDatasetOptions::default() must enable robots.txt enforcement"
+        );
+        assert_eq!(
+            def.min_request_interval,
+            Duration::from_secs_f64(DEFAULT_POLITE_INTERVAL_SECS),
+            "LoadDatasetOptions::default() must enable polite request spacing"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let resp: Vec<u8> = if req.starts_with("GET /robots.txt ") {
+                        let b = b"User-agent: *\nDisallow: /private.csv\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            b.len()
+                        )
+                        .into_bytes()
+                        .into_iter()
+                        .chain(b.iter().copied())
+                        .collect()
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: 8\r\nConnection: close\r\n\r\na,b\n1,2\n".to_vec()
+                    };
+                    let _ = sock.write_all(&resp).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let opts = LoadDatasetOptions {
+            allow_private_urls: true,
+            require_https: false,
+            ..Default::default()
+        };
+        let err = load_dataset(&format!("http://{addr}/private.csv"), &opts)
+            .await
+            .expect_err("default LoadDatasetOptions must block robots.txt disallowed path");
+        assert!(matches!(err, ConnectorError::AccessDenied(_)));
     }
 }
