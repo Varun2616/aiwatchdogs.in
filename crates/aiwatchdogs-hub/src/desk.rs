@@ -5404,11 +5404,13 @@ impl DeskService {
         let rows = read
             .query_all(
                 &format!(
-                    "SELECT f.*, \
+                    "SELECT * FROM (\
+                     SELECT f.*, \
                      (SELECT c.summary FROM finding_corrections c WHERE c.finding_id = f.id ORDER BY c.created_at DESC LIMIT 1) AS corr_summary, \
                      (SELECT c.created_at FROM finding_corrections c WHERE c.finding_id = f.id ORDER BY c.created_at DESC LIMIT 1) AS corr_at \
-                     FROM findings f WHERE {where_sql} \
-                     ORDER BY COALESCE(corr_at, f.created_at) DESC LIMIT ? OFFSET ?"
+                     FROM findings f WHERE {where_sql}\
+                     ) AS graveyard_rows \
+                     ORDER BY COALESCE(graveyard_rows.corr_at, graveyard_rows.created_at) DESC, graveyard_rows.id DESC LIMIT ? OFFSET ?"
                 ),
                 &page_params,
             )

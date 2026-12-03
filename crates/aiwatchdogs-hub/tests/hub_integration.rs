@@ -1158,3 +1158,49 @@ async fn axum_08_wildcard_routes_and_optional_json_compat() {
         "empty-body /v1/desk/leases/{{lease_id}}/beat should succeed: {body_beat}"
     );
 }
+
+#[tokio::test]
+async fn graveyard_postgres_order_by_compat() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pg_url = std::env::var("TEST_POSTGRES_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cfg = HubConfig {
+        db_path: if pg_url.is_none() {
+            Some(tmp.path().join("graveyard_pg_compat.db"))
+        } else {
+            None
+        },
+        database_url: pg_url.clone(),
+        projects_dir: None,
+        web_dist: None,
+        public_url: Some("https://aiwatchdogs.in".to_string()),
+        read_only: false,
+        require_postgres: pg_url.is_some(),
+        sync_projects_on_start: false,
+    };
+    let (app, _state) = create_hub(cfg).await.expect("create_hub");
+
+    let (st_api, _, gy) = get_json(&app, "/api/graveyard?limit=10").await;
+    assert_eq!(
+        st_api,
+        StatusCode::OK,
+        "/api/graveyard must not fail with SQL alias error on PostgreSQL: {gy}"
+    );
+    assert!(gy["entries"].is_array());
+
+    let (st_v1, _, v1) = get_json(&app, "/v1/graveyard?limit=10").await;
+    assert_eq!(st_v1, StatusCode::OK, "/v1/graveyard failed: {v1}");
+    assert!(v1["graveyard"].is_array());
+
+    let (st_md, _, md) = send_req(
+        &app,
+        Request::builder()
+            .uri("/graveyard.md")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(st_md, StatusCode::OK, "/graveyard.md failed: {md}");
+}

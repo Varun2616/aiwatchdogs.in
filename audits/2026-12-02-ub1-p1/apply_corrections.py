@@ -18,6 +18,7 @@ import csv
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -131,8 +132,15 @@ def build_payload(row: dict[str, str], evidence_url: str | None, reviewer: str) 
 
 
 def already_corrected(hub_url: str, finding_id: str) -> bool:
-    url = f"{hub_url.rstrip('/')}/api/findings/{finding_id}"
-    req = urllib.request.Request(url, headers={"User-Agent": "aiwatchdogs-issue47-remediation/1.0"})
+    bust = time.time_ns()
+    url = f"{hub_url.rstrip('/')}/api/findings/{finding_id}?_={bust}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "aiwatchdogs-issue47-remediation/1.0",
+            "Cache-Control": "no-cache",
+        },
+    )
     with urllib.request.urlopen(req, timeout=20) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     for cor in data.get("corrections") or []:
