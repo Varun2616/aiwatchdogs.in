@@ -6,6 +6,8 @@
 //! scrubs DPDP Act 2023 PII, enforces BNS Sec 356 journalistic neutrality linting, and populates
 //! deterministic plain-language briefs via `aiwatchdogs_core::plain::render_plain_finding`.
 
+use std::sync::OnceLock;
+
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -22,7 +24,7 @@ use crate::{
     schemes, sovereign_lies, union_budget, Context, EngineError, EngineOutput, Record,
 };
 
-pub const ENGINE_VERSION: &str = "3.0.0";
+pub const ENGINE_VERSION: &str = "3.1.0";
 
 /// Ephemeral / non-rule context keys excluded from deterministic rule-config hash so
 /// `get_engine_script_hash(code, ctx)` and `run_engine(code, records, ctx).script_hash`
@@ -94,115 +96,115 @@ const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         code: "M1",
         name: "Single-Bidder & Shortened Bid-Window Concentration",
-        ruleset_version: "M1-2026.12-v3",
+        ruleset_version: "M1-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M2",
         name: "Split-Tendering & Jurisdiction-Aware Threshold Hugging",
-        ruleset_version: "M2-2026.12-v3",
+        ruleset_version: "M2-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M3",
         name: "Repeat-Winner Vendor Concentration & Bid-Spread Clustering",
-        ruleset_version: "M3-2026.12-v3",
+        ruleset_version: "M3-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M4",
         name: "Unit-Price Outlier, Award-vs-Estimate Variance & Post-Award Escalation",
-        ruleset_version: "M4-2026.12-v3",
+        ruleset_version: "M4-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M5",
         name: "March Rush Expenditure Pacing & Same-Year Budget Variance",
-        ruleset_version: "M5-2026.12-v3",
+        ruleset_version: "M5-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M6",
         name: "CAG Linked Audit Para & Dated Disposition Tracker",
-        ruleset_version: "M6-2026.12-v4",
+        ruleset_version: "M6-2026.12-v5",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M7",
         name: "PMGSY, MPLADS & MGNREGA Physical-Financial Verification",
-        ruleset_version: "M7-2026.12-v3",
+        ruleset_version: "M7-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "M8",
         name: "Corporate-Electoral-Procurement Proximity Disclosure Lead",
-        ruleset_version: "M8-2026.12-v3",
+        ruleset_version: "M8-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P1",
         name: "Police Budget-Head Variance (official budget documents)",
-        ruleset_version: "P1-2026.12-v3",
+        ruleset_version: "P1-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "UB1",
         name: "Union Budget Lines: Budget Estimate vs Revised Estimate vs Actual",
-        ruleset_version: "UB1-2026.12-v3",
+        ruleset_version: "UB1-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "OR1",
         name: "One Road, Two Bills: Union Duplicate Billing & Dual-Agency Claims",
-        ruleset_version: "OR1-2026.12-v3",
+        ruleset_version: "OR1-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P5",
         name: "One Teacher, Five Grades: Single-Teacher & Primary School Concentration",
-        ruleset_version: "P5-2026.12-v2",
+        ruleset_version: "P5-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P6",
         name: "Parliament's To-Do List: Ministerial Assurances & Follow-Up Verification",
-        ruleset_version: "P6-2026.12-v2",
+        ruleset_version: "P6-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P7",
         name: "Only One Bid: Single-Bidder Tenders & Repeat-Winner Procurement Patterns",
-        ruleset_version: "P7-2026.12-v3",
+        ruleset_version: "P7-2026.12-v4",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P8",
         name: "Sovereign Lies: Indian Government Scheme Promises vs Subsequent Walk-Backs",
-        ruleset_version: "P8-2026.12-v2",
+        ruleset_version: "P8-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P9",
         name: "Auditing Government Exams: Indian Public Examination Conduct & Disruption Audit",
-        ruleset_version: "P9-2026.12-v2",
+        ruleset_version: "P9-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "P10",
         name: "Innocent But Locked Up: Post-Acquittal Detention Overruns & Contempt of Court Compliance",
-        ruleset_version: "P10-2026.12-v2",
+        ruleset_version: "P10-2026.12-v3",
         dispatchable: true,
     },
     CatalogEntry {
         code: "W1",
         name: "Government Public-Information Website Observation (GIGW 3.0)",
-        ruleset_version: "W1-2026.12-v2",
+        ruleset_version: "W1-2026.12-v3",
         dispatchable: false,
     },
     CatalogEntry {
         code: "R1",
         name: "AI Document Reading & Extraction Deterministic Verifier",
-        ruleset_version: "R1-2026.12-v3",
+        ruleset_version: "R1-2026.12-v4",
         dispatchable: false,
     },
 ];
@@ -230,23 +232,36 @@ fn nested_spec_key(code: &str) -> Option<&'static str> {
     }
 }
 
-fn engine_module_source(code: &str) -> Option<&'static str> {
+fn engine_module_sha256(code: &str) -> Option<&'static str> {
+    macro_rules! cached_sha {
+        ($src:expr) => {{
+            static HASH: OnceLock<String> = OnceLock::new();
+            HASH.get_or_init(|| compute_sha256($src.as_bytes()))
+                .as_str()
+        }};
+    }
     match code {
-        "M1" | "M2" | "M3" | "M4" => Some(include_str!("procurement.rs")),
-        "M5" | "M6" => Some(include_str!("fiscal.rs")),
-        "M7" => Some(include_str!("schemes.rs")),
-        "M8" => Some(include_str!("proximity.rs")),
-        "P1" => Some(include_str!("police.rs")),
-        "UB1" => Some(include_str!("union_budget.rs")),
-        "OR1" => Some(include_str!("one_road_two_bills.rs")),
-        "P5" => Some(include_str!("one_teacher_five_grades.rs")),
-        "P6" => Some(include_str!("parliaments_to_do_list.rs")),
-        "P7" => Some(include_str!("only_one_bid.rs")),
-        "P8" => Some(include_str!("sovereign_lies.rs")),
-        "P9" => Some(include_str!("auditing_government_exams.rs")),
-        "P10" => Some(include_str!("innocent_but_locked_up.rs")),
+        "M1" | "M2" | "M3" | "M4" => Some(cached_sha!(include_str!("procurement.rs"))),
+        "M5" | "M6" => Some(cached_sha!(include_str!("fiscal.rs"))),
+        "M7" => Some(cached_sha!(include_str!("schemes.rs"))),
+        "M8" => Some(cached_sha!(include_str!("proximity.rs"))),
+        "P1" => Some(cached_sha!(include_str!("police.rs"))),
+        "UB1" => Some(cached_sha!(include_str!("union_budget.rs"))),
+        "OR1" => Some(cached_sha!(include_str!("one_road_two_bills.rs"))),
+        "P5" => Some(cached_sha!(include_str!("one_teacher_five_grades.rs"))),
+        "P6" => Some(cached_sha!(include_str!("parliaments_to_do_list.rs"))),
+        "P7" => Some(cached_sha!(include_str!("only_one_bid.rs"))),
+        "P8" => Some(cached_sha!(include_str!("sovereign_lies.rs"))),
+        "P9" => Some(cached_sha!(include_str!("auditing_government_exams.rs"))),
+        "P10" => Some(cached_sha!(include_str!("innocent_but_locked_up.rs"))),
         _ => None,
     }
+}
+
+fn registry_source_sha256() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| compute_sha256(include_str!("registry.rs").as_bytes()))
+        .as_str()
 }
 
 fn dispatch_engine(
@@ -385,7 +400,7 @@ pub fn get_engine_fingerprint(
     let Some(entry) = lookup_dispatchable(&norm_code) else {
         return Err(EngineError::UnknownMethodology(code.to_string()));
     };
-    let Some(mod_src) = engine_module_source(&norm_code) else {
+    let Some(engine_module_sha256) = engine_module_sha256(&norm_code) else {
         return Err(EngineError::UnknownMethodology(code.to_string()));
     };
 
@@ -396,8 +411,9 @@ pub fn get_engine_fingerprint(
     let cfg_json = canonical_json_string(&Value::Object(rule_cfg.clone()));
     let config_hash = compute_sha256(cfg_json.as_bytes());
 
-    let engine_module_sha256 = compute_sha256(mod_src.as_bytes());
-    let registry_sha256 = compute_sha256(include_str!("registry.rs").as_bytes());
+    let registry_sha256 = registry_source_sha256();
+    let core_sha256 = aiwatchdogs_core::source_fingerprint();
+    let connectors_sha256 = aiwatchdogs_connectors::source_fingerprint();
 
     let mut core_map = Map::new();
     core_map.insert("methodology_code".into(), Value::String(norm_code));
@@ -411,9 +427,17 @@ pub fn get_engine_fingerprint(
     );
     core_map.insert(
         "engine_module_sha256".into(),
-        Value::String(engine_module_sha256),
+        Value::String(engine_module_sha256.to_string()),
     );
-    core_map.insert("registry_sha256".into(), Value::String(registry_sha256));
+    core_map.insert(
+        "registry_sha256".into(),
+        Value::String(registry_sha256.to_string()),
+    );
+    core_map.insert("core_sha256".into(), Value::String(core_sha256.to_string()));
+    core_map.insert(
+        "connectors_sha256".into(),
+        Value::String(connectors_sha256.to_string()),
+    );
     core_map.insert("config_hash".into(), Value::String(config_hash));
     core_map.insert(
         "as_of_date".into(),
@@ -690,5 +714,52 @@ mod tests {
             .plain_detail
             .as_deref()
             .is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn f077_fp2_engine_version_and_shared_crate_fingerprints() {
+        assert_eq!(ENGINE_VERSION, "3.1.0");
+        let engines = list_engines();
+        assert_eq!(engines.len(), 19);
+        let expected_rulesets = [
+            ("M1", "M1-2026.12-v4"),
+            ("M2", "M2-2026.12-v4"),
+            ("M3", "M3-2026.12-v4"),
+            ("M4", "M4-2026.12-v4"),
+            ("M5", "M5-2026.12-v4"),
+            ("M6", "M6-2026.12-v5"),
+            ("M7", "M7-2026.12-v4"),
+            ("M8", "M8-2026.12-v4"),
+            ("P1", "P1-2026.12-v4"),
+            ("UB1", "UB1-2026.12-v4"),
+            ("OR1", "OR1-2026.12-v4"),
+            ("P5", "P5-2026.12-v3"),
+            ("P6", "P6-2026.12-v3"),
+            ("P7", "P7-2026.12-v4"),
+            ("P8", "P8-2026.12-v3"),
+            ("P9", "P9-2026.12-v3"),
+            ("P10", "P10-2026.12-v3"),
+            ("W1", "W1-2026.12-v3"),
+            ("R1", "R1-2026.12-v4"),
+        ];
+        for (code, expected_rs) in expected_rulesets {
+            let info = engines
+                .iter()
+                .find(|e| e.code == code)
+                .unwrap_or_else(|| panic!("missing engine {code}"));
+            assert_eq!(info.engine_version, "3.1.0");
+            assert_eq!(info.ruleset_version, expected_rs);
+        }
+
+        let fp = get_engine_fingerprint("P1", &Context::new(), None).expect("fp");
+        let core_sha = fp.get("core_sha256").and_then(Value::as_str).unwrap_or("");
+        let conn_sha = fp
+            .get("connectors_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert_eq!(core_sha, aiwatchdogs_core::source_fingerprint());
+        assert_eq!(conn_sha, aiwatchdogs_connectors::source_fingerprint());
+        assert_eq!(core_sha.len(), 64);
+        assert_eq!(conn_sha.len(), 64);
     }
 }

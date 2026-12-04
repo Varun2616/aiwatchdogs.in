@@ -323,6 +323,83 @@ pub fn normalize_fy(val: Option<&str>, fallback_date: &str) -> String {
     infer_fy_from_date(fallback_date, "Unspecified")
 }
 
+/// Normalize procurement method codes without defaulting missing/unknown values to `"open"`.
+pub(crate) fn normalize_procurement_method(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.to_ascii_uppercase().as_str() {
+        "LIB" | "LIMITED" => "limited".to_string(),
+        "DC" | "DIR" | "CDS" | "SSS" | "DIRECT" => "direct".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Return `true` when source provenance indicates an Indian portal/dataset or explicit INR opt-in.
+fn is_indian_currency_provenance(
+    source_ref: &str,
+    explicit_row_jurisdiction: Option<&str>,
+    package_jurisdiction: Option<&str>,
+    assume_currency_inr_flag: bool,
+) -> bool {
+    if assume_currency_inr_flag {
+        return true;
+    }
+    if let Some(jur) = explicit_row_jurisdiction
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let jl = jur.to_ascii_lowercase();
+        return jl.starts_with("state:")
+            || jl.starts_with("ut:")
+            || matches!(jl.as_str(), "union of india" | "india" | "in");
+    }
+    if let Some(pjur) = package_jurisdiction
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pl = pjur.to_ascii_lowercase();
+        if pl.starts_with("state:")
+            || pl.starts_with("ut:")
+            || matches!(pl.as_str(), "india" | "in")
+        {
+            return true;
+        }
+    }
+    let trimmed_ref = source_ref.trim();
+    if trimmed_ref.is_empty() {
+        return false;
+    }
+    if is_http_url(trimmed_ref) {
+        if let Ok(u) = Url::parse(trimmed_ref) {
+            let host = u
+                .host_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .trim_end_matches('.')
+                .to_string();
+            if host == "gov.in"
+                || host.ends_with(".gov.in")
+                || host == "nic.in"
+                || host.ends_with(".nic.in")
+                || host.contains("eprocure")
+                || host.contains("etenders")
+                || host == "gem.gov.in"
+                || host.ends_with(".gem.gov.in")
+                || host == "open-contracting.in"
+                || host.ends_with(".open-contracting.in")
+                || host.contains("hptenders")
+                || host.contains("assamtenders")
+                || host.contains("tendersodisha")
+            {
+                return true;
+            }
+        }
+    }
+    infer_ocds_jurisdiction(trimmed_ref, None) != "Union of India"
+}
+
 /// Normalize currency codes (`Rs.`, `Rupees`, `₹` -> `"INR"`).
 pub fn normalize_currency(raw: Option<&Value>) -> String {
     let text = val_to_str(raw).to_ascii_uppercase();
@@ -494,6 +571,7 @@ pub fn is_ocds_flat_row(headers: &HashSet<String>) -> bool {
 struct ParsedAward {
     id: String,
     status: String,
+    is_active: bool,
     date: String,
     value: Option<f64>,
     currency: String,
@@ -559,6 +637,25 @@ pub fn flatten_ocds_release(
         .find(|aw| !is_inactive_award_status(&val_to_str(aw.get("status"))))
         .unwrap_or(&empty_map);
 
+    let release_source_url = val_to_str(release.get("source_url"));
+    let pkg_source_url = val_to_str(package_meta.get("source_url"));
+    let prov_ref_for_currency = first_non_empty([
+        release_source_url.as_str(),
+        pkg_source_url.as_str(),
+        val_to_str(package_meta.get("source_ref")).as_str(),
+    ]);
+    let rel_jur_raw = val_to_str(release.get("jurisdiction"));
+    let pkg_jur_raw = val_to_str(package_meta.get("jurisdiction"));
+    let assume_flag = release.get("assume_currency_inr") == Some(&Value::Bool(true))
+        || package_meta.get("assume_currency_inr") == Some(&Value::Bool(true));
+    let assume_inr = is_indian_currency_provenance(
+        &prov_ref_for_currency,
+        (!rel_jur_raw.is_empty()).then_some(rel_jur_raw.as_str()),
+        (!pkg_jur_raw.is_empty()).then_some(pkg_jur_raw.as_str()),
+        assume_flag,
+    );
+    let mut currency_assumed_inr = false;
+
     let mut parsed_awards: Vec<ParsedAward> = Vec::new();
     let mut all_supplier_dicts: Vec<(String, String)> = Vec::new();
     let mut seen_supplier_keys: HashSet<(String, String)> = HashSet::new();
@@ -568,17 +665,22 @@ pub fn flatten_ocds_release(
 
     for aw in &raw_awards {
         let aw_status = val_to_str(aw.get("status"));
-        if is_inactive_award_status(&aw_status) {
+        let is_active = !is_inactive_award_status(&aw_status);
+        if !is_active {
             continue;
         }
         let aw_id = val_to_str(aw.get("id"));
         let aw_val_obj = unwrap_dict(aw.get("value")).unwrap_or(&empty_map);
         let aw_cur_raw = normalize_currency(aw_val_obj.get("currency"));
         let aw_amt_opt = to_float_opt_strict(aw_val_obj.get("amount"));
-        let aw_is_inr = aw_cur_raw.is_empty() || aw_cur_raw == "INR";
+        let aw_assumed_inr = aw_cur_raw.is_empty() && aw_amt_opt.is_some() && assume_inr;
+        if aw_assumed_inr {
+            currency_assumed_inr = true;
+        }
+        let aw_is_inr = aw_cur_raw == "INR" || (aw_cur_raw.is_empty() && assume_inr);
         let aw_effective_cur = if !aw_cur_raw.is_empty() {
             aw_cur_raw
-        } else if aw_amt_opt.is_some() {
+        } else if aw_assumed_inr {
             "INR".to_string()
         } else {
             String::new()
@@ -617,6 +719,7 @@ pub fn flatten_ocds_release(
         parsed_awards.push(ParsedAward {
             id: aw_id,
             status: aw_status,
+            is_active,
             date: aw_date,
             value: aw_amt_opt,
             currency: aw_effective_cur,
@@ -685,20 +788,20 @@ pub fn flatten_ocds_release(
     let tender_val_obj = unwrap_dict(tender.get("value")).unwrap_or(&empty_map);
     let tender_amount_opt = to_float_opt_strict(tender_val_obj.get("amount"));
     let est_cur_raw = normalize_currency(tender_val_obj.get("currency"));
-    let est_is_inr = est_cur_raw.is_empty() || est_cur_raw == "INR";
+    let est_assumed_inr = est_cur_raw.is_empty() && tender_amount_opt.is_some() && assume_inr;
+    if est_assumed_inr {
+        currency_assumed_inr = true;
+    }
+    let est_is_inr = est_cur_raw == "INR" || (est_cur_raw.is_empty() && assume_inr);
     let estimate_currency = if !est_cur_raw.is_empty() {
         est_cur_raw
-    } else if tender_amount_opt.is_some() {
+    } else if est_assumed_inr {
         "INR".to_string()
     } else {
         String::new()
     };
     let tender_estimate_original = tender_amount_opt;
-    let tender_value_inr = if est_is_inr {
-        Some(tender_amount_opt.unwrap_or(0.0))
-    } else {
-        None
-    };
+    let tender_value_inr = if est_is_inr { tender_amount_opt } else { None };
 
     let award_currency = first_award_parsed
         .map(|a| a.currency.clone())
@@ -707,9 +810,13 @@ pub fn flatten_ocds_release(
         .and_then(|a| a.value)
         .filter(|&v| v > 0.0);
     let award_amount_inr = first_award_parsed.and_then(|a| a.value_inr);
-    let has_award = parsed_awards
-        .iter()
-        .any(|a| a.value.is_some_and(|v| v > 0.0));
+    let has_award = parsed_awards.iter().any(|a| {
+        a.is_active
+            && (a.value.is_some_and(|v| v > 0.0)
+                || !a.suppliers.is_empty()
+                || !a.date.trim().is_empty()
+                || !a.id.trim().is_empty())
+    });
     let currency = if !award_currency.is_empty() {
         award_currency.clone()
     } else {
@@ -735,17 +842,17 @@ pub fn flatten_ocds_release(
         ]);
     }
 
-    let source_url = first_non_empty([
-        val_to_str(release.get("source_url")).as_str(),
-        val_to_str(package_meta.get("source_url")).as_str(),
-        "https://eprocure.gov.in",
-    ]);
-    let explicit_jurisdiction = first_non_empty([
-        val_to_str(release.get("jurisdiction")).as_str(),
-        val_to_str(package_meta.get("jurisdiction")).as_str(),
-    ]);
+    let source_url = [release_source_url, pkg_source_url]
+        .into_iter()
+        .find(|s| is_http_url(s))
+        .unwrap_or_default();
+    let explicit_jurisdiction = first_non_empty([rel_jur_raw.as_str(), pkg_jur_raw.as_str()]);
     let jurisdiction = infer_ocds_jurisdiction(
-        &source_url,
+        if source_url.is_empty() {
+            prov_ref_for_currency.as_str()
+        } else {
+            source_url.as_str()
+        },
         (!explicit_jurisdiction.is_empty()).then_some(explicit_jurisdiction.as_str()),
     );
 
@@ -854,7 +961,7 @@ pub fn flatten_ocds_release(
         val_to_str(procuring_entity.get("id")).as_str(),
     ]);
     let procurement_method =
-        first_non_empty([val_to_str(tender.get("procurementMethod")).as_str(), "open"]);
+        normalize_procurement_method(&val_to_str(tender.get("procurementMethod")));
 
     let mut out = Map::new();
     out.insert("ocid".into(), Value::String(ocid));
@@ -897,6 +1004,10 @@ pub fn flatten_ocds_release(
     out.insert("currency".into(), Value::String(currency));
     out.insert("estimate_currency".into(), Value::String(estimate_currency));
     out.insert("award_currency".into(), Value::String(award_currency));
+    out.insert(
+        "currency_assumed_inr".into(),
+        Value::Bool(currency_assumed_inr),
+    );
     out.insert(
         "tender_estimate_inr".into(),
         opt_f64_to_value(tender_value_inr),
@@ -945,7 +1056,9 @@ pub fn flatten_ocds_release(
     out.insert("item_category".into(), Value::String(item_category));
     out.insert("jurisdiction".into(), Value::String(jurisdiction));
     out.insert("fiscal_year".into(), Value::String(fiscal_year));
-    out.insert("source_url".into(), Value::String(source_url));
+    if !source_url.is_empty() {
+        out.insert("source_url".into(), Value::String(source_url));
+    }
     out.insert(
         "source_row_index".into(),
         Value::Number((row_index as u64).into()),
@@ -1043,22 +1156,44 @@ pub fn normalize_ocds_flat_row(
         val_to_str(row.get("tender/procuringEntity/id")).as_str(),
     ]);
 
+    let row_jur = val_to_str(row.get("jurisdiction"));
+    let row_source_url = val_to_str(row.get("source_url"));
+    let currency_prov_ref = if is_http_url(source_ref) {
+        source_ref
+    } else if is_http_url(&row_source_url) {
+        row_source_url.as_str()
+    } else {
+        source_ref
+    };
+    let assume_flag = row.get("assume_currency_inr") == Some(&Value::Bool(true));
+    let assume_inr = is_indian_currency_provenance(
+        currency_prov_ref,
+        (!row_jur.is_empty()).then_some(row_jur.as_str()),
+        None,
+        assume_flag,
+    );
+    let mut currency_assumed_inr = false;
+
     let tender_val_opt = to_float_opt_strict(row.get("tender/value/amount"));
-    let est_cur_raw = normalize_currency(row.get("tender/value/currency"));
-    let est_is_inr = est_cur_raw.is_empty() || est_cur_raw == "INR";
+    let est_cur_raw = normalize_currency(
+        row.get("tender/value/currency")
+            .or_else(|| row.get("estimate_currency"))
+            .or_else(|| row.get("currency")),
+    );
+    let est_assumed_inr = est_cur_raw.is_empty() && tender_val_opt.is_some() && assume_inr;
+    if est_assumed_inr {
+        currency_assumed_inr = true;
+    }
+    let est_is_inr = est_cur_raw == "INR" || (est_cur_raw.is_empty() && assume_inr);
     let estimate_currency = if !est_cur_raw.is_empty() {
         est_cur_raw
-    } else if tender_val_opt.is_some() {
+    } else if est_assumed_inr {
         "INR".to_string()
     } else {
         String::new()
     };
     let tender_estimate_original = tender_val_opt;
-    let tender_value_inr = if est_is_inr {
-        Some(tender_val_opt.unwrap_or(0.0))
-    } else {
-        None
-    };
+    let tender_value_inr = if est_is_inr { tender_val_opt } else { None };
 
     // Collect all flat award indices awards/<N>/... and suppliers awards/<N>/suppliers/<M>/...
     let mut award_indices: BTreeSet<usize> = BTreeSet::new();
@@ -1104,7 +1239,8 @@ pub fn normalize_ocds_flat_row(
             }
             .as_str(),
         ]);
-        if is_inactive_award_status(&aw_status) {
+        let aw_is_active = !is_inactive_award_status(&aw_status);
+        if !aw_is_active {
             excluded_inactive_awards += 1;
             if aidx == 0 {
                 award0_inactive = true;
@@ -1113,11 +1249,19 @@ pub fn normalize_ocds_flat_row(
         }
         let aw_id = val_to_str(row.get(&format!("{prefix}/id")));
         let aw_amt_opt = to_float_opt_strict(row.get(&format!("{prefix}/value/amount")));
-        let aw_cur_raw = normalize_currency(row.get(&format!("{prefix}/value/currency")));
-        let aw_is_inr = aw_cur_raw.is_empty() || aw_cur_raw == "INR";
+        let aw_cur_raw = normalize_currency(
+            row.get(&format!("{prefix}/value/currency"))
+                .or_else(|| row.get("award_currency"))
+                .or_else(|| row.get("currency")),
+        );
+        let aw_assumed_inr = aw_cur_raw.is_empty() && aw_amt_opt.is_some() && assume_inr;
+        if aw_assumed_inr {
+            currency_assumed_inr = true;
+        }
+        let aw_is_inr = aw_cur_raw == "INR" || (aw_cur_raw.is_empty() && assume_inr);
         let aw_effective_cur = if !aw_cur_raw.is_empty() {
             aw_cur_raw
-        } else if aw_amt_opt.is_some() {
+        } else if aw_assumed_inr {
             "INR".to_string()
         } else {
             String::new()
@@ -1168,6 +1312,7 @@ pub fn normalize_ocds_flat_row(
             parsed_awards.push(ParsedAward {
                 id: aw_id,
                 status: aw_status,
+                is_active: aw_is_active,
                 date: aw_date_item,
                 value: aw_amt_opt,
                 currency: aw_effective_cur,
@@ -1190,9 +1335,13 @@ pub fn normalize_ocds_flat_row(
     } else {
         Some(inr_award_values.iter().sum())
     };
-    let has_award = parsed_awards
-        .iter()
-        .any(|a| a.value.is_some_and(|v| v > 0.0));
+    let has_award = parsed_awards.iter().any(|a| {
+        a.is_active
+            && (a.value.is_some_and(|v| v > 0.0)
+                || !a.suppliers.is_empty()
+                || !a.date.trim().is_empty()
+                || !a.id.trim().is_empty())
+    });
     let currency = if !award_currency.is_empty() {
         award_currency.clone()
     } else {
@@ -1283,11 +1432,10 @@ pub fn normalize_ocds_flat_row(
     };
     let source_url = if is_http_url(source_ref) {
         source_ref.to_string()
+    } else if is_http_url(&row_source_url) {
+        row_source_url
     } else {
-        first_non_empty([
-            val_to_str(row.get("source_url")).as_str(),
-            "https://eprocure.gov.in",
-        ])
+        String::new()
     };
 
     let set_if_empty = |map: &mut Map<String, Value>, key: &str, val: String| {
@@ -1309,10 +1457,7 @@ pub fn normalize_ocds_flat_row(
     set_if_empty(
         &mut out,
         "procurement_method",
-        first_non_empty([
-            val_to_str(row.get("tender/procurementMethod")).as_str(),
-            "open",
-        ]),
+        normalize_procurement_method(&val_to_str(row.get("tender/procurementMethod"))),
     );
     set_if_empty(
         &mut out,
@@ -1367,6 +1512,10 @@ pub fn normalize_ocds_flat_row(
     out.insert("currency".into(), Value::String(currency));
     out.insert("estimate_currency".into(), Value::String(estimate_currency));
     out.insert("award_currency".into(), Value::String(award_currency));
+    out.insert(
+        "currency_assumed_inr".into(),
+        Value::Bool(currency_assumed_inr),
+    );
     out.insert(
         "tender_estimate_inr".into(),
         opt_f64_to_value(tender_value_inr),
@@ -1443,7 +1592,9 @@ pub fn normalize_ocds_flat_row(
             &fy_fallback,
         )),
     );
-    set_if_empty(&mut out, "source_url", source_url);
+    if !source_url.is_empty() {
+        set_if_empty(&mut out, "source_url", source_url);
+    }
     out.insert(
         "source_row_index".into(),
         Value::Number((row_index as u64).into()),
@@ -1822,5 +1973,112 @@ mod tests {
             parse_iso_days("01-Apr-2024 02:00 AM", "2024-04-11T02:00:00+05:30"),
             Some(10)
         );
+    }
+
+    #[test]
+    fn empty_currency_requires_indian_provenance_or_opt_in_f034() {
+        // 1. Unknown/non-Indian provenance with empty currency -> NOT assumed INR
+        let foreign_rel = as_map(json!({
+            "ocid": "ocds-foreign-1",
+            "tender": {"id": "TF1", "value": {"amount": 50000}},
+            "awards": [{"id": "AF1", "value": {"amount": 45000}, "suppliers": [{"name": "Foreign Co"}]}]
+        }));
+        let foreign_meta = as_map(json!({"source_url": "https://data.example.org/tenders.json"}));
+        let rec_foreign = flatten_ocds_release(&foreign_rel, &foreign_meta, 1);
+        assert_eq!(rec_foreign.get("currency"), Some(&json!("")));
+        assert_eq!(rec_foreign.get("estimate_currency"), Some(&json!("")));
+        assert_eq!(rec_foreign.get("award_currency"), Some(&json!("")));
+        assert_eq!(rec_foreign.get("tender_estimate_inr"), Some(&Value::Null));
+        assert_eq!(rec_foreign.get("award_value_inr"), Some(&Value::Null));
+        assert_eq!(rec_foreign.get("total_award_value_inr"), Some(&Value::Null));
+        assert_eq!(
+            rec_foreign.get("tender_estimate_original"),
+            Some(&json!(50000.0))
+        );
+        assert_eq!(
+            rec_foreign.get("award_value_original"),
+            Some(&json!(45000.0))
+        );
+        assert_eq!(rec_foreign.get("currency_assumed_inr"), Some(&json!(false)));
+
+        // 2. Indian portal provenance (.gov.in) -> assumed INR + currency_assumed_inr: true
+        let indian_meta = as_map(json!({"source_url": "https://eprocure.gov.in/tenders.json"}));
+        let rec_indian = flatten_ocds_release(&foreign_rel, &indian_meta, 1);
+        assert_eq!(rec_indian.get("currency"), Some(&json!("INR")));
+        assert_eq!(rec_indian.get("award_value_inr"), Some(&json!(45000.0)));
+        assert_eq!(rec_indian.get("tender_estimate_inr"), Some(&json!(50000.0)));
+        assert_eq!(rec_indian.get("currency_assumed_inr"), Some(&json!(true)));
+
+        // 3. Explicit assume_currency_inr: true override -> assumed INR + currency_assumed_inr: true
+        let opt_in_meta = as_map(json!({"assume_currency_inr": true}));
+        let rec_opt = flatten_ocds_release(&foreign_rel, &opt_in_meta, 1);
+        assert_eq!(rec_opt.get("currency"), Some(&json!("INR")));
+        assert_eq!(rec_opt.get("award_value_inr"), Some(&json!(45000.0)));
+        assert_eq!(rec_opt.get("currency_assumed_inr"), Some(&json!(true)));
+
+        // 4. Flat row on non-Indian domain vs Indian domain
+        let flat_row = as_map(json!({
+            "ocid": "ocds-flat-cur",
+            "tender/id": "T-1",
+            "tender/value/amount": "100000",
+            "awards/0/value/amount": "90000"
+        }));
+        let flat_foreign = normalize_ocds_flat_row(&flat_row, "https://example.org/flat.csv", 1);
+        assert_eq!(flat_foreign.get("award_value_inr"), Some(&Value::Null));
+        assert_eq!(
+            flat_foreign.get("currency_assumed_inr"),
+            Some(&json!(false))
+        );
+        let flat_indian = normalize_ocds_flat_row(&flat_row, "https://gem.gov.in/flat.csv", 1);
+        assert_eq!(flat_indian.get("award_value_inr"), Some(&json!(90000.0)));
+        assert_eq!(flat_indian.get("currency_assumed_inr"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn procurement_method_preserved_has_award_complete_and_no_fabricated_url_f105_f106_f107() {
+        // F105 + F106 + F107 on nested release
+        let rel_missing = as_map(json!({
+            "ocid": "ocds-f105-1",
+            "tender": {"id": "T1"},
+            "awards": [{
+                "id": "AW-NOPRICE",
+                "status": "active",
+                "suppliers": [{"id": "S1", "name": "Named Supplier Ltd"}]
+            }]
+        }));
+        let rec = flatten_ocds_release(&rel_missing, &Map::new(), 1);
+        assert_eq!(rec.get("procurement_method"), Some(&json!("")));
+        assert_eq!(rec.get("has_award"), Some(&json!(true)));
+        assert_eq!(rec.get("source_url"), None);
+
+        // LIB -> limited, DC -> direct, unknown -> verbatim
+        for (input, expected) in [
+            ("LIB", "limited"),
+            ("limited", "limited"),
+            ("DC", "direct"),
+            ("DIR", "direct"),
+            ("CDS", "direct"),
+            ("SSS", "direct"),
+            ("UN_CUSTOM", "UN_CUSTOM"),
+        ] {
+            let rel = as_map(json!({
+                "ocid": "ocds-f105-map",
+                "tender": {"id": "T2", "procurementMethod": input}
+            }));
+            let out = flatten_ocds_release(&rel, &Map::new(), 1);
+            assert_eq!(out.get("procurement_method"), Some(&json!(expected)));
+        }
+
+        // Flat row: missing method stays "", active supplier with no price -> has_award=true, local path -> no fabricated URL
+        let flat_in = as_map(json!({
+            "ocid": "ocds-flat-106",
+            "tender/id": "TF-106",
+            "awards/0/status": "active",
+            "awards/0/suppliers/0/name": "Price Withheld Co"
+        }));
+        let flat = normalize_ocds_flat_row(&flat_in, "/tmp/local_tenders.csv", 1);
+        assert_eq!(flat.get("procurement_method"), Some(&json!("")));
+        assert_eq!(flat.get("has_award"), Some(&json!(true)));
+        assert_eq!(flat.get("source_url"), None);
     }
 }

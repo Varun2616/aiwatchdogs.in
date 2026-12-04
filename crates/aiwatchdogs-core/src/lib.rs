@@ -2,6 +2,10 @@
 //! RTI Act 2005 draft generator, coding-agent attribution, token usage tracking, and deterministic
 //! plain-language renderers for AI Watchdogs India.
 
+use std::sync::OnceLock;
+
+use sha2::{Digest, Sha256};
+
 pub mod coding_agents;
 pub mod constants;
 pub mod models;
@@ -17,7 +21,7 @@ pub use coding_agents::{
 pub use constants::{
     is_generic_agent_handle, is_reserved_handle, is_skip_reason_excluding_releaser,
     is_valid_handle, is_valid_handle_syntax, GENERIC_AGENT_HANDLES, HANDLE_RE, RESERVED_HANDLES,
-    TASK_SKIP_REASONS_EXCLUDE_RELEASER,
+    TASK_RELEASE_REASONS_NON_EXCLUDING, TASK_SKIP_REASONS_EXCLUDE_RELEASER,
 };
 pub use models::{
     clamp_nonneg_finite, AuditLead, AuditLeadCandidate, Citation, EngineRunResult,
@@ -49,3 +53,47 @@ pub use usage::{
     TokenSummary, UsageReport, DEFAULT_WORK_TYPE, MAX_DURATION_SECONDS, MAX_ITERATIONS, MAX_TOKENS,
     MAX_TOOL_CALLS, PEER_ESTIMATE_BASIS, WORK_TYPES,
 };
+
+/// Deterministic SHA-256 fingerprint covering shared core domain models, legal/PII safety
+/// guardrails, and plain-language renderers (`models.rs`, `safety.rs`, `plain/*.rs`).
+pub fn source_fingerprint() -> &'static str {
+    static FP: OnceLock<String> = OnceLock::new();
+    FP.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        for (path, src) in [
+            ("models.rs", include_str!("models.rs")),
+            ("safety.rs", include_str!("safety.rs")),
+            ("plain/mod.rs", include_str!("plain/mod.rs")),
+            ("plain/common.rs", include_str!("plain/common.rs")),
+            ("plain/or1.rs", include_str!("plain/or1.rs")),
+            ("plain/p1.rs", include_str!("plain/p1.rs")),
+            ("plain/p5.rs", include_str!("plain/p5.rs")),
+            ("plain/p6.rs", include_str!("plain/p6.rs")),
+            ("plain/p7.rs", include_str!("plain/p7.rs")),
+            ("plain/p8.rs", include_str!("plain/p8.rs")),
+            ("plain/p9.rs", include_str!("plain/p9.rs")),
+            ("plain/p10.rs", include_str!("plain/p10.rs")),
+            ("plain/ub1.rs", include_str!("plain/ub1.rs")),
+        ] {
+            hasher.update(path.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(src.as_bytes());
+            hasher.update(b"\0");
+        }
+        hex::encode(hasher.finalize())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_fingerprint_is_64_char_hex_and_deterministic() {
+        let fp1 = source_fingerprint();
+        let fp2 = source_fingerprint();
+        assert_eq!(fp1, fp2);
+        assert_eq!(fp1.len(), 64);
+        assert!(fp1.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+}

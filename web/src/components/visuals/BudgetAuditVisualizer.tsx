@@ -107,7 +107,11 @@ export function BudgetAuditVisualizer({
             </span>
           ) : null}
           {totalExposureCr > 0 ? (
-            <span className="tag-mono">{formatInrCr(totalExposureCr)} verified</span>
+            <span className="tag-mono">
+              {verifiedCount === 0
+                ? `${formatInrCr(totalExposureCr)} reported exposure (0 verified)`
+                : `${formatInrCr(totalExposureCr)} verified`}
+            </span>
           ) : null}
         </div>
       </div>

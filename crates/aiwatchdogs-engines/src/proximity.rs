@@ -706,15 +706,18 @@ fn run_electoral_bond_csr_disclosure(
 
     let mut leads: Vec<AuditLead> = Vec::new();
     let mut cleared_records: usize = 0;
+    let mut cleared_entities: usize = 0;
 
     for entry in entities.into_values() {
         let eb_inr = entry.eb_total_inr;
         if has_csr_mode {
             if !entry.is_csr_linked || eb_inr <= 0.0 {
+                cleared_entities += 1;
                 cleared_records += entry.bond_count;
                 continue;
             }
         } else if eb_inr < min_standalone_inr {
+            cleared_entities += 1;
             cleared_records += entry.bond_count;
             continue;
         }
@@ -1034,16 +1037,18 @@ fn run_electoral_bond_csr_disclosure(
     } else {
         format!("{} neutral disclosure lead(s)", leads.len())
     };
+    let total_entities = total_detected + cleared_entities;
     let summary_text = format!(
-        "M8 scanned {} electoral bond records across {} entities (INR {} Cr in disclosed_bond_value): {lead_note}, {cleared_records} cleared record(s), {unevaluable_records} unevaluable record(s).",
+        "M8 scanned {} electoral bond records across {total_entities} entities (INR {} Cr in disclosed_bond_value): {lead_note}, {cleared_records} cleared record(s), {unevaluable_records} unevaluable record(s).",
         eb_rows.len(),
-        leads.len() + cleared_records,
         format_commas_2(total_audited / INR_CRORE)
     );
 
     let mut engine_meta = Map::new();
     engine_meta.insert("summary".into(), json!(summary_text));
     engine_meta.insert("unevaluable_count".into(), json!(unevaluable_records));
+    engine_meta.insert("cleared_entities".into(), json!(cleared_entities));
+    engine_meta.insert("distinct_entities".into(), json!(total_entities));
     engine_meta.insert("omitted_leads".into(), json!(omitted_leads));
     engine_meta.insert("amount_type".into(), json!("disclosed_bond_value"));
 
@@ -1593,5 +1598,41 @@ mod tests {
         let out_csr = run_m8(&with_csr, &Context::new()).expect("m8 blank purchaser csr");
         assert!(out_csr.leads.is_empty());
         assert_eq!(out_csr.unevaluable_count, 2);
+    }
+
+    #[test]
+    fn f065_counts_distinct_entities_separately_from_cleared_bond_records() {
+        // One entity cleared with 3 small bonds (< 1 Cr standalone threshold), and one entity flagged with 2 bonds
+        let records = vec![
+            rec(
+                json!({"purchaser_name": "Small Alpha Ltd", "political_party_name": "Party X", "amount": 1_000_000.0, "bond_number": "S1"}),
+            ),
+            rec(
+                json!({"purchaser_name": "Small Alpha Ltd", "political_party_name": "Party X", "amount": 1_000_000.0, "bond_number": "S2"}),
+            ),
+            rec(
+                json!({"purchaser_name": "Small Alpha Ltd", "political_party_name": "Party X", "amount": 1_000_000.0, "bond_number": "S3"}),
+            ),
+            rec(
+                json!({"purchaser_name": "Large Beta Ltd", "political_party_name": "Party Y", "amount": 300_000_000.0, "bond_number": "L1"}),
+            ),
+            rec(
+                json!({"purchaser_name": "Large Beta Ltd", "political_party_name": "Party Y", "amount": 300_000_000.0, "bond_number": "L2"}),
+            ),
+        ];
+        let out = run_m8(&records, &Context::new()).expect("m8 f065");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.cleared_count, 3);
+        let summary = out
+            .engine_meta
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            summary.contains("across 2 entities"),
+            "must format distinct entities (2), not leads + cleared_records (4): {summary}"
+        );
+        assert_eq!(out.engine_meta.get("cleared_entities"), Some(&json!(1)));
+        assert_eq!(out.engine_meta.get("distinct_entities"), Some(&json!(2)));
     }
 }

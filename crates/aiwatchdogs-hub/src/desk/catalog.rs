@@ -14,16 +14,18 @@ impl DeskService {
             return 0;
         }
         let headers = list_active_project_headers(projects_dir);
-        let mut aliases = self.slug_aliases.write();
-        let mut codes = self.project_codes.write();
+        let mut new_aliases = HashMap::new();
+        let mut new_codes = HashMap::new();
         for h in &headers {
             if let Some(ref code) = h.project_code {
-                codes.insert(h.slug.clone(), code.clone());
+                new_codes.insert(h.slug.clone(), code.clone());
             }
             for old in &h.formerly {
-                aliases.insert(old.clone(), h.slug.clone());
+                new_aliases.insert(old.clone(), h.slug.clone());
             }
         }
+        *self.slug_aliases.write() = new_aliases;
+        *self.project_codes.write() = new_codes;
         headers.len()
     }
 
@@ -67,7 +69,7 @@ impl DeskService {
             if state_matches {
                 let mission_cnt = conn
                     .query_opt(
-                        "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1",
+                        "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND status != 'archived'",
                         &[],
                     )
                     .await
@@ -92,16 +94,18 @@ impl DeskService {
         if already_synced {
             let headers = list_active_project_headers(projects_dir);
             {
-                let mut aliases = self.slug_aliases.write();
-                let mut codes = self.project_codes.write();
+                let mut new_aliases = HashMap::new();
+                let mut new_codes = HashMap::new();
                 for h in &headers {
                     if let Some(ref code) = h.project_code {
-                        codes.insert(h.slug.clone(), code.clone());
+                        new_codes.insert(h.slug.clone(), code.clone());
                     }
                     for old in &h.formerly {
-                        aliases.insert(old.clone(), h.slug.clone());
+                        new_aliases.insert(old.clone(), h.slug.clone());
                     }
                 }
+                *self.slug_aliases.write() = new_aliases;
+                *self.project_codes.write() = new_codes;
             }
             {
                 let mut ch = self.catalog_health.write();
@@ -130,8 +134,8 @@ impl DeskService {
                 return Err(HubError::internal(err));
             }
         };
-        // D-77 / D-79: If manifest files exist on disk and ZERO are valid, fail loudly rather
-        // than reporting synced=0 OK or archiving active projects!
+        // D-77 / D-79 / F014: If manifest files fail validation OR an existing non-empty DB catalog
+        // encounters an empty projects_dir (0 valid manifests), refuse to wipe/archive projects!
         if loaded.valid.is_empty() && !loaded.all_present_stems.is_empty() {
             let msg = format!(
                 "Project catalog failed validation: 0 valid, {} invalid manifest(s) in '{}'.",
@@ -148,22 +152,73 @@ impl DeskService {
             }
             return Err(HubError::internal(msg));
         }
+        if loaded.valid.is_empty() {
+            let existing_active = self
+                .db
+                .read()
+                .await
+                .query_opt(
+                    "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND status != 'archived'",
+                    &[],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get_i64("c"))
+                .unwrap_or(0);
+            if existing_active > 0 {
+                let msg = format!(
+                    "Refusing to archive {existing_active} active community project(s): '{}' yielded 0 valid manifests.",
+                    projects_dir.display()
+                );
+                {
+                    let mut ch = self.catalog_health.write();
+                    ch.attempted = true;
+                    ch.ok = false;
+                    ch.synced = 0;
+                    ch.invalid = loaded.invalid.len();
+                    ch.last_error = Some(msg.clone());
+                }
+                return Err(HubError::internal(msg));
+            }
+        }
         let invalid_mission_ids: HashSet<String> =
             loaded.invalid_present_mission_ids().into_iter().collect();
 
-        // Update in-memory slug aliases and project codes from valid manifests
+        // F046: Rebuild active in-memory slug aliases and project codes (pruning removed/archived entries).
+        // Also pre-collect all task IDs across valid manifests so task transfers between manifests
+        // (F061) never falsely retire a task when the source manifest runs before the destination.
+        let mut all_manifest_task_ids: HashSet<String> = HashSet::new();
         {
-            let mut aliases = self.slug_aliases.write();
-            let mut codes = self.project_codes.write();
+            let mut new_aliases = HashMap::new();
+            let mut new_codes = HashMap::new();
             for pf in &loaded.valid {
                 let slug = pf.slug().to_string();
-                if let Some(code) = pf.project_code() {
-                    codes.insert(slug.clone(), code);
+                let status_low = pf
+                    .data
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("active")
+                    .trim()
+                    .to_ascii_lowercase();
+                if status_low != "archived" {
+                    if let Some(code) = pf.project_code() {
+                        new_codes.insert(slug.clone(), code);
+                    }
+                    for old in former_slugs(&pf.data) {
+                        new_aliases.insert(old, slug.clone());
+                    }
                 }
-                for old in former_slugs(&pf.data) {
-                    aliases.insert(old, slug.clone());
+                if let Some(arr) = pf.data.get("tasks").and_then(Value::as_array) {
+                    for t in arr {
+                        if let Some(raw_tid) = t.get("id").and_then(Value::as_str) {
+                            all_manifest_task_ids.insert(project_task_id(raw_tid));
+                        }
+                    }
                 }
             }
+            *self.slug_aliases.write() = new_aliases;
+            *self.project_codes.write() = new_codes;
         }
 
         let now = utc_now_iso();
@@ -467,7 +522,7 @@ impl DeskService {
                 .query_all(
                     "SELECT id, mission_id, status, title, instructions, methodology_code, task_type, \
                             dataset_key, financial_quantity_type, work_type, estimated_tokens, \
-                            estimate_basis, payload_json \
+                            estimate_basis, payload_json, pending_sync_json \
                      FROM tasks WHERE mission_id = ?",
                     &[DbValue::from(actual_mid.as_str())],
                 )
@@ -484,6 +539,29 @@ impl DeskService {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+
+            // F061: Also look up any manifest tasks that currently belong to a DIFFERENT mission in DB
+            // (cross-mission task transfers) so they follow the full update/retired/claimed/completed rules!
+            let candidate_other_ids: Vec<String> = manifest_tasks
+                .iter()
+                .filter_map(|t| t.get("id").and_then(Value::as_str))
+                .map(project_task_id)
+                .filter(|tid| !existing_by_id.contains_key(tid))
+                .collect();
+            for chunk in candidate_other_ids.chunks(500) {
+                let ph = vec!["?"; chunk.len()].join(", ");
+                let qparams: Vec<DbValue> =
+                    chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
+                let sql = format!(
+                    "SELECT id, mission_id, status, title, instructions, methodology_code, task_type, \
+                            dataset_key, financial_quantity_type, work_type, estimated_tokens, \
+                            estimate_basis, payload_json, pending_sync_json \
+                     FROM tasks WHERE id IN ({ph})"
+                );
+                for row in tx.query_all(&sql, &qparams).await? {
+                    existing_by_id.insert(row.get_str("id"), row);
+                }
+            }
             let mut manifest_task_ids: HashSet<String> =
                 HashSet::with_capacity(manifest_tasks.len());
             let mut pending_inserts: Vec<[DbValue; 16]> = Vec::new();
@@ -603,16 +681,32 @@ impl DeskService {
                                 ],
                             )
                             .await?;
+                        } else if ex
+                            .get_opt_str("pending_sync_json")
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            // F062: Claimed task restored unchanged to manifest — clear pending retirement!
+                            tx.execute(
+                                "UPDATE tasks SET pending_sync_json = NULL, updated_at = ? WHERE id = ?",
+                                &[DbValue::from(now.as_str()), DbValue::from(full_tid.as_str())],
+                            )
+                            .await?;
                         }
                     } else {
-                        // Queued / retired / parked: full update ONLY when actually changed
+                        // Queued / retired / parked: full update when changed OR when stale pending_sync_json exists
                         let next_status = if ex_status == "retired" {
                             "queued"
                         } else {
                             ex_status.as_str()
                         };
+                        let has_pending_sync = ex
+                            .get_opt_str("pending_sync_json")
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
                         let unchanged = ex_mid == actual_mid
                             && ex_status == next_status
+                            && !has_pending_sync
                             && ex.get_str("methodology_code") == t_method
                             && ex.get_str("task_type") == t_type
                             && ex.get_str("title") == t_title
@@ -628,7 +722,7 @@ impl DeskService {
                                 "UPDATE tasks SET mission_id = ?, mission_slug = ?, methodology_code = ?, \
                                  task_type = ?, title = ?, instructions = ?, payload_json = ?, status = ?, \
                                  dataset_key = ?, financial_quantity_type = ?, work_type = ?, \
-                                 estimated_tokens = ?, estimate_basis = ?, updated_at = ? WHERE id = ?",
+                                 estimated_tokens = ?, estimate_basis = ?, pending_sync_json = NULL, updated_at = ? WHERE id = ?",
                                 &[
                                     DbValue::from(actual_mid.as_str()),
                                     DbValue::from(slug.as_str()),
@@ -701,6 +795,18 @@ impl DeskService {
                     " ON CONFLICT (id) DO UPDATE SET \
                         mission_id = excluded.mission_id, \
                         mission_slug = excluded.mission_slug, \
+                        methodology_code = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.methodology_code ELSE tasks.methodology_code END, \
+                        task_type = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.task_type ELSE tasks.task_type END, \
+                        title = CASE WHEN tasks.status != 'completed' THEN excluded.title ELSE tasks.title END, \
+                        instructions = CASE WHEN tasks.status != 'completed' THEN excluded.instructions ELSE tasks.instructions END, \
+                        payload_json = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.payload_json ELSE tasks.payload_json END, \
+                        status = CASE WHEN tasks.status = 'retired' THEN 'queued' ELSE tasks.status END, \
+                        dataset_key = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.dataset_key ELSE tasks.dataset_key END, \
+                        financial_quantity_type = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.financial_quantity_type ELSE tasks.financial_quantity_type END, \
+                        work_type = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.work_type ELSE tasks.work_type END, \
+                        estimated_tokens = CASE WHEN tasks.status != 'completed' THEN excluded.estimated_tokens ELSE tasks.estimated_tokens END, \
+                        estimate_basis = CASE WHEN tasks.status != 'completed' THEN excluded.estimate_basis ELSE tasks.estimate_basis END, \
+                        pending_sync_json = CASE WHEN tasks.status IN ('queued', 'retired') THEN NULL ELSE tasks.pending_sync_json END, \
                         updated_at = excluded.updated_at",
                 );
                 tx.execute(&sql, &params).await?;
@@ -716,7 +822,7 @@ impl DeskService {
                 {
                     continue;
                 }
-                if manifest_task_ids.contains(qid) {
+                if manifest_task_ids.contains(qid) || all_manifest_task_ids.contains(qid) {
                     continue;
                 }
                 let qpayload = loads_json(qrow.get_opt_str("payload_json").as_deref(), json!({}));

@@ -139,15 +139,29 @@ mod tests {
         );
         assert_eq!(result.all_present_stems.len(), expected_count);
 
-        // Verify all active headers load cleanly and cover P1..P<N>.
+        // Verify all active headers load cleanly and match active manifest count.
+        let expected_active_count = result
+            .valid
+            .iter()
+            .filter(|pf| pf.status() == "active")
+            .count();
         let headers = list_active_project_headers(&pdir);
-        assert_eq!(headers.len(), expected_count);
+        assert_eq!(headers.len(), expected_active_count);
+        assert!(expected_active_count >= 10);
         assert_eq!(headers[0].project_code.as_deref(), Some("P1"));
         assert_eq!(headers[0].slug, POLICE_FINANCES_PROJECT_SLUG);
-        assert_eq!(
-            headers[expected_count - 1].project_code.as_deref(),
-            Some(format!("P{expected_count}").as_str())
-        );
+        let mut prev_num = 0u32;
+        for h in &headers {
+            if let Some(code) = h.project_code.as_deref() {
+                if let Some(num) = code.strip_prefix('P').and_then(|s| s.parse::<u32>().ok()) {
+                    assert!(
+                        num > prev_num,
+                        "Active headers must be sorted by ascending project_code: prev=P{prev_num}, cur={code}"
+                    );
+                    prev_num = num;
+                }
+            }
+        }
 
         // Verify project codes map covers all 29 canonical codes.
         let codes = project_codes_by_slug(&pdir);
@@ -725,5 +739,353 @@ mod tests {
             !errs_empty.is_empty(),
             "empty tasks without planned_tasks must fail"
         );
+    }
+
+    #[test]
+    fn f123_rejects_invalid_budget_and_academic_year_spans() {
+        let mut ub1 = make_valid_project("ub1-year-span", "UB1", "active");
+        ub1["tasks"][0]["payload"]["context"] = json!({
+            "union_budget": {
+                "financial_year": "2024-99",
+                "estimates_document": {"budget": "2025-26", "demand_no": 42},
+                "lines": [{"key": "l1", "name": "Demand Line"}]
+            }
+        });
+        let errs_ub = validate_project(&ub1, Some("ub1-year-span"));
+        assert!(
+            errs_ub.iter().any(|e| e.contains("financial_year")),
+            "Expected UB1 2024-99 rejection, got {errs_ub:?}"
+        );
+
+        let mut p5 = make_valid_project("p5-year-span", "P5", "active");
+        p5["tasks"][0]["financial_quantity_type"] = json!("school_staffing_and_enrolment");
+        p5["tasks"][0]["payload"]["context"] = json!({
+            "one_teacher_five_grades": {
+                "academic_year": "2024-99",
+                "state_name": "Karnataka",
+                "state_key": "karnataka",
+                "table_pages": {
+                    "table_2_2": 10,
+                    "table_3_3": 20,
+                    "table_4_3": 30,
+                    "table_5_2": 40
+                },
+                "source_document_title": "UDISE+ 2024-25 Flash Statistics"
+            }
+        });
+        let errs_p5 = validate_project(&p5, Some("p5-year-span"));
+        assert!(
+            errs_p5.iter().any(|e| e.contains("academic_year")),
+            "Expected P5 2024-99 rejection, got {errs_p5:?}"
+        );
+
+        p5["tasks"][0]["payload"]["context"]["one_teacher_five_grades"]["academic_year"] =
+            json!("2025-26");
+        assert_eq!(
+            validate_project(&p5, Some("p5-year-span")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn f122_f016_f041_csc_export_contracts() {
+        let w1 = ProjectFile {
+            path: PathBuf::from("w1-check.json"),
+            data: make_valid_project("w1-check", "W1", "active"),
+            errors: Vec::new(),
+        };
+        let err = export_csc_manifest_with_limit(&w1, "https://aiwatchdogs.in", 50, Some(0))
+            .expect_err("max_units = Some(0) must be rejected");
+        assert!(err.contains("max_units must be >= 1"), "{err}");
+
+        let w1_manifest =
+            export_csc_manifest_with_limit(&w1, "https://aiwatchdogs.in", 50, Some(1))
+                .expect("max_units = Some(1) succeeds");
+        assert_eq!(w1_manifest.units.len(), 1);
+        assert_eq!(w1_manifest.verification.profile, "deterministic");
+        assert_eq!(
+            w1_manifest.verification.command.as_deref(),
+            Some(["aiwatchdogs".to_string(), "verify-submission".to_string()].as_slice())
+        );
+
+        let r1 = ProjectFile {
+            path: PathBuf::from("r1-check.json"),
+            data: make_valid_project("r1-check", "R1", "active"),
+            errors: Vec::new(),
+        };
+        let r1_manifest =
+            export_csc_manifest(&r1, "https://aiwatchdogs.in", 50).expect("R1 export succeeds");
+        assert_eq!(r1_manifest.verification.profile, "staged_pipeline");
+        let r1_stage = r1_manifest
+            .verification
+            .stages
+            .iter()
+            .find(|s| s.stage == "R1")
+            .expect("R1 pipeline stage must exist");
+        assert_eq!(r1_stage.next_stage.as_deref(), Some("X1"));
+        assert_eq!(r1_stage.verification.as_deref(), Some("peer_quorum"));
+    }
+
+    #[test]
+    fn f047_paused_and_needs_data_manifests_load_validly_without_breaking_active_count() {
+        let tmp = TempDir::new().expect("tempdir");
+        for (slug, status) in [
+            ("active-proj", "active"),
+            ("paused-proj", "paused"),
+            ("needs-data-proj", "needs_data"),
+        ] {
+            fs::write(
+                tmp.path().join(format!("{slug}.json")),
+                make_valid_project(slug, "M5", status).to_string(),
+            )
+            .expect("write manifest");
+        }
+        let loaded = try_load_projects(tmp.path()).expect("try_load_projects");
+        assert_eq!(loaded.invalid.len(), 0);
+        assert_eq!(loaded.valid.len(), 3);
+        let expected_active = loaded
+            .valid
+            .iter()
+            .filter(|pf| pf.status() == "active")
+            .count();
+        assert_eq!(expected_active, 1);
+        let active_headers = list_active_project_headers(tmp.path());
+        assert_eq!(active_headers.len(), expected_active);
+        assert_eq!(active_headers[0].slug, "active-proj");
+    }
+
+    #[test]
+    fn f043_p9_rejects_notice_date_disagreeing_with_outcome_document_ref() {
+        let mut p9 = make_valid_project("p9-notice-check", "P9", "active");
+        p9["tasks"][0]["id"] = json!("p9-union-cuet-pg-0001");
+        p9["tasks"][0]["financial_quantity_type"] = json!("public_examination_conduct");
+        p9["tasks"][0]["payload"]["context"] = json!({
+            "auditing_government_exams": {
+                "case_key": "p9-cuet-pg-2025",
+                "exam_slug": "cuet-pg-2025",
+                "authority_key": "nta",
+                "exam_year": 2025,
+                "jurisdiction_level": "union",
+                "state_or_ut": null,
+                "jurisdiction": "Union of India",
+                "authority_type": "central_testing_agency",
+                "exam_category": "engineering_and_higher_ed",
+                "disruption_type": "delayed",
+                "disruption_reason_category": "administrative_or_logistical",
+                "students_took_exam_before_cancellation": false,
+                "scheduled_date": "2025-03-15",
+                "actual_or_event_date": "2025-05-06",
+                "delay_days": 52,
+                "affected_candidates_count": 1000,
+                "exam_name": "CUET PG 2025",
+                "cycle_or_stage": "Result Declaration",
+                "authority": "National Testing Agency",
+                "schedule_summary": "Exam scheduled in March 2025.",
+                "schedule_document_ref": "NTA Schedule dated 2025-03-01",
+                "outcome_summary": "Result notice dated 06 May 2025.",
+                "outcome_document_ref": "NTA Notice dated 06 May 2025",
+                "affected_candidates_basis": "Official NTA press release",
+                "statutory_anchor": "NTA Charter",
+                "benign_explanation_context": "Administrative normalization window.",
+                "schedule_evidence_tokens": ["CUET", "March 2025"],
+                "outcome_evidence_tokens": ["06 May 2025", "Result"],
+                "notice_date": "2025-04-01",
+                "is_anchor_case": false,
+                "source_format": "pdf"
+            }
+        });
+        let errs = validate_project(&p9, Some("p9-notice-check"));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("disagrees with explicit date(s) in outcome_document_ref")),
+            "Expected notice_date mismatch rejection, got {errs:?}"
+        );
+
+        p9["tasks"][0]["payload"]["context"]["auditing_government_exams"]["notice_date"] =
+            json!("2025-05-06");
+        assert_eq!(
+            validate_project(&p9, Some("p9-notice-check")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn f009_rejects_residential_and_parentage_pii_while_allowing_public_works() {
+        for pii_text in [
+            "Akram S/o Maskeen Ali R/o Jojran Talab Tehsil Udhampur",
+            "Thiru Thennarasan son of Ramachandiran detained",
+            "detenu aged 30 years resident of Ward No. 6, Nambol Leikai",
+        ] {
+            let mut p = make_valid_project("pii-res-test", "M5", "active");
+            p["tasks"][0]["instructions"] = json!(pii_text);
+            let errs = validate_project(&p, Some("pii-res-test"));
+            assert!(
+                errs.iter().any(|e| e.contains("Remove personal data")),
+                "Expected PII rejection for {pii_text:?}, got {errs:?}"
+            );
+        }
+
+        for safe_text in [
+            "R/o Central Jail inspection road work",
+            "Representation submitted by the wife of the petitioner seeking copies.",
+            "R/o Street from bridge culvert drain improvement.",
+        ] {
+            let mut p = make_valid_project("pii-safe-test", "M5", "active");
+            p["tasks"][0]["instructions"] = json!(safe_text);
+            assert_eq!(
+                validate_project(&p, Some("pii-safe-test")),
+                Vec::<String>::new(),
+                "Unexpected PII rejection for {safe_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn m3_checked_in_manifests_and_coverage_parity() {
+        let pdir = repo_projects_dir();
+
+        // F002 / F042: auditing-government-exams
+        let p9: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("auditing-government-exams.json")).expect("read P9"),
+        )
+        .expect("parse P9");
+        let p9_cov: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("auditing-government-exams/coverage.json"))
+                .expect("read P9 cov"),
+        )
+        .expect("parse P9 cov");
+        let p9_tasks = p9["tasks"].as_array().expect("P9 tasks");
+        assert_eq!(p9_tasks.len(), 886);
+        assert_eq!(p9_cov["total_tasks"].as_u64(), Some(886));
+        assert_eq!(
+            p9_cov["headline_counts"]["not_flawless_count"].as_u64(),
+            Some(624)
+        );
+        assert_eq!(
+            p9_cov["headline_counts"]["flawless_count"].as_u64(),
+            Some(262)
+        );
+        for t in p9_tasks {
+            let u = t["payload"]["retrieval_url"].as_str().unwrap_or("");
+            assert!(
+                !u.contains("AS207_6AIbm6.pdf")
+                    && !u.contains("AU5971_N2qH1w.pdf")
+                    && !u.contains("AU204_1OAInv.pdf"),
+                "Excluded non-disruption URL still in P9: {u}"
+            );
+        }
+
+        // F005 / F009 / F015: innocent-but-locked-up
+        let p10: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("innocent-but-locked-up.json")).expect("read P10"),
+        )
+        .expect("parse P10");
+        let p10_cov: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("innocent-but-locked-up/coverage.json"))
+                .expect("read P10 cov"),
+        )
+        .expect("parse P10 cov");
+        let p10_meth = fs::read_to_string(pdir.join("innocent-but-locked-up/METHODOLOGY.md"))
+            .expect("read P10 methodology");
+        let p10_tasks = p10["tasks"].as_array().expect("P10 tasks");
+        assert_eq!(p10_tasks.len(), 1000);
+        let mut rel_true = 0u64;
+        let mut cond_checked = 0usize;
+        let mut r235_checked = false;
+        for t in p10_tasks {
+            let spec = &t["payload"]["context"]["innocent_but_locked_up"];
+            let jds = spec["judicial_direction_summary"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if jds.contains("not required") {
+                cond_checked += 1;
+                assert_eq!(spec["release_verified"], json!(false));
+                assert_eq!(spec["stage_4_release_verified"], json!(false));
+                assert!(spec["release_date"].is_null());
+            }
+            if t["id"] == "p10-court-2026-r-29-3-2026-wphc-6-2026-r-0235" {
+                r235_checked = true;
+                assert_eq!(spec["release_verified"], json!(false));
+                assert_eq!(spec["stage_4_release_verified"], json!(false));
+                assert!(spec["release_date"].is_null());
+                let toks = spec["contempt_or_outcome_evidence_tokens"]
+                    .as_array()
+                    .expect("tokens");
+                assert!(!toks
+                    .iter()
+                    .any(|x| x == "was released" || x == "since the detenu was released"));
+            }
+            if spec["release_verified"] == json!(true) {
+                rel_true += 1;
+            }
+        }
+        assert_eq!(cond_checked, 63);
+        assert!(r235_checked);
+        assert_eq!(rel_true, 429);
+        assert_eq!(p10_cov["verified_release_tasks"].as_u64(), Some(429));
+        assert_eq!(p10_cov["full_4_stage_tasks"].as_u64(), Some(13));
+        assert_eq!(
+            p10_cov["by_chain_status"]["partial_3_stage"].as_u64(),
+            Some(109)
+        );
+        assert_eq!(
+            p10_cov["by_chain_status"]["institutional_record"].as_u64(),
+            Some(744)
+        );
+        assert!(p10_meth.contains("`429` verified release records"));
+        assert!(p10_meth.contains("`109` 3-stage chains"));
+
+        // F044: sovereign-lies
+        let p8: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("sovereign-lies.json")).expect("read P8"),
+        )
+        .expect("parse P8");
+        let p8_cov: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("sovereign-lies/coverage.json")).expect("read P8 cov"),
+        )
+        .expect("parse P8 cov");
+        let p8_tasks = p8["tasks"].as_array().expect("P8 tasks");
+        assert_eq!(p8_tasks.len(), 991);
+        assert_eq!(p8_cov["total_tasks"].as_u64(), Some(991));
+        for t in p8_tasks {
+            let s = &t["payload"]["context"]["sovereign_lies"];
+            if s["walkback_mechanism"] == "arrears_or_unfunded_promise" {
+                let toks: Vec<&str> = s["walkback_evidence_tokens"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert!(
+                    !toks.is_empty()
+                        && !toks.iter().all(|k| matches!(*k, "extended" | "extension")),
+                    "Unexpected bare extension token-only arrears task: {}",
+                    t["id"]
+                );
+            }
+        }
+
+        // F079: one-teacher-five-grades
+        let p5_cov: Value = serde_json::from_str(
+            &fs::read_to_string(pdir.join("one-teacher-five-grades/coverage.json"))
+                .expect("read P5 cov"),
+        )
+        .expect("parse P5 cov");
+        for row in p5_cov["top_2025_26_concentrations"]
+            .as_array()
+            .expect("top_2025_26_concentrations")
+        {
+            if row["students_per_single_teacher"]
+                .as_f64()
+                .is_some_and(|ratio| ratio <= 30.0)
+            {
+                assert_ne!(
+                    row["classification"].as_str(),
+                    Some("severe_concentration_and_overcrowding"),
+                    "Ratio <= 30 must not be labeled overcrowding: {row}"
+                );
+            }
+        }
     }
 }

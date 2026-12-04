@@ -22,7 +22,8 @@ use serde_json::{json, Map, Value};
 use crate::gov_pages::observe_html_pages;
 use crate::reading_verifier::{verify_budget_extraction, verify_document_extraction};
 use crate::registry::{
-    get_engine_fingerprint, is_supported_methodology, run_engine, DISPATCHABLE_METHODOLOGIES,
+    get_engine_fingerprint, get_engine_script_hash, is_supported_methodology, run_engine,
+    DISPATCHABLE_METHODOLOGIES,
 };
 use crate::{Context, EngineError, Record};
 
@@ -37,6 +38,7 @@ static SHA256_HEX64_RE: LazyLock<Regex> =
 pub struct ReproduceReport {
     pub release_hash: String,
     pub engine_outputs_hash: String,
+    pub task_script_hashes_hash: String,
     pub engines_executed: usize,
     pub bundles_verified: usize,
     pub active_projects: usize,
@@ -1127,9 +1129,32 @@ fn verify_pinned_reading_bundles(
     Ok((bundles.len(), bundles_hash))
 }
 
+fn build_task_fingerprint_context(payload: &Map<String, Value>) -> Context {
+    let mut ctx: Context = payload
+        .get("context")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(d) = payload.get("as_of_date").and_then(Value::as_str) {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            ctx.entry("as_of_date".to_string())
+                .or_insert_with(|| Value::String(trimmed.to_string()));
+        }
+    }
+    ctx
+}
+
 /// Run the full deterministic reproduce verification suite across all 19 engines,
 /// project manifests in `projects_dir`, and all pinned R1 reading bundles.
 pub fn run_reproduce_suite(projects_dir: &Path) -> Result<ReproduceReport, EngineError> {
+    let (report, _) = run_reproduce_suite_with_details(projects_dir)?;
+    Ok(report)
+}
+
+pub(crate) fn run_reproduce_suite_with_details(
+    projects_dir: &Path,
+) -> Result<(ReproduceReport, Vec<Value>), EngineError> {
     if !projects_dir.is_dir() {
         return Err(EngineError::ReproduceFailed(format!(
             "Projects directory does not exist: {}",
@@ -1179,6 +1204,7 @@ pub fn run_reproduce_suite(projects_dir: &Path) -> Result<ReproduceReport, Engin
     }
 
     let mut projects_summary: Vec<Value> = Vec::with_capacity(active_files.len());
+    let mut project_task_hash_summaries: Vec<Value> = Vec::with_capacity(active_files.len());
     let mut engine_fingerprints: Map<String, Value> = Map::new();
     let mut total_tasks = 0usize;
     let mut pinned_tasks = 0usize;
@@ -1209,11 +1235,14 @@ pub fn run_reproduce_suite(projects_dir: &Path) -> Result<ReproduceReport, Engin
         }
         let mut digest_set: BTreeSet<String> = BTreeSet::new();
         let mut proj_pinned = 0usize;
+        let mut task_script_entries: Vec<Value> = Vec::new();
+        let mut distinct_task_hashes: BTreeSet<String> = BTreeSet::new();
 
         for t in tasks {
             let Some(tobj) = t.as_object() else {
                 continue;
             };
+            let tid = tobj.get("id").and_then(Value::as_str).unwrap_or("");
             let tm = tobj
                 .get("methodology_code")
                 .and_then(Value::as_str)
@@ -1221,7 +1250,7 @@ pub fn run_reproduce_suite(projects_dir: &Path) -> Result<ReproduceReport, Engin
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| proj_method.clone());
             if !tm.is_empty() {
-                proj_methods.insert(tm);
+                proj_methods.insert(tm.clone());
             }
             if let Some(payload) = tobj.get("payload").and_then(Value::as_object) {
                 let primary_pin = payload
@@ -1245,6 +1274,24 @@ pub fn run_reproduce_suite(projects_dir: &Path) -> Result<ReproduceReport, Engin
                         }
                     }
                 }
+                if is_supported_methodology(&tm) {
+                    let task_ctx = build_task_fingerprint_context(payload);
+                    let task_hash = get_engine_script_hash(&tm, &task_ctx)?;
+                    distinct_task_hashes.insert(task_hash.clone());
+                    task_script_entries.push(json!({
+                        "task_id": tid,
+                        "methodology_code": tm,
+                        "engine_script_hash": task_hash,
+                    }));
+                }
+            } else if is_supported_methodology(&tm) {
+                let task_hash = get_engine_script_hash(&tm, &Context::new())?;
+                distinct_task_hashes.insert(task_hash.clone());
+                task_script_entries.push(json!({
+                    "task_id": tid,
+                    "methodology_code": tm,
+                    "engine_script_hash": task_hash,
+                }));
             }
         }
 
@@ -1258,9 +1305,37 @@ pub fn run_reproduce_suite(projects_dir: &Path) -> Result<ReproduceReport, Engin
         let manifest_bytes = fs::read(&pf.path)?;
         let manifest_sha = compute_sha256(&manifest_bytes);
         let method_fp = engine_fingerprints.get(&proj_method);
+        let task_script_hashes_sha256 = if task_script_entries.is_empty() {
+            Value::Null
+        } else {
+            Value::String(canonical_sha256(&Value::Array(task_script_entries)))
+        };
+        let effective_engine_script_hash = if distinct_task_hashes.len() == 1 {
+            Value::String(
+                distinct_task_hashes
+                    .iter()
+                    .next()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        } else if !distinct_task_hashes.is_empty() {
+            task_script_hashes_sha256.clone()
+        } else {
+            method_fp
+                .and_then(|f| f.get("combined_hash"))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
 
         total_tasks += tasks.len();
         pinned_tasks += proj_pinned;
+
+        let slug = pf.slug().to_string();
+        project_task_hash_summaries.push(json!({
+            "slug": slug,
+            "task_script_hashes_sha256": task_script_hashes_sha256,
+            "distinct_task_script_hashes": distinct_task_hashes.len(),
+        }));
 
         projects_summary.push(json!({
             "slug": pf.slug(),
@@ -1271,7 +1346,9 @@ pub fn run_reproduce_suite(projects_dir: &Path) -> Result<ReproduceReport, Engin
             "pinned_task_count": proj_pinned,
             "distinct_source_digests": digest_set.len(),
             "manifest_sha256": manifest_sha,
-            "engine_script_hash": method_fp.and_then(|f| f.get("combined_hash")).cloned().unwrap_or(Value::Null),
+            "engine_script_hash": effective_engine_script_hash,
+            "task_script_hashes_sha256": task_script_hashes_sha256,
+            "distinct_task_script_hashes": distinct_task_hashes.len(),
             "ruleset_version": method_fp.and_then(|f| f.get("ruleset_version")).cloned().unwrap_or(Value::Null),
         }));
     }
@@ -1311,24 +1388,29 @@ pub fn run_reproduce_suite(projects_dir: &Path) -> Result<ReproduceReport, Engin
     let (bundles_verified, reading_bundles_hash) =
         verify_pinned_reading_bundles(projects_dir, &active_files)?;
 
+    let task_script_hashes_hash = canonical_sha256(&Value::Array(project_task_hash_summaries));
     let canonical_core = json!({
-        "projects": projects_summary,
+        "projects": projects_summary.clone(),
         "engines": Value::Object(engine_fingerprints),
         "engine_outputs_hash": engine_outputs_hash,
         "reading_bundles_hash": reading_bundles_hash,
     });
     let release_hash = canonical_sha256(&canonical_core);
 
-    Ok(ReproduceReport {
-        release_hash,
-        engine_outputs_hash,
-        engines_executed,
-        bundles_verified,
-        active_projects: active_files.len(),
-        total_tasks,
-        pinned_tasks,
-        executed_live_tasks: 0,
-    })
+    Ok((
+        ReproduceReport {
+            release_hash,
+            engine_outputs_hash,
+            task_script_hashes_hash,
+            engines_executed,
+            bundles_verified,
+            active_projects: active_files.len(),
+            total_tasks,
+            pinned_tasks,
+            executed_live_tasks: 0,
+        },
+        projects_summary,
+    ))
 }
 
 #[cfg(test)]
@@ -1391,5 +1473,82 @@ mod tests {
             r1.engine_outputs_hash, r2.engine_outputs_hash,
             "engine_outputs_hash must be deterministic"
         );
+        assert_eq!(r1.task_script_hashes_hash.len(), 64);
+        assert_eq!(
+            r1.task_script_hashes_hash, r2.task_script_hashes_hash,
+            "task_script_hashes_hash must be deterministic"
+        );
+    }
+
+    #[test]
+    fn f076_reproduce_computes_per_task_script_hash_from_payload_context() {
+        let dir = TempDir::new().expect("tempdir");
+        let real_manifest_bytes =
+            fs::read(repo_projects_dir().join("police-finances.json")).expect("read real manifest");
+        let base_manifest: Value =
+            serde_json::from_slice(&real_manifest_bytes).expect("parse real manifest");
+        let base_task = base_manifest["tasks"][0].clone();
+        let make_manifest = |threshold_pct: i64| {
+            let mut m = base_manifest.clone();
+            let mut t = base_task.clone();
+            t["payload"]["context"] = json!({
+                "jurisdiction": "Test State",
+                "budget_lines": [{
+                    "key": "test-line",
+                    "entity": "State Police",
+                    "label": "Test Police",
+                    "unit": "crore",
+                    "parts": [{"page": 1, "pattern": r"^\s*1\.", "values": {"be": 1, "re": 2}}],
+                    "years": {"be": "FY2024-25", "re": "FY2024-25"}
+                }],
+                "comparisons": [{"a": "re", "b": "be", "label": "RE vs BE", "threshold_pct": threshold_pct}]
+            });
+            m["tasks"] = json!([t]);
+            m
+        };
+
+        let m1 = make_manifest(10);
+        fs::write(
+            dir.path().join("police-finances.json"),
+            serde_json::to_vec_pretty(&m1).unwrap(),
+        )
+        .unwrap();
+        let (rep1, sum1) = run_reproduce_suite_with_details(dir.path()).expect("suite 1");
+
+        // Verify per-task hash matches run_engine for that task's real payload.context
+        let task_ctx: Context =
+            serde_json::from_value(m1["tasks"][0]["payload"]["context"].clone()).unwrap();
+        let empty_rec: Record = serde_json::from_value(json!({"page": 1, "raw_text": ""})).unwrap();
+        let engine_res = run_engine("P1", &[empty_rec], &task_ctx).unwrap();
+        assert_eq!(
+            sum1[0]["engine_script_hash"].as_str(),
+            Some(engine_res.script_hash.as_str()),
+            "projects_summary engine_script_hash must match run_engine script_hash for task context"
+        );
+        let base_empty_hash = get_engine_script_hash("P1", &Context::new()).unwrap();
+        assert_ne!(
+            sum1[0]["engine_script_hash"].as_str(),
+            Some(base_empty_hash.as_str()),
+            "projects_summary engine_script_hash must not use empty context"
+        );
+
+        let m2 = make_manifest(25);
+        fs::write(
+            dir.path().join("police-finances.json"),
+            serde_json::to_vec_pretty(&m2).unwrap(),
+        )
+        .unwrap();
+        let (rep2, sum2) = run_reproduce_suite_with_details(dir.path()).expect("suite 2");
+
+        assert_ne!(
+            sum1[0]["engine_script_hash"], sum2[0]["engine_script_hash"],
+            "changing payload.context must change project engine_script_hash"
+        );
+        assert_ne!(
+            sum1[0]["task_script_hashes_sha256"], sum2[0]["task_script_hashes_sha256"],
+            "changing payload.context must change task_script_hashes_sha256"
+        );
+        assert_ne!(rep1.task_script_hashes_hash, rep2.task_script_hashes_hash);
+        assert_ne!(rep1.release_hash, rep2.release_hash);
     }
 }

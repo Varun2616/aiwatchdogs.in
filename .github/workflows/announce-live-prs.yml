@@ -15,6 +15,7 @@ on:
         default: ""
 
 permissions:
+  actions: read
   contents: read
   pull-requests: read
   statuses: read
@@ -71,12 +72,10 @@ jobs:
             echo "Commit ${SHA} does not have a latest successful Vercel status from vercel[bot]; skipping."
             exit 0
           fi
-          vercel_success_count=$(jq -r \
-            '[.[] | select(.context == "Vercel" and .state == "success" and .creator.login == "vercel[bot]")] | length' \
-            <<<"${statuses_json}")
           # Automatic status events announce commits at the tip of main AND rapid-merge commits
-          # already on main within a short behind-window (behind_by <= 10), deduplicating repeat
-          # success statuses on the same SHA so rapid merges are never silently dropped or double-posted.
+          # already on main within a short behind-window (behind_by <= 10), deduplicating against
+          # prior completed workflow runs with conclusion == "success" for the same head_sha so a
+          # failed Discord webhook delivery never blocks retry on a subsequent Vercel redeploy.
           # Manual workflow_dispatch allows backfilling any commit already on main (identical or behind).
           compare_json=$(gh api "repos/${REPO}/compare/main...${SHA}")
           rel=$(jq -r '.status' <<<"${compare_json}")
@@ -89,8 +88,12 @@ jobs:
               fi
               echo "Commit ${SHA} is behind main by ${behind_by} commit(s) (rapid merge); proceeding."
             fi
-            if [ "${vercel_success_count}" -gt 1 ]; then
-              echo "Commit ${SHA} already has ${vercel_success_count} successful Vercel statuses; skipping duplicate announcement."
+            runs_json=$(gh api "repos/${REPO}/actions/workflows/announce-live-prs.yml/runs?head_sha=${SHA}&status=completed")
+            already_announced=$(jq -r --arg current_run_id "${GITHUB_RUN_ID:-0}" \
+              '[.workflow_runs[]? | select((.id | tostring) != $current_run_id and .conclusion == "success")] | length > 0' \
+              <<<"${runs_json}")
+            if [ "${already_announced}" = "true" ]; then
+              echo "Commit ${SHA} already has a prior completed successful announcement run; skipping duplicate announcement."
               exit 0
             fi
           else

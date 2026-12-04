@@ -48,8 +48,15 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
   const workTag = getWorkTypeTag(undefined, finding.methodology_code);
   const unverified = isUnverifiedStatus(finding.status);
   const confirmCount =
-    finding.confirm_count ?? finding.verifications?.filter((v) => v.verdict === 'confirm').length ?? 0;
+    finding.confirm_count ??
+    finding.verifications?.filter((v) => v.verdict === 'confirm' && !v.stale).length ??
+    0;
   const required = finding.required_quorum ?? 3;
+  const isCorrectedPendingQuorum =
+    finding.status === 'corrected' &&
+    (Boolean(finding.quorum_stale) ||
+      Boolean(finding.reproduction_summary?.quorum_stale) ||
+      confirmCount < required);
 
   const hasCorrections =
     Boolean(finding.has_corrections) ||
@@ -590,9 +597,15 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
             downvotes={finding.downvotes}
             disabled={isQuarantined}
           />
-          <span className="font-mono tabular" style={{ fontSize: 11.5 }}>
-            Quorum <strong>{confirmCount}/{required}</strong>
-          </span>
+          {isCorrectedPendingQuorum ? (
+            <span className="font-mono tabular" style={{ fontSize: 11.5 }}>
+              Editorially corrected · <strong>{confirmCount}/{required}</strong> peer re-checks
+            </span>
+          ) : (
+            <span className="font-mono tabular" style={{ fontSize: 11.5 }}>
+              Quorum <strong>{confirmCount}/{required}</strong>
+            </span>
+          )}
           {isKnownAgent(finding.submitted_coding_agent, finding.submitted_coding_agent_model) && (
             <span className="via-agent">
               via <AgentBadge agent={finding.submitted_coding_agent} model={finding.submitted_coding_agent_model} />

@@ -330,6 +330,34 @@ fn choose_headline(name: &str, sentence: &str, compact: &str, tight: &str) -> St
         .unwrap_or_default()
 }
 
+fn citation_is_static_ref(cit: &Value) -> bool {
+    cit.get("verification_basis")
+        .or_else(|| cit.get("extra").and_then(|e| e.get("verification_basis")))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim() == "static_context_reference")
+}
+
+fn has_static_context_reference(finding: &Value, figures: &[&str]) -> bool {
+    let Some(cites) = finding.get("citations").and_then(Value::as_array) else {
+        return false;
+    };
+    cites.iter().any(|c| {
+        if !citation_is_static_ref(c) {
+            return false;
+        }
+        if figures.is_empty() {
+            return true;
+        }
+        match c.get("role").and_then(Value::as_str).map(str::trim) {
+            Some(r) if !r.is_empty() => {
+                let fig = r.strip_prefix("reference:").unwrap_or(r);
+                figures.contains(&fig)
+            }
+            _ => true,
+        }
+    })
+}
+
 fn render_equal(
     finding: &Value,
     entity: &str,
@@ -356,12 +384,20 @@ fn render_equal(
         ),
         "",
     );
-    let mut brief = format!(
-        "{} print the same figure for the {} of {} as both the budget estimate and the revised estimate.",
-        papers(finding),
-        join_parts(&[year, &budget]),
-        named(entity)
-    );
+    let mut brief = if has_static_context_reference(finding, &["be", "re"]) {
+        format!(
+            "Figures for the {} of {} match at both budget and revised stages using an unverified static reference (PDF not parsed for all figures).",
+            join_parts(&[year, &budget]),
+            named(entity)
+        )
+    } else {
+        format!(
+            "{} print the same figure for the {} of {} as both the budget estimate and the revised estimate.",
+            papers(finding),
+            join_parts(&[year, &budget]),
+            named(entity)
+        )
+    };
     if let Some(m) = metrics(finding) {
         let be = amount_opt(m.get("be"));
         if text_val(m.get("unit")).eq_ignore_ascii_case("crore") {
@@ -516,6 +552,7 @@ pub fn render(finding: &Value) -> (String, String) {
     } else {
         format!(", a difference of {diff}")
     };
+    let static_ref = has_static_context_reference(finding, &[a_name, b_name]);
 
     if (a_name, b_name) == ("re", "be") && other == year {
         let moved = if up { "up" } else { "down" };
@@ -530,7 +567,17 @@ pub fn render(finding: &Value) -> (String, String) {
             &format!("{year_budget} revised {moved} {pct_text}"),
             "",
         );
-        let brief = if figures {
+        let brief = if static_ref {
+            if figures {
+                format!(
+                    "For {named_ent}, the {year_budget} compares {b_text} against {a_text}{tail} using an unverified static reference (PDF not parsed for all figures)."
+                )
+            } else {
+                format!(
+                    "For {named_ent}, the {year_budget} was revised {moved} by {pct_text} against an unverified static reference (PDF not parsed for all figures){tail}."
+                )
+            }
+        } else if figures {
             format!(
                 "{paper_src} show the {year_budget} for {named_ent} was first set at {b_text} and later revised to {a_text}{tail}."
             )
@@ -564,7 +611,22 @@ pub fn render(finding: &Value) -> (String, String) {
         } else {
             format!(" {in_year}")
         };
-        let brief = if figures {
+        let brief = if static_ref {
+            if figures {
+                let tail = if diff.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {diff} {}", if up { "more" } else { "less" })
+                };
+                format!(
+                    "{paper_src} show actual {spending} of {a_text} for {named_ent}{in_y_sp}, vs an unverified static-reference {budget} of {b_text} (PDF not parsed for that figure){tail}."
+                )
+            } else {
+                format!(
+                    "{paper_src} show actual {spending} for {named_ent}{in_y_sp} was {pct_text} {above} an unverified static-reference budget estimate (PDF not parsed for that figure){gap}."
+                )
+            }
+        } else if figures {
             let tail = if diff.is_empty() {
                 String::new()
             } else {
@@ -660,7 +722,17 @@ pub fn render(finding: &Value) -> (String, String) {
         &format!("{year_budget} {pct_text} {above} {base_head}"),
         &format!("{year_budget} {pct_text} {above} {base_tight}"),
     );
-    let brief = if figures {
+    let brief = if static_ref {
+        if figures {
+            format!(
+                "{paper_src} list {a_text} for the {year_budget} of {named_ent}, vs an unverified static reference of {b_text} (PDF not parsed for that figure){gap}."
+            )
+        } else {
+            format!(
+                "{paper_src} show the {year_budget} for {named_ent} {pct_text} {above} an unverified static-reference figure (PDF not parsed for that figure){gap}."
+            )
+        }
+    } else if figures {
         format!("{paper_src} set the {year_budget} for {named_ent} at {a_text}. {base_sentence} {b_text}{gap}.")
     } else {
         format!("{paper_src} set the {year_budget} for {named_ent} {pct_text} {above} {base_brief}{gap}.")
@@ -703,5 +775,50 @@ mod tests {
         let (headline, brief) = render(&finding);
         assert!(!headline.is_empty());
         assert!(!brief.is_empty());
+    }
+
+    #[test]
+    fn static_context_reference_citation_avoids_claiming_pdf_parsed_be() {
+        let finding = json!({
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2023-24",
+            "rule_triggered": "P1-ACTUAL-VS-BE_OF_ACTUAL_YEAR>10%",
+            "monetary_exposure_inr": 250_000_000.0,
+            "anomaly_metrics": {
+                "compare": "actual_vs_be_of_actual_year",
+                "actual": 125.0,
+                "be_of_actual_year": 100.0,
+                "unit": "crore",
+                "pct_difference": 25.0
+            },
+            "citations": [
+                {
+                    "role": "actual",
+                    "source_url": "https://goa.gov.in/budget.pdf",
+                    "page": 12
+                },
+                {
+                    "role": "reference:be_of_actual_year",
+                    "source_url": "https://goa.gov.in/prev.pdf",
+                    "page": 8,
+                    "verification_basis": "static_context_reference"
+                }
+            ]
+        });
+        let (headline, brief) = render(&finding);
+        assert!(!headline.is_empty());
+        assert!(
+            brief.contains("unverified static-reference"),
+            "brief={brief}"
+        );
+        assert!(
+            brief.contains("PDF not parsed"),
+            "must state PDF was not parsed for static ref: {brief}"
+        );
+        assert!(
+            !brief.contains("Goa budget papers show a budget of"),
+            "must not claim PDF showed the static ref BE: {brief}"
+        );
     }
 }

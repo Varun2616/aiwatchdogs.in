@@ -2842,6 +2842,7 @@ code.font-mono {
   padding-top: 4px;
 }
 
+.foot-col h2,
 .foot-col h4 {
   margin: 0 0 14px;
   font-family: var(--font-sans);
@@ -4846,6 +4847,7 @@ code.font-mono {
   font-size: 13px !important;
 }
 
+.foot-col h2,
 .foot-col h4 {
   text-transform: none !important;
   letter-spacing: 0 !important;
@@ -6100,7 +6102,8 @@ code.font-mono {
     white-space: normal;
   }
 
-  .foot-col h4 {
+  .foot-col h2,
+.foot-col h4 {
     margin-bottom: 10px;
   }
 

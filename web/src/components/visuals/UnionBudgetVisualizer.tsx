@@ -140,7 +140,7 @@ export function UnionBudgetVisualizer({
                             <button
                               type="button"
                               className="pv-ub-link"
-                              onClick={() => onFilterTasks(y.year)}
+                              onClick={() => onFilterTasks(plainFiscalYear(y.year))}
                               aria-label={`Show tasks for ${y.year}`}
                             >
                               {y.year}
@@ -300,6 +300,23 @@ export function UnionBudgetVisualizer({
                 {topLeads.map((lead) => {
                   const tag = getFindingTag(lead.status);
                   const noActuals = lead.compare === 'revised_vs_budget_estimate';
+                  const rawLeadPct =
+                    lead.below_estimate_pct ??
+                    (lead as { revised_cut_pct?: number | null }).revised_cut_pct ??
+                    (lead.budget_estimate_cr != null &&
+                    lead.budget_estimate_cr > 0 &&
+                    noActuals &&
+                    lead.revised_estimate_cr != null &&
+                    lead.revised_estimate_cr < lead.budget_estimate_cr
+                      ? ((lead.budget_estimate_cr - lead.revised_estimate_cr) /
+                          lead.budget_estimate_cr) *
+                        100
+                      : lead.budget_estimate_cr != null &&
+                          lead.budget_estimate_cr > 0 &&
+                          lead.below_estimate_cr > 0
+                        ? (lead.below_estimate_cr / lead.budget_estimate_cr) * 100
+                        : null);
+                  const hasLeadPct = rawLeadPct != null && Number.isFinite(Number(rawLeadPct));
                   const noActualsLabel =
                     lead.actuals_reason === 'not_published'
                       ? 'not published yet'
@@ -349,8 +366,17 @@ export function UnionBudgetVisualizer({
                       </td>
                       <td className="num pv-ub-lead-below" data-label="Below est.">
                         <strong>{formatInrCr(lead.below_estimate_cr)}</strong>
-                        {lead.below_estimate_pct != null && Number.isFinite(Number(lead.below_estimate_pct)) ? (
-                          <span className="pv-ub-sub">{fmtFixed(lead.below_estimate_pct, 1)}%</span>
+                        {hasLeadPct ? (
+                          <span
+                            className="pv-ub-sub"
+                            title={
+                              noActuals
+                                ? `Revised estimate ${fmtFixed(rawLeadPct, 1)}% below budget estimate`
+                                : `Actual expenditure ${fmtFixed(rawLeadPct, 1)}% below budget estimate`
+                            }
+                          >
+                            {fmtFixed(rawLeadPct, 1)}%{noActuals ? ' (RE vs BE)' : ''}
+                          </span>
                         ) : null}
                       </td>
                       <td className="pv-ub-lead-status">

@@ -1041,7 +1041,7 @@ pub fn export_csc_manifest_with_limit(
                     stage: "R1".into(),
                     kind: "extract".into(),
                     next_stage: Some("X1".into()),
-                    verification: Some("auto_accept".into()),
+                    verification: Some("peer_quorum".into()),
                 },
                 PipelineStage {
                     stage: "X1".into(),
@@ -1054,7 +1054,7 @@ pub fn export_csc_manifest_with_limit(
     } else if method == "W1" {
         VerificationConfig {
             profile: "deterministic".to_string(),
-            command: Some(vec!["aiwatchdogs".into(), "protocol-exec".into()]),
+            command: Some(vec!["aiwatchdogs".into(), "verify-submission".into()]),
             timeout_s: 120,
             quorum_size: 1,
             distinct_fields: vec!["handle".into()],
@@ -1075,13 +1075,17 @@ pub fn export_csc_manifest_with_limit(
         }
     };
 
+    if max_units == Some(0) {
+        return Err("max_units must be >= 1".to_string());
+    }
+
     let raw_tasks: &[Value] = data
         .get("tasks")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let task_slice = match max_units {
-        Some(limit) if limit > 0 && limit < raw_tasks.len() => &raw_tasks[..limit],
+        Some(limit) if limit < raw_tasks.len() => &raw_tasks[..limit],
         _ => raw_tasks,
     };
 

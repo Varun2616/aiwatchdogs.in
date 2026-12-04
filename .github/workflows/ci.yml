@@ -442,6 +442,9 @@ jobs:
           set -euo pipefail
           make test-workflows
 
+      - name: Run UB1/P1 editorial correction script unit tests
+        run: python3 -m unittest audits/2026-12-02-ub1-p1/test_apply_corrections.py
+
   security-audit:
     name: Dependency Security Audit (cargo-audit & npm audit)
     runs-on: ubuntu-latest
@@ -453,6 +456,41 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Verify SQLite WAL advisory tracking parity (RUSTSEC-2026-0459)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          import sys
+
+          lock = open("Cargo.lock", encoding="utf-8").read()
+          audit_toml = open(".cargo/audit.toml", encoding="utf-8").read()
+          ci_yml = open(".github/workflows/ci.yml", encoding="utf-8").read()
+
+          m_sqlite = re.search(r'\[\[package\]\]\s+name = "libsqlite3-sys"\s+version = "([^"]+)"', lock)
+          m_rusqlite = re.search(r'\[\[package\]\]\s+name = "rusqlite"\s+version = "([^"]+)"', lock)
+          assert m_sqlite and m_rusqlite, "Missing libsqlite3-sys or rusqlite in Cargo.lock"
+          sqlite_ver = tuple(int(x) for x in m_sqlite.group(1).split(".")[:2])
+          rusqlite_ver = m_rusqlite.group(1)
+
+          in_audit_toml = "RUSTSEC-2026-0459" in audit_toml
+          in_ci_ignore = bool(re.search(r"ignore:\s*[^\n]*RUSTSEC-2026-0459", ci_yml))
+          if in_audit_toml != in_ci_ignore:
+              print("ERROR: RUSTSEC-2026-0459 ignore out of sync between .cargo/audit.toml and ci.yml", file=sys.stderr)
+              sys.exit(1)
+          if sqlite_ver >= (0, 39) and (in_audit_toml or in_ci_ignore):
+              print(
+                  f"ERROR: libsqlite3-sys {m_sqlite.group(1)} resolves RUSTSEC-2026-0459; remove stale ignore",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(
+              f"SQLite WAL advisory tracking OK: rusqlite={rusqlite_ver}, libsqlite3-sys={m_sqlite.group(1)}, "
+              f"tracked_ignore={in_audit_toml}"
+          )
+          PY
 
       - name: Audit Cargo.lock dependencies (RustSec)
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0

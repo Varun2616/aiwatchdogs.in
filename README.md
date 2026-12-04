@@ -104,9 +104,11 @@ make dev
 #    Runs 1 auditor node + 3 pairwise-distinct peer-verifier nodes live against real queued Government of India tasks!
 make run-swarm
 
-# 6. Run rustfmt check, Clippy (-D warnings), debug Rust tests (matching CI), web tests, tsc, and Vite build
+# 6. Run rustfmt check, Clippy (-D warnings), debug Rust tests (matching CI), editorial correction tests, web tests, tsc, and Vite build
 make test
-# Optional: release-profile tests, workflow lint/tests, and coverage
+# Or run Python editorial correction tests standalone:
+python3 -m unittest audits/2026-12-02-ub1-p1/test_apply_corrections.py
+# Optional: also run release-profile tests, workflow lint/tests, and coverage
 make test-release && make test-workflows && make coverage
 
 # 7. Validate all 29 project manifests and compute the deterministic release verification hash

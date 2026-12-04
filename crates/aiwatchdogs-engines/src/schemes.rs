@@ -632,7 +632,7 @@ fn eval_mplads(
     };
 
     let status_raw =
-        first_nonempty_str(rec, &["work_status", "status", "STATUS"], "in_progress").to_lowercase();
+        first_nonempty_str(rec, &["work_status", "status", "STATUS"], "").to_lowercase();
     let status_norm = STATUS_SEP_RE
         .replace_all(&status_raw, "_")
         .trim_matches('_')
@@ -640,9 +640,18 @@ fn eval_mplads(
     let geotag_opt = to_bool_opt(rec.get("has_geotag_photo"));
     let has_geotag_col = geotag_opt.is_some();
 
+    if status_norm.is_empty()
+        || matches!(
+            status_norm.as_str(),
+            "na" | "n_a" | "unknown" | "none" | "null"
+        )
+    {
+        return (None, audited, true);
+    }
+
     if matches!(
         status_norm.as_str(),
-        "unsanctioned" | "rejected" | "cancelled" | "canceled" | ""
+        "unsanctioned" | "rejected" | "cancelled" | "canceled"
     ) {
         return (None, audited, false);
     }
@@ -676,9 +685,12 @@ fn eval_mplads(
     };
 
     let mut triggers: Vec<String> = Vec::new();
+    let mut delay_fired = false;
+    let mut missing_geotag_fired = false;
     if has_release_col {
         if let (false, Some(me), Some(rp)) = (is_completed_status, months_elapsed, released_pct) {
             if me > 12.0 && rp >= 80.0 {
+                delay_fired = true;
                 triggers.push(format!(
                     "incomplete_after_{me:.1}m (>12m)_with_{rp:.1}%_released (>=80%)"
                 ));
@@ -687,6 +699,7 @@ fn eval_mplads(
         if geotag_opt == Some(false) {
             if let Some(rp) = released_pct {
                 if rp >= 80.0 {
+                    missing_geotag_fired = true;
                     triggers.push(format!("missing_geotag_photo_with_{rp:.1}%_released"));
                 }
             }
@@ -694,6 +707,7 @@ fn eval_mplads(
     } else if is_ongoing_status {
         if let Some(me) = months_elapsed {
             if me > 12.0 && sanctioned > 0.0 {
+                delay_fired = true;
                 let asof_s = effective_as_of
                     .map(|d| d.format("%Y-%m-%d").to_string())
                     .unwrap_or_else(|| "recorded".to_string());
@@ -832,9 +846,14 @@ fn eval_mplads(
         .map(|s| format!("INR {}", format_commas_0(s)))
         .unwrap_or_else(|| "unrecorded".to_string());
 
-    let title = match months_elapsed {
-        Some(me) => format!("MPLADS Asset Verification Lead: Delayed Work ({me:.0}m) — {work_id}"),
-        None => format!("MPLADS Asset Verification Lead — {work_id}"),
+    let title = match (delay_fired, missing_geotag_fired, months_elapsed) {
+        (true, _, Some(me)) => {
+            format!("MPLADS Asset Verification Lead: Delayed Work ({me:.0}m) — {work_id}")
+        }
+        (false, true, _) => {
+            format!("MPLADS Asset Verification Lead: Missing Geotag Photo — {work_id}")
+        }
+        _ => format!("MPLADS Asset Verification Lead — {work_id}"),
     };
 
     let mut metrics = Map::new();
@@ -1470,5 +1489,80 @@ mod tests {
         assert_eq!(out.leads.len(), 3);
         assert_eq!(out.omitted_leads, 4);
         assert_eq!(out.engine_meta.get("omitted_leads"), Some(&json!(4)));
+    }
+
+    #[test]
+    fn f024_f064_mplads_missing_status_unevaluable_and_title_matches_triggered_rule() {
+        // F024: Missing or blank work_status/status -> unevaluable (NEVER defaulted to in_progress / cleared!)
+        let missing_status_records = vec![
+            rec(json!({
+                "scheme": "MPLADS",
+                "work_id": "MP-NO-STATUS",
+                "sanctioned_inr": 1_000_000.0,
+                "months_elapsed": 18.0
+            })),
+            rec(json!({
+                "scheme": "MPLADS",
+                "work_id": "MP-BLANK-STATUS",
+                "work_status": "   ",
+                "sanctioned_inr": 1_000_000.0,
+                "released_inr": 900_000.0,
+                "has_geotag_photo": false
+            })),
+        ];
+        let out_f024 = run_m7(&missing_status_records, &Context::new()).expect("m7 f024");
+        assert!(out_f024.leads.is_empty());
+        assert_eq!(out_f024.cleared_count, 0);
+        assert_eq!(out_f024.unevaluable_count, 2);
+
+        // F064: When only missing geotag fires (months_elapsed <= 12), title must say "Missing Geotag Photo",
+        // NOT "Delayed Work (6m)". When delay > 12m fires, title says "Delayed Work (15m)".
+        let title_records = vec![
+            rec(json!({
+                "scheme": "MPLADS",
+                "work_id": "MP-GEOTAG-ONLY",
+                "work_status": "in_progress",
+                "sanctioned_inr": 1_000_000.0,
+                "released_inr": 900_000.0,
+                "months_elapsed": 6.0,
+                "has_geotag_photo": false
+            })),
+            rec(json!({
+                "scheme": "MPLADS",
+                "work_id": "MP-DELAYED",
+                "work_status": "in_progress",
+                "sanctioned_inr": 2_000_000.0,
+                "released_inr": 1_700_000.0,
+                "months_elapsed": 15.0,
+                "has_geotag_photo": true
+            })),
+        ];
+        let out_f064 = run_m7(&title_records, &Context::new()).expect("m7 f064");
+        assert_eq!(out_f064.leads.len(), 2);
+        let delayed_lead = out_f064
+            .leads
+            .iter()
+            .find(|l| l.title.contains("MP-DELAYED"))
+            .expect("delayed lead");
+        assert!(
+            delayed_lead.title.contains("Delayed Work (15m)"),
+            "expected Delayed Work title: {}",
+            delayed_lead.title
+        );
+        let geotag_lead = out_f064
+            .leads
+            .iter()
+            .find(|l| l.title.contains("MP-GEOTAG-ONLY"))
+            .expect("geotag lead");
+        assert!(
+            geotag_lead.title.contains("Missing Geotag Photo"),
+            "expected Missing Geotag Photo title: {}",
+            geotag_lead.title
+        );
+        assert!(
+            !geotag_lead.title.contains("Delayed Work"),
+            "must NOT mislabel 6m non-delayed work as Delayed Work: {}",
+            geotag_lead.title
+        );
     }
 }

@@ -99,54 +99,44 @@ impl DeskService {
             || !is_verified
             || self.db.is_read_only();
 
-        if !want_preview {
-            if let Some(existing) = existing_draft {
-                return Ok(json!({
-                    "rti_draft": Self::serialize_rti_row(&existing, false, true),
-                }));
-            }
-        }
-
-        let title = row.get_str("title");
-        let summary = row.get_str("summary");
-        let entity = row.get_str("entity_name");
-        let jurisdiction = row.get_str("jurisdiction");
-        let fiscal_year = row.get_str("fiscal_year");
-        let method = row.get_str("methodology_code");
-        let exposure = row.get_f64("monetary_exposure_inr");
-        let default_auth = row.get_str("suggested_authority");
-        let eff_auth = clean_override.as_deref().or(if default_auth.is_empty() {
-            None
-        } else {
-            Some(default_auth.as_str())
-        });
-        let source_url = row.get_str("source_url");
-        let metrics = loads_json(
-            row.get_opt_str("anomaly_metrics_json").as_deref(),
-            json!({}),
-        );
-
-        let citations = loads_json(row.get_opt_str("citations_json").as_deref(), json!([]));
-        let finding_val = json!({
-            "id": finding_id,
-            "title": title,
-            "summary": summary,
-            "entity_name": entity,
-            "jurisdiction": jurisdiction,
-            "fiscal_year": fiscal_year,
-            "methodology_code": method,
-            "monetary_exposure_inr": exposure,
-            "suggested_authority": default_auth,
-            "source_url": source_url,
-            "rule_triggered": row.get_str("rule_triggered"),
-            "anomaly_metrics": metrics,
-            "citations": citations,
-        });
-
-        let draft = generate_rti_draft(&finding_val, eff_auth).map_err(HubError::unprocessable)?;
-        let now = utc_now_iso();
-
         if want_preview {
+            let title = row.get_str("title");
+            let summary = row.get_str("summary");
+            let entity = row.get_str("entity_name");
+            let jurisdiction = row.get_str("jurisdiction");
+            let fiscal_year = row.get_str("fiscal_year");
+            let method = row.get_str("methodology_code");
+            let exposure = row.get_f64("monetary_exposure_inr");
+            let default_auth = row.get_str("suggested_authority");
+            let eff_auth = clean_override.as_deref().or(if default_auth.is_empty() {
+                None
+            } else {
+                Some(default_auth.as_str())
+            });
+            let source_url = row.get_str("source_url");
+            let metrics = loads_json(
+                row.get_opt_str("anomaly_metrics_json").as_deref(),
+                json!({}),
+            );
+            let citations = loads_json(row.get_opt_str("citations_json").as_deref(), json!([]));
+            let finding_val = json!({
+                "id": finding_id,
+                "title": title,
+                "summary": summary,
+                "entity_name": entity,
+                "jurisdiction": jurisdiction,
+                "fiscal_year": fiscal_year,
+                "methodology_code": method,
+                "monetary_exposure_inr": exposure,
+                "suggested_authority": default_auth,
+                "source_url": source_url,
+                "rule_triggered": row.get_str("rule_triggered"),
+                "anomaly_metrics": metrics,
+                "citations": citations,
+            });
+            let draft =
+                generate_rti_draft(&finding_val, eff_auth).map_err(HubError::unprocessable)?;
+            let now = utc_now_iso();
             return Ok(json!({
                 "rti_draft": {
                     "id": format!("rti-preview-{finding_id}"),
@@ -174,11 +164,13 @@ impl DeskService {
             }));
         }
 
+        // F060: Lock finding + read/generate/insert RTI draft atomically inside tx with FOR UPDATE
+        // so concurrent figure corrections cannot overwrite or read superseded numbers.
         let mut tx = self.db.tx().await?;
-        // Re-check finding & existing draft inside transaction to avoid TOCTOU races.
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let fresh_row = tx
             .query_opt(
-                "SELECT status, editorial_status, quarantined FROM findings WHERE id = ?",
+                &format!("SELECT * FROM findings WHERE id = ?{lock_clause}"),
                 &[DbValue::from(finding_id)],
             )
             .await?
@@ -198,7 +190,7 @@ impl DeskService {
         }
         if let Some(ex) = tx
             .query_opt(
-                "SELECT * FROM rti_drafts WHERE finding_id = ? LIMIT 1",
+                &format!("SELECT * FROM rti_drafts WHERE finding_id = ?{lock_clause}"),
                 &[DbValue::from(finding_id)],
             )
             .await?
@@ -215,6 +207,30 @@ impl DeskService {
             }));
         }
 
+        let default_auth = fresh_row.get_str("suggested_authority");
+        let eff_auth = if default_auth.is_empty() {
+            None
+        } else {
+            Some(default_auth.as_str())
+        };
+        let finding_val = json!({
+            "id": finding_id,
+            "title": fresh_row.get_str("title"),
+            "summary": fresh_row.get_str("summary"),
+            "entity_name": fresh_row.get_str("entity_name"),
+            "jurisdiction": fresh_row.get_str("jurisdiction"),
+            "fiscal_year": fresh_row.get_str("fiscal_year"),
+            "methodology_code": fresh_row.get_str("methodology_code"),
+            "monetary_exposure_inr": fresh_row.get_f64("monetary_exposure_inr"),
+            "suggested_authority": default_auth,
+            "source_url": fresh_row.get_str("source_url"),
+            "rule_triggered": fresh_row.get_str("rule_triggered"),
+            "anomaly_metrics": loads_json(fresh_row.get_opt_str("anomaly_metrics_json").as_deref(), json!({})),
+            "citations": loads_json(fresh_row.get_opt_str("citations_json").as_deref(), json!([])),
+        });
+        let draft = generate_rti_draft(&finding_val, eff_auth).map_err(HubError::unprocessable)?;
+        let now = utc_now_iso();
+
         let rti_id = format!("rti-{}", rand_hex(6));
         tx.execute(
             "INSERT INTO rti_drafts (\
@@ -223,22 +239,7 @@ impl DeskService {
                 statutory_sections_json, subject, body_text, word_count, requested_records_json, \
                 status, created_at, updated_at\
              ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?) \
-             ON CONFLICT(finding_id) DO UPDATE SET \
-                version = rti_drafts.version + 1, \
-                public_authority = excluded.public_authority, \
-                cpio_designation = excluded.cpio_designation, \
-                rti_portal_url = excluded.rti_portal_url, \
-                jurisdiction_level = excluded.jurisdiction_level, \
-                state_name = excluded.state_name, \
-                filing_channel = excluded.filing_channel, \
-                fee_note = excluded.fee_note, \
-                central_portal_warning = excluded.central_portal_warning, \
-                statutory_sections_json = excluded.statutory_sections_json, \
-                subject = excluded.subject, \
-                body_text = excluded.body_text, \
-                word_count = excluded.word_count, \
-                requested_records_json = excluded.requested_records_json, \
-                updated_at = excluded.updated_at",
+             ON CONFLICT(finding_id) DO NOTHING",
             &[
                 DbValue::from(rti_id.as_str()),
                 DbValue::from(finding_id),
@@ -346,7 +347,7 @@ impl DeskService {
         let cor_id = format!("cor-{}", rand_hex(6));
         let clean_summary = scrub_pii(params.summary.trim());
         let clean_details = scrub_pii(params.details.trim());
-        let safe_evidence_url = match params.source_evidence_url.as_deref().map(str::trim) {
+        let mut safe_evidence_url = match params.source_evidence_url.as_deref().map(str::trim) {
             Some(u) if !u.is_empty() => Some(
                 validate_safe_http_url_opts(u, false, false, 2048).map_err(|e| {
                     HubError::unprocessable(format!("Invalid source_evidence_url: {e}"))
@@ -354,6 +355,41 @@ impl DeskService {
             ),
             _ => None,
         };
+        let mut safe_secondary_url = match params.secondary_evidence_url.as_deref().map(str::trim) {
+            Some(u) if !u.is_empty() => Some(
+                validate_safe_http_url_opts(u, false, false, 2048).map_err(|e| {
+                    HubError::unprocessable(format!("Invalid secondary_evidence_url: {e}"))
+                })?,
+            ),
+            _ => None,
+        };
+        let mut evidence_urls_vec: Vec<String> = Vec::new();
+        let mut push_unique_url = |u: String| {
+            if !evidence_urls_vec.iter().any(|existing| existing == &u) {
+                evidence_urls_vec.push(u);
+            }
+        };
+        if let Some(ref primary) = safe_evidence_url {
+            push_unique_url(primary.clone());
+        }
+        if let Some(ref secondary) = safe_secondary_url {
+            push_unique_url(secondary.clone());
+        }
+        if let Some(ref raw_list) = params.evidence_urls {
+            for raw in raw_list.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let valid = validate_safe_http_url_opts(raw, false, false, 2048).map_err(|e| {
+                    HubError::unprocessable(format!("Invalid evidence_urls entry: {e}"))
+                })?;
+                push_unique_url(valid);
+            }
+        }
+        if safe_evidence_url.is_none() && !evidence_urls_vec.is_empty() {
+            safe_evidence_url = Some(evidence_urls_vec[0].clone());
+        }
+        if safe_secondary_url.is_none() && evidence_urls_vec.len() >= 2 {
+            safe_secondary_url = Some(evidence_urls_vec[1].clone());
+        }
+        let evidence_urls_json_str = dumps_json(&json!(evidence_urls_vec));
 
         let clean_updated_title = match params
             .updated_title
@@ -460,6 +496,8 @@ impl DeskService {
             let is_ub1 = row.get_str("methodology_code").eq_ignore_ascii_case("UB1")
                 || merged.contains_key("budget_estimate")
                 || merged.contains_key("line_key");
+            let mut updated_ub1_figures = false;
+            let mut updated_ub1_cut_inputs = false;
             if let Some(upd_obj) = upd.as_object() {
                 for (k, v) in upd_obj {
                     if is_ub1 {
@@ -470,12 +508,55 @@ impl DeskService {
                             "unspent_crore" => Some("unspent"),
                             _ => None,
                         };
-                        if let Some(ck) = canonical_key {
-                            merged.insert(ck.to_string(), v.clone());
-                            continue;
+                        let resolved_k = canonical_key.unwrap_or(k.as_str());
+                        if matches!(
+                            resolved_k,
+                            "budget_estimate"
+                                | "revised_estimate"
+                                | "actual"
+                                | "unspent"
+                                | "unspent_pct"
+                        ) {
+                            updated_ub1_figures = true;
                         }
+                        if matches!(resolved_k, "budget_estimate" | "revised_estimate") {
+                            updated_ub1_cut_inputs = true;
+                        }
+                        merged.insert(resolved_k.to_string(), v.clone());
+                        continue;
                     }
                     merged.insert(k.clone(), v.clone());
+                }
+                // F006: Recompute or prune stale UB1 derived keys (`revised_cut`, `rows_added`)
+                // when revised headline figures replace prior ones without re-supplying derived values.
+                if is_ub1 && updated_ub1_figures {
+                    if !upd_obj.contains_key("rows_added") {
+                        merged.remove("rows_added");
+                    }
+                    if updated_ub1_cut_inputs && !upd_obj.contains_key("revised_cut") {
+                        let be = merged.get("budget_estimate").and_then(Value::as_f64);
+                        let re = merged.get("revised_estimate").and_then(Value::as_f64);
+                        match (be, re) {
+                            (Some(b), Some(r)) if b.is_finite() && r.is_finite() => {
+                                let cut = ((b - r) * 100.0).round() / 100.0;
+                                merged.insert("revised_cut".into(), json!(cut));
+                                if merged.contains_key("revised_cut_pct")
+                                    && !upd_obj.contains_key("revised_cut_pct")
+                                {
+                                    if b > 0.0 {
+                                        let cut_pct = (((cut / b) * 100.0) * 100.0).round() / 100.0;
+                                        merged.insert("revised_cut_pct".into(), json!(cut_pct));
+                                    } else {
+                                        merged.remove("revised_cut_pct");
+                                    }
+                                }
+                            }
+                            _ => {
+                                merged.remove("revised_cut");
+                                merged.remove("revised_cut_pct");
+                            }
+                        }
+                    }
                 }
             }
             Value::Object(merged)
@@ -491,6 +572,8 @@ impl DeskService {
             "summary": clean_summary,
             "details": clean_details,
             "source_evidence_url": safe_evidence_url,
+            "secondary_evidence_url": safe_secondary_url,
+            "evidence_urls": evidence_urls_vec,
             "rti_editorial_notice": params.rti_editorial_notice.as_deref().map(str::trim).unwrap_or(""),
             "updated_title": clean_updated_title,
             "updated_summary": clean_updated_summary,
@@ -530,7 +613,7 @@ impl DeskService {
         }
         if let Some(legacy_cor) = tx
             .query_opt(
-                "SELECT id, details, source_evidence_url FROM finding_corrections \
+                "SELECT id, details, source_evidence_url, secondary_evidence_url, evidence_urls_json FROM finding_corrections \
                  WHERE finding_id = ? AND correction_type = ? AND new_status = ? AND summary = ? \
                  AND COALESCE(payload_hash, '') = '' \
                  ORDER BY created_at DESC LIMIT 1",
@@ -544,7 +627,9 @@ impl DeskService {
             .await?
         {
             let details_same = legacy_cor.get_str("details") == clean_details;
-            let ev_same = legacy_cor.get_opt_str("source_evidence_url") == safe_evidence_url;
+            let ev_same = legacy_cor.get_opt_str("source_evidence_url") == safe_evidence_url
+                && legacy_cor.get_opt_str("secondary_evidence_url") == safe_secondary_url
+                && legacy_cor.get_str("evidence_urls_json") == evidence_urls_json_str;
             let ed_same = prev_ed == new_ed && prev_quar == is_quar;
             let title_same = clean_updated_title
                 .as_deref()
@@ -590,7 +675,7 @@ impl DeskService {
             .max(DEFAULT_REQUIRED_QUORUM as i64) as usize;
         let is_in_place_figure_correction =
             matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected")
-                && eff_status == "corrected"
+                && matches!(eff_status, "verified" | "rti_filed" | "corrected")
                 && has_revised_content;
         if !is_quar
             && !is_in_place_figure_correction
@@ -609,8 +694,9 @@ impl DeskService {
         tx.execute(
             "INSERT INTO finding_corrections (\
                 id, finding_id, correction_type, previous_status, new_status, \
-                summary, details, source_evidence_url, reviewed_by, payload_hash, created_at\
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                summary, details, source_evidence_url, secondary_evidence_url, evidence_urls_json, \
+                reviewed_by, payload_hash, created_at\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[
                 DbValue::from(cor_id.as_str()),
                 DbValue::from(finding_id),
@@ -620,12 +706,26 @@ impl DeskService {
                 DbValue::from(clean_summary.as_str()),
                 DbValue::from(clean_details.as_str()),
                 DbValue::from(safe_evidence_url.as_deref()),
+                DbValue::from(safe_secondary_url.as_deref()),
+                DbValue::from(evidence_urls_json_str.as_str()),
                 DbValue::from(params.reviewed_by.trim()),
                 DbValue::from(payload_hash.as_str()),
                 DbValue::from(now.as_str()),
             ],
         )
         .await?;
+
+        let invalidate_pre_correction_quorum = !is_quar && is_in_place_figure_correction;
+        if invalidate_pre_correction_quorum {
+            // FP-3 + DOCD-NEW-N10: Mark pre-correction peer confirmations/disputes as stale and reset
+            // counts on the finding so revised figures require fresh post-correction verification.
+            tx.execute(
+                "UPDATE peer_verifications SET stale = 1, superseded_by_correction_id = ? \
+                 WHERE finding_id = ? AND COALESCE(stale, 0) = 0",
+                &[DbValue::from(cor_id.as_str()), DbValue::from(finding_id)],
+            )
+            .await?;
+        }
 
         let mark_published = matches!(
             eff_status,
@@ -646,6 +746,9 @@ impl DeskService {
         tx.execute(
             "UPDATE findings SET status = ?, editorial_status = ?, quarantined = ?, \
              title = ?, summary = ?, anomaly_metrics_json = ?, monetary_exposure_inr = ?, \
+             confirm_count = CASE WHEN ? = 1 THEN 0 ELSE confirm_count END, \
+             dispute_count = CASE WHEN ? = 1 THEN 0 ELSE dispute_count END, \
+             verification_score = CASE WHEN ? = 1 THEN 0.0 ELSE verification_score END, \
              plain_brief = CASE WHEN ? = 1 THEN '' ELSE plain_brief END, \
              plain_detail = CASE WHEN ? = 1 THEN '' ELSE plain_detail END, \
              ever_published = CASE WHEN ? = 1 THEN 1 ELSE ever_published END, \
@@ -659,6 +762,9 @@ impl DeskService {
                 DbValue::from(new_summary_val.as_str()),
                 DbValue::from(new_metrics_str.as_str()),
                 DbValue::Float(new_exposure_val),
+                DbValue::from(invalidate_pre_correction_quorum),
+                DbValue::from(invalidate_pre_correction_quorum),
+                DbValue::from(invalidate_pre_correction_quorum),
                 DbValue::from(has_revised_content),
                 DbValue::from(has_revised_content),
                 DbValue::from(mark_published),
@@ -682,6 +788,12 @@ impl DeskService {
                 tx.execute(
                     "UPDATE tasks SET title = 'Verify lead: [Quarantined finding]' \
                      WHERE target_finding_id = ? AND task_type = 'peer_verify'",
+                    &[DbValue::from(finding_id)],
+                )
+                .await?;
+                // F010: Delete whispers associated with quarantined findings.
+                tx.execute(
+                    "DELETE FROM whispers WHERE finding_id = ?",
                     &[DbValue::from(finding_id)],
                 )
                 .await?;
@@ -741,10 +853,14 @@ impl DeskService {
                 ],
             )
             .await?;
-        } else if eff_status == "corrected" || new_ed == "corrected" {
+        } else if (has_revised_content
+            && (matches!(eff_status, "verified" | "rti_filed" | "corrected")
+                || matches!(new_ed, "corrected" | "editorially_verified" | "restored")))
+            || (eff_status == "corrected" || new_ed == "corrected")
+        {
             if has_revised_content {
-                // Regenerate persisted RTI draft from updated figures (creating one if none existed yet)
-                // so citizens always get accurate revised numbers (A-T1-T2-residual).
+                // F060: Regenerate persisted RTI draft from updated figures on ANY revised-figure edit
+                // for published/verified/corrected findings (even when status stays 'verified').
                 let updated_finding_val = json!({
                     "id": finding_id,
                     "title": new_title_val,
@@ -883,8 +999,12 @@ impl DeskService {
             .await?;
         }
 
-        // Re-enqueue missing peer_verify tasks when reopening to peer_review
-        if eff_status == "peer_review" && !is_quar {
+        // Re-enqueue missing peer_verify tasks when reopening to peer_review OR after an
+        // in-place figure correction invalidates pre-correction quorum (FP-3 / DOCD-NEW-N10).
+        if !is_quar && (eff_status == "peer_review" || invalidate_pre_correction_quorum) {
+            if invalidate_pre_correction_quorum {
+                Self::cancel_remaining_peer_verify_tasks(&mut tx, finding_id, "", &now).await?;
+            }
             let open_pv = tx
                 .query_opt(
                     "SELECT COUNT(*) AS c FROM tasks WHERE target_finding_id = ? \
@@ -894,7 +1014,11 @@ impl DeskService {
                 .await?
                 .map(|r| r.get_i64("c"))
                 .unwrap_or(0);
-            let done_confirms = row.get_i64("confirm_count").max(0);
+            let done_confirms = if invalidate_pre_correction_quorum {
+                0
+            } else {
+                row.get_i64("confirm_count").max(0)
+            };
             let missing = ((req_q as i64) - done_confirms - open_pv).max(0) as usize;
             if missing > 0 {
                 let parent_row = if let Some(ptid) = row
@@ -985,7 +1109,8 @@ impl DeskService {
                 "SELECT pv.*, a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM peer_verifications pv \
                  LEFT JOIN agents a ON (a.id = pv.verifier_node_id OR LOWER(a.handle) = LOWER(pv.verifier_handle)) \
-                 WHERE pv.finding_id = ? ORDER BY pv.created_at ASC, pv.id ASC",
+                 WHERE pv.finding_id = ? AND COALESCE(pv.stale, 0) = 0 \
+                 ORDER BY pv.created_at ASC, pv.id ASC",
                 &[DbValue::from(finding_id.as_str())],
             )
             .await?;
@@ -1059,7 +1184,7 @@ impl DeskService {
                 "SELECT * FROM findings \
                  WHERE status IN ('verified', 'rti_filed', 'corrected') \
                  AND COALESCE(quarantined, 0) = 0 \
-                 AND COALESCE(editorial_status, '') != 'editorially_verified' \
+                 AND COALESCE(editorial_status, '') NOT IN ('editorially_verified', 'corrected') \
                  ORDER BY created_at ASC",
                 &[],
             )

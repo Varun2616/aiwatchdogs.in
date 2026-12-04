@@ -32,8 +32,8 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::gigw_matrix::{
-    is_rti_sec24_exempt, is_valid_gov_domain, page_url, public_evidence_url, CONTACT_FIELDS,
-    W1_CHECKS,
+    is_non_union_domain, is_rti_sec24_exempt, is_valid_gov_domain, page_url, public_evidence_url,
+    CONTACT_FIELDS, W1_CHECKS,
 };
 
 pub const SITE_TIMEOUT_SECONDS: f64 = 15.0;
@@ -206,10 +206,12 @@ static LANGUAGE_HREF_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)/(?:hi|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur)(?:/|\z)")
         .expect("valid static regex")
 });
-static INDIC_SCRIPT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\u{0900}-\u{0D7F}]").expect("valid static regex"));
-static ENGLISH_TEXT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[A-Za-z]{3,}").expect("valid static regex"));
+static INDIC_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\u{0900}-\u{0D7F}]{2,}").expect("valid static regex"));
+static DEVANAGARI_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\u{0900}-\u{097F}]{2,}").expect("valid static regex"));
+static ENGLISH_PROSE_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[A-Za-z]*[a-z]{2,}[A-Za-z]*\b").expect("valid static regex"));
 static HINDI_SWITCH_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bhindi\b|हिन्दी|हिंदी|राजभाषा\s*हिन्दी").expect("valid static regex")
 });
@@ -314,9 +316,12 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_inert_element(el: &scraper::node::Element) -> bool {
+    matches!(el.name(), "script" | "style" | "template" | "noscript")
+}
+
 fn is_hidden_element(el: &scraper::node::Element) -> bool {
-    let tag = el.name();
-    if matches!(tag, "script" | "style" | "template" | "noscript") {
+    if is_inert_element(el) {
         return true;
     }
     if el.attr("hidden").is_some() {
@@ -330,11 +335,23 @@ fn is_hidden_element(el: &scraper::node::Element) -> bool {
     false
 }
 
-/// Collect accessible text of a non-hidden element subtree (`aria-label`/`alt`/`title` on root
-/// when `include_root_alt_title` is true, plus descendant visible text, `aria-label`, and `<img alt>`).
-fn collect_accessible_text(elem: ElementRef<'_>, include_root_alt_title: bool) -> String {
+/// Collect accessible text of an element subtree (`aria-label`/`alt`/`title` on root
+/// when `include_root_alt_title` is true, plus descendant text, `aria-label`, and `<img alt>`).
+/// When `allow_hidden` is true (used for `aria-labelledby` targets per W3C AccName 1.2),
+/// hidden CSS/HTML subtrees are traversed while inert `<script>`/`<style>`/`<template>`/`<noscript>` remain skipped.
+fn collect_accessible_text(
+    elem: ElementRef<'_>,
+    include_root_alt_title: bool,
+    allow_hidden: bool,
+) -> String {
     let mut chunks = Vec::new();
-    collect_accessible_chunks(elem, true, include_root_alt_title, &mut chunks);
+    collect_accessible_chunks(
+        elem,
+        true,
+        include_root_alt_title,
+        allow_hidden,
+        &mut chunks,
+    );
     collapse_ws(&chunks.join(" "))
 }
 
@@ -342,10 +359,14 @@ fn collect_accessible_chunks(
     elem: ElementRef<'_>,
     is_root: bool,
     include_root_alt_title: bool,
+    allow_hidden: bool,
     out: &mut Vec<String>,
 ) {
     let el = elem.value();
-    if !is_root && is_hidden_element(el) {
+    if is_inert_element(el) {
+        return;
+    }
+    if !is_root && !allow_hidden && is_hidden_element(el) {
         return;
     }
     if let Some(al) = el
@@ -371,7 +392,7 @@ fn collect_accessible_chunks(
             Node::Text(t) => out.push(t.text.to_string()),
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
-                    collect_accessible_chunks(child_el, false, false, out);
+                    collect_accessible_chunks(child_el, false, false, allow_hidden, out);
                 }
             }
             _ => {}
@@ -509,7 +530,7 @@ impl ParsedPage {
         let doc = Html::parse_document(html);
         let mut page = Self::default();
         let mut table_stack: Vec<Option<bool>> = Vec::new();
-        page.walk_element(doc.root_element(), false, false, &mut table_stack);
+        page.walk_element(doc.root_element(), false, false, false, &mut table_stack);
 
         page.body = collapse_ws(&page.text_chunks.join(" "));
         page.title_text = collapse_ws(&page.title_chunks.join(" "));
@@ -532,6 +553,7 @@ impl ParsedPage {
         elem: ElementRef<'_>,
         in_title: bool,
         in_label_with_text: bool,
+        in_hidden: bool,
         table_stack: &mut Vec<Option<bool>>,
     ) {
         let el = elem.value();
@@ -574,21 +596,42 @@ impl ParsedPage {
             self.has_stylesheet = true;
         }
 
-        if is_hidden_element(el) {
+        if is_inert_element(el) {
             return;
         }
+        let elem_hidden = in_hidden || is_hidden_element(el);
 
-        // Track DOM IDs and their accessible text for aria-labelledby resolution.
+        // Track DOM IDs and their accessible text for aria-labelledby resolution even inside
+        // hidden elements (W3C AccName 1.2), while skipping inert script/style/template tags.
         if let Some(id_val) = el.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
             if !self.ids.insert(id_val.to_string()) {
                 self.duplicate_ids = true;
             }
             if !self.element_text_by_id.contains_key(id_val) {
-                let acc_text = collect_accessible_text(elem, true);
+                let acc_text = collect_accessible_text(elem, true, elem_hidden);
                 if !acc_text.is_empty() {
                     self.element_text_by_id.insert(id_val.to_string(), acc_text);
                 }
             }
+        }
+        if tag == "label" {
+            let lbl_text = collect_accessible_text(elem, false, elem_hidden);
+            if !lbl_text.is_empty() {
+                if let Some(for_id) = el.attr("for").map(str::trim).filter(|s| !s.is_empty()) {
+                    self.label_for_ids.insert(for_id.to_string());
+                }
+            }
+        }
+
+        if elem_hidden {
+            for child in elem.children() {
+                if child.value().is_element() {
+                    if let Some(child_el) = ElementRef::wrap(child) {
+                        self.walk_element(child_el, false, false, true, table_stack);
+                    }
+                }
+            }
+            return;
         }
 
         // Track explicit Hindi language metadata on inline elements.
@@ -639,11 +682,8 @@ impl ParsedPage {
                 self.has_feedback_form = true;
             }
         } else if tag == "label" {
-            let lbl_text = collect_accessible_text(elem, false);
+            let lbl_text = collect_accessible_text(elem, false, false);
             if !lbl_text.is_empty() {
-                if let Some(for_id) = el.attr("for").map(str::trim).filter(|s| !s.is_empty()) {
-                    self.label_for_ids.insert(for_id.to_string());
-                }
                 child_in_label = true;
             }
         } else if tag == "input" {
@@ -803,7 +843,13 @@ impl ParsedPage {
                 }
                 Node::Element(_) => {
                     if let Some(child_el) = ElementRef::wrap(child) {
-                        self.walk_element(child_el, child_in_title, child_in_label, table_stack);
+                        self.walk_element(
+                            child_el,
+                            child_in_title,
+                            child_in_label,
+                            false,
+                            table_stack,
+                        );
                     }
                 }
                 _ => {}
@@ -967,7 +1013,9 @@ impl ParsedPage {
             let Some((scheme, host_raw, _, _)) = split_href(href) else {
                 continue;
             };
-            if !matches!(scheme.as_str(), "http" | "https") || host_raw.is_empty() {
+            if (!scheme.is_empty() && !matches!(scheme.as_str(), "http" | "https"))
+                || host_raw.is_empty()
+            {
                 continue;
             }
             let host_nodot = host_raw.trim_end_matches('.');
@@ -1047,22 +1095,29 @@ impl ParsedPage {
         "observed"
     }
 
+    fn has_substantive_english_prose(&self) -> bool {
+        ENGLISH_PROSE_WORD_RE.find_iter(&self.body).take(3).count() >= 3
+    }
+
     fn has_bilingual_unicode(&self, content_type: &str) -> bool {
         let utf8 = self.has_utf8_meta || content_type.to_ascii_lowercase().contains("utf-8");
         if !utf8 {
             return false;
         }
-        if INDIC_SCRIPT_RE.is_match(&self.body) {
+        let has_switcher = self.links.iter().any(|(href, label)| {
+            LANGUAGE_SWITCH_RE.is_match(label) || LANGUAGE_HREF_RE.is_match(href)
+        });
+        if has_switcher {
             return true;
         }
-        self.links.iter().any(|(href, label)| {
-            LANGUAGE_SWITCH_RE.is_match(label) || LANGUAGE_HREF_RE.is_match(href)
-        })
+        let has_indic_words = INDIC_WORD_RE.find_iter(&self.body).take(2).count() >= 2;
+        has_indic_words && self.has_substantive_english_prose()
     }
 
-    /// Return true iff the UTF-8 page exposes BOTH English and identifiable Hindi (`lang="hi"`,
-    /// inline `lang="hi"`, or explicit Hindi switcher/label/`hreflang="hi"`). Bare Devanagari
-    /// (e.g. Marathi `lang="mr"`) does NOT establish Hindi.
+    /// Return true iff the UTF-8 page exposes BOTH substantive English prose/switcher and
+    /// identifiable Hindi (`lang="hi"` / inline `lang="hi"` with substantive Devanagari text, or
+    /// explicit Hindi switcher/label/`hreflang="hi"`). Bare Devanagari (e.g. Marathi `lang="mr"`)
+    /// does NOT establish Hindi, and isolated acronyms like `PDF`/`NIC`/`RTI` do NOT establish English.
     pub fn has_hindi_english_bilingual(&self, content_type: &str) -> bool {
         let utf8 = self.has_utf8_meta || content_type.to_ascii_lowercase().contains("utf-8");
         if !utf8 {
@@ -1076,8 +1131,7 @@ impl ParsedPage {
             .next()
             .unwrap_or("")
             .to_string();
-        let has_english = lang_primary == "en"
-            || ENGLISH_TEXT_RE.is_match(&self.body)
+        let has_english = self.has_substantive_english_prose()
             || self
                 .links
                 .iter()
@@ -1093,7 +1147,9 @@ impl ParsedPage {
                             == Some("hi")
                         || attrs.lang.trim().to_ascii_lowercase().split('-').next() == Some("hi")
                 });
-        let has_hindi = lang_primary == "hi" || self.has_hindi_lang_element || has_hindi_switch;
+        let has_devanagari_words = DEVANAGARI_WORD_RE.find_iter(&self.body).take(2).count() >= 2;
+        let has_hindi = has_hindi_switch
+            || ((lang_primary == "hi" || self.has_hindi_lang_element) && has_devanagari_words);
         has_english && has_hindi
     }
 
@@ -1445,10 +1501,8 @@ impl EvalState {
         let home_under_construction = UNDER_CONSTRUCTION_RE.is_match(&home.body);
         let home_privacy =
             PRIVACY_POLICY_RE.is_match(&home.body) || home.has_matching_link(&PRIVACY_POLICY_RE);
-        let home_charter =
-            CITIZEN_CHARTER_RE.is_match(&home.body) || home.has_matching_link(&CITIZEN_CHARTER_RE);
-        let home_grievance =
-            GRIEVANCE_RE.is_match(&home.body) || home.has_matching_link(&GRIEVANCE_RE);
+        let home_charter = home.has_matching_link(&CITIZEN_CHARTER_RE);
+        let home_grievance = home.has_matching_link(&GRIEVANCE_RE);
         let home_acts = home.has_matching_link(&ACTS_TENDERS_RE);
 
         let title_descriptive = home.title_text.chars().count() >= 4
@@ -1596,9 +1650,14 @@ impl EvalState {
             "accessibility_link",
             obs(home.has_matching_link(&ACCESSIBILITY_RE)),
         );
+        let non_union = is_non_union_domain(domain);
         put(
             "hindi_english_bilingual",
-            obs(home.has_hindi_english_bilingual(content_type)),
+            if non_union {
+                "not_applicable"
+            } else {
+                obs(home.has_hindi_english_bilingual(content_type))
+            },
         );
         put("stqc_cqw_badge", obs(home.has_stqc_cqw_badge()));
         put("no_legacy_plugins", obs(!home.has_legacy_plugin));
@@ -1649,11 +1708,11 @@ impl EvalState {
             self.checks
                 .insert("privacy_policy_link".into(), json!("observed"));
         }
-        if CITIZEN_CHARTER_RE.is_match(&sub.body) || sub.has_matching_link(&CITIZEN_CHARTER_RE) {
+        if sub.has_matching_link(&CITIZEN_CHARTER_RE) {
             self.checks
                 .insert("citizen_charter_link".into(), json!("observed"));
         }
-        if GRIEVANCE_RE.is_match(&sub.body) || sub.has_matching_link(&GRIEVANCE_RE) {
+        if sub.has_matching_link(&GRIEVANCE_RE) {
             self.checks
                 .insert("grievance_link".into(), json!("observed"));
         }
@@ -2289,7 +2348,8 @@ mod tests {
 
     #[test]
     fn hindi_english_bilingual_never_treats_marathi_devanagari_as_hindi() {
-        // Marathi Devanagari with lang="mr" and NO Hindi switcher -> bilingual_unicode observed, hindi_english_bilingual NOT observed!
+        // State portal (maharashtra.gov.in in NON_UNION_SUFFIXES): Official Languages Act 1963 is
+        // Union-only -> bilingual_unicode observed, hindi_english_bilingual not_applicable (F017).
         let html_mr = r#"
             <!doctype html><html lang="mr"><head><meta charset="utf-8"><title>Maharashtra Department Portal</title></head>
             <body><main>
@@ -2297,7 +2357,7 @@ mod tests {
                 <a href="/en/">English</a>
             </main></body></html>
         "#;
-        let res_mr = observe_html_pages(
+        let res_mr_state = observe_html_pages(
             "maharashtra.gov.in",
             &[(
                 "https://maharashtra.gov.in/".to_string(),
@@ -2305,8 +2365,27 @@ mod tests {
                 utf8_hdrs(),
             )],
         );
-        assert_eq!(res_mr["checks"]["bilingual_unicode"], "observed");
-        assert_eq!(res_mr["checks"]["hindi_english_bilingual"], "not_observed");
+        assert_eq!(res_mr_state["checks"]["bilingual_unicode"], "observed");
+        assert_eq!(
+            res_mr_state["checks"]["hindi_english_bilingual"],
+            "not_applicable"
+        );
+        assert!(validate_website_report(&res_mr_state).is_ok());
+
+        // Union portal with Marathi Devanagari (lang="mr") and NO Hindi switcher -> bilingual_unicode observed, hindi_english_bilingual NOT observed!
+        let res_mr_union = observe_html_pages(
+            "union-marathi.gov.in",
+            &[(
+                "https://union-marathi.gov.in/".to_string(),
+                html_mr.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(res_mr_union["checks"]["bilingual_unicode"], "observed");
+        assert_eq!(
+            res_mr_union["checks"]["hindi_english_bilingual"],
+            "not_observed"
+        );
 
         // Explicit Hindi switcher (hreflang="hi" or हिन्दी) -> observed!
         let html_hi = r#"
@@ -2649,5 +2728,149 @@ mod tests {
             check_sec("default-src 'self'", Some("DENY")),
             json!("observed")
         );
+    }
+
+    #[test]
+    fn f073_protocol_relative_external_links_checked_for_notice() {
+        let html_unmarked = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Portal</title></head>
+            <body><main>
+                <p>Official government portal providing public disclosures and statutory notices.</p>
+                <a href="//external.example.org/doc">External Document</a>
+            </main></body></html>
+        "#;
+        let res_unmarked = observe_html_pages(
+            "dept.gov.in",
+            &[(
+                "https://dept.gov.in/".to_string(),
+                html_unmarked.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(
+            res_unmarked["checks"]["external_link_notice"],
+            "not_observed"
+        );
+
+        let html_marked = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Portal</title></head>
+            <body><main>
+                <p>Official government portal providing public disclosures and statutory notices.</p>
+                <a href="//external.example.org/doc" title="External website opens in a new window">External Document</a>
+            </main></body></html>
+        "#;
+        let res_marked = observe_html_pages(
+            "dept.gov.in",
+            &[(
+                "https://dept.gov.in/".to_string(),
+                html_marked.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(res_marked["checks"]["external_link_notice"], "observed");
+    }
+
+    #[test]
+    fn f074_hidden_aria_labelledby_targets_and_labels_resolve() {
+        let html = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Citizen Portal</title></head>
+            <body><main>
+                <p>Official citizen portal for public service information and disclosures.</p>
+                <form>
+                    <span id="hidden-lbl" hidden>Search Keyword</span>
+                    <div style="display: none"><span id="css-hidden-lbl">Department Filter</span></div>
+                    <div style="visibility: hidden"><label for="q3">District Name</label></div>
+                    <input type="text" aria-labelledby="hidden-lbl" />
+                    <select aria-labelledby="css-hidden-lbl"><option>All</option></select>
+                    <input id="q3" type="text" />
+                </form>
+            </main></body></html>
+        "#;
+        let res = observe_html_pages(
+            "dept.gov.in",
+            &[(
+                "https://dept.gov.in/".to_string(),
+                html.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(res["checks"]["form_input_labels"], "observed");
+    }
+
+    #[test]
+    fn f075_acronyms_alone_do_not_trigger_bilingual_observed() {
+        // Hindi-only portal containing uppercase acronyms PDF/NIC/RTI -> NOT bilingual!
+        let html_hindi_acronyms = r#"
+            <!doctype html><html lang="hi"><head><meta charset="utf-8"><title>भारत सरकार पोर्टल</title></head>
+            <body><main>
+                <p>भारत सरकार का आधिकारिक सूचना पोर्टल। सभी नागरिक दस्तावेज़ PDF और RTI विवरण NIC द्वारा उपलब्ध हैं।</p>
+            </main></body></html>
+        "#;
+        let res_acr = observe_html_pages(
+            "union.gov.in",
+            &[(
+                "https://union.gov.in/".to_string(),
+                html_hindi_acronyms.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(res_acr["checks"]["bilingual_unicode"], "not_observed");
+        assert_eq!(res_acr["checks"]["hindi_english_bilingual"], "not_observed");
+
+        // Single stray Indic character on English page -> bilingual_unicode NOT observed
+        let html_stray_indic = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Union Ministry Portal</title></head>
+            <body><main>
+                <p>Government of India official public portal for citizen services. Symbol: क</p>
+            </main></body></html>
+        "#;
+        let res_stray = observe_html_pages(
+            "union.gov.in",
+            &[(
+                "https://union.gov.in/".to_string(),
+                html_stray_indic.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(res_stray["checks"]["bilingual_unicode"], "not_observed");
+    }
+
+    #[test]
+    fn f080_charter_and_grievance_require_anchor_links_not_plain_prose() {
+        let html_prose_only = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Department Portal</title></head>
+            <body><main>
+                <p>Our Citizen's Charter commitment covers Sevottam service standards and public grievance redressal via CPGRAMS.</p>
+                <a href="/contact/">Contact Us</a>
+            </main></body></html>
+        "#;
+        let res_prose = observe_html_pages(
+            "dept.gov.in",
+            &[(
+                "https://dept.gov.in/".to_string(),
+                html_prose_only.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(res_prose["checks"]["citizen_charter_link"], "not_observed");
+        assert_eq!(res_prose["checks"]["grievance_link"], "not_observed");
+
+        let html_links = r#"
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Department Portal</title></head>
+            <body><main>
+                <a href="/charter/">Citizen's Charter</a>
+                <a href="https://pgportal.gov.in/">Public Grievance (CPGRAMS)</a>
+            </main></body></html>
+        "#;
+        let res_links = observe_html_pages(
+            "dept.gov.in",
+            &[(
+                "https://dept.gov.in/".to_string(),
+                html_links.to_string(),
+                utf8_hdrs(),
+            )],
+        );
+        assert_eq!(res_links["checks"]["citizen_charter_link"], "observed");
+        assert_eq!(res_links["checks"]["grievance_link"], "observed");
     }
 }

@@ -192,8 +192,8 @@ export function extractNumericMetric(metrics: Record<string, unknown> | undefine
 }
 
 /** "FY2019-20" -> "2019-20". */
-export function plainFiscalYear(fy: string): string {
-  return fy.replace(/^FY\s*/i, '');
+export function plainFiscalYear(fy?: string | null): string {
+  return String(fy || '').replace(/^FY\s*/i, '');
 }
 
 /** Formats a numeric count, returning '—' when the measurement is absent or non-finite (D-90). */

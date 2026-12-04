@@ -154,12 +154,60 @@ impl UsageReport {
         self.validate()?;
 
         let parts = n as u64;
-        let split_opt = |opt: Option<u64>, idx: usize| -> Option<u64> {
-            opt.map(|val| {
-                let base = val / parts;
-                let extra = val % parts;
-                base + u64::from((idx as u64) < extra)
-            })
+        let split_u64 = |val: u64, idx: usize| -> u64 {
+            let base = val / parts;
+            let extra = val % parts;
+            base + u64::from((idx as u64) < extra)
+        };
+        let split_opt =
+            |opt: Option<u64>, idx: usize| -> Option<u64> { opt.map(|val| split_u64(val, idx)) };
+
+        const LAYER_INT_KEYS: &[&str] = &[
+            "input_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "cached_input_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "estimated_tokens",
+            "iterations",
+            "tool_calls",
+            "duration_seconds",
+        ];
+
+        let split_layers = |idx: usize| -> Option<Map<String, Value>> {
+            let layers = self.layers.as_ref()?;
+            let mut next_layers = Map::with_capacity(layers.len());
+            for (layer_key, layer_val) in layers {
+                if let Some(sub) = layer_val.as_object() {
+                    let mut next_sub = sub.clone();
+                    for &k in LAYER_INT_KEYS {
+                        if let Some(v) = sub.get(k) {
+                            let parsed = v.as_u64().or_else(|| parse_nonneg_int(v));
+                            if let Some(num_val) = parsed {
+                                next_sub.insert(
+                                    k.to_string(),
+                                    Value::Number(split_u64(num_val, idx).into()),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(cost) = sub.get("cost_usd").and_then(Value::as_f64) {
+                        if cost.is_finite() && cost >= 0.0 {
+                            if let Some(num) = serde_json::Number::from_f64(cost / (n as f64)) {
+                                next_sub.insert("cost_usd".into(), Value::Number(num));
+                            }
+                        }
+                    }
+                    if n > 1 {
+                        next_sub.insert("split_across".into(), Value::Number((n as u64).into()));
+                    }
+                    next_layers.insert(layer_key.clone(), Value::Object(next_sub));
+                } else {
+                    next_layers.insert(layer_key.clone(), layer_val.clone());
+                }
+            }
+            Some(next_layers)
         };
 
         let mut out = Vec::with_capacity(n);
@@ -180,7 +228,7 @@ impl UsageReport {
                 model: self.model.clone(),
                 source: self.source.clone(),
                 work_type: self.work_type.clone(),
-                layers: self.layers.clone(),
+                layers: split_layers(i),
             });
         }
         Ok(out)
@@ -608,6 +656,76 @@ mod tests {
         assert_eq!(parts[1].input_tokens, Some(3));
         assert_eq!(parts[2].input_tokens, Some(3));
         assert_eq!(parts[0].split_across, Some(3));
+    }
+
+    #[test]
+    fn split_proportionally_divides_nested_layers_without_nx_inflation() {
+        let raw = json!({
+            "layers": {
+                "agent": {
+                    "input_tokens": 1000,
+                    "output_tokens": 251,
+                    "cached_tokens": 300,
+                    "cached_input_tokens": 300,
+                    "cache_read_tokens": 200,
+                    "cache_write_tokens": 100,
+                    "estimated_tokens": 1500,
+                    "iterations": 7,
+                    "tool_calls": 11,
+                    "duration_seconds": 40,
+                    "cost_usd": 1.2,
+                    "provider": "openai",
+                    "model": "gpt-5"
+                },
+                "engine": {
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "duration_seconds": 4
+                }
+            }
+        });
+        let report: UsageReport = serde_json::from_value(raw).expect("parse layered report");
+        let parts = report.split(4).expect("split into 4");
+        assert_eq!(parts.len(), 4);
+
+        let mut total_tokens = 0u64;
+        let mut total_agent_in = 0u64;
+        let mut total_agent_out = 0u64;
+        let mut total_agent_cached = 0u64;
+        let mut total_agent_iter = 0u64;
+        let mut total_agent_tools = 0u64;
+        let mut total_agent_dur = 0u64;
+        let mut total_engine_in = 0u64;
+        let mut total_engine_out = 0u64;
+        let mut total_cost = 0.0f64;
+
+        for p in &parts {
+            let layered = p.to_layered_value();
+            total_tokens += tokens_used(&layered).expect("tokens_used");
+            total_agent_in += layered["agent"]["input_tokens"].as_u64().unwrap();
+            total_agent_out += layered["agent"]["output_tokens"].as_u64().unwrap();
+            total_agent_cached += layered["agent"]["cached_input_tokens"].as_u64().unwrap();
+            total_agent_iter += layered["agent"]["iterations"].as_u64().unwrap();
+            total_agent_tools += layered["agent"]["tool_calls"].as_u64().unwrap();
+            total_agent_dur += layered["agent"]["duration_seconds"].as_u64().unwrap();
+            total_engine_in += layered["engine"]["input_tokens"].as_u64().unwrap();
+            total_engine_out += layered["engine"]["output_tokens"].as_u64().unwrap();
+            total_cost += layered["agent"]["cost_usd"].as_f64().unwrap();
+            assert_eq!(layered["agent"]["split_across"], json!(4));
+            assert_eq!(layered["agent"]["provider"], json!("openai"));
+            assert_eq!(layered["agent"]["model"], json!("gpt-5"));
+        }
+
+        assert_eq!(total_agent_in, 1000);
+        assert_eq!(total_agent_out, 251);
+        assert_eq!(total_agent_cached, 300);
+        assert_eq!(total_agent_iter, 7);
+        assert_eq!(total_agent_tools, 11);
+        assert_eq!(total_agent_dur, 40);
+        assert_eq!(total_engine_in, 10);
+        assert_eq!(total_engine_out, 5);
+        assert_eq!(total_tokens, 1000 + 251 + 300 + 10 + 5);
+        assert!((total_cost - 1.2).abs() < 1e-9);
     }
 
     #[test]

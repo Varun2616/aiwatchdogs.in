@@ -15,7 +15,7 @@ use crate::desk::{
     ClaimParams, DeskService, EditorialCorrectionParams, FindingListParams, MAX_TASK_PAGE,
 };
 use crate::feed::{feed_entries, graveyard_feed_entries, render_atom, FeedEntry};
-use crate::protocol::{protocol_headers, protocol_router};
+use crate::protocol::{protocol_error_response, protocol_headers, protocol_router};
 use crate::releases;
 use crate::templates::{
     render_api_catalog, render_enlist_txt, render_join_sh, render_join_txt, render_llms_txt,
@@ -56,6 +56,7 @@ use std::sync::{Arc, OnceLock};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
 
@@ -95,7 +96,7 @@ const STATIC_FILE_CACHE: &str =
     "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400";
 const UNHASHED_TEXT_CACHE: &str = "public, max-age=0, s-maxage=86400, must-revalidate";
 
-const MIN_OFFICIAL_CLI_VERSION: (u32, u32) = (0, 10);
+pub(crate) const MIN_OFFICIAL_CLI_VERSION: (u32, u32) = (1, 1);
 
 const MCP_DISABLED_DETAIL: &str = "Streamable HTTP MCP is disabled on serverless deployments; \
 use /llms.txt, .md pages, or cached /api/* endpoints.";
@@ -247,7 +248,7 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
     bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
-fn require_current_cli(headers: &HeaderMap) -> Result<(), HubError> {
+pub(crate) fn require_current_cli(headers: &HeaderMap) -> Result<(), HubError> {
     let ua = header_str(headers, "user-agent").unwrap_or("");
     if let Some(caps) = official_cli_ua_re().captures(ua) {
         let major: u32 = caps
@@ -260,7 +261,7 @@ fn require_current_cli(headers: &HeaderMap) -> Result<(), HubError> {
             .unwrap_or(0);
         if (major, minor) < MIN_OFFICIAL_CLI_VERSION {
             return Err(HubError::upgrade_required(
-                "This aiwatchdogs CLI build is out of date for the current projects. Run the join command from /join.txt again and retry.",
+                "This aiwatchdogs CLI build is out of date for the current projects. Run the non-interactive upgrade command in /join.txt (or upgrade aiwatchdogs-cli to >= 1.1) and retry.",
                 format!(
                     "aiwatchdogs-cli/{}.{}",
                     MIN_OFFICIAL_CLI_VERSION.0, MIN_OFFICIAL_CLI_VERSION.1
@@ -269,6 +270,20 @@ fn require_current_cli(headers: &HeaderMap) -> Result<(), HubError> {
         }
     }
     Ok(())
+}
+
+async fn enforce_current_cli_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/api/") {
+        if let Err(err) = require_current_cli(req.headers()) {
+            return err.into_response();
+        }
+    } else if path.starts_with("/v1/") {
+        if let Err(err) = require_current_cli(req.headers()) {
+            return protocol_error_response(err);
+        }
+    }
+    next.run(req).await
 }
 
 fn desk_rate_limit_int(env_name: &str, default: i64) -> i64 {
@@ -1486,8 +1501,10 @@ async fn api_findings(
     Query(q): Query<FindingsQuery>,
 ) -> Result<Response, HubError> {
     if let Some(ref day) = q.date {
-        if !date_re().is_match(day) {
-            return Err(HubError::unprocessable("date must match YYYY-MM-DD."));
+        if !date_re().is_match(day) || chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() {
+            return Err(HubError::unprocessable(
+                "date must be a valid calendar date matching YYYY-MM-DD.",
+            ));
         }
     }
     if let Some(ref s) = q.search {
@@ -1984,10 +2001,7 @@ fn stream_ledger_csv_response(desk: &DeskService) -> Response {
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static(r#"attachment; filename="aiwatchdogs-treasury-ledger.csv""#),
     );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(DETAIL_READ_CACHE),
-    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     (StatusCode::OK, h, Body::from_stream(stream)).into_response()
 }
 
@@ -2456,27 +2470,26 @@ async fn api_desk_next(
         .map(ToString::to_string)
         .or(body.request_id);
 
-    let claimed = state
-        .desk
-        .claim_next_task(ClaimParams {
-            token: tok.map(ToString::to_string),
-            handle: body.handle,
-            mode: body.mode,
-            preferred_mission: body.preferred_mission,
-            max_estimated_tokens: body.max_estimated_tokens,
-            website_observations: body.website_observations,
-            document_reading: body.document_reading,
-            swarm_tasks: body.swarm_tasks,
-            task_id: body.task_id,
-            request_id: req_id,
-            supported_methodologies: body.supported_methodologies,
-            methodology_rulesets: body.methodology_rulesets,
-            max_concurrent_leases: None,
-            allowed_task_types: None,
-            review_type_filter: None,
-            difficulties: None,
-        })
-        .await?;
+    let claim_params = ClaimParams {
+        token: tok.map(ToString::to_string),
+        handle: body.handle,
+        mode: body.mode,
+        preferred_mission: body.preferred_mission,
+        max_estimated_tokens: body.max_estimated_tokens,
+        website_observations: body.website_observations,
+        document_reading: body.document_reading,
+        swarm_tasks: body.swarm_tasks,
+        task_id: body.task_id,
+        request_id: req_id,
+        supported_methodologies: body.supported_methodologies,
+        methodology_rulesets: body.methodology_rulesets,
+        max_concurrent_leases: None,
+        allowed_task_types: None,
+        review_type_filter: None,
+        difficulties: None,
+    };
+
+    let claimed = state.desk.claim_next_task(claim_params.clone()).await?;
 
     match claimed {
         None => {
@@ -2484,7 +2497,10 @@ async fn api_desk_next(
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             h.insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
             if !body.document_reading && !body.swarm_tasks {
-                let open_ai = state.desk.count_open_ai_tasks(tok).await;
+                let open_ai = state
+                    .desk
+                    .count_open_ai_tasks_for_claim(&claim_params, &Default::default())
+                    .await;
                 if let Ok(hv) = HeaderValue::from_str(&open_ai.to_string()) {
                     h.insert(HeaderName::from_static("x-aiw-open-ai-tasks"), hv);
                 }
@@ -2647,6 +2663,10 @@ struct EditorialCorrectionRequest {
     #[serde(default)]
     details: String,
     source_evidence_url: Option<String>,
+    #[serde(default)]
+    secondary_evidence_url: Option<String>,
+    #[serde(default)]
+    evidence_urls: Option<Vec<String>>,
     #[serde(default = "default_editorial_reviewer")]
     reviewed_by: String,
     rti_editorial_notice: Option<String>,
@@ -2689,6 +2709,8 @@ async fn api_admin_finding_correction(
                 summary: body.summary,
                 details: body.details,
                 source_evidence_url: body.source_evidence_url,
+                secondary_evidence_url: body.secondary_evidence_url,
+                evidence_urls: body.evidence_urls,
                 reviewed_by: body.reviewed_by,
                 rti_editorial_notice: body.rti_editorial_notice,
                 clear_quarantine: body.clear_quarantine,
@@ -2784,22 +2806,43 @@ async fn sitemap_xml(
                 .collect()
         })
         .unwrap_or_default();
-    let findings_val = state
-        .desk
-        .list_findings(&FindingListParams {
-            limit: 100,
-            ..Default::default()
-        })
-        .await?;
-    let finding_ids: Vec<String> = findings_val
-        .get("findings")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|f| f.get("id").and_then(Value::as_str).map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut finding_ids: Vec<String> = Vec::new();
+    let mut offset: usize = 0;
+    while finding_ids.len() < 500 {
+        let findings_val = state
+            .desk
+            .list_findings(&FindingListParams {
+                limit: 100,
+                offset,
+                ..Default::default()
+            })
+            .await?;
+        let page_items = findings_val
+            .get("findings")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if page_items.is_empty() {
+            break;
+        }
+        let page_len = page_items.len();
+        for f in page_items {
+            if finding_ids.len() >= 500 {
+                break;
+            }
+            if let Some(id) = f.get("id").and_then(Value::as_str) {
+                finding_ids.push(id.to_string());
+            }
+        }
+        let has_more = findings_val
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(page_len >= 100);
+        if !has_more || page_len < 100 {
+            break;
+        }
+        offset += page_len;
+    }
     let xml = render_sitemap_xml(&base, &slugs, &finding_ids);
     let mut h = HeaderMap::new();
     h.insert(
@@ -3721,6 +3764,18 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
 }
 
 /// Build the complete Axum `Router` with all routes, protocol router, and security middlewares.
+fn panic_json_response(_err: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "error": "internal_error",
+            "detail": "Unexpected internal hub error."
+        })),
+    )
+        .into_response()
+}
+
 pub fn build_router(state: HubState) -> Router {
     let api_and_public = Router::new()
         // Health & Atom feeds
@@ -3873,13 +3928,15 @@ pub fn build_router(state: HubState) -> Router {
         .fallback(spa_fallback);
 
     // Middleware layering (inner -> outer):
-    // ReadOnly -> MaxBodySize -> CORS -> SecurityHeaders
+    // CliVersion -> ReadOnly -> MaxBodySize -> CatchPanic -> CORS -> SecurityHeaders
     api_and_public
+        .layer(middleware::from_fn(enforce_current_cli_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             read_only_middleware,
         ))
         .layer(middleware::from_fn(max_body_size_middleware))
+        .layer(CatchPanicLayer::custom(panic_json_response))
         .layer(build_cors_layer())
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
@@ -4590,5 +4647,41 @@ mod tests {
                 .expect("note");
         assert_eq!(r1.notes.as_deref(), Some("PDF unreadable"));
         assert_eq!(r2.notes.as_deref(), Some("PDF unreadable"));
+    }
+
+    #[tokio::test]
+    async fn fp1_catch_panic_layer_returns_json_500_with_security_headers() {
+        let panicky = Router::new()
+            .route(
+                "/api/panic-probe",
+                get(|| async {
+                    panic!("simulated unhandled panic");
+                    #[allow(unreachable_code)]
+                    StatusCode::OK.into_response()
+                }),
+            )
+            .layer(CatchPanicLayer::custom(panic_json_response))
+            .layer(middleware::from_fn(security_headers_middleware));
+
+        let req = Request::builder()
+            .uri("/api/panic-probe")
+            .body(Body::empty())
+            .expect("req");
+        let (st, hdrs, bytes) = oneshot_req(&panicky, req).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        let body: Value = serde_json::from_slice(&bytes).expect("json 500 body");
+        assert_eq!(body["error"], json!("internal_error"));
+        assert_eq!(body["detail"], json!("Unexpected internal hub error."));
+        assert_eq!(
+            hdrs.get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            hdrs.get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert!(hdrs.contains_key("content-security-policy"));
     }
 }

@@ -68,6 +68,7 @@ mod leases;
 mod reads;
 mod submit;
 mod treasury;
+mod visuals;
 
 #[cfg(test)]
 mod tests;
@@ -130,7 +131,7 @@ pub struct FindingListParams {
     pub day: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EditorialCorrectionParams {
     pub correction_type: String,
     pub new_status: String,
@@ -138,6 +139,8 @@ pub struct EditorialCorrectionParams {
     pub summary: String,
     pub details: String,
     pub source_evidence_url: Option<String>,
+    pub secondary_evidence_url: Option<String>,
+    pub evidence_urls: Option<Vec<String>>,
     pub reviewed_by: String,
     pub rti_editorial_notice: Option<String>,
     pub clear_quarantine: bool,

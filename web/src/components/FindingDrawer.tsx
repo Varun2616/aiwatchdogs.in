@@ -73,7 +73,7 @@ interface FindingDrawerProps {
   onRtiCreated?: () => void;
 }
 
-function renderCheckBadge(label: string, state: VerificationCheckState) {
+function renderCheckBadge(label: string, state: VerificationCheckState | undefined) {
   const isPass = state === 'pass';
   const isFail = state === 'fail';
   const color = isPass
@@ -417,7 +417,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const confirmCount =
     finding?.reproduction_summary?.computational_confirm_count ??
     finding?.confirm_count ??
-    finding?.verifications?.filter((v) => v.verdict === 'confirm').length ??
+    finding?.verifications?.filter((v) => v.verdict === 'confirm' && !v.stale).length ??
     0;
   const editorialReviewCount =
     finding?.reproduction_summary?.editorial_review_count ??
@@ -425,6 +425,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     0;
   const requiredQuorum =
     finding?.reproduction_summary?.required_quorum ?? finding?.required_quorum ?? 3;
+  const isCorrectedPendingQuorum = Boolean(
+    finding &&
+      finding.status === 'corrected' &&
+      (Boolean(finding.quorum_stale) ||
+        Boolean(finding.reproduction_summary?.quorum_stale) ||
+        confirmCount < requiredQuorum),
+  );
   const methodMeta = finding ? METHODOLOGY_DESCRIPTIONS[finding.methodology_code] : null;
   const isQuarantined = Boolean(finding?.quarantined || finding?.status === 'quarantined');
   const hasEditorialNotice = Boolean(
@@ -507,11 +514,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       : p8Record?.estimatedExposureInr != null && p8Record.estimatedExposureInr > 0
         ? p8Record.estimatedExposureInr
         : null;
-  const p8PromiseCit = finding?.citations.find((c) => {
+  const p8PromiseCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return r === 'original_promise' || r === 'promise_document';
   });
-  const p8WalkbackCit = finding?.citations.find((c) => {
+  const p8WalkbackCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return r === 'subsequent_walkback' || r === 'walkback_document';
   });
@@ -550,11 +557,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   const p9CandidatesCompact = p9Record
     ? formatCandidateCountCompact(p9Record.affectedCandidatesCount)
     : null;
-  const p9ScheduleCit = finding?.citations.find((c) => {
+  const p9ScheduleCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return r === 'original_schedule' || r === 'schedule_document';
   });
-  const p9OutcomeCit = finding?.citations.find((c) => {
+  const p9OutcomeCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return r === 'conduct_outcome' || r === 'outcome_document';
   });
@@ -590,11 +597,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
       : finding && finding.monetary_exposure_inr != null && finding.monetary_exposure_inr > 0
         ? finding.monetary_exposure_inr
         : null;
-  const p10OrderCit = finding?.citations.find((c) => {
+  const p10OrderCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return r === 'acquittal_and_custody_order' || r === 'acquittal_order_document';
   });
-  const p10ContemptCit = finding?.citations.find((c) => {
+  const p10ContemptCit = finding?.citations?.find((c) => {
     const r = (c.role || '').toLowerCase();
     return (
       r === 'contempt_and_release_outcome' ||
@@ -613,7 +620,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
 
   const drawerMetric = finding ? resolveFindingDrawerMetric(finding) : null;
   const displayMetricEntries = finding
-    ? Object.entries(finding.anomaly_metrics).filter(
+    ? Object.entries(finding.anomaly_metrics ?? {}).filter(
         ([k]) =>
           !(
             (p6Record && (k === 'original_promise' || k === 'followup_answer')) ||
@@ -850,7 +857,13 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         <div className="font-mono tabular" style={{ fontSize: 14, marginTop: 3 }}>
                           <span className={`sev-${finding.severity}`}>{finding.severity.toUpperCase()}</span>
                           {', '}
-                          <strong>{confirmCount}/{requiredQuorum}</strong>
+                          {isCorrectedPendingQuorum ? (
+                            <span>
+                              Editorially corrected · <strong>{confirmCount}/{requiredQuorum}</strong> peer re-checks
+                            </span>
+                          ) : (
+                            <strong>{confirmCount}/{requiredQuorum}</strong>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -2530,12 +2543,12 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       )}
                     </dl>
 
-                    {finding.citations.length > 0 && (
+                    {(finding.citations?.length ?? 0) > 0 && (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 14 }}>
                         <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink-2)' }}>
                           Pinpoint Citations ({finding.citations.length})
                         </div>
-                        {finding.citations.map((cit, i) => {
+                        {(finding.citations ?? []).map((cit, i) => {
                           const citHref = citationHref(cit, finding.artifact_sha256);
                           const directSourceHref = safeExternalUrl(cit.source_url);
                           const showSeparateSourceLink = Boolean(
@@ -2638,7 +2651,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       wrongdoing. Before drawing conclusions, verify these plausible lawful explanations:
                     </p>
                     <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, color: 'var(--ink-2)', display: 'flex', flexDirection: 'column', gap: 5 }}>
-                      {(finding.benign_explanations.length > 0
+                      {((finding.benign_explanations?.length ?? 0) > 0
                         ? finding.benign_explanations
                         : ['Lawful statutory exception or competent authority waiver may exist on the official file.']
                       ).map((exp, idx) => (
@@ -2686,12 +2699,21 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         </div>
                       </div>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        <span className={confirmCount >= requiredQuorum ? 'badge badge-verified' : 'badge badge-review'}>
-                          <ShieldCheck size={12} />
-                          <span>
-                            Computational: {confirmCount}/{requiredQuorum}
+                        {isCorrectedPendingQuorum ? (
+                          <span className="badge badge-review">
+                            <History size={12} />
+                            <span>
+                              Editorially corrected · {confirmCount}/{requiredQuorum} peer re-checks
+                            </span>
                           </span>
-                        </span>
+                        ) : (
+                          <span className={confirmCount >= requiredQuorum ? 'badge badge-verified' : 'badge badge-review'}>
+                            <ShieldCheck size={12} />
+                            <span>
+                              Computational: {confirmCount}/{requiredQuorum}
+                            </span>
+                          </span>
+                        )}
                         <span className={editorialReviewCount > 0 ? 'badge badge-rti' : 'badge badge-cleared'}>
                           Editorial reviews: {editorialReviewCount}
                         </span>
@@ -2703,6 +2725,10 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         {finding.verifications.map((v, i) => {
                           const reviewKind = formatReviewKindLabel(v.review_kind);
                           const verdictTag = getVerdictTag(v.verdict);
+                          const verifierHandle =
+                            v.verifier_handle ||
+                            (v as { agent_handle?: string }).agent_handle ||
+                            'peer-node';
                           return (
                             <div
                               key={v.id ?? i}
@@ -2725,12 +2751,12 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               >
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                                   <Link
-                                    to={`/a/${encodeURIComponent(v.verifier_handle)}`}
+                                    to={`/a/${encodeURIComponent(verifierHandle)}`}
                                     onClick={handleInternalLinkClick}
                                     className="font-mono"
                                     style={{ fontSize: 13, fontWeight: 600, color: 'var(--ep-contrib-fg)' }}
                                   >
-                                    @{v.verifier_handle}
+                                    @{verifierHandle}
                                   </Link>
                                   <span className={reviewKind.isEditorial ? 'badge badge-rti' : 'badge badge-work'}>
                                     {reviewKind.label}
@@ -2746,6 +2772,14 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                                   <span className={verdictTag.badgeClass} title={verdictTag.description}>
                                     {verdictTag.label}
                                   </span>
+                                  {v.stale && (
+                                    <span
+                                      className="badge badge-cleared"
+                                      title="This review verified figures prior to an editorial correction and has been superseded."
+                                    >
+                                      Pre-correction review (superseded)
+                                    </span>
+                                  )}
                                   <span className="font-mono tabular" style={{ fontSize: 12, color: 'var(--ink-3)' }}>
                                     {v.confidence != null
                                       ? `${Math.round(v.confidence * 100)}% conf`
@@ -2755,10 +2789,10 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                               </div>
 
                               <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 12, marginBottom: v.notes ? 6 : 0 }}>
-                                {renderCheckBadge('Bytes Digest', v.checks.provenance_ok)}
-                                {renderCheckBadge('Deterministic Reproduction', v.checks.math_reproduced)}
-                                {renderCheckBadge('Metric Tolerance', v.checks.rule_valid)}
-                                {renderCheckBadge('Neutrality & PII', v.checks.legal_pii_ok)}
+                                {renderCheckBadge('Bytes Digest', v.checks?.provenance_ok)}
+                                {renderCheckBadge('Deterministic Reproduction', v.checks?.math_reproduced)}
+                                {renderCheckBadge('Metric Tolerance', v.checks?.rule_valid)}
+                                {renderCheckBadge('Neutrality & PII', v.checks?.legal_pii_ok)}
                               </div>
 
                               {v.notes && (

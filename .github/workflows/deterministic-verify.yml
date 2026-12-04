@@ -116,6 +116,40 @@ jobs:
           fi
           cargo run --release --locked --bin aiwatchdogs -- reproduce "${ARGS[@]}" --json-out release-verification-live.json | tee reproduce-live.log
           test -s release-verification-live.json
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          report = json.load(open("release-verification-live.json", encoding="utf-8"))
+          executed = int(report.get("executed_live_tasks") or 0)
+          proj = os.environ.get("INPUT_PROJECT", "").strip()
+          eligible_methods = {
+              "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8",
+              "P1", "UB1", "OR1", "P5", "P6", "P7", "P8", "P9", "P10",
+          }
+          require_live = True
+          if proj:
+              pfile = Path("projects") / f"{proj}.json"
+              if pfile.exists():
+                  pdata = json.loads(pfile.read_text(encoding="utf-8"))
+                  mcode = str(pdata.get("methodology_code") or "").strip().upper()
+                  task_methods = {
+                      str(t.get("methodology_code") or mcode).strip().upper()
+                      for t in (pdata.get("tasks") or [])
+                      if isinstance(t, dict)
+                  }
+                  if not (mcode in eligible_methods or (task_methods & eligible_methods)):
+                      require_live = False
+          if require_live and executed <= 0:
+              print(
+                  f"ERROR: expected executed_live_tasks > 0 in release-verification-live.json, got {executed}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Live pinned-dataset check OK: executed_live_tasks={executed} (required={require_live})")
+          PY
           rm -f reproduce-live.log
           cat release-verification-live.json
 

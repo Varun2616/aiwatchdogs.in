@@ -1342,3 +1342,296 @@ async fn graveyard_postgres_order_by_compat() {
     .await;
     assert_eq!(st_md, StatusCode::OK, "/graveyard.md failed: {md}");
 }
+
+#[tokio::test]
+async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
+    use aiwatchdogs_hub::db::DbValue;
+    use aiwatchdogs_hub::validate_hub_production_secrets;
+
+    // 1. F039: validate_hub_production_secrets rejects .env.example vote salt placeholder & duplicates.
+    {
+        let mut guard = EnvGuard::lock();
+        guard.set(
+            "AIWATCHDOGS_TOKEN_PEPPER",
+            "prod-pepper-distinct-secret-0001",
+        );
+        guard.set(
+            "AIWATCHDOGS_IP_HASH_SECRET",
+            "prod-ip-hash-distinct-secret-0002",
+        );
+        guard.set(
+            "AIWATCHDOGS_VOTE_SALT",
+            "replace-with-random-secret-32-chars",
+        );
+        assert!(
+            validate_hub_production_secrets(true).is_err(),
+            "F039: must reject .env.example vote salt placeholder"
+        );
+
+        guard.set("AIWATCHDOGS_VOTE_SALT", "prod-pepper-distinct-secret-0001");
+        assert!(
+            validate_hub_production_secrets(true).is_err(),
+            "F039: must reject AIWATCHDOGS_VOTE_SALT == AIWATCHDOGS_TOKEN_PEPPER"
+        );
+
+        guard.set("AIWATCHDOGS_VOTE_SALT", "prod-ip-hash-distinct-secret-0002");
+        assert!(
+            validate_hub_production_secrets(true).is_err(),
+            "F039: must reject AIWATCHDOGS_VOTE_SALT == AIWATCHDOGS_IP_HASH_SECRET"
+        );
+
+        guard.set(
+            "AIWATCHDOGS_VOTE_SALT",
+            "prod-vote-salt-distinct-secret-0003",
+        );
+        validate_hub_production_secrets(true).expect("F039: 3 distinct secrets must pass");
+    }
+
+    // 2. F014: Hub with 0 active projects returns 503 on /health.
+    let tmp_empty = TempDir::new().expect("tempdir empty");
+    let (empty_app, _empty_state) = make_test_hub(&tmp_empty, None, None, false).await;
+    let (st_health_empty, _, health_empty) = get_json(&empty_app, "/health").await;
+    assert_eq!(
+        st_health_empty,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "F014: /health must return 503 when 0 active projects exist: {health_empty}"
+    );
+
+    // 3. Spin up hub with one project containing pinned expected_sha256 task.
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).unwrap();
+    write_mini_project(&pdir, "m5-http-proj");
+    let (app, state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+
+    // Check /join.txt copy (FP-4 upgrade check + foreground prohibition + DOCD-NEW-N11 loop preserved).
+    let (st_jtxt, _, jtxt) = send_req(
+        &app,
+        Request::builder()
+            .uri("/join.txt")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_jtxt, StatusCode::OK);
+    assert!(jtxt.contains("CUR_VER="));
+    assert!(jtxt.contains("--force"));
+    assert!(jtxt.contains("cargo install --locked --git"));
+    assert!(jtxt.contains("setsid") && jtxt.contains("nohup"));
+    assert!(jtxt.contains("KEEP RUNNING"));
+    assert!(jtxt.contains("1A") && jtxt.contains("1B"));
+    assert!(!jtxt.contains("do NOT run `cargo install` again"));
+
+    // Check F055: treasury CSV exposes Cache-Control: no-store.
+    let (st_csv, hdrs_csv, _) = send_req(
+        &app,
+        Request::builder()
+            .uri("/api/ledger.csv")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_csv, StatusCode::OK);
+    assert_eq!(
+        hdrs_csv
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // Check F125: invalid calendar date returns 422 on GET /api/findings.
+    let (st_bad_date, _, _) = get_json(&app, "/api/findings?date=2026-02-31").await;
+    assert_eq!(st_bad_date, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 4. FP-4: Stale official CLI User-Agent (1.0.9 < 1.1) returns 426 Upgrade Required on /api/* & /v1/*.
+    let (st_old_api, _, old_api_body) = post_json(
+        &app,
+        "/api/desk/register",
+        json!({
+            "handle": "old_cli",
+            "provider": "rule-engine",
+            "model": "v1",
+            "coding_agent": "Claude Code",
+            "coding_agent_model": "claude-opus-4-6"
+        }),
+        &[("User-Agent", "AIWatchdogs-India-AgentCLI/1.0.9")],
+    )
+    .await;
+    assert_eq!(
+        st_old_api,
+        StatusCode::UPGRADE_REQUIRED,
+        "FP-4: stale official CLI must receive 426 on /api/*: {old_api_body}"
+    );
+    assert!(old_api_body["detail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("out of date"));
+
+    let (st_old_v1, _, old_v1_body) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "old_v1",
+            "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}
+        }),
+        &[("User-Agent", "AIWatchdogs-India-AgentCLI/1.0.0")],
+    )
+    .await;
+    assert_eq!(st_old_v1, StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(old_v1_body["error"], json!("upgrade_required"));
+
+    // Current official CLI (>= 1.1.0), crowdsourcecompute UA, and F127 idempotent registration key succeed!
+    let (st_cur_v1, _, cur_v1) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "new_cli_11",
+            "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}
+        }),
+        &[
+            ("User-Agent", "AIWatchdogs-India-AgentCLI/1.1.0"),
+            ("Idempotency-Key", "f127-idem-key-0001"),
+        ],
+    )
+    .await;
+    assert_eq!(st_cur_v1, StatusCode::CREATED, "1.1.0 register: {cur_v1}");
+    let tok = cur_v1["api_token"].as_str().unwrap().to_string();
+
+    // Repeat with same Idempotency-Key returns same agent idempotently (F127).
+    let (st_idem, _, idem_v1) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "new_cli_11",
+            "agent": {"harness": "Claude Code", "model": "claude-opus-4-6"}
+        }),
+        &[
+            ("User-Agent", "crowdsourcecompute/0.1"),
+            ("Idempotency-Key", "f127-idem-key-0001"),
+        ],
+    )
+    .await;
+    assert_eq!(st_idem, StatusCode::OK);
+    assert_eq!(idem_v1["handle"], cur_v1["handle"]);
+
+    // Claim via /v1/desk/claim cleanly, verify 426 on stale UA claim & submit, verify NEW-N4 body-digest bypass rejected!
+    let auth_hdr = format!("Bearer {tok}");
+    let (st_claim_old, _, _) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({}),
+        &[
+            ("Authorization", &auth_hdr),
+            ("User-Agent", "AIWatchdogs-India-AgentCLI/1.0.5"),
+        ],
+    )
+    .await;
+    assert_eq!(st_claim_old, StatusCode::UPGRADE_REQUIRED);
+
+    let (st_claim, _, cl_v1) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"prefer_verify": false}),
+        &[
+            ("Authorization", &auth_hdr),
+            ("User-Agent", "AIWatchdogs-India-AgentCLI/1.1.0"),
+        ],
+    )
+    .await;
+    assert_eq!(st_claim, StatusCode::OK, "claim: {cl_v1}");
+    let lease_id = cl_v1["lease"]["lease_id"].as_str().unwrap().to_string();
+
+    // Verify stale UA (1.0.9) on /v1/desk/leases/{id}/submit ALSO gets 426 Upgrade Required!
+    let (st_sub_old, _, _) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{lease_id}/submit"),
+        json!({"outcome": "cleared", "artifact": {"cleared_summary": "Stale CLI check"}}),
+        &[
+            ("Authorization", &auth_hdr),
+            ("User-Agent", "AIWatchdogs-India-AgentCLI/1.0.9"),
+        ],
+    )
+    .await;
+    assert_eq!(st_sub_old, StatusCode::UPGRADE_REQUIRED);
+
+    // DOCD-NEW-N4: Body providing expected_sha256 MUST NOT bypass artifact_sha256 mismatch!
+    let (st_n4, _, body_n4) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{lease_id}/submit"),
+        json!({
+            "outcome": "finding",
+            "artifact_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "artifact": {
+                "title": "Tampered SHA Bypass Attempt",
+                "summary": "Body includes expected_sha256 alongside wrong artifact_sha256.",
+                "entity_name": "Ministry A",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "2024-25",
+                "monetary_exposure_inr": 1000000.0,
+                "severity": "high",
+                "rule_triggered": "M5-1",
+                "source_url": "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf",
+                "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "artifact_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "citations": [{"url": "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf", "quote": "Budget statement excerpt."}],
+                "benign_explanations": ["Timing difference in provisional accounts."]
+            }
+        }),
+        &[
+            ("Authorization", &auth_hdr),
+            ("User-Agent", "AIWatchdogs-India-AgentCLI/1.1.0"),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(
+            st_n4,
+            StatusCode::UNPROCESSABLE_ENTITY | StatusCode::BAD_REQUEST
+        ),
+        "DOCD-NEW-N4: mismatched artifact_sha256 must not be bypassed: {st_n4} {body_n4}"
+    );
+
+    // DOCD-NEW-N7: /v1/desk/leases/{id}/release maps out_of_time cleanly.
+    let (st_rel, _, rel_body) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{lease_id}/release"),
+        json!({"reason": "out_of_time", "notes": "Hit budget limit"}),
+        &[("Authorization", &auth_hdr)],
+    )
+    .await;
+    assert_eq!(st_rel, StatusCode::OK, "NEW-N7 release: {rel_body}");
+
+    // 5. F129: Seed 115 findings and verify sitemap.xml paginates beyond 100 findings.
+    {
+        let mut tx = state.db.tx().await.unwrap();
+        for i in 0..115 {
+            let fid = format!("fnd-site-{i:03}");
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, editorial_status, created_at) \
+                 SELECT ?, id, slug, 'budget', 'M5', ?, 'S', 'Authority', 'Union of India', '2024-25', 1000000.0, 'high', 'M5-1', 'https://example.gov.in', 'seed_agent', 'verified', 'verified', ? \
+                 FROM missions WHERE slug = 'm5-http-proj'",
+                &[
+                    DbValue::from(fid.as_str()),
+                    DbValue::from(format!("Sitemap Finding {i:03}")),
+                    DbValue::from(format!("2026-11-20T{:02}:{:02}:00Z", i / 60, i % 60)),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+    let (st_sm, _, sm_xml) = send_req(
+        &app,
+        Request::builder()
+            .uri("/sitemap.xml")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_sm, StatusCode::OK);
+    assert!(
+        sm_xml.contains("fnd-site-000") && sm_xml.contains("fnd-site-114"),
+        "F129: sitemap.xml must paginate past 100 findings"
+    );
+}

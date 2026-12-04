@@ -5,9 +5,9 @@
 //! built directly on `aiwatchdogs-core`, `aiwatchdogs-connectors`, `aiwatchdogs-projects`,
 //! `aiwatchdogs-engines`, `aiwatchdogs-hub`, and `crowdsourcecompute`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,20 +23,23 @@ use tracing_subscriber::EnvFilter;
 use url::Url;
 
 use aiwatchdogs_cli::config::{
-    clean_handle, find_saved_config_and_path, list_saved_handles, mask_token, normalize_hub_origin,
-    resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts, AgentConfig,
-    DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL, DEFAULT_PAID_MAX_TASKS, ENV_HANDLE, ENV_HUB_URL,
+    clean_handle, find_saved_config_and_path, get_config_path_for_hub, list_saved_handles,
+    mask_token, normalize_hub_origin, resolve_env_api_token, resolve_reusable_token,
+    validate_hub_url_opts, AgentConfig, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL,
+    DEFAULT_PAID_MAX_TASKS, ENV_HANDLE, ENV_HUB_URL,
 };
 use aiwatchdogs_cli::identity::{detect_github_handle, fallback_handle, sanitize_handle};
 use aiwatchdogs_cli::protocol_exec::{
     atomic_write_json_no_follow, read_bounded_json_object, run_protocol_exec, ProtocolExecArgs,
     MAX_PROTOCOL_UNIT_BYTES,
 };
-use aiwatchdogs_cli::providers::{is_paid_provider, resolve_provider_config, RULE_ENGINE_PROVIDER};
+use aiwatchdogs_cli::providers::{
+    is_paid_provider, try_resolve_provider_config, RULE_ENGINE_PROVIDER,
+};
 use aiwatchdogs_cli::reading::{
-    build_coding_agent_reading_bundle, build_coding_agent_swarm_bundle,
-    extract_pdf_pages_for_reading, extract_records_to_reading_pages, render_pdf_pages_to_pngs,
-    resolve_writable_bundle_target, write_bundle_safely, MAX_SCAN_RENDER_PAGES,
+    build_coding_agent_reading_bundle_with_meta, build_coding_agent_swarm_bundle_with_meta,
+    extract_records_to_reading_pages, render_pdf_pages_to_pngs, resolve_writable_bundle_target,
+    write_bundle_safely, ReadingPagesOutput, MAX_SCAN_RENDER_PAGES,
 };
 use aiwatchdogs_cli::reconcile::{run_reconcile_command, ReconcileOptions};
 use aiwatchdogs_cli::runner::{
@@ -54,7 +57,10 @@ use aiwatchdogs_core::coding_agents::{
     normalize_coding_agent_model,
 };
 use aiwatchdogs_core::rti::{format_inr, generate_rti_draft};
-use aiwatchdogs_core::safety::{compute_sha256, scrub_pii};
+use aiwatchdogs_core::safety::{
+    compute_sha256, contains_pii_in_value, scan_forbidden_terms, scrub_pii,
+};
+use aiwatchdogs_engines::gigw_matrix::validate_website_report;
 use aiwatchdogs_engines::reading_verifier::verify_document_extraction;
 use aiwatchdogs_engines::registry::{is_supported_methodology, list_engines, run_engine};
 use aiwatchdogs_engines::reproduce_suite::run_reproduce_suite;
@@ -99,6 +105,8 @@ enum Commands {
     Project(ProjectCmd),
     /// Pluggable deterministic civic-audit executor for `crowdsourcecompute run --runner-cmd`.
     ProtocolExec(ProtocolExecCliArgs),
+    /// Deterministic CrowdSourceCompute / W1 submission verifier (`{"verdict","notes"}`).
+    VerifySubmission(VerifySubmissionArgs),
     /// Release an active task lease cleanly back to the Coordinator Hub.
     Release(ReleaseArgs),
     /// Claim an R1 document-reading task and save a self-contained reading bundle JSON.
@@ -347,10 +355,36 @@ struct ProtocolExecCliArgs {
     output_path: Option<PathBuf>,
     #[arg(long, env = "CSC_INPUTS_DIR")]
     inputs_dir: Option<PathBuf>,
+    #[arg(long, env = "CSC_ARTIFACT_PATH")]
+    artifact_path: Option<PathBuf>,
+    #[arg(long, env = "CSC_SUBMISSION_PATH")]
+    submission_path: Option<PathBuf>,
+    #[arg(long, env = "CSC_OUTCOME")]
+    outcome: Option<String>,
+    #[arg(long, env = "CSC_PROJECT_SLUG")]
+    project_slug: Option<String>,
+    #[arg(long, env = "CSC_BASE_DIR")]
+    base_dir: Option<PathBuf>,
     #[arg(long, env = "CSC_HUB_URL")]
     hub: Option<String>,
     #[arg(long, default_value_t = false)]
     allow_insecure_http: bool,
+}
+
+#[derive(Debug, Args)]
+struct VerifySubmissionArgs {
+    #[arg(long, env = "CSC_UNIT_PATH")]
+    unit_path: Option<PathBuf>,
+    #[arg(long, env = "CSC_ARTIFACT_PATH")]
+    artifact_path: Option<PathBuf>,
+    #[arg(long, env = "CSC_SUBMISSION_PATH")]
+    submission_path: Option<PathBuf>,
+    #[arg(long, env = "CSC_OUTCOME")]
+    outcome: Option<String>,
+    #[arg(long, env = "CSC_PROJECT_SLUG")]
+    project_slug: Option<String>,
+    #[arg(long, env = "CSC_BASE_DIR")]
+    base_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -558,6 +592,16 @@ struct ProjectsArgs {
     json: bool,
 }
 
+fn parse_flexible_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "invalid boolean value '{other}' (expected true/false/1/0/yes/no/on/off)"
+        )),
+    }
+}
+
 #[derive(Debug, Args)]
 struct HubServerArgs {
     #[arg(long, env = "AIWATCHDOGS_HOST", default_value = "127.0.0.1")]
@@ -574,7 +618,14 @@ struct HubServerArgs {
     web_dist: Option<PathBuf>,
     #[arg(long, env = "AIWATCHDOGS_PUBLIC_URL")]
     public_url: Option<String>,
-    #[arg(long, env = "AIWATCHDOGS_READ_ONLY", default_value_t = false)]
+    #[arg(
+        long,
+        env = "AIWATCHDOGS_READ_ONLY",
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = parse_flexible_bool
+    )]
     read_only: bool,
     #[arg(long, default_value_t = false)]
     no_sync: bool,
@@ -688,34 +739,86 @@ fn make_event_printer() -> aiwatchdogs_cli::runner::EventCallback {
     })
 }
 
-fn print_run_summary(summary: &RunSummary) {
-    println!("Run Summary (@{}):", summary.handle);
-    println!("  Hub:          {}", summary.hub_url);
-    println!("  Profile:      {}", summary.profile_url);
-    println!(
-        "  Tasks:        claimed={}, completed={}, findings={}, cleared={}, verifications={}, errors={}, aborted_410={}",
-        summary.tasks_claimed,
-        summary.tasks_completed,
-        summary.findings_submitted,
-        summary.cleared_submitted,
-        summary.verifications_submitted,
-        summary.errors,
-        summary.aborted_410
-    );
+fn format_run_summary_lines(summary: &RunSummary) -> Vec<String> {
+    let mut lines = vec![
+        format!("Run Summary (@{}):", summary.handle),
+        format!("  Hub:          {}", summary.hub_url),
+        format!("  Profile:      {}", summary.profile_url),
+        format!(
+            "  Tasks:        claimed={}, completed={}, findings={}, cleared={}, verifications={}, errors={}, aborted_410={}",
+            summary.tasks_claimed,
+            summary.tasks_completed,
+            summary.findings_submitted,
+            summary.cleared_submitted,
+            summary.verifications_submitted,
+            summary.errors,
+            summary.aborted_410
+        ),
+    ];
     if !summary.stopped_reason.is_empty() {
-        println!("  Stopped:      {}", summary.stopped_reason);
+        lines.push(format!("  Stopped:      {}", summary.stopped_reason));
         if summary.stopped_reason == "ai_tasks_waiting" {
-            println!("  Next:         AI swarm tasks are waiting — immediately run `aiwatchdogs swarm-claim` (Step 1A) and keep looping without pausing.");
+            lines.push(
+                "  Next:         AI swarm tasks are waiting — immediately run `aiwatchdogs swarm-claim` (Step 1A) and keep looping without pausing."
+                    .to_string(),
+            );
         }
     }
     if summary.session_spent_usd > 0.0 {
-        println!("  Session USD:  ${:.4}", summary.session_spent_usd);
+        lines.push(format!("  Session USD:  ${:.4}", summary.session_spent_usd));
+    }
+    lines
+}
+
+fn print_run_summary(summary: &RunSummary) {
+    for line in format_run_summary_lines(summary) {
+        println!("{line}");
     }
     if !summary.unreleased_leases.is_empty() {
         eprintln!(
             "WARNING: Unreleased lease(s) still held on Hub: {}",
             summary.unreleased_leases.join(", ")
         );
+    }
+}
+
+fn run_summary_exit_code(summary: &RunSummary, targeted_task_id: Option<&str>) -> ExitCode {
+    if !summary.unreleased_leases.is_empty() {
+        return ExitCode::from(1);
+    }
+    let targeted = targeted_task_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(tid) = targeted {
+        if summary.tasks_completed == 0 {
+            eprintln!(
+                "ERROR: Targeted task '{tid}' did not complete (stopped_reason={}, errors={}, aborted_410={}).",
+                summary.stopped_reason, summary.errors, summary.aborted_410
+            );
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+    let is_fatal_stop = matches!(
+        summary.stopped_reason.as_str(),
+        "lease_recovery_failed"
+            | "release_failed"
+            | "consecutive_errors"
+            | "sources_unreachable"
+            | "unsupported_task_type_loop"
+            | "hub_busy_or_lease_cap"
+            | "task_not_found"
+            | "task_unavailable"
+    );
+    let zero_completed_with_errors = summary.tasks_completed == 0
+        && summary.errors > 0
+        && summary.stopped_reason != "budget_exhausted";
+    if is_fatal_stop || zero_completed_with_errors {
+        eprintln!(
+            "ERROR: Agent run stopped due to failure condition (stopped_reason={}, completed={}, errors={}).",
+            summary.stopped_reason, summary.tasks_completed, summary.errors
+        );
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -871,12 +974,18 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
         })
     };
 
-    let provider_cfg = resolve_provider_config(
+    let provider_cfg = match try_resolve_provider_config(
         Some(&args.provider),
         args.model.as_deref(),
         None,
         args.allow_paid_provider,
-    );
+    ) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("ERROR: Invalid --provider configuration: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
     let eff_max_tasks = args.max_tasks.unwrap_or_else(|| {
         if is_paid_provider(&provider_cfg) && args.allow_paid_provider {
@@ -916,7 +1025,13 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
     let config_path = if args.no_save {
         None
     } else {
-        aiwatchdogs_cli::config::get_config_path(None, Some(&eff_handle)).ok()
+        match get_config_path_for_hub(None, Some(&eff_handle), Some(&eff_hub)) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("ERROR: Could not resolve config path: {e}");
+                return ExitCode::from(1);
+            }
+        }
     };
 
     if args.dry_run {
@@ -994,26 +1109,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
     {
         Ok(summary) => {
             print_run_summary(&summary);
-            let targeted = args
-                .task_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if !summary.unreleased_leases.is_empty() {
-                ExitCode::from(1)
-            } else if let Some(tid) = targeted {
-                if summary.tasks_completed == 0 {
-                    eprintln!(
-                        "ERROR: Targeted task '{tid}' did not complete (stopped_reason={}, errors={}, aborted_410={}).",
-                        summary.stopped_reason, summary.errors, summary.aborted_410
-                    );
-                    ExitCode::from(1)
-                } else {
-                    ExitCode::SUCCESS
-                }
-            } else {
-                ExitCode::SUCCESS
-            }
+            run_summary_exit_code(&summary, args.task_id.as_deref())
         }
         Err(e) => {
             eprintln!("ERROR: Runner loop failed: {e}");
@@ -1225,6 +1321,17 @@ async fn cmd_verify_github(args: VerifyGithubArgs) -> ExitCode {
 }
 
 async fn cmd_run(args: RunArgs) -> ExitCode {
+    if let Some(ref explicit_provider) = args.provider {
+        if let Err(e) = try_resolve_provider_config(
+            Some(explicit_provider),
+            args.model.as_deref(),
+            None,
+            args.allow_paid_provider,
+        ) {
+            eprintln!("ERROR: Invalid --provider configuration: {e}");
+            return ExitCode::from(2);
+        }
+    }
     let (mut cfg, config_path) = match load_authenticated_config(
         args.handle.as_deref(),
         args.hub.as_deref(),
@@ -1277,12 +1384,18 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
         cfg.allow_paid_provider = true;
     }
 
-    let provider_cfg = resolve_provider_config(
+    let provider_cfg = match try_resolve_provider_config(
         Some(&cfg.provider),
         explicit_model_opt,
         None,
         cfg.allow_paid_provider,
-    );
+    ) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("ERROR: Invalid --provider configuration: {e}");
+            return ExitCode::from(2);
+        }
+    };
     cfg.provider = provider_cfg.provider.clone();
     cfg.model = provider_cfg.model.clone();
 
@@ -1338,26 +1451,7 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
     {
         Ok(summary) => {
             print_run_summary(&summary);
-            let targeted = args
-                .task_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if !summary.unreleased_leases.is_empty() {
-                ExitCode::from(1)
-            } else if let Some(tid) = targeted {
-                if summary.tasks_completed == 0 {
-                    eprintln!(
-                        "ERROR: Targeted task '{tid}' did not complete (stopped_reason={}, errors={}, aborted_410={}).",
-                        summary.stopped_reason, summary.errors, summary.aborted_410
-                    );
-                    ExitCode::from(1)
-                } else {
-                    ExitCode::SUCCESS
-                }
-            } else {
-                ExitCode::SUCCESS
-            }
+            run_summary_exit_code(&summary, args.task_id.as_deref())
         }
         Err(e) => {
             eprintln!("ERROR: Run failed: {e}");
@@ -1468,7 +1562,7 @@ async fn cmd_audit(args: AuditArgs) -> ExitCode {
 
     let status = if !res.leads.is_empty() {
         "LEAD"
-    } else if res.unevaluable_count > 0 && res.cleared_count == 0 {
+    } else if res.records_scanned == 0 || (res.unevaluable_count > 0 && res.cleared_count == 0) {
         "UNEVALUABLE"
     } else if res.unevaluable_count > 0 && res.cleared_count > 0 {
         "PARTIAL"
@@ -1653,6 +1747,26 @@ fn load_single_active_project_manifest(
         return Ok(None);
     }
     Ok(Some((candidate, format!("{slug}.json"), doc)))
+}
+
+fn evaluate_live_replay_result(
+    slug: &str,
+    tid: &str,
+    method: &str,
+    res: Result<aiwatchdogs_core::models::EngineRunResult, aiwatchdogs_engines::EngineError>,
+) -> Result<(), String> {
+    let engine_res =
+        res.map_err(|e| format!("Live replay engine '{method}' failed on '{slug}/{tid}': {e}"))?;
+    if engine_res.leads.is_empty()
+        && engine_res.cleared_count == 0
+        && engine_res.unevaluable_count > 0
+    {
+        return Err(format!(
+            "Live replay of '{slug}/{tid}' ({method}) evaluated 0 records ({} unevaluable).",
+            engine_res.unevaluable_count
+        ));
+    }
+    Ok(())
 }
 
 async fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
@@ -1847,8 +1961,13 @@ async fn cmd_reproduce(args: ReproduceArgs) -> ExitCode {
                     }
                 };
                 ctx.insert("observed_sha256".to_string(), json!(ds.sha256));
-                if let Err(e) = run_engine(&method, &ds.records, &ctx) {
-                    eprintln!("ERROR: Live replay engine '{method}' failed on '{slug}/{tid}': {e}");
+                if let Err(msg) = evaluate_live_replay_result(
+                    slug,
+                    tid,
+                    &method,
+                    run_engine(&method, &ds.records, &ctx),
+                ) {
+                    eprintln!("ERROR: {msg}");
                     return ExitCode::from(1);
                 }
                 ran_for_project += 1;
@@ -2025,7 +2144,493 @@ fn cmd_project(cmd: ProjectCmd) -> ExitCode {
     }
 }
 
+fn read_bounded_json_value(path: &Path, max_bytes: usize, label: &str) -> Result<Value, String> {
+    let sym_meta =
+        fs::symlink_metadata(path).map_err(|e| format!("Could not stat {label}: {e}"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(format!("Refusing symlink {label}: {}", path.display()));
+    }
+    if !sym_meta.is_file() {
+        return Err(format!(
+            "{label} must be a regular file: {}",
+            path.display()
+        ));
+    }
+    if sym_meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|e| format!("Could not open {label}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not stat opened {label}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{label} must be a regular file."));
+    }
+
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    let mut buf = Vec::new();
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Could not read {label}: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+
+    serde_json::from_slice(&buf).map_err(|e| format!("Invalid {label}: {e}"))
+}
+
+fn collect_forbidden_term_hits(val: &Value, hits: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            for hit in scan_forbidden_terms(s) {
+                if !hits.contains(&hit) {
+                    hits.push(hit);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_forbidden_term_hits(item, hits);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_forbidden_term_hits(v, hits);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_domains_from_csv_text(text: &str, out: &mut HashSet<String>) {
+    for (line_idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first_col = trimmed
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        if line_idx == 0 && matches!(first_col.as_str(), "domain" | "host" | "hostname") {
+            continue;
+        }
+        if !first_col.is_empty() {
+            out.insert(first_col);
+        }
+    }
+}
+
+fn resolve_w1_expected_domains(
+    unit: &Value,
+    unit_path: Option<&Path>,
+    project_slug: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Result<HashSet<String>, String> {
+    let empty = Map::new();
+    let payload = unit
+        .get("payload")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let mut expected = HashSet::new();
+
+    for key in ["expected_domains", "domains", "hosts"] {
+        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(dom) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    expected.insert(dom.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if !expected.is_empty() {
+        return Ok(expected);
+    }
+
+    if let Some(inputs) = unit.get("inputs").and_then(Value::as_array) {
+        for inp in inputs {
+            if let Some(inline) = inp.get("inline_text").and_then(Value::as_str) {
+                parse_domains_from_csv_text(inline, &mut expected);
+            }
+        }
+    }
+    if !expected.is_empty() {
+        return Ok(expected);
+    }
+
+    let retrieval_ref = payload
+        .get("retrieval_url")
+        .or_else(|| payload.get("dataset_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            unit.get("inputs")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|i| i.get("uri").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            "W1 unit has neither explicit expected_domains nor a pinned batch CSV retrieval_url"
+                .to_string()
+        })?;
+
+    let file_name = retrieval_ref
+        .split('?')
+        .next()
+        .unwrap_or(retrieval_ref)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let safe_name = !file_name.is_empty()
+        && file_name.ends_with(".csv")
+        && !file_name.contains("..")
+        && !file_name.contains('/')
+        && !file_name.contains('\\');
+    if !safe_name {
+        return Err(format!(
+            "W1 batch reference does not name a valid .csv file ('{file_name}')"
+        ));
+    }
+
+    let slug = project_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            unit.get("project_slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("gov-pages");
+    let safe_slug =
+        !slug.is_empty() && !slug.contains("..") && !slug.contains('/') && !slug.contains('\\');
+    if !safe_slug {
+        return Err(format!("Unsafe W1 project slug '{slug}'"));
+    }
+
+    let mut search_roots: Vec<PathBuf> = Vec::new();
+    if let Some(bd) = base_dir {
+        search_roots.push(bd.join("projects").join(slug));
+        search_roots.push(bd.join(slug));
+        search_roots.push(bd.to_path_buf());
+    }
+    if let Some(up) = unit_path.and_then(Path::parent) {
+        search_roots.push(up.to_path_buf());
+        search_roots.push(up.join("inputs"));
+    }
+    search_roots.push(default_projects_dir().join(slug));
+
+    let mut raw_bytes: Option<Vec<u8>> = None;
+    for root in search_roots {
+        let Ok(root_canon) = root.canonicalize() else {
+            continue;
+        };
+        let candidate = root.join(file_name);
+        let Ok(file_canon) = candidate.canonicalize() else {
+            continue;
+        };
+        if !file_canon.starts_with(&root_canon) || !file_canon.is_file() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || meta.len() > MAX_PROTOCOL_UNIT_BYTES as u64 {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&file_canon) {
+            raw_bytes = Some(bytes);
+            break;
+        }
+    }
+
+    let bytes = raw_bytes.ok_or_else(|| {
+        format!("Assigned W1 batch CSV '{slug}/{file_name}' could not be located cleanly")
+    })?;
+    if let Some(exp_sha) = payload
+        .get("expected_sha256")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        let got_sha = compute_sha256(&bytes);
+        if got_sha != exp_sha {
+            return Err(format!(
+                "Assigned batch CSV '{file_name}' checksum mismatch (expected {exp_sha}, got {got_sha})"
+            ));
+        }
+    }
+    parse_domains_from_csv_text(&String::from_utf8_lossy(&bytes), &mut expected);
+    if expected.is_empty() {
+        return Err(format!(
+            "Assigned W1 batch CSV '{slug}/{file_name}' contained zero domains"
+        ));
+    }
+    Ok(expected)
+}
+
+fn emit_verifier_verdict(verdict: &str, notes: &str, code: u8) -> ExitCode {
+    let payload = json!({
+        "verdict": verdict,
+        "notes": notes,
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&payload).unwrap_or_else(|_| {
+            r#"{"verdict":"rejected","notes":"serialization error"}"#.to_string()
+        })
+    );
+    ExitCode::from(code)
+}
+
+fn cmd_verify_submission(args: VerifySubmissionArgs) -> ExitCode {
+    let Some(ref artifact_path) = args.artifact_path else {
+        eprintln!("ERROR: Missing --artifact-path/$CSC_ARTIFACT_PATH.");
+        return ExitCode::from(2);
+    };
+
+    let artifact_val =
+        match read_bounded_json_value(artifact_path, MAX_PROTOCOL_UNIT_BYTES, "artifact JSON") {
+            Ok(v) => v,
+            Err(e) => {
+                return emit_verifier_verdict("rejected", &format!("Invalid artifact: {e}"), 1);
+            }
+        };
+
+    let submission_val = match args.submission_path {
+        Some(ref sp) => {
+            match read_bounded_json_value(sp, MAX_PROTOCOL_UNIT_BYTES, "submission JSON") {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    return emit_verifier_verdict(
+                        "rejected",
+                        &format!("Invalid submission: {e}"),
+                        1,
+                    );
+                }
+            }
+        }
+        None => None,
+    };
+
+    let unit_val = match args.unit_path {
+        Some(ref up) => match read_bounded_json_value(up, MAX_PROTOCOL_UNIT_BYTES, "unit JSON") {
+            Ok(v) => Some(v),
+            Err(e) => {
+                return emit_verifier_verdict("rejected", &format!("Invalid unit: {e}"), 1);
+            }
+        },
+        None => None,
+    };
+
+    if contains_pii_in_value(&artifact_val)
+        || submission_val.as_ref().is_some_and(contains_pii_in_value)
+    {
+        return emit_verifier_verdict(
+            "rejected",
+            "Artifact or submission contains potential PII.",
+            1,
+        );
+    }
+
+    let mut bad_terms = Vec::new();
+    collect_forbidden_term_hits(&artifact_val, &mut bad_terms);
+    if let Some(ref sub) = submission_val {
+        collect_forbidden_term_hits(sub, &mut bad_terms);
+    }
+    if !bad_terms.is_empty() {
+        return emit_verifier_verdict(
+            "rejected",
+            &format!(
+                "Submission uses forbidden accusatory language ({}).",
+                bad_terms.join(", ")
+            ),
+            1,
+        );
+    }
+
+    let sub_outcome = submission_val
+        .as_ref()
+        .and_then(|v| v.get("outcome"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let arg_outcome = args
+        .outcome
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let (Some(ao), Some(so)) = (arg_outcome.as_deref(), sub_outcome.as_deref()) {
+        if ao != so {
+            return emit_verifier_verdict(
+                "rejected",
+                &format!("Submission outcome '{so}' mismatches CSC_OUTCOME '{ao}'."),
+                1,
+            );
+        }
+    }
+    let eff_outcome = arg_outcome.or(sub_outcome).unwrap_or_default();
+
+    let method = unit_val
+        .as_ref()
+        .and_then(|u| {
+            u.get("payload")
+                .and_then(|p| p.get("methodology_code"))
+                .or_else(|| u.get("program"))
+                .and_then(Value::as_str)
+        })
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+
+    let is_w1 = method == "W1"
+        || eff_outcome == "observations"
+        || args
+            .project_slug
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("gov-pages"));
+
+    if is_w1 {
+        if !eff_outcome.is_empty() && eff_outcome != "observations" {
+            return emit_verifier_verdict(
+                "rejected",
+                &format!("W1 tasks must use outcome='observations', got '{eff_outcome}'."),
+                1,
+            );
+        }
+        if let Err(err) = validate_website_report(&artifact_val) {
+            return emit_verifier_verdict(
+                "rejected",
+                &format!("Website observation report invalid: {err}"),
+                1,
+            );
+        }
+        if let Some(ref unit) = unit_val {
+            let expected_domains = match resolve_w1_expected_domains(
+                unit,
+                args.unit_path.as_deref(),
+                args.project_slug.as_deref(),
+                args.base_dir.as_deref(),
+            ) {
+                Ok(d) => d,
+                Err(e) => return emit_verifier_verdict("rejected", &e, 1),
+            };
+            let rows: Vec<&Map<String, Value>> = match &artifact_val {
+                Value::Array(arr) => arr.iter().filter_map(Value::as_object).collect(),
+                Value::Object(map) => {
+                    if let Some(Value::Array(arr)) = map.get("observations") {
+                        arr.iter().filter_map(Value::as_object).collect()
+                    } else {
+                        vec![map]
+                    }
+                }
+                _ => Vec::new(),
+            };
+            let submitted_domains: HashSet<String> = rows
+                .iter()
+                .filter_map(|r| r.get("domain").and_then(Value::as_str))
+                .map(|d| d.trim().to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .collect();
+            let mut missing: Vec<&str> = expected_domains
+                .difference(&submitted_domains)
+                .map(String::as_str)
+                .collect();
+            let mut unexpected: Vec<&str> = submitted_domains
+                .difference(&expected_domains)
+                .map(String::as_str)
+                .collect();
+            missing.sort_unstable();
+            unexpected.sort_unstable();
+            if !missing.is_empty() || !unexpected.is_empty() {
+                let mut parts = Vec::new();
+                if !missing.is_empty() {
+                    let preview: Vec<&str> = missing.iter().copied().take(5).collect();
+                    parts.push(format!(
+                        "missing {} assigned host(s) (e.g. {})",
+                        missing.len(),
+                        preview.join(", ")
+                    ));
+                }
+                if !unexpected.is_empty() {
+                    let preview: Vec<&str> = unexpected.iter().copied().take(5).collect();
+                    parts.push(format!(
+                        "unexpected {} host(s) (e.g. {})",
+                        unexpected.len(),
+                        preview.join(", ")
+                    ));
+                }
+                return emit_verifier_verdict(
+                    "rejected",
+                    &format!("Website batch coverage mismatch: {}", parts.join("; ")),
+                    1,
+                );
+            }
+            return emit_verifier_verdict(
+                "accepted",
+                &format!(
+                    "Verified {} W1 website observation(s) matching assigned domain batch.",
+                    submitted_domains.len()
+                ),
+                0,
+            );
+        }
+        return emit_verifier_verdict(
+            "accepted",
+            "Verified W1 website observation report schema and neutrality.",
+            0,
+        );
+    }
+
+    if eff_outcome == "cleared"
+        && artifact_val
+            .get("records_scanned")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n == 0)
+    {
+        return emit_verifier_verdict(
+            "rejected",
+            "Refusing 'cleared' submission with records_scanned == 0.",
+            1,
+        );
+    }
+
+    emit_verifier_verdict(
+        "accepted",
+        "Verified submission safety, outcome, and artifact structure.",
+        0,
+    )
+}
+
 async fn cmd_protocol_exec(args: ProtocolExecCliArgs) -> ExitCode {
+    if args.output_path.is_none() && args.artifact_path.is_some() && args.submission_path.is_some()
+    {
+        return cmd_verify_submission(VerifySubmissionArgs {
+            unit_path: args.unit_path,
+            artifact_path: args.artifact_path,
+            submission_path: args.submission_path,
+            outcome: args.outcome,
+            project_slug: args.project_slug,
+            base_dir: args.base_dir,
+        });
+    }
+
     let (Some(unit_path), Some(output_path)) = (args.unit_path, args.output_path) else {
         eprintln!("ERROR: Missing --unit-path/$CSC_UNIT_PATH or --output-path/$CSC_OUTPUT_PATH.");
         return ExitCode::from(2);
@@ -2172,6 +2777,29 @@ fn select_pages_to_render_scans(
     (1..=MAX_SCAN_RENDER_PAGES).collect()
 }
 
+fn extract_reading_page_hints(
+    payload: &Map<String, Value>,
+) -> (Option<Vec<usize>>, Option<Vec<usize>>) {
+    let reading_ctx = payload
+        .get("context")
+        .and_then(|c| c.get("reading"))
+        .and_then(Value::as_object);
+    let extract_pages_vec = |k: &str| -> Option<Vec<usize>> {
+        reading_ctx
+            .and_then(|rc| rc.get(k))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                    .collect()
+            })
+    };
+    (
+        extract_pages_vec("table_pages"),
+        extract_pages_vec("target_pages"),
+    )
+}
+
 async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
     let (cfg, config_path) = match load_authenticated_config(
         args.handle.as_deref(),
@@ -2284,36 +2912,31 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
         }
     };
 
-    let reading_ctx = payload
-        .get("context")
-        .and_then(|c| c.get("reading"))
-        .and_then(Value::as_object);
-    let extract_pages_vec = |k: &str| -> Option<Vec<usize>> {
-        reading_ctx
-            .and_then(|rc| rc.get(k))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
-                    .collect()
-            })
-    };
-    let table_pages = extract_pages_vec("table_pages");
-    let target_pages = extract_pages_vec("target_pages");
-    let mut page_texts = extract_pdf_pages_for_reading(
+    let (table_pages, target_pages) = extract_reading_page_hints(&payload);
+    let reading_pages: ReadingPagesOutput = match extract_records_to_reading_pages(
         &dataset.records,
         table_pages.as_deref(),
         target_pages.as_deref(),
-    );
-    if page_texts.is_empty() && !dataset.records.is_empty() {
-        page_texts = extract_records_to_reading_pages(
-            &dataset.records,
-            table_pages.as_deref(),
-            target_pages.as_deref(),
-            200,
-            25,
-        );
-    }
+        200,
+        25,
+    ) {
+        Ok(out) => out,
+        Err(msg) => {
+            let _ = runner
+                .release(
+                    &lease_id,
+                    "reading_verification_failed",
+                    Some(&msg),
+                    None,
+                    1,
+                    1,
+                )
+                .await;
+            eprintln!("ERROR: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+    let page_texts = reading_pages.pages.clone();
 
     // Resolve writable bundle target BEFORE rendering scan PNGs so read-only CWDs switch to private temp dir first!
     let task_id_str = task.get("id").and_then(Value::as_str).unwrap_or("reading");
@@ -2384,8 +3007,13 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
         }
     }
 
-    let bundle =
-        build_coding_agent_reading_bundle(&lease, &page_texts, &dataset.sha256, &rendered_pngs);
+    let bundle = build_coding_agent_reading_bundle_with_meta(
+        &lease,
+        &page_texts,
+        &dataset.sha256,
+        &rendered_pngs,
+        Some(&reading_pages),
+    );
     let bundle_text = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
 
     let written_path = match write_bundle_safely(
@@ -2515,7 +3143,11 @@ fn cmd_verify_reading(args: VerifyReadingArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let submission = Value::Object(submission_map);
+    let submission = submission_map
+        .get("extraction")
+        .and_then(Value::as_object)
+        .map(|inner| Value::Object(inner.clone()))
+        .unwrap_or_else(|| Value::Object(submission_map));
 
     let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
     let mut exp_sha: Option<String> = args
@@ -2798,6 +3430,21 @@ async fn cmd_fetch_source(args: FetchSourceArgs) -> ExitCode {
 }
 
 async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
+    let methods = match args
+        .stage
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+    {
+        None => Some(vec!["S1".to_string(), "R1".to_string(), "X1".to_string()]),
+        Some(st) if matches!(st.as_str(), "S1" | "R1" | "X1") => Some(vec![st]),
+        Some(other) => {
+            eprintln!("ERROR: Invalid --stage '{other}'. Expected one of: S1, R1, X1.");
+            return ExitCode::from(2);
+        }
+    };
+
     let (cfg, config_path) = match load_authenticated_config(
         args.handle.as_deref(),
         args.hub.as_deref(),
@@ -2829,11 +3476,6 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
             eprintln!("ERROR: {e}");
             return ExitCode::from(1);
         }
-    };
-
-    let methods = match args.stage.as_deref().map(|s| s.trim().to_ascii_uppercase()) {
-        Some(st) if matches!(st.as_str(), "S1" | "R1" | "X1") => Some(vec![st]),
-        _ => Some(vec!["S1".to_string(), "R1".to_string(), "X1".to_string()]),
     };
 
     let lease_opt = match runner
@@ -2890,6 +3532,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
     let target_path = resolve_writable_bundle_target(args.out.as_deref(), &default_name);
 
     let mut page_texts: BTreeMap<usize, String> = BTreeMap::new();
+    let mut pages_meta: Option<ReadingPagesOutput> = None;
     let mut doc_sha: Option<String> = None;
     let mut rendered_pngs: BTreeMap<usize, String> = BTreeMap::new();
 
@@ -2907,7 +3550,30 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
             match load_dataset(&target_ref, &load_opts).await {
                 Ok(ds) => {
                     doc_sha = Some(ds.sha256.clone());
-                    let pages = extract_records_to_reading_pages(&ds.records, None, None, 200, 25);
+                    let (table_pages, target_pages) = extract_reading_page_hints(&payload);
+                    let pages_out = match extract_records_to_reading_pages(
+                        &ds.records,
+                        table_pages.as_deref(),
+                        target_pages.as_deref(),
+                        200,
+                        25,
+                    ) {
+                        Ok(out) => out,
+                        Err(msg) => {
+                            let _ = runner
+                                .release(
+                                    &lease_id,
+                                    "reading_verification_failed",
+                                    Some(&msg),
+                                    None,
+                                    1,
+                                    1,
+                                )
+                                .await;
+                            eprintln!("ERROR: {msg}");
+                            return ExitCode::from(1);
+                        }
+                    };
                     if args.render_scans {
                         let pdf_bytes = match load_pdf_bytes_for_scan_render(
                             &target_ref,
@@ -2937,7 +3603,11 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                             .filter(|p| !p.as_os_str().is_empty())
                             .unwrap_or_else(|| Path::new("."))
                             .join(format!("scans-{task_id_str}"));
-                        let pnums = select_pages_to_render_scans(&pages, None, None);
+                        let pnums = select_pages_to_render_scans(
+                            &pages_out.pages,
+                            table_pages.as_deref(),
+                            target_pages.as_deref(),
+                        );
                         match render_pdf_pages_to_pngs(
                             &pdf_bytes,
                             &pnums,
@@ -2972,7 +3642,8 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
                             }
                         }
                     }
-                    page_texts = pages;
+                    page_texts = pages_out.pages.clone();
+                    pages_meta = Some(pages_out);
                 }
                 Err(e) => {
                     let _ = runner
@@ -3026,13 +3697,14 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         }
     }
 
-    let bundle = build_coding_agent_swarm_bundle(
+    let bundle = build_coding_agent_swarm_bundle_with_meta(
         &lease,
         &page_texts,
         doc_sha.as_deref(),
         &rendered_pngs,
         &verified_readings,
         finding_detail.as_ref(),
+        pages_meta.as_ref(),
     );
     let bundle_text = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string());
 
@@ -3077,25 +3749,46 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         }
     };
 
-    let outcome = args
+    let looks_like_flat_finding = raw_obj.contains_key("title")
+        && (raw_obj.contains_key("summary")
+            || raw_obj.contains_key("citations")
+            || raw_obj.contains_key("evidence_quotes")
+            || raw_obj.contains_key("rule_triggered")
+            || raw_obj.contains_key("severity"));
+    let looks_like_cleared = raw_obj.contains_key("cleared")
+        || raw_obj.contains_key("records_scanned")
+        || raw_obj.contains_key("cleared_count")
+        || raw_obj.contains_key("metrics");
+
+    let outcome = if let Some(explicit) = args
         .outcome
         .as_deref()
         .or_else(|| raw_obj.get("outcome").and_then(Value::as_str))
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if raw_obj.contains_key("discovered_sources") {
-                "source_discovery".to_string()
-            } else if raw_obj.contains_key("verification") || raw_obj.contains_key("verdict") {
-                "verification".to_string()
-            } else if raw_obj.contains_key("finding") || raw_obj.contains_key("findings") {
-                "finding".to_string()
-            } else if raw_obj.contains_key("extraction") || raw_obj.contains_key("rows") {
-                "reading_extraction".to_string()
-            } else {
-                "cleared".to_string()
-            }
-        });
+    {
+        explicit
+    } else if raw_obj.contains_key("discovered_sources") {
+        "source_discovery".to_string()
+    } else if raw_obj.contains_key("verification") || raw_obj.contains_key("verdict") {
+        "verification".to_string()
+    } else if raw_obj.contains_key("finding")
+        || raw_obj.contains_key("findings")
+        || looks_like_flat_finding
+    {
+        "finding".to_string()
+    } else if raw_obj.contains_key("extraction") || raw_obj.contains_key("rows") {
+        "reading_extraction".to_string()
+    } else if raw_obj.contains_key("observations") {
+        "observations".to_string()
+    } else if looks_like_cleared {
+        "cleared".to_string()
+    } else {
+        eprintln!(
+            "ERROR: Could not infer swarm submission outcome from JSON keys; pass --outcome explicitly or provide recognized keys."
+        );
+        return ExitCode::from(2);
+    };
 
     let (cfg, config_path) = match load_authenticated_config(
         args.handle.as_deref(),
@@ -3162,7 +3855,7 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         }
         "finding" => {
             finding = raw_obj.get("finding").cloned().or_else(|| {
-                if raw_obj.contains_key("title") && raw_obj.contains_key("summary") {
+                if looks_like_flat_finding {
                     Some(Value::Object(raw_obj.clone()))
                 } else {
                     None
@@ -3179,6 +3872,15 @@ async fn cmd_swarm_submit(args: SwarmSubmitArgs) -> ExitCode {
         "cleared" => {
             if metrics.is_none() {
                 metrics = Some(Value::Object(raw_obj.clone()));
+            }
+            if metrics
+                .as_ref()
+                .and_then(|m| m.get("records_scanned"))
+                .and_then(Value::as_u64)
+                == Some(0)
+            {
+                eprintln!("ERROR: Refusing 'cleared' submission with records_scanned == 0.");
+                return ExitCode::from(2);
             }
         }
         other => {
@@ -3270,20 +3972,18 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let _work_type_compat = args.work_type.trim();
-    let total_cached = args
-        .cached_tokens
-        .saturating_add(args.cache_read_tokens)
-        .saturating_add(args.cache_write_tokens);
+    let work_type = args.work_type.trim();
     let any_metric = args.input_tokens > 0
         || args.output_tokens > 0
-        || total_cached > 0
+        || args.cached_tokens > 0
+        || args.cache_read_tokens > 0
+        || args.cache_write_tokens > 0
         || args.duration_seconds > 0
         || args.tool_calls > 0
         || args.iterations > 0;
     if !any_metric {
         eprintln!(
-            "ERROR: Provide at least one positive usage figure (--input-tokens, --output-tokens, --cached-tokens, --duration-seconds, --tool-calls, or --iterations)."
+            "ERROR: Provide at least one positive usage figure (--input-tokens, --output-tokens, --cached-tokens, --cache-read-tokens, --cache-write-tokens, --duration-seconds, --tool-calls, or --iterations)."
         );
         return ExitCode::from(2);
     }
@@ -3294,7 +3994,9 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
     let mut totals = BTreeMap::new();
     totals.insert("input_tokens".to_string(), args.input_tokens);
     totals.insert("output_tokens".to_string(), args.output_tokens);
-    totals.insert("cached_tokens".to_string(), total_cached);
+    totals.insert("cached_tokens".to_string(), args.cached_tokens);
+    totals.insert("cache_read_tokens".to_string(), args.cache_read_tokens);
+    totals.insert("cache_write_tokens".to_string(), args.cache_write_tokens);
     totals.insert("duration_seconds".to_string(), args.duration_seconds);
     totals.insert("tool_calls".to_string(), args.tool_calls);
     totals.insert("iterations".to_string(), args.iterations);
@@ -3305,10 +4007,15 @@ async fn cmd_report_usage(args: ReportUsageArgs) -> ExitCode {
     for (chunk, batch_metrics) in chunks.into_iter().zip(apportioned) {
         let mut usage_obj = Map::new();
         usage_obj.insert("source".to_string(), json!(normalized_source));
+        if !work_type.is_empty() {
+            usage_obj.insert("work_type".to_string(), json!(work_type));
+        }
         for key in [
             "input_tokens",
             "output_tokens",
             "cached_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
             "duration_seconds",
             "tool_calls",
             "iterations",
@@ -3551,6 +4258,7 @@ async fn main() -> ExitCode {
         Commands::Reproduce(args) => cmd_reproduce(args).await,
         Commands::Project(cmd) => cmd_project(cmd),
         Commands::ProtocolExec(args) => cmd_protocol_exec(args).await,
+        Commands::VerifySubmission(args) => cmd_verify_submission(args),
         Commands::Release(args) => cmd_release(args).await,
         Commands::ReadClaim(args) => cmd_read_claim(args).await,
         Commands::ReadSubmit(args) => cmd_read_submit(args).await,
@@ -3563,5 +4271,104 @@ async fn main() -> ExitCode {
         Commands::ChangelogCheck(args) => cmd_changelog_check(args),
         Commands::Projects(args) => cmd_projects(args).await,
         Commands::Hub(args) => cmd_hub(args).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f118_hub_read_only_parses_flexible_bool_variants() {
+        for (raw, expected) in [
+            ("1", true),
+            ("true", true),
+            ("YES", true),
+            ("on", true),
+            ("0", false),
+            ("false", false),
+            ("NO", false),
+            ("off", false),
+        ] {
+            let cli = Cli::try_parse_from(["aiwatchdogs", "hub", &format!("--read-only={raw}")])
+                .expect("parse hub args");
+            let Commands::Hub(hub_args) = cli.command else {
+                panic!("expected Hub command");
+            };
+            assert_eq!(hub_args.read_only, expected, "raw={raw}");
+        }
+        let flag_only = Cli::try_parse_from(["aiwatchdogs", "hub", "--read-only"]).expect("flag");
+        let Commands::Hub(flag_hub) = flag_only.command else {
+            panic!("expected Hub command");
+        };
+        assert!(flag_hub.read_only);
+        assert!(Cli::try_parse_from(["aiwatchdogs", "hub", "--read-only=maybe"]).is_err());
+    }
+
+    #[test]
+    fn f099_and_docd_new_n11_run_summary_exit_code_and_nudge() {
+        let mut ok_summary = RunSummary::new(
+            "alice",
+            "https://aiwatchdogs.in",
+            "https://aiwatchdogs.in/u/alice",
+        );
+        ok_summary.stopped_reason = "ai_tasks_waiting".to_string();
+        let lines = format_run_summary_lines(&ok_summary);
+        assert!(
+            lines.iter().any(|l| l.contains("aiwatchdogs swarm-claim")
+                && l.contains("AI swarm tasks are waiting")),
+            "DOCD-NEW-N11 nudge missing: {lines:?}"
+        );
+        assert_eq!(run_summary_exit_code(&ok_summary, None), ExitCode::SUCCESS);
+
+        for fatal in [
+            "consecutive_errors",
+            "sources_unreachable",
+            "unsupported_task_type_loop",
+            "release_failed",
+            "lease_recovery_failed",
+        ] {
+            let mut s = ok_summary.clone();
+            s.stopped_reason = fatal.to_string();
+            s.tasks_completed = 1;
+            assert_eq!(
+                run_summary_exit_code(&s, None),
+                ExitCode::from(1),
+                "fatal stopped_reason '{fatal}' must return exit 1"
+            );
+        }
+
+        let mut zero_err = ok_summary.clone();
+        zero_err.stopped_reason = "queue_empty".to_string();
+        zero_err.tasks_completed = 0;
+        zero_err.errors = 2;
+        assert_eq!(run_summary_exit_code(&zero_err, None), ExitCode::from(1));
+
+        let mut budget_stop = ok_summary;
+        budget_stop.stopped_reason = "budget_exhausted".to_string();
+        budget_stop.tasks_completed = 0;
+        budget_stop.errors = 1;
+        assert_eq!(run_summary_exit_code(&budget_stop, None), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn f097_evaluate_live_replay_rejects_unevaluable_live_run() {
+        let uneval = aiwatchdogs_core::models::EngineRunResult {
+            records_scanned: 2,
+            cleared_count: 0,
+            unevaluable_count: 2,
+            ..Default::default()
+        };
+        let err = evaluate_live_replay_result("proj", "t1", "M7", Ok(uneval))
+            .expect_err("unevaluable live replay must fail");
+        assert!(err.contains("evaluated 0 records"));
+
+        let cleared = aiwatchdogs_core::models::EngineRunResult {
+            records_scanned: 1,
+            cleared_count: 1,
+            unevaluable_count: 0,
+            ..Default::default()
+        };
+        assert!(evaluate_live_replay_result("proj", "t1", "M7", Ok(cleared)).is_ok());
     }
 }

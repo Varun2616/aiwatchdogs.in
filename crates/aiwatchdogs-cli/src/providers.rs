@@ -90,6 +90,12 @@ pub enum ProviderError {
     #[error("Missing API key for provider: {0}")]
     MissingApiKey(String),
 
+    #[error("Unknown LLM provider '{0}'. Supported providers: auto, rule-engine, deterministic, cpu, offline, ollama, openai-compatible, gemini, anthropic, openai, openrouter.")]
+    UnknownProvider(String),
+
+    #[error("LLM provider request timed out: {0}")]
+    Timeout(String),
+
     #[error("LLM provider returned HTTP {status}: {message}")]
     HttpStatus { status: u16, message: String },
 
@@ -109,6 +115,12 @@ impl ProviderError {
             } | ProviderError::ResponseTooLarge(_)
                 | ProviderError::Parse(_)
         )
+    }
+
+    /// Return `true` when the provider call may have incurred server-side billing (either an
+    /// HTTP 200 body/parse error or a request timeout where the server may still have executed).
+    pub fn was_potentially_billed(&self) -> bool {
+        self.was_billed_http_200() || matches!(self, ProviderError::Timeout(_))
     }
 }
 
@@ -396,13 +408,33 @@ pub fn is_model_compatible_with_provider(provider: &str, model: &str) -> bool {
     }
 }
 
-pub fn resolve_provider_config(
+pub const SUPPORTED_PROVIDER_NAMES: &[&str] = &[
+    "auto",
+    "rule-engine",
+    "deterministic",
+    "cpu",
+    "offline",
+    "ollama",
+    "openai-compatible",
+    "gemini",
+    "anthropic",
+    "openai",
+    "openrouter",
+];
+
+pub fn is_supported_provider_name(provider: &str) -> bool {
+    let norm = provider.trim().to_ascii_lowercase();
+    norm.is_empty() || SUPPORTED_PROVIDER_NAMES.contains(&norm.as_str())
+}
+
+pub fn try_resolve_provider_config(
     provider: Option<&str>,
     model: Option<&str>,
     base_url: Option<&str>,
     allow_paid_provider: bool,
-) -> ProviderInfo {
-    let normalized = provider.unwrap_or("auto").trim().to_ascii_lowercase();
+) -> Result<ProviderInfo, ProviderError> {
+    let raw_trimmed = provider.unwrap_or("auto").trim();
+    let normalized = raw_trimmed.to_ascii_lowercase();
     if normalized.is_empty() || normalized == "auto" {
         let mut chosen = detect_best_provider(allow_paid_provider);
         if let Some(m) = model
@@ -411,7 +443,7 @@ pub fn resolve_provider_config(
         {
             chosen.model = m.to_string();
         }
-        return chosen;
+        return Ok(chosen);
     }
 
     if matches!(
@@ -425,7 +457,7 @@ pub fn resolve_provider_config(
         {
             base.model = m.to_string();
         }
-        return base;
+        return Ok(base);
     }
 
     if normalized == "ollama" || normalized == "openai-compatible" {
@@ -469,7 +501,7 @@ pub fn resolve_provider_config(
         } else {
             None
         };
-        return ProviderInfo {
+        return Ok(ProviderInfo {
             provider: normalized.clone(),
             model: chosen_model.clone(),
             label: format!("Local OpenAI-compatible ({normalized}/{chosen_model})"),
@@ -479,7 +511,7 @@ pub fn resolve_provider_config(
             base_url: Some(eff_base),
             api_key_env,
             detected_models: vec![chosen_model],
-        };
+        });
     }
 
     for spec in CLOUD_PROVIDER_SPECS {
@@ -505,7 +537,7 @@ pub fn resolve_provider_config(
                 .filter(|s| !s.is_empty())
                 .map(|s| s.trim_end_matches('/').to_string())
                 .unwrap_or_else(|| spec.base_url.to_string());
-            return ProviderInfo {
+            return Ok(ProviderInfo {
                 provider: spec.provider.to_string(),
                 model: chosen_model.clone(),
                 label: format!("{} ({chosen_model})", spec.label_prefix),
@@ -515,11 +547,21 @@ pub fn resolve_provider_config(
                 base_url: Some(eff_base),
                 api_key_env: Some(spec.api_key_env.to_string()),
                 detected_models: vec![chosen_model],
-            };
+            });
         }
     }
 
-    rule_engine_provider()
+    Err(ProviderError::UnknownProvider(raw_trimmed.to_string()))
+}
+
+pub fn resolve_provider_config(
+    provider: Option<&str>,
+    model: Option<&str>,
+    base_url: Option<&str>,
+    allow_paid_provider: bool,
+) -> ProviderInfo {
+    try_resolve_provider_config(provider, model, base_url, allow_paid_provider)
+        .unwrap_or_else(|_| rule_engine_provider())
 }
 
 pub fn lookup_pricing_per_1m(provider_cfg: &ProviderInfo) -> (f64, f64) {
@@ -530,6 +572,38 @@ pub fn lookup_pricing_per_1m(provider_cfg: &ProviderInfo) -> (f64, f64) {
         }
     }
     provider_default_pricing(&provider_cfg.provider)
+}
+
+/// Return the extra `thinkingBudget` tokens configured by [`gemini_generation_config`] for
+/// Gemini 2.5 models, which Gemini bills as output tokens (`thoughtsTokenCount`).
+pub fn gemini_thinking_budget_tokens(model_name: &str, max_output_tokens: u32) -> u32 {
+    let eff = max_output_tokens.max(64);
+    let low = model_name.trim().to_ascii_lowercase();
+    if !low.starts_with("gemini-2.5") {
+        return 0;
+    }
+    if low.contains("flash") {
+        if eff <= 1024 {
+            0
+        } else {
+            (eff / 2).min(2048)
+        }
+    } else if eff <= 1024 {
+        128
+    } else {
+        (eff / 2).min(2048)
+    }
+}
+
+/// Return the effective maximum billable output tokens authorized for `provider_cfg`,
+/// including Gemini 2.5 `thinkingBudget` output tokens when applicable.
+pub fn effective_max_output_tokens(provider_cfg: &ProviderInfo, max_output_tokens: u32) -> u32 {
+    let eff = max_output_tokens.max(64);
+    if provider_cfg.provider.trim().eq_ignore_ascii_case("gemini") {
+        eff.saturating_add(gemini_thinking_budget_tokens(&provider_cfg.model, eff))
+    } else {
+        max_output_tokens
+    }
 }
 
 pub fn estimate_enrichment_cost_usd(
@@ -544,7 +618,8 @@ pub fn estimate_enrichment_cost_usd(
     let (in_rate, out_rate) = lookup_pricing_per_1m(provider_cfg);
     let total_chars = (system_prompt.len() + user_prompt.len()) as f64;
     let est_in = (total_chars / 3.5).ceil().max(1.0);
-    let est_out = (max_output_tokens as f64).max(1.0);
+    let eff_out = effective_max_output_tokens(provider_cfg, max_output_tokens);
+    let est_out = (eff_out as f64).max(1.0);
     let est = (est_in / 1_000_000.0) * in_rate + (est_out / 1_000_000.0) * out_rate;
     round6(est.max(1e-6))
 }
@@ -705,6 +780,7 @@ struct BudgetInner {
     calls_made: u64,
     calls_blocked: u64,
     hard_stopped: bool,
+    ledger_dirty: bool,
     stop_reason: Option<String>,
 }
 
@@ -790,6 +866,7 @@ impl BudgetTracker {
                 calls_made: 0,
                 calls_blocked: 0,
                 hard_stopped: false,
+                ledger_dirty: false,
                 stop_reason: None,
             }),
         })
@@ -806,15 +883,18 @@ impl BudgetTracker {
     }
 
     /// Clear daily spend and daily-cap `hard_stopped` latch when the UTC date rolls over,
-    /// while preserving session-level hard stops (`session_budget_cap_*`, `zero_budget_enforced`).
+    /// while preserving session-level hard stops (`session_budget_cap_*`, `zero_budget_enforced`,
+    /// and dirty spend-ledger hard stops).
     fn refresh_day_rollover_locked(&self, g: &mut BudgetInner, current_day: &str) {
         if g.active_day != current_day {
             g.active_day = current_day.to_string();
-            g.daily_spent_usd = 0.0;
-            g.reconciled_reservations.clear();
-            if g.hard_stopped && is_daily_cap_stop_reason(g.stop_reason.as_deref()) {
-                g.hard_stopped = false;
-                g.stop_reason = None;
+            if !g.ledger_dirty {
+                g.daily_spent_usd = 0.0;
+                g.reconciled_reservations.clear();
+                if g.hard_stopped && is_daily_cap_stop_reason(g.stop_reason.as_deref()) {
+                    g.hard_stopped = false;
+                    g.stop_reason = None;
+                }
             }
         }
     }
@@ -828,7 +908,7 @@ impl BudgetTracker {
         let current_day = self.current_day_key();
         let mut g = self.inner.lock();
         self.refresh_day_rollover_locked(&mut g, &current_day);
-        if g.session_spent_usd >= self.session_max_usd - 1e-12 {
+        if g.ledger_dirty || g.session_spent_usd >= self.session_max_usd - 1e-12 {
             return false;
         }
         if g.hard_stopped {
@@ -853,7 +933,7 @@ impl BudgetTracker {
         let current_day = self.current_day_key();
         let mut g = self.inner.lock();
         self.refresh_day_rollover_locked(&mut g, &current_day);
-        if g.hard_stopped || g.session_spent_usd >= self.session_max_usd - 1e-12 {
+        if g.ledger_dirty || g.hard_stopped || g.session_spent_usd >= self.session_max_usd - 1e-12 {
             return false;
         }
         if let Some(ref lp) = self.ledger_path {
@@ -890,7 +970,7 @@ impl BudgetTracker {
             g.stop_reason = Some("zero_budget_enforced".into());
             return Ok((false, Some("zero_budget_enforced".into()), None));
         }
-        if g.hard_stopped {
+        if g.ledger_dirty || g.hard_stopped {
             g.calls_blocked += 1;
             return Ok((
                 false,
@@ -990,7 +1070,7 @@ impl BudgetTracker {
         }
 
         if let Some(ref lp) = self.ledger_path {
-            if let Ok(updated) = reconcile_daily_spend(
+            match reconcile_daily_spend(
                 lp,
                 reservation_id,
                 charged,
@@ -999,9 +1079,23 @@ impl BudgetTracker {
                 succeeded,
                 Some(&current_day),
             ) {
-                g.daily_spent_usd = updated;
-            } else if succeeded {
-                g.daily_spent_usd = round6(g.daily_spent_usd + charged);
+                Ok(updated) => {
+                    if !g.ledger_dirty {
+                        g.daily_spent_usd = updated;
+                    } else if succeeded {
+                        g.daily_spent_usd =
+                            round6((g.daily_spent_usd - reserved_amt).max(0.0) + charged);
+                    }
+                }
+                Err(_) => {
+                    if succeeded {
+                        g.daily_spent_usd =
+                            round6((g.daily_spent_usd - reserved_amt).max(0.0) + charged);
+                    }
+                    g.ledger_dirty = true;
+                    g.hard_stopped = true;
+                    g.stop_reason = Some("spend_ledger_reconcile_failed".into());
+                }
             }
         } else if succeeded {
             g.daily_spent_usd = round6(g.daily_spent_usd + charged);
@@ -1009,10 +1103,14 @@ impl BudgetTracker {
 
         if g.session_spent_usd >= self.session_max_usd - 1e-12 {
             g.hard_stopped = true;
-            g.stop_reason = Some("session_budget_cap_reached".into());
+            if !g.ledger_dirty {
+                g.stop_reason = Some("session_budget_cap_reached".into());
+            }
         } else if g.daily_spent_usd >= self.daily_max_usd - 1e-12 {
             g.hard_stopped = true;
-            g.stop_reason = Some("daily_budget_cap_reached".into());
+            if !g.ledger_dirty {
+                g.stop_reason = Some("daily_budget_cap_reached".into());
+            }
         }
 
         charged
@@ -1022,9 +1120,11 @@ impl BudgetTracker {
         let current_day = self.current_day_key();
         let mut g = self.inner.lock();
         self.refresh_day_rollover_locked(&mut g, &current_day);
-        if let Some(ref lp) = self.ledger_path {
-            if let Ok(v) = try_load_daily_spend(lp, Some(&current_day)) {
-                g.daily_spent_usd = v;
+        if !g.ledger_dirty {
+            if let Some(ref lp) = self.ledger_path {
+                if let Ok(v) = try_load_daily_spend(lp, Some(&current_day)) {
+                    g.daily_spent_usd = v;
+                }
             }
         }
         BudgetSnapshot {
@@ -1374,28 +1474,16 @@ pub fn gemini_generation_config(model_name: &str, eff_max_tokens: u32) -> Value 
 
     let low = model_name.trim().to_ascii_lowercase();
     if low.starts_with("gemini-2.5") {
-        if low.contains("flash") {
-            if eff <= 1024 {
-                cfg.insert("thinkingConfig".into(), json!({"thinkingBudget": 0}));
-            } else {
-                let think_budget = (eff / 2).min(2048);
-                cfg.insert(
-                    "thinkingConfig".into(),
-                    json!({"thinkingBudget": think_budget}),
-                );
-                cfg.insert("maxOutputTokens".into(), json!(eff + think_budget));
-            }
-        } else {
-            let think_budget = if eff <= 1024 {
-                128
-            } else {
-                (eff / 2).min(2048)
-            };
+        let think_budget = gemini_thinking_budget_tokens(model_name, eff);
+        cfg.insert(
+            "thinkingConfig".into(),
+            json!({"thinkingBudget": think_budget}),
+        );
+        if think_budget > 0 {
             cfg.insert(
-                "thinkingConfig".into(),
-                json!({"thinkingBudget": think_budget}),
+                "maxOutputTokens".into(),
+                json!(eff.saturating_add(think_budget)),
             );
-            cfg.insert("maxOutputTokens".into(), json!(eff + think_budget));
         }
     }
     Value::Object(cfg)
@@ -1466,8 +1554,51 @@ fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
+async fn read_bounded_error_snippet(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    max_chars: usize,
+) -> String {
+    let canonical = resp
+        .status()
+        .canonical_reason()
+        .unwrap_or("HTTP error")
+        .to_string();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let Ok(chunk) = chunk_res else {
+            break;
+        };
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return canonical;
+    }
+    if collapsed.chars().count() > max_chars {
+        let prefix: String = collapsed.chars().take(max_chars).collect();
+        format!("{}...", prefix.trim_end())
+    } else {
+        collapsed
+    }
+}
+
 /// Stream-read an LLM provider JSON response enforcing `max_bytes` BEFORE buffering,
-/// retrying HTTP 429/5xx and transport errors with exponential backoff + bounded `Retry-After`.
+/// retrying HTTP 429/5xx and non-timeout transport errors with exponential backoff + bounded `Retry-After`.
+///
+/// Client request timeouts (`err.is_timeout()`) are NEVER retried automatically so a single
+/// budget reservation cannot incur duplicate server-side billing; non-200 permanent responses
+/// propagate [`ProviderError::HttpStatus`] with a bounded error body snippet.
 pub async fn post_bounded_json_with_retry(
     client: &reqwest::Client,
     url: &str,
@@ -1490,6 +1621,12 @@ pub async fn post_bounded_json_with_retry(
         let resp = match send_res {
             Ok(r) => r,
             Err(exc) => {
+                if exc.is_timeout() {
+                    return Err(ProviderError::Timeout(format!(
+                        "LLM provider request timed out on attempt {} (not retried without a fresh budget reservation): {exc}",
+                        attempt + 1
+                    )));
+                }
                 if attempt + 1 < attempts {
                     let delay = (0.25 * 2_f64.powi(attempt as i32)).min(MAX_LLM_RETRY_AFTER_SECS);
                     tokio::time::sleep(Duration::from_secs_f64(delay)).await;
@@ -1523,7 +1660,11 @@ pub async fn post_bounded_json_with_retry(
         }
 
         if status_code != 200 {
-            return Ok((status_code, None));
+            let err_snippet = read_bounded_error_snippet(resp, 4096, 300).await;
+            return Err(ProviderError::HttpStatus {
+                status: status_code,
+                message: err_snippet,
+            });
         }
 
         if let Some(cl) = resp.content_length() {
@@ -1718,7 +1859,10 @@ pub async fn call_llm_provider_with_usage(
             return Ok((None, LlmCallUsage::default()));
         };
         if status_code != 200 {
-            return Ok((None, LlmCallUsage::default()));
+            return Err(ProviderError::HttpStatus {
+                status: status_code,
+                message: "Unexpected non-200 HTTP status.".into(),
+            });
         }
         let mut usage = LlmCallUsage {
             http_200: true,
@@ -1799,7 +1943,10 @@ pub async fn call_llm_provider_with_usage(
             return Ok((None, LlmCallUsage::default()));
         };
         if status_code != 200 {
-            return Ok((None, LlmCallUsage::default()));
+            return Err(ProviderError::HttpStatus {
+                status: status_code,
+                message: "Unexpected non-200 HTTP status.".into(),
+            });
         }
         return Ok(parse_gemini_response(&data));
     }
@@ -1855,7 +2002,10 @@ pub async fn call_llm_provider_with_usage(
             return Ok((None, LlmCallUsage::default()));
         };
         if status_code != 200 {
-            return Ok((None, LlmCallUsage::default()));
+            return Err(ProviderError::HttpStatus {
+                status: status_code,
+                message: "Unexpected non-200 HTTP status.".into(),
+            });
         }
         let mut usage = LlmCallUsage {
             http_200: true,
@@ -1897,7 +2047,7 @@ pub async fn call_llm_provider_with_usage(
         ));
     }
 
-    Ok((None, LlmCallUsage::default()))
+    Err(ProviderError::UnknownProvider(provider))
 }
 
 // ============================================================================
@@ -2164,6 +2314,7 @@ pub async fn enrich_finding_summary(
     let mut reconciled = false;
     let mut in_tok = 0u64;
     let mut out_tok = 0u64;
+    let mut call_err_reason: Option<String> = None;
 
     let call_res = call_llm_provider_with_usage(
         cfg,
@@ -2200,7 +2351,7 @@ pub async fn enrich_finding_summary(
             raw
         }
         Err(err) => {
-            if err.was_billed_http_200() && is_paid_provider(cfg) {
+            if err.was_potentially_billed() && is_paid_provider(cfg) {
                 let fallback_cost =
                     calculate_actual_cost_usd(cfg, None, None, true, None, est_cost);
                 actual_cost = budget_tracker.reconcile_call(
@@ -2212,6 +2363,7 @@ pub async fn enrich_finding_summary(
                 );
                 reconciled = true;
             }
+            call_err_reason = Some(err.to_string());
             None
         }
     };
@@ -2222,7 +2374,7 @@ pub async fn enrich_finding_summary(
 
     let Some(raw_text) = llm_raw else {
         return det_result(
-            Some("llm_unavailable".into()),
+            Some(call_err_reason.unwrap_or_else(|| "llm_unavailable".into())),
             false,
             est_cost,
             actual_cost,
@@ -2710,6 +2862,275 @@ mod tests {
         assert!(
             snap.session_spent_usd > 0.0 && snap.calls_made == 1,
             "BudgetTracker must record billed HTTP 200 parse failure: {snap:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn f028_timeout_is_not_retried_and_bills_worst_case_spend() {
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let h = Arc::clone(&hits_srv);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"choices":[{"message":{"content":"{}"}}]}"#,
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = ProviderInfo {
+            provider: "openai-compatible".to_string(),
+            model: "custom-paid-model".to_string(),
+            label: "Mock Paid Timeout".to_string(),
+            available: true,
+            is_local: true,
+            zero_cost: false,
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_env: None,
+            detected_models: vec!["custom-paid-model".to_string()],
+        };
+        let tracker = BudgetTracker::new(1.0, Some(1.0), true, None, None).expect("tracker");
+        let lead = json!({
+            "methodology_code": "M1",
+            "title": "Single bidder pattern observed",
+            "entity_name": "Dept A",
+            "summary": "Observed 100% single-bidder tenders.",
+            "monetary_exposure_inr": 10_000_000.0,
+            "anomaly_metrics": {"single_bid_share": 1.0}
+        });
+
+        let res =
+            enrich_finding_summary(&lead, Some(&cfg), &tracker, Duration::from_millis(45), None)
+                .await;
+        srv.abort();
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "F028: timed-out LLM request must NOT be retried without a fresh reservation"
+        );
+        assert!(!res.used_llm);
+        assert!(
+            res.actual_cost_usd >= res.estimated_cost_usd && res.actual_cost_usd > 0.0,
+            "F028: timeout must conservatively bill worst-case spend: {res:?}"
+        );
+        let snap = tracker.snapshot();
+        assert!(snap.session_spent_usd >= res.estimated_cost_usd && snap.calls_made == 1);
+    }
+
+    #[test]
+    fn f029_reconcile_disk_failure_retains_dirty_ledger_and_hard_stops() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let ledger = tmp.path().join("f029_ledger.json");
+        let clock = Arc::new(Mutex::new("2026-12-01".to_string()));
+        let clock_cb = Arc::clone(&clock);
+
+        let tracker = BudgetTracker::with_date_provider(
+            5.00,
+            Some(1.00),
+            true,
+            Some(ledger.clone()),
+            None,
+            Some(Arc::new(move || clock_cb.lock().clone())),
+        )
+        .expect("tracker");
+        let paid = resolve_provider_config(Some("openai"), Some("gpt-4o-mini"), None, true);
+
+        let (ok1, _, rid1) = tracker.reserve_before_dispatch(&paid, 0.10).expect("res1");
+        assert!(ok1);
+
+        // Simulate disk/ledger corruption before reconcile_call writes back to disk.
+        std::fs::write(&ledger, "{corrupt-ledger-json").expect("corrupt ledger");
+        let charged = tracker.reconcile_call(&paid, rid1.as_deref(), 0.10, Some(0.25), true);
+        assert!((charged - 0.25).abs() < 1e-6);
+
+        // Even if the on-disk ledger later gets replaced by stale $0.00 data (or TTL expires),
+        // the tracker must retain the $0.25 charge and keep paid calls hard-stopped!
+        std::fs::write(
+            &ledger,
+            json!({
+                "daily": {
+                    "2026-12-01": {
+                        "spent_usd": 0.0,
+                        "calls": 0,
+                        "by_provider": {},
+                        "reservations": {}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("stale ledger");
+
+        let snap = tracker.snapshot();
+        assert!(snap.hard_stopped, "dirty ledger must trigger hard_stopped");
+        assert_eq!(
+            snap.stop_reason.as_deref(),
+            Some("spend_ledger_reconcile_failed")
+        );
+        assert!(
+            (snap.daily_spent_usd - 0.25).abs() < 1e-6,
+            "snapshot must not drop unpersisted charge on reload, got {}",
+            snap.daily_spent_usd
+        );
+        assert!(!tracker.has_remaining_budget());
+        assert!(!tracker.is_daily_cap_stopped());
+        let (ok2, reason2, _) = tracker
+            .reserve_before_dispatch(&paid, 0.05)
+            .expect("blocked reserve");
+        assert!(!ok2);
+        assert_eq!(reason2.as_deref(), Some("spend_ledger_reconcile_failed"));
+
+        // UTC day rollover must NOT clear a dirty-ledger hard stop.
+        *clock.lock() = "2026-12-02".to_string();
+        assert!(!tracker.has_remaining_budget());
+        assert!(tracker.snapshot().hard_stopped);
+    }
+
+    #[test]
+    fn f031_gemini_thinking_budget_included_in_estimate_enrichment_cost() {
+        let gem = resolve_provider_config(Some("gemini"), Some("gemini-2.5-flash"), None, true);
+        assert_eq!(
+            gemini_thinking_budget_tokens("gemini-2.5-flash", 8192),
+            2048
+        );
+        assert_eq!(effective_max_output_tokens(&gem, 8192), 10240);
+
+        let gen_cfg = gemini_generation_config("gemini-2.5-flash", 8192);
+        assert_eq!(gen_cfg["maxOutputTokens"], 10240);
+
+        let est = estimate_enrichment_cost_usd(&gem, "sys", "usr", 8192);
+        // gemini-2.5-flash pricing: ($0.30 / 1M input, $2.50 / 1M output).
+        // 10240 output tokens alone = 0.0256 USD (> 8192 tokens = 0.02048 USD).
+        assert!(
+            est >= 0.0256,
+            "estimate must include 2048 thinking tokens (expected >= 0.0256, got {est})"
+        );
+    }
+
+    #[test]
+    fn f145_rejects_unknown_provider_names_instead_of_rule_engine_fallback() {
+        assert!(!is_supported_provider_name("claude"));
+        assert!(!is_supported_provider_name("mistral"));
+        assert!(is_supported_provider_name("auto"));
+        assert!(is_supported_provider_name("rule-engine"));
+        assert!(is_supported_provider_name("ollama"));
+        assert!(is_supported_provider_name("openai-compatible"));
+        assert!(is_supported_provider_name("gemini"));
+
+        assert!(matches!(
+            try_resolve_provider_config(Some("claude"), None, None, true),
+            Err(ProviderError::UnknownProvider(ref p)) if p == "claude"
+        ));
+        assert!(matches!(
+            try_resolve_provider_config(Some("mistral"), None, None, false),
+            Err(ProviderError::UnknownProvider(ref p)) if p == "mistral"
+        ));
+        assert_eq!(
+            try_resolve_provider_config(Some("gemini"), None, None, true)
+                .expect("gemini")
+                .provider,
+            "gemini"
+        );
+    }
+
+    #[tokio::test]
+    async fn f147_propagates_non_200_http_status_and_truncated_error_body() {
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let long_tail = "x".repeat(450);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let h = Arc::clone(&hits_srv);
+                let tail = long_tail.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        format!(r#"{{"error":"invalid_api_key","detail":"{tail}"}}"#),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = ProviderInfo {
+            provider: "openai-compatible".to_string(),
+            model: "custom-paid-model".to_string(),
+            label: "Mock 401".to_string(),
+            available: true,
+            is_local: true,
+            zero_cost: false,
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_env: None,
+            detected_models: vec!["custom-paid-model".to_string()],
+        };
+        let err =
+            call_llm_provider_with_usage(&cfg, "sys", "usr", Duration::from_secs(5), 256, None)
+                .await
+                .expect_err("401 must propagate HttpStatus error");
+
+        match &err {
+            ProviderError::HttpStatus { status, message } => {
+                assert_eq!(*status, 401);
+                assert!(message.contains("invalid_api_key"));
+                assert!(message.ends_with("..."));
+                assert!(message.chars().count() <= 303);
+            }
+            other => panic!("expected ProviderError::HttpStatus, got {other:?}"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "401 must not retry");
+
+        let tracker = BudgetTracker::new(1.0, Some(1.0), true, None, None).expect("tracker");
+        let lead = json!({
+            "methodology_code": "M1",
+            "title": "Single bidder pattern observed",
+            "entity_name": "Dept A",
+            "summary": "Observed 100% single-bidder tenders.",
+            "monetary_exposure_inr": 10_000_000.0,
+            "anomaly_metrics": {"single_bid_share": 1.0}
+        });
+        let enriched =
+            enrich_finding_summary(&lead, Some(&cfg), &tracker, Duration::from_secs(5), None).await;
+        srv.abort();
+
+        assert!(!enriched.used_llm);
+        assert_eq!(enriched.actual_cost_usd, 0.0);
+        assert!(
+            enriched
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("401") && r.contains("invalid_api_key")),
+            "fallback_reason must surface HTTP status and error body: {:?}",
+            enriched.fallback_reason
         );
     }
 }

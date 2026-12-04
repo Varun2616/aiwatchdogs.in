@@ -151,6 +151,19 @@ export function routeToMarkdownPath(pathname: string, search?: string): string {
     return '/index.md';
   }
 
+  if (effectiveSearch) {
+    try {
+      const sp = new URLSearchParams(effectiveSearch);
+      const findingParam = sp.get('finding');
+      if (findingParam) {
+        const safeId = sanitizeDynamicMdSegment(findingParam.trim());
+        if (safeId) return `/findings/${safeId}.md`;
+      }
+    } catch {
+      // fall through to path-based route matching
+    }
+  }
+
   if (normalized === '/') return '/index.md';
   if (normalized === '/projects' || normalized === '/missions') return '/projects.md';
 
@@ -161,18 +174,6 @@ export function routeToMarkdownPath(pathname: string, search?: string): string {
   }
 
   if (normalized === '/findings') {
-    if (effectiveSearch) {
-      try {
-        const sp = new URLSearchParams(effectiveSearch);
-        const findingParam = sp.get('finding');
-        if (findingParam) {
-          const safeId = sanitizeDynamicMdSegment(findingParam.trim());
-          if (safeId) return `/findings/${safeId}.md`;
-        }
-      } catch {
-        // fall through to /findings.md
-      }
-    }
     return '/findings.md';
   }
   if (normalized.startsWith('/findings/')) {

@@ -93,7 +93,7 @@ export function Footer({
         </div>
 
         <div className="foot-col">
-          <h4>Audit Record</h4>
+          <h2 className="foot-col-title">Audit Record</h2>
           <div className="foot-links">
             <Link to="/projects">Projects</Link>
             <Link to="/findings">Findings &amp; Evidence Wall</Link>
@@ -104,7 +104,7 @@ export function Footer({
         </div>
 
         <div className="foot-col">
-          <h4>Transparency</h4>
+          <h2 className="foot-col-title">Transparency</h2>
           <div className="foot-links">
             <Link to="/brief">Project Brief</Link>
             <Link to="/changelog">Changelog</Link>
@@ -114,7 +114,7 @@ export function Footer({
         </div>
 
         <div className="foot-col">
-          <h4>Participate</h4>
+          <h2 className="foot-col-title">Participate</h2>
           <div className="foot-links">
             <Link to="/how-it-works">How it works</Link>
             <JoinOneLineButton
@@ -133,7 +133,7 @@ export function Footer({
         </div>
 
         <div className="foot-col">
-          <h4>Socials</h4>
+          <h2 className="foot-col-title">Socials</h2>
           <div className="foot-social-links">
             {OFFICIAL_SOCIALS.map((social) => (
               <a

@@ -8,7 +8,34 @@ pub mod loader;
 pub mod ocds;
 pub mod portal_index;
 
+use std::sync::OnceLock;
+
+use aiwatchdogs_core::safety::compute_sha256;
 use thiserror::Error;
+
+/// Deterministic SHA-256 fingerprint covering all connector parsers, HTTP/SSRF/robots fetching,
+/// archive decompression, OCDS normalization, portal indexing, and dataset loading.
+pub fn source_fingerprint() -> &'static str {
+    static FP: OnceLock<String> = OnceLock::new();
+    FP.get_or_init(|| {
+        let mut buf = Vec::new();
+        for (path, src) in [
+            ("decompress.rs", include_str!("decompress.rs")),
+            ("formats.rs", include_str!("formats.rs")),
+            ("http.rs", include_str!("http.rs")),
+            ("loader.rs", include_str!("loader.rs")),
+            ("ocds.rs", include_str!("ocds.rs")),
+            ("portal_index.rs", include_str!("portal_index.rs")),
+        ] {
+            buf.extend_from_slice(path.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(src.as_bytes());
+            buf.push(0);
+        }
+        compute_sha256(&buf)
+    })
+    .as_str()
+}
 
 /// Unified error type for public dataset connectors, HTTP fetching, archive decompression,
 /// document parsing, digest verification, and security guardrails.
@@ -105,3 +132,17 @@ pub use portal_index::{
     resolve_portal_download_url, validate_portal_doc_id, validate_portal_url, PortalDocument,
     PortalIndexConfig, DEFAULT_MAX_INDEX_BYTES, DEFAULT_MAX_INDEX_REDIRECTS,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_fingerprint_is_64_char_hex_and_deterministic() {
+        let fp1 = source_fingerprint();
+        let fp2 = source_fingerprint();
+        assert_eq!(fp1, fp2);
+        assert_eq!(fp1.len(), 64);
+        assert!(fp1.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+}

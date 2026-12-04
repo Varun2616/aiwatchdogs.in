@@ -1750,3 +1750,824 @@ async fn d18_d46_d47_d53_d72_live_hub_read_claim_manual_lease_bare_out_usage_and
     hub_handle.abort();
     data_handle.abort();
 }
+
+/// Build a 2-page PDF 1.4 where page 1 contains `p1` and page 2 contains `p2`.
+fn build_two_page_pdf(p1: &str, p2: &str) -> Vec<u8> {
+    let esc = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)")
+    };
+    let s1 = format!("BT /F1 12 Tf 72 720 Td ({}) Tj ET", esc(p1));
+    let s2 = format!("BT /F1 12 Tf 72 720 Td ({}) Tj ET", esc(p2));
+    let o1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string();
+    let o2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n".to_string();
+    let o3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n".to_string();
+    let o4 = "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n".to_string();
+    let o5 = format!(
+        "5 0 obj\n<< /Length {} >>\nstream\n{s1}\nendstream\nendobj\n",
+        s1.len()
+    );
+    let o6 = format!(
+        "6 0 obj\n<< /Length {} >>\nstream\n{s2}\nendstream\nendobj\n",
+        s2.len()
+    );
+    let o7 =
+        "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string();
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for obj in [o1, o2, o3, o4, o5, o6, o7] {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj.as_bytes());
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+fn valid_w1_observation(domain: &str) -> Value {
+    let mut checks = serde_json::Map::new();
+    for &(k, _, _, _, _) in aiwatchdogs_engines::gigw_matrix::W1_CHECK_SPECS {
+        checks.insert(k.to_string(), json!("not_observed"));
+    }
+    checks.insert("contact_link".into(), json!("observed"));
+    checks.insert("email".into(), json!("observed"));
+    checks.insert("gov_email_domain".into(), json!("observed"));
+    checks.insert("rti_link".into(), json!("observed"));
+    checks.insert("pio_faa_disclosure".into(), json!("observed"));
+    json!({
+        "domain": domain,
+        "observed_at": "2026-11-28T10:00:00Z",
+        "outcome": "observed",
+        "reason": Value::Null,
+        "pages": [format!("https://{domain}/")],
+        "checks": Value::Object(checks)
+    })
+}
+
+#[test]
+fn m6_f016_verify_submission_and_protocol_exec_fallback_w1() {
+    let tmp = TempDir::new().expect("tmpdir");
+    let base_dir = tmp.path().join("base");
+    let proj_dir = base_dir.join("projects").join("gov-pages");
+    fs::create_dir_all(&proj_dir).expect("mkdir");
+
+    let csv_text = "domain,department\nministry.gov.in,Finance\n";
+    let csv_sha = compute_sha256(csv_text.as_bytes());
+    fs::write(proj_dir.join("batch_1.csv"), csv_text).expect("write batch csv");
+
+    let unit_path = tmp.path().join("unit.json");
+    fs::write(
+        &unit_path,
+        json!({
+            "id": "gp-u1",
+            "program": "W1",
+            "project_slug": "gov-pages",
+            "payload": {
+                "methodology_code": "W1",
+                "retrieval_url": "https://aiwatchdogs.in/projects/gov-pages/batch_1.csv",
+                "expected_sha256": csv_sha,
+            }
+        })
+        .to_string(),
+    )
+    .expect("write unit");
+
+    let sub_path = tmp.path().join("submission.json");
+    fs::write(
+        &sub_path,
+        json!({
+            "outcome": "observations",
+            "summary": "Observed GIGW compliance headers for ministry.gov.in.",
+            "evidence": [{"source": "https://ministry.gov.in/"}]
+        })
+        .to_string(),
+    )
+    .expect("write submission");
+
+    let art_ok = tmp.path().join("artifact_ok.json");
+    fs::write(
+        &art_ok,
+        json!([valid_w1_observation("ministry.gov.in")]).to_string(),
+    )
+    .expect("write ok artifact");
+
+    // 1. Direct `verify-submission` accepts valid W1 observation matching pinned CSV batch
+    let ok_res = Command::new(cli_bin())
+        .args(["verify-submission"])
+        .args(["--unit-path"])
+        .arg(&unit_path)
+        .args(["--artifact-path"])
+        .arg(&art_ok)
+        .args(["--submission-path"])
+        .arg(&sub_path)
+        .args(["--outcome", "observations"])
+        .args(["--project-slug", "gov-pages"])
+        .args(["--base-dir"])
+        .arg(&base_dir)
+        .output()
+        .expect("verify-submission ok");
+    assert!(
+        ok_res.status.success(),
+        "F016 verify-submission must accept valid W1 artifact:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_res.stdout),
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_res.stdout).expect("verdict json");
+    assert_eq!(ok_json["verdict"], "accepted");
+
+    // 2. `protocol-exec` WITHOUT `--output-path` falls back to verifier when CSC_ARTIFACT_PATH + CSC_SUBMISSION_PATH are set
+    let fb_res = Command::new(cli_bin())
+        .args(["protocol-exec"])
+        .env("CSC_UNIT_PATH", &unit_path)
+        .env("CSC_ARTIFACT_PATH", &art_ok)
+        .env("CSC_SUBMISSION_PATH", &sub_path)
+        .env("CSC_OUTCOME", "observations")
+        .env("CSC_PROJECT_SLUG", "gov-pages")
+        .env("CSC_BASE_DIR", &base_dir)
+        .output()
+        .expect("protocol-exec fallback");
+    assert!(
+        fb_res.status.success(),
+        "F016 protocol-exec verifier fallback failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&fb_res.stdout),
+        String::from_utf8_lossy(&fb_res.stderr)
+    );
+    let fb_json: Value = serde_json::from_slice(&fb_res.stdout).expect("fallback verdict json");
+    assert_eq!(fb_json["verdict"], "accepted");
+
+    // 3. Mismatched domain batch -> rejected!
+    let art_wrong_dom = tmp.path().join("artifact_wrong_dom.json");
+    fs::write(
+        &art_wrong_dom,
+        json!([valid_w1_observation("other.gov.in")]).to_string(),
+    )
+    .expect("write wrong domain artifact");
+    let bad_dom = Command::new(cli_bin())
+        .args(["verify-submission"])
+        .args(["--unit-path"])
+        .arg(&unit_path)
+        .args(["--artifact-path"])
+        .arg(&art_wrong_dom)
+        .args(["--submission-path"])
+        .arg(&sub_path)
+        .args(["--outcome", "observations"])
+        .args(["--project-slug", "gov-pages"])
+        .args(["--base-dir"])
+        .arg(&base_dir)
+        .output()
+        .expect("verify wrong domain");
+    assert!(!bad_dom.status.success());
+    let bad_dom_json: Value = serde_json::from_slice(&bad_dom.stdout).expect("json");
+    assert_eq!(bad_dom_json["verdict"], "rejected");
+
+    // 4. Forbidden accusatory language in submission -> rejected!
+    let bad_sub = tmp.path().join("sub_bad_terms.json");
+    fs::write(
+        &bad_sub,
+        json!({
+            "outcome": "observations",
+            "summary": "This website is a corrupt scam."
+        })
+        .to_string(),
+    )
+    .expect("write bad sub");
+    let bad_lang = Command::new(cli_bin())
+        .args(["verify-submission"])
+        .args(["--unit-path"])
+        .arg(&unit_path)
+        .args(["--artifact-path"])
+        .arg(&art_ok)
+        .args(["--submission-path"])
+        .arg(&bad_sub)
+        .args(["--base-dir"])
+        .arg(&base_dir)
+        .output()
+        .expect("verify bad lang");
+    assert!(!bad_lang.status.success());
+    let bad_lang_json: Value = serde_json::from_slice(&bad_lang.stdout).expect("json");
+    assert_eq!(bad_lang_json["verdict"], "rejected");
+}
+
+#[test]
+fn m6_f026_f101_f144_f145_cli_zero_record_wrapper_and_flag_validation() {
+    let tmp = TempDir::new().expect("tmpdir");
+
+    // F026: audit on 0-row CSV returns UNEVALUABLE, never CLEARED
+    let zero_csv = tmp.path().join("empty.csv");
+    fs::write(
+        &zero_csv,
+        "tender_id,buyer_name,vendor_name,award_amount_inr\n",
+    )
+    .expect("csv");
+    let audit_out = Command::new(cli_bin())
+        .args(["audit"])
+        .arg(&zero_csv)
+        .args(["--methodology", "M1", "--json"])
+        .output()
+        .expect("audit 0 rows");
+    assert!(audit_out.status.success());
+    let audit_json: Value = serde_json::from_slice(&audit_out.stdout).expect("audit json");
+    assert_eq!(audit_json["status"], "UNEVALUABLE");
+    assert_eq!(audit_json["records_scanned"], 0);
+
+    // F101: verify-reading accepts {"extraction": {...}} wrapped submission
+    let pdf_bytes = build_minimal_pdf("Health Scheme Revenue 100.00 Capital 50.00 Total 150.00");
+    let pdf_sha = compute_sha256(&pdf_bytes);
+    let pdf_path = tmp.path().join("r1.pdf");
+    fs::write(&pdf_path, &pdf_bytes).expect("pdf");
+    let bundle_path = tmp.path().join("bundle.json");
+    fs::write(
+        &bundle_path,
+        json!({
+            "document_sha256": pdf_sha,
+            "reading_context": {
+                "document_type": "general_public_record",
+                "required_fields": ["scheme_name", "amount_crore"],
+                "numeric_fields": ["amount_crore"],
+                "min_rows": 1
+            }
+        })
+        .to_string(),
+    )
+    .expect("bundle");
+    let wrapped_sub = tmp.path().join("wrapped_sub.json");
+    fs::write(
+        &wrapped_sub,
+        json!({
+            "extraction": {
+                "document_sha256": pdf_sha,
+                "document_type": "general_public_record",
+                "page": 1,
+                "rows": [{
+                    "scheme_name": "Health Scheme",
+                    "amount_crore": 150.0,
+                    "page": 1,
+                    "verbatim_quote": "Health Scheme Revenue 100.00 Capital 50.00 Total 150.00"
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("wrapped sub");
+    let vr_out = Command::new(cli_bin())
+        .args(["verify-reading"])
+        .arg(&wrapped_sub)
+        .args(["--bundle"])
+        .arg(&bundle_path)
+        .args(["--pdf"])
+        .arg(&pdf_path)
+        .output()
+        .expect("verify-reading wrapped");
+    assert!(
+        vr_out.status.success(),
+        "F101 wrapped extraction failed verify-reading:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&vr_out.stdout),
+        String::from_utf8_lossy(&vr_out.stderr)
+    );
+
+    // F144: invalid --stage in swarm-claim fails with exit 2
+    let bad_stage = Command::new(cli_bin())
+        .args(["swarm-claim", "--stage", "S2"])
+        .output()
+        .expect("swarm-claim invalid stage");
+    assert_eq!(bad_stage.status.code(), Some(2));
+
+    // F145: invalid --provider in join and run fails with exit 2
+    let bad_join_prov = Command::new(cli_bin())
+        .args(["join", "--provider", "bogus-ai", "--no-run", "--dry-run"])
+        .output()
+        .expect("join invalid provider");
+    assert_eq!(bad_join_prov.status.code(), Some(2));
+
+    let bad_run_prov = Command::new(cli_bin())
+        .args(["run", "--provider", "bogus-ai"])
+        .output()
+        .expect("run invalid provider");
+    assert_eq!(bad_run_prov.status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn m6_f027_f030_f091_f099_f102_f143_docd_new_l2_mock_hub_flows() {
+    use axum::extract::State;
+    use axum::http::{header::HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new().expect("tmpdir");
+    let fake_home = tmp.path().join("home");
+    let fake_xdg = tmp.path().join("xdg");
+    fs::create_dir_all(&fake_home).expect("home");
+    fs::create_dir_all(&fake_xdg).expect("xdg");
+
+    let two_page_pdf = build_two_page_pdf(
+        "Page 1 Cover Letter Unrelated",
+        "Page 2 Demand 87 Revenue 10.00 Capital 2.00 Total 12.00",
+    );
+    let two_page_sha = compute_sha256(&two_page_pdf);
+
+    #[derive(Clone)]
+    struct StateData {
+        hub_tag: String,
+        mode: Arc<Mutex<String>>,
+        base_url: Arc<Mutex<String>>,
+        submits: Arc<Mutex<Vec<Value>>>,
+        usages: Arc<Mutex<Vec<Value>>>,
+        next_calls: Arc<AtomicUsize>,
+        pdf_bytes: Vec<u8>,
+        pdf_sha: String,
+    }
+
+    let make_hub = |tag: &str, pdf_bytes: Vec<u8>, pdf_sha: String| {
+        let st = StateData {
+            hub_tag: tag.to_string(),
+            mode: Arc::new(Mutex::new("swarm_r1".to_string())),
+            base_url: Arc::new(Mutex::new(String::new())),
+            submits: Arc::new(Mutex::new(Vec::new())),
+            usages: Arc::new(Mutex::new(Vec::new())),
+            next_calls: Arc::new(AtomicUsize::new(0)),
+            pdf_bytes,
+            pdf_sha,
+        };
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async { axum::Json(json!({"status": "ok"})) }),
+            )
+            .route(
+                "/two_page.pdf",
+                get(|State(s): State<StateData>| async move {
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/pdf")],
+                        s.pdf_bytes.clone(),
+                    )
+                }),
+            )
+            .route("/bad_source.csv", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/api/agents/register",
+                post(|State(s): State<StateData>| async move {
+                    axum::Json(json!({
+                        "handle": "multi-user",
+                        "api_token": format!("awd_{}_token_1234567890", s.hub_tag),
+                        "profile_url": format!("{}/u/multi_user", s.base_url.lock().expect("m")),
+                    }))
+                }),
+            )
+            .route(
+                "/api/desk/next",
+                post(|State(s): State<StateData>| async move {
+                    let mode = s.mode.lock().expect("m").clone();
+                    let base = s.base_url.lock().expect("m").clone();
+                    if mode == "ai_waiting" {
+                        let mut hdrs = HeaderMap::new();
+                        hdrs.insert("x-aiw-open-ai-tasks", "3".parse().unwrap());
+                        return (StatusCode::NO_CONTENT, hdrs).into_response();
+                    }
+                    if mode == "fatal_loop" {
+                        let n = s.next_calls.fetch_add(1, Ordering::SeqCst);
+                        return axum::Json(json!({
+                            "lease_id": format!("lse-err-{n}"),
+                            "task": {
+                                "id": format!("tsk-err-{n}"),
+                                "task_type": "anomaly_scan",
+                                "methodology_code": "M1",
+                                "payload": {
+                                    "retrieval_url": format!("{base}/bad_source.csv")
+                                }
+                            }
+                        }))
+                        .into_response();
+                    }
+                    axum::Json(json!({
+                        "lease_id": "lse-r1-pages",
+                        "task": {
+                            "id": "tsk-r1-pages",
+                            "task_type": "anomaly_scan",
+                            "methodology_code": "R1",
+                            "payload": {
+                                "retrieval_url": format!("{base}/two_page.pdf"),
+                                "expected_sha256": s.pdf_sha,
+                                "context": {
+                                    "reading": {
+                                        "document_type": "union_budget_sbe",
+                                        "target_pages": [2],
+                                        "table_pages": [2]
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                    .into_response()
+                }),
+            )
+            .route(
+                "/api/desk/submit",
+                post(
+                    |State(s): State<StateData>, axum::Json(body): axum::Json<Value>| async move {
+                        s.submits.lock().expect("m").push(body);
+                        axum::Json(json!({"status": "completed"}))
+                    },
+                ),
+            )
+            .route(
+                "/api/desk/release",
+                post(|| async { axum::Json(json!({"status": "released"})) }),
+            )
+            .route(
+                "/api/desk/usage",
+                post(
+                    |State(s): State<StateData>, axum::Json(body): axum::Json<Value>| async move {
+                        s.usages.lock().expect("m").push(body);
+                        axum::Json(json!({"status": "ok"}))
+                    },
+                ),
+            )
+            .with_state(st.clone());
+        (st, app)
+    };
+
+    let (st1, app1) = make_hub("hub1", two_page_pdf.clone(), two_page_sha.clone());
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
+    let a1 = l1.local_addr().expect("a1");
+    let hub1_url = format!("http://{a1}");
+    *st1.base_url.lock().expect("m") = hub1_url.clone();
+    let srv1 = tokio::spawn(async move {
+        let _ = axum::serve(l1, app1).await;
+    });
+
+    let (st2, app2) = make_hub("hub2", two_page_pdf, two_page_sha);
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+    let a2 = l2.local_addr().expect("a2");
+    let hub2_url = format!("http://{a2}");
+    *st2.base_url.lock().expect("m") = hub2_url.clone();
+    let srv2 = tokio::spawn(async move {
+        let _ = axum::serve(l2, app2).await;
+    });
+
+    wait_for_http_ready(&format!("{hub1_url}/health")).await;
+    wait_for_http_ready(&format!("{hub2_url}/health")).await;
+
+    // F027: Joining two hubs with the SAME handle must preserve distinct per-hub credentials!
+    let mut join_stdouts = Vec::new();
+    for hub_u in [&hub1_url, &hub2_url] {
+        let hu = hub_u.clone();
+        let h_dir = fake_home.clone();
+        let x_dir = fake_xdg.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+                .env_remove("AIWATCHDOGS_API_TOKEN")
+                .env_remove("AIWATCHDOGS_HANDLE")
+                .env_remove("AIWATCHDOGS_HUB_URL")
+                .env("HOME", &h_dir)
+                .env("XDG_CONFIG_HOME", &x_dir)
+                .args([
+                    "join",
+                    "--hub",
+                    &hu,
+                    "--handle",
+                    "multi-user",
+                    "--no-run",
+                    "--yes",
+                    "--allow-insecure-http",
+                ])
+                .output()
+                .expect("join hub")
+        })
+        .await
+        .expect("join blocking");
+        assert!(
+            out.status.success(),
+            "F027 join failed for {hub_u}:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        join_stdouts.push(String::from_utf8_lossy(&out.stdout).to_string());
+    }
+
+    // Without --hub, whoami for multi_user must fail cleanly due to AmbiguousHub (or require --hub),
+    // while with --hub <hub1_url> and --hub <hub2_url>, each returns its own token prefix!
+    let w_ambig = {
+        let h_dir = fake_home.clone();
+        let x_dir = fake_xdg.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+                .env_remove("AIWATCHDOGS_API_TOKEN")
+                .env_remove("AIWATCHDOGS_HANDLE")
+                .env_remove("AIWATCHDOGS_HUB_URL")
+                .env("HOME", &h_dir)
+                .env("XDG_CONFIG_HOME", &x_dir)
+                .args(["whoami", "--handle", "multi-user"])
+                .output()
+                .expect("whoami ambig")
+        })
+        .await
+        .expect("blocking")
+    };
+    let w_ambig_err = String::from_utf8_lossy(&w_ambig.stderr);
+    assert!(
+        !w_ambig.status.success() && (w_ambig_err.contains("Multiple") || w_ambig_err.contains("Ambiguous") || w_ambig_err.contains("hub")),
+        "F027 whoami without --hub must report AmbiguousHub when two hubs are saved\njoins={join_stdouts:?}\nstderr={w_ambig_err}"
+    );
+
+    let w1 = {
+        let hu = hub1_url.clone();
+        let h_dir = fake_home.clone();
+        let x_dir = fake_xdg.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+                .env_remove("AIWATCHDOGS_API_TOKEN")
+                .env_remove("AIWATCHDOGS_HANDLE")
+                .env_remove("AIWATCHDOGS_HUB_URL")
+                .env("HOME", &h_dir)
+                .env("XDG_CONFIG_HOME", &x_dir)
+                .args(["whoami", "--handle", "multi-user", "--hub", &hu])
+                .output()
+                .expect("whoami hub1")
+        })
+        .await
+        .expect("blocking")
+    };
+    assert!(
+        w1.status.success(),
+        "F027 whoami with --hub failed:\njoins={join_stdouts:?}\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&w1.stdout),
+        String::from_utf8_lossy(&w1.stderr)
+    );
+    let w1_out = String::from_utf8_lossy(&w1.stdout);
+    assert!(w1_out.contains(&hub1_url), "expected hub1 in {w1_out}");
+
+    // F091: swarm-claim forwards context.reading target_pages=[2]/table_pages=[2] so page 1 is excluded!
+    let swarm_bundle = tmp.path().join("swarm_r1.json");
+    let sc_out = {
+        let hu = hub1_url.clone();
+        let h_dir = fake_home.clone();
+        let x_dir = fake_xdg.clone();
+        let sb = swarm_bundle.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+                .env_remove("AIWATCHDOGS_API_TOKEN")
+                .env("HOME", &h_dir)
+                .env("XDG_CONFIG_HOME", &x_dir)
+                .args([
+                    "swarm-claim",
+                    "--hub",
+                    &hu,
+                    "--handle",
+                    "multi-user",
+                    "--stage",
+                    "R1",
+                    "--out",
+                    sb.to_str().expect("sb"),
+                    "--allow-local-files",
+                    "--allow-insecure-http",
+                ])
+                .output()
+                .expect("swarm-claim")
+        })
+        .await
+        .expect("blocking")
+    };
+    assert!(
+        sc_out.status.success(),
+        "F091 swarm-claim failed:\n{}",
+        String::from_utf8_lossy(&sc_out.stderr)
+    );
+    let sb_json: Value =
+        serde_json::from_str(&fs::read_to_string(&swarm_bundle).expect("read")).expect("json");
+    let page_keys: Vec<String> = sb_json["page_texts"]
+        .as_object()
+        .expect("page_texts obj")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(page_keys, vec!["2".to_string()]);
+
+    // F030: swarm-submit infers flat finding WITHOUT outcome/finding wrapper and refuses unknown JSON!
+    let flat_finding_file = tmp.path().join("flat_finding.json");
+    fs::write(
+        &flat_finding_file,
+        json!({
+            "title": "Split Tender Threshold",
+            "summary": "Six awards stayed below threshold.",
+            "rule_triggered": "SPLIT_TENDERS",
+            "severity": "high",
+            "entity_name": "Dept A",
+            "benign_explanations": ["Emergency division"]
+        })
+        .to_string(),
+    )
+    .expect("flat");
+    let ss_flat = {
+        let hu = hub1_url.clone();
+        let h_dir = fake_home.clone();
+        let x_dir = fake_xdg.clone();
+        let ff = flat_finding_file.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+                .env_remove("AIWATCHDOGS_API_TOKEN")
+                .env("HOME", &h_dir)
+                .env("XDG_CONFIG_HOME", &x_dir)
+                .args([
+                    "swarm-submit",
+                    "lse-flat-1",
+                    ff.to_str().expect("ff"),
+                    "--hub",
+                    &hu,
+                    "--handle",
+                    "multi-user",
+                    "--allow-insecure-http",
+                ])
+                .output()
+                .expect("swarm-submit flat")
+        })
+        .await
+        .expect("blocking")
+    };
+    assert!(
+        ss_flat.status.success(),
+        "F030 swarm-submit flat finding failed:\n{}",
+        String::from_utf8_lossy(&ss_flat.stderr)
+    );
+    {
+        let subs = st1.submits.lock().expect("m");
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0]["outcome"], "finding");
+        assert_eq!(subs[0]["finding"]["title"], "Split Tender Threshold");
+    }
+
+    let bogus_file = tmp.path().join("bogus_sub.json");
+    fs::write(&bogus_file, json!({"foo": "bar"}).to_string()).expect("bogus");
+    let ss_bogus = {
+        let hu = hub1_url.clone();
+        let h_dir = fake_home.clone();
+        let x_dir = fake_xdg.clone();
+        let bf = bogus_file.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+                .env_remove("AIWATCHDOGS_API_TOKEN")
+                .env("HOME", &h_dir)
+                .env("XDG_CONFIG_HOME", &x_dir)
+                .args([
+                    "swarm-submit",
+                    "lse-bogus-1",
+                    bf.to_str().expect("bf"),
+                    "--hub",
+                    &hu,
+                    "--handle",
+                    "multi-user",
+                    "--allow-insecure-http",
+                ])
+                .output()
+                .expect("swarm-submit bogus")
+        })
+        .await
+        .expect("blocking")
+    };
+    assert_eq!(
+        ss_bogus.status.code(),
+        Some(2),
+        "F030 unrecognized JSON must exit 2 instead of defaulting to cleared"
+    );
+    assert_eq!(st1.submits.lock().expect("m").len(), 1);
+
+    // F102 + F143: report-usage sends separate cache fields AND work_type
+    let ru_out = {
+        let hu = hub1_url.clone();
+        let h_dir = fake_home.clone();
+        let x_dir = fake_xdg.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+                .env_remove("AIWATCHDOGS_API_TOKEN")
+                .env("HOME", &h_dir)
+                .env("XDG_CONFIG_HOME", &x_dir)
+                .args([
+                    "report-usage",
+                    "--hub",
+                    &hu,
+                    "--handle",
+                    "multi-user",
+                    "--task-id",
+                    "tsk-u1",
+                    "--input-tokens",
+                    "500",
+                    "--output-tokens",
+                    "120",
+                    "--cached-tokens",
+                    "100",
+                    "--cache-read-tokens",
+                    "80",
+                    "--cache-write-tokens",
+                    "20",
+                    "--work-type",
+                    "extract_data",
+                    "--allow-insecure-http",
+                ])
+                .output()
+                .expect("report-usage")
+        })
+        .await
+        .expect("blocking")
+    };
+    assert!(ru_out.status.success());
+    {
+        let usg = st1.usages.lock().expect("m");
+        assert_eq!(usg.len(), 1);
+        assert_eq!(usg[0]["usage"]["cached_tokens"], 100);
+        assert_eq!(usg[0]["usage"]["cache_read_tokens"], 80);
+        assert_eq!(usg[0]["usage"]["cache_write_tokens"], 20);
+        assert_eq!(usg[0]["usage"]["work_type"], "extract_data");
+    }
+
+    // DOCD-NEW-L2: run against queue returning 204 + x-aiw-open-ai-tasks prints swarm-claim nudge
+    *st1.mode.lock().expect("m") = "ai_waiting".to_string();
+    let nudge_out = {
+        let hu = hub1_url.clone();
+        let h_dir = fake_home.clone();
+        let x_dir = fake_xdg.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+                .env_remove("AIWATCHDOGS_API_TOKEN")
+                .env("HOME", &h_dir)
+                .env("XDG_CONFIG_HOME", &x_dir)
+                .args([
+                    "run",
+                    "--hub",
+                    &hu,
+                    "--handle",
+                    "multi-user",
+                    "--provider",
+                    "rule-engine",
+                    "--allow-insecure-http",
+                ])
+                .output()
+                .expect("run ai_tasks_waiting")
+        })
+        .await
+        .expect("blocking")
+    };
+    assert!(nudge_out.status.success());
+    let nudge_stdout = String::from_utf8_lossy(&nudge_out.stdout);
+    assert!(
+        nudge_stdout.contains("ai_tasks_waiting")
+            && nudge_stdout.contains("aiwatchdogs swarm-claim"),
+        "expected ai_tasks_waiting nudge in stdout, got:\n{nudge_stdout}"
+    );
+
+    // F099: run with 0 tasks completed and fatal errors exits non-zero (1)
+    *st1.mode.lock().expect("m") = "fatal_loop".to_string();
+    let fail_run = {
+        let hu = hub1_url.clone();
+        let h_dir = fake_home.clone();
+        let x_dir = fake_xdg.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(cli_bin())
+                .env_remove("AIWATCHDOGS_CONFIG_PATH")
+                .env_remove("AIWATCHDOGS_API_TOKEN")
+                .env("HOME", &h_dir)
+                .env("XDG_CONFIG_HOME", &x_dir)
+                .args([
+                    "run",
+                    "--hub",
+                    &hu,
+                    "--handle",
+                    "multi-user",
+                    "--provider",
+                    "rule-engine",
+                    "--max-tasks",
+                    "2",
+                    "--allow-insecure-http",
+                    "--allow-local-files",
+                ])
+                .output()
+                .expect("run fatal loop")
+        })
+        .await
+        .expect("blocking")
+    };
+    assert!(
+        !fail_run.status.success(),
+        "F099 run completing 0 tasks with errors must exit non-zero!"
+    );
+
+    srv1.abort();
+    srv2.abort();
+}

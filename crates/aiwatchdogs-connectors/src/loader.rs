@@ -32,10 +32,10 @@ use crate::decompress::{
 };
 use crate::formats::{
     check_xml_safe, decode_utf8_sig_lossy, extract_html_visible_text, extract_pdf_metadata_strings,
-    infer_format_from_ref, infer_format_with_override, parse_csv_bytes, parse_html_bytes,
-    parse_json_bytes, parse_jsonl_bytes, parse_pdf_bytes, parse_xlsx_bytes,
-    parse_xlsx_shared_strings, read_xlsx_sheet, truncate_chars, DEFAULT_MAX_PARSE_ROWS,
-    DEFAULT_MAX_PDF_CHARS, DEFAULT_MAX_PDF_PAGES,
+    extract_pdf_pages_with_extractor, infer_format_with_override, parse_csv_bytes_with_opts,
+    parse_html_bytes, parse_json_bytes_with_opts, parse_jsonl_bytes_with_opts, parse_pdf_bytes,
+    parse_xlsx_bytes_with_opts, parse_xlsx_shared_strings, read_xlsx_sheet, truncate_chars,
+    PdfPage, DEFAULT_MAX_PARSE_ROWS, DEFAULT_MAX_PDF_CHARS, DEFAULT_MAX_PDF_PAGES,
 };
 use crate::http::{
     fetch_url_with_validator, FetchOptions, DEFAULT_MAX_DOWNLOAD_BYTES,
@@ -58,6 +58,10 @@ static MS_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*M/S\.?\s+").expect("valid static regex"));
 static NON_ALNUM_WS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^A-Z0-9\s]").expect("valid static regex"));
+static DEMO_SAMPLE_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^A-Za-z0-9_])(?:SAMPLE_DEMO|DEMO_SAMPLE)(?:$|[^A-Za-z0-9_])")
+        .expect("valid static regex")
+});
 
 const CORPORATE_SUFFIX_STOPWORDS: &[&str] = &[
     "LIMITED",
@@ -693,6 +697,30 @@ fn scan_text_bytes_for_pii(payload_bytes: &[u8], is_html_or_xml: bool) -> (bool,
     (false, true)
 }
 
+fn pdf_contains_image_or_blank_page(raw_bytes: &[u8], pages: &[PdfPage]) -> bool {
+    if pages.is_empty() || pages.iter().any(|p| p.raw_text.trim().is_empty()) {
+        return true;
+    }
+    let Ok(doc) = lopdf::Document::load_mem(raw_bytes) else {
+        return true;
+    };
+    for obj in doc.objects.values() {
+        let dict_opt = match obj {
+            lopdf::Object::Stream(st) => Some(&st.dict),
+            lopdf::Object::Dictionary(d) => Some(d),
+            _ => None,
+        };
+        if let Some(dict) = dict_opt {
+            if let Ok(lopdf::Object::Name(subtype)) = dict.get(b"Subtype") {
+                if subtype.as_slice() == b"Image" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_archive_member_for_pii(
     inner: &[u8],
@@ -715,7 +743,12 @@ fn inspect_archive_member_for_pii(
         return (false, false);
     }
     if low.ends_with(".pdf") || inner.starts_with(b"%PDF-") {
-        let Ok((recs, _, _)) = parse_pdf_bytes(
+        for m in extract_pdf_metadata_strings(inner) {
+            if text_has_pii(&m) {
+                return (true, true);
+            }
+        }
+        let Ok((pages, _)) = extract_pdf_pages_with_extractor(
             inner,
             member_name,
             max_pdf_pages,
@@ -724,14 +757,13 @@ fn inspect_archive_member_for_pii(
         ) else {
             return (false, false);
         };
-        let (_, tags) = scrub_records(&recs);
-        if !tags.is_empty() {
-            return (true, true);
-        }
-        for m in extract_pdf_metadata_strings(inner) {
-            if text_has_pii(&m) {
+        for p in &pages {
+            if text_has_pii(&p.raw_text) {
                 return (true, true);
             }
+        }
+        if pdf_contains_image_or_blank_page(inner, &pages) {
+            return (false, false);
         }
         return (false, true);
     }
@@ -744,7 +776,8 @@ fn inspect_archive_member_for_pii(
         return (has_pii, ok);
     }
     if low.ends_with(".json") {
-        let Ok(parsed) = parse_json_bytes(inner, member_name, max_parse_rows) else {
+        let Ok(parsed) = parse_json_bytes_with_opts(inner, member_name, max_parse_rows, false)
+        else {
             return (false, false);
         };
         if !scrub_records(&parsed.records).1.is_empty() {
@@ -756,14 +789,17 @@ fn inspect_archive_member_for_pii(
             }
         }
     } else if low.ends_with(".jsonl") || low.ends_with(".ndjson") {
-        let Ok((recs, _, _)) = parse_jsonl_bytes(inner, member_name, max_parse_rows) else {
+        let Ok((recs, _, _)) =
+            parse_jsonl_bytes_with_opts(inner, member_name, max_parse_rows, false)
+        else {
             return (false, false);
         };
         if !scrub_records(&recs).1.is_empty() {
             return (true, true);
         }
     } else if low.ends_with(".csv") {
-        let Ok((recs, _)) = parse_csv_bytes(inner, member_name, max_parse_rows) else {
+        let Ok((recs, _)) = parse_csv_bytes_with_opts(inner, member_name, max_parse_rows, false)
+        else {
             return (false, false);
         };
         if !scrub_records(&recs).1.is_empty() {
@@ -800,6 +836,23 @@ fn inspect_raw_payload_for_pii(
                 if text_has_pii(&m) {
                     return (true, true);
                 }
+            }
+            let Ok((pages, _)) = extract_pdf_pages_with_extractor(
+                payload_bytes,
+                "raw-pdf-scan",
+                max_pdf_pages,
+                max_pdf_chars,
+                allow_pdftotext_fallback,
+            ) else {
+                return (false, false);
+            };
+            for p in &pages {
+                if text_has_pii(&p.raw_text) {
+                    return (true, true);
+                }
+            }
+            if pdf_contains_image_or_blank_page(payload_bytes, &pages) {
+                return (false, false);
             }
             (false, true)
         }
@@ -888,6 +941,7 @@ fn inspect_raw_payload_for_pii(
                             &mut archive,
                             name,
                             &shared_strings,
+                            None,
                             scan_limit,
                             max_compression_ratio,
                             max_parse_rows,
@@ -1025,67 +1079,72 @@ fn parse_archive_member_bytes(
     member_name: &str,
     source_ref: &str,
     extract_html_text: bool,
+    assume_currency_inr: bool,
     max_parse_rows: usize,
     max_pdf_pages: usize,
     max_pdf_chars: usize,
     allow_pdftotext_fallback: Option<bool>,
 ) -> Result<ParsedArchiveMember, ConnectorError> {
     let lower_m = member_name.to_ascii_lowercase();
-    let (mut recs, preview, payload, fmt) =
-        if lower_m.ends_with(".pdf") || inner.starts_with(b"%PDF-") {
-            let (r, p, _) = parse_pdf_bytes(
-                inner,
-                source_ref,
-                max_pdf_pages,
-                max_pdf_chars,
-                allow_pdftotext_fallback,
-            )?;
-            (r, p, None, "pdf".to_string())
-        } else if lower_m.ends_with(".json") {
-            let pj = parse_json_bytes(inner, source_ref, max_parse_rows)?;
-            (pj.records, pj.preview, pj.payload, pj.format)
-        } else if lower_m.ends_with(".jsonl") || lower_m.ends_with(".ndjson") {
-            let (r, p, f) = parse_jsonl_bytes(inner, source_ref, max_parse_rows)?;
-            (r, p, None, f)
-        } else if lower_m.ends_with(".csv") {
-            let (r, p) = parse_csv_bytes(inner, source_ref, max_parse_rows)?;
-            (r, p, None, "csv".to_string())
-        } else if lower_m.ends_with(".html") || lower_m.ends_with(".htm") {
-            if extract_html_text {
-                let visible = extract_html_visible_text(inner, max_pdf_chars);
-                let mut rec = Map::new();
-                rec.insert("page".into(), Value::Number(1u64.into()));
-                rec.insert("raw_text".into(), Value::String(visible.clone()));
-                rec.insert("source_ref".into(), Value::String(source_ref.to_string()));
-                rec.insert(
-                    "source_url".into(),
-                    Value::String(if is_http_url(source_ref) {
-                        source_ref.to_string()
-                    } else {
-                        String::new()
-                    }),
-                );
-                rec.insert("source_format".into(), Value::String("html".into()));
-                rec.insert(
-                    "jurisdiction".into(),
-                    Value::String(infer_ocds_jurisdiction(source_ref, None)),
-                );
-                let prev = truncate_chars(&visible, 65_536);
-                (vec![rec], prev, None, "html".to_string())
-            } else {
-                let (r, p, f) = parse_html_bytes(inner, source_ref, max_parse_rows)?;
-                (r, p, None, f)
-            }
-        } else {
-            let raw_txt = decode_utf8_sig_lossy(inner);
-            let prev = truncate_chars(&raw_txt, 65_536);
+    let (mut recs, preview, payload, fmt) = if lower_m.ends_with(".pdf")
+        || inner.starts_with(b"%PDF-")
+    {
+        let (r, p, _) = parse_pdf_bytes(
+            inner,
+            source_ref,
+            max_pdf_pages,
+            max_pdf_chars,
+            allow_pdftotext_fallback,
+        )?;
+        (r, p, None, "pdf".to_string())
+    } else if lower_m.ends_with(".json") {
+        let pj =
+            parse_json_bytes_with_opts(inner, source_ref, max_parse_rows, assume_currency_inr)?;
+        (pj.records, pj.preview, pj.payload, pj.format)
+    } else if lower_m.ends_with(".jsonl") || lower_m.ends_with(".ndjson") {
+        let (r, p, f) =
+            parse_jsonl_bytes_with_opts(inner, source_ref, max_parse_rows, assume_currency_inr)?;
+        (r, p, None, f)
+    } else if lower_m.ends_with(".csv") {
+        let (r, p) =
+            parse_csv_bytes_with_opts(inner, source_ref, max_parse_rows, assume_currency_inr)?;
+        (r, p, None, "csv".to_string())
+    } else if lower_m.ends_with(".html") || lower_m.ends_with(".htm") {
+        if extract_html_text {
+            let visible = extract_html_visible_text(inner, max_pdf_chars);
             let mut rec = Map::new();
-            rec.insert("raw_text".into(), Value::String(raw_txt));
             rec.insert("page".into(), Value::Number(1u64.into()));
+            rec.insert("raw_text".into(), Value::String(visible.clone()));
             rec.insert("source_ref".into(), Value::String(source_ref.to_string()));
-            rec.insert("source_format".into(), Value::String("txt".into()));
-            (vec![rec], prev, None, "txt".to_string())
-        };
+            rec.insert(
+                "source_url".into(),
+                Value::String(if is_http_url(source_ref) {
+                    source_ref.to_string()
+                } else {
+                    String::new()
+                }),
+            );
+            rec.insert("source_format".into(), Value::String("html".into()));
+            rec.insert(
+                "jurisdiction".into(),
+                Value::String(infer_ocds_jurisdiction(source_ref, None)),
+            );
+            let prev = truncate_chars(&visible, 65_536);
+            (vec![rec], prev, None, "html".to_string())
+        } else {
+            let (r, p, f) = parse_html_bytes(inner, source_ref, max_parse_rows)?;
+            (r, p, None, f)
+        }
+    } else {
+        let raw_txt = decode_utf8_sig_lossy(inner);
+        let prev = truncate_chars(&raw_txt, 65_536);
+        let mut rec = Map::new();
+        rec.insert("raw_text".into(), Value::String(raw_txt));
+        rec.insert("page".into(), Value::Number(1u64.into()));
+        rec.insert("source_ref".into(), Value::String(source_ref.to_string()));
+        rec.insert("source_format".into(), Value::String("txt".into()));
+        (vec![rec], prev, None, "txt".to_string())
+    };
 
     for r in &mut recs {
         r.entry("archive_member".to_string())
@@ -1105,6 +1164,7 @@ fn parse_tar_bytes(
     source_ref: &str,
     archive_member: Option<&str>,
     extract_html_text: bool,
+    assume_currency_inr: bool,
     max_decompressed_bytes: usize,
     max_compression_ratio: f64,
     max_zip_members: usize,
@@ -1193,6 +1253,7 @@ fn parse_tar_bytes(
         &chosen,
         source_ref,
         extract_html_text,
+        assume_currency_inr,
         max_parse_rows,
         max_pdf_pages,
         max_pdf_chars,
@@ -1213,6 +1274,7 @@ fn parse_zip_bytes(
     source_ref: &str,
     archive_member: Option<&str>,
     extract_html_text: bool,
+    assume_currency_inr: bool,
     max_decompressed_bytes: usize,
     max_compression_ratio: f64,
     max_zip_members: usize,
@@ -1240,7 +1302,7 @@ fn parse_zip_bytes(
     }
 
     if archive_member.is_none() && members.iter().any(|m| m == "xl/workbook.xml") {
-        let parsed = parse_xlsx_bytes(
+        let parsed = parse_xlsx_bytes_with_opts(
             raw_bytes,
             source_ref,
             max_decompressed_bytes,
@@ -1248,6 +1310,7 @@ fn parse_zip_bytes(
             max_zip_members,
             max_parse_rows,
             Some(budget),
+            assume_currency_inr,
         )?;
         return Ok(DispatchResult {
             records: parsed.records,
@@ -1281,6 +1344,7 @@ fn parse_zip_bytes(
             &chosen,
             source_ref,
             extract_html_text,
+            assume_currency_inr,
             max_parse_rows,
             max_pdf_pages,
             max_pdf_chars,
@@ -1322,6 +1386,7 @@ fn parse_zip_bytes(
                 chosen,
                 source_ref,
                 extract_html_text,
+                assume_currency_inr,
                 max_parse_rows,
                 max_pdf_pages,
                 max_pdf_chars,
@@ -1353,6 +1418,7 @@ fn dispatch_parsed_bytes(
     fmt_name: &str,
     requested_archive_member: Option<&str>,
     wants_html_visible_text: bool,
+    assume_currency_inr: bool,
     max_decompressed_bytes: usize,
     max_compression_ratio: f64,
     max_zip_members: usize,
@@ -1368,6 +1434,7 @@ fn dispatch_parsed_bytes(
             reference,
             requested_archive_member,
             wants_html_visible_text,
+            assume_currency_inr,
             max_decompressed_bytes,
             max_compression_ratio,
             max_zip_members,
@@ -1378,7 +1445,12 @@ fn dispatch_parsed_bytes(
             budget,
         ),
         "csv" => {
-            let (records, raw_text) = parse_csv_bytes(payload_bytes, reference, max_parse_rows)?;
+            let (records, raw_text) = parse_csv_bytes_with_opts(
+                payload_bytes,
+                reference,
+                max_parse_rows,
+                assume_currency_inr,
+            )?;
             let locator = if records.is_empty() {
                 "rows=0".to_string()
             } else {
@@ -1393,8 +1465,12 @@ fn dispatch_parsed_bytes(
             })
         }
         "jsonl" => {
-            let (records, raw_text, fmt) =
-                parse_jsonl_bytes(payload_bytes, reference, max_parse_rows)?;
+            let (records, raw_text, fmt) = parse_jsonl_bytes_with_opts(
+                payload_bytes,
+                reference,
+                max_parse_rows,
+                assume_currency_inr,
+            )?;
             let locator = if records.is_empty() {
                 "records=0".to_string()
             } else {
@@ -1409,7 +1485,7 @@ fn dispatch_parsed_bytes(
             })
         }
         "xlsx" => {
-            let parsed = parse_xlsx_bytes(
+            let parsed = parse_xlsx_bytes_with_opts(
                 payload_bytes,
                 reference,
                 max_decompressed_bytes,
@@ -1417,6 +1493,7 @@ fn dispatch_parsed_bytes(
                 max_zip_members,
                 max_parse_rows,
                 Some(budget),
+                assume_currency_inr,
             )?;
             Ok(DispatchResult {
                 records: parsed.records,
@@ -1431,6 +1508,7 @@ fn dispatch_parsed_bytes(
             reference,
             requested_archive_member,
             wants_html_visible_text,
+            assume_currency_inr,
             max_decompressed_bytes,
             max_compression_ratio,
             max_zip_members,
@@ -1441,7 +1519,12 @@ fn dispatch_parsed_bytes(
             budget,
         ),
         "json" => {
-            let pj = parse_json_bytes(payload_bytes, reference, max_parse_rows)?;
+            let pj = parse_json_bytes_with_opts(
+                payload_bytes,
+                reference,
+                max_parse_rows,
+                assume_currency_inr,
+            )?;
             let locator = if pj.records.is_empty() {
                 "records=0".to_string()
             } else {
@@ -1529,7 +1612,12 @@ fn dispatch_parsed_bytes(
             let raw_text = decode_utf8_sig_lossy(payload_bytes);
             let stripped = raw_text.trim_start();
             if stripped.starts_with('{') || stripped.starts_with('[') {
-                let pj = parse_json_bytes(payload_bytes, reference, max_parse_rows)?;
+                let pj = parse_json_bytes_with_opts(
+                    payload_bytes,
+                    reference,
+                    max_parse_rows,
+                    assume_currency_inr,
+                )?;
                 let locator = if pj.records.is_empty() {
                     "records=0".to_string()
                 } else {
@@ -1915,28 +2003,96 @@ fn apply_context_filters(
     records
 }
 
-fn detect_demo_sample(raw_text: &str, parsed_json: Option<&Value>) -> bool {
-    if let Some(Value::Object(obj)) = parsed_json {
-        if obj.get("is_demo_sample") == Some(&Value::Bool(true)) {
-            return true;
-        }
-        let badge = {
-            let b = val_to_str(obj.get("dataset_badge"));
-            if !b.is_empty() {
-                b
+fn is_explicit_demo_bool(val: Option<&Value>, expected: bool) -> bool {
+    match val {
+        Some(Value::Bool(b)) => *b == expected,
+        Some(Value::String(s)) => {
+            let low = s.trim().to_ascii_lowercase();
+            if expected {
+                matches!(low.as_str(), "true" | "1" | "yes")
             } else {
-                val_to_str(obj.get("notice"))
+                matches!(low.as_str(), "false" | "0" | "no")
             }
         }
-        .to_ascii_uppercase();
-        if badge.contains("[SAMPLE DEMO") || badge.contains("DEMO_SAMPLE") {
-            return true;
+        _ => false,
+    }
+}
+
+fn detect_demo_sample(
+    raw_text: &str,
+    parsed_json: Option<&Value>,
+    records: &[Map<String, Value>],
+) -> bool {
+    if let Some(val) = parsed_json {
+        match val {
+            Value::Object(obj) => {
+                if is_explicit_demo_bool(obj.get("is_demo_sample"), true) {
+                    return true;
+                }
+                if is_explicit_demo_bool(obj.get("is_demo_sample"), false) {
+                    return false;
+                }
+                let badge = {
+                    let b = val_to_str(obj.get("dataset_badge"));
+                    if !b.is_empty() {
+                        b
+                    } else {
+                        val_to_str(obj.get("notice"))
+                    }
+                }
+                .to_ascii_uppercase();
+                if badge.contains("[SAMPLE DEMO") || DEMO_SAMPLE_MARKER_RE.is_match(&badge) {
+                    return true;
+                }
+            }
+            Value::Array(arr) => {
+                let mut saw_flag = false;
+                let mut all_false = true;
+                for item in arr {
+                    if let Some(obj) = item.as_object() {
+                        if let Some(v) = obj.get("is_demo_sample") {
+                            if is_explicit_demo_bool(Some(v), true) {
+                                return true;
+                            }
+                            if !v.is_null() {
+                                saw_flag = true;
+                                if !is_explicit_demo_bool(Some(v), false) {
+                                    all_false = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if saw_flag && all_false {
+                    return false;
+                }
+            }
+            _ => {}
         }
     }
-    let head = truncate_chars(raw_text, 2000).to_ascii_uppercase();
-    head.contains("[SAMPLE DEMO DATASET]")
-        || head.contains("SAMPLE_DEMO")
-        || head.contains("DEMO_SAMPLE")
+    if !records.is_empty() {
+        let mut saw_flag = false;
+        let mut all_false = true;
+        for rec in records {
+            if let Some(v) = rec.get("is_demo_sample") {
+                if is_explicit_demo_bool(Some(v), true) {
+                    return true;
+                }
+                if !val_to_str(Some(v)).is_empty() {
+                    saw_flag = true;
+                    if !is_explicit_demo_bool(Some(v), false) {
+                        all_false = false;
+                    }
+                }
+            }
+        }
+        if saw_flag && all_false {
+            return false;
+        }
+    }
+    let head = truncate_chars(raw_text, 2000);
+    head.to_ascii_uppercase().contains("[SAMPLE DEMO DATASET]")
+        || DEMO_SAMPLE_MARKER_RE.is_match(&head)
 }
 
 fn clamp_usize_cap(raw: Option<&Value>, ceiling: usize) -> usize {
@@ -1977,12 +2133,14 @@ struct ResolvedProvenance {
     source_landing_page: Option<String>,
     mirror_name: Option<String>,
     retrieval_url: Option<String>,
+    final_url: Option<String>,
     map: Map<String, Value>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_provenance(
     source_ref: &str,
+    final_url: Option<&str>,
     ctx: &Map<String, Value>,
     sha256: &str,
     expected_sha256: Option<&str>,
@@ -1992,6 +2150,10 @@ fn resolve_provenance(
     source_locator: Option<&str>,
 ) -> ResolvedProvenance {
     let is_remote = is_http_url(source_ref);
+    let resolved_final_url = final_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_http_url(s))
+        .map(str::to_string);
     let parsed_ref = if is_remote {
         Url::parse(source_ref).ok()
     } else {
@@ -2259,6 +2421,9 @@ fn resolve_provenance(
             .map(Value::String)
             .unwrap_or(Value::Null),
     );
+    if let Some(ref fu) = resolved_final_url {
+        prov.insert("final_url".into(), Value::String(fu.clone()));
+    }
     prov.insert("observed_sha256".into(), Value::String(sha256.to_string()));
     prov.insert(
         "expected_sha256".into(),
@@ -2284,6 +2449,7 @@ fn resolve_provenance(
         source_landing_page,
         mirror_name,
         retrieval_url,
+        final_url: resolved_final_url,
         map: prov,
     }
 }
@@ -2400,15 +2566,24 @@ fn process_primary_bytes(
         }
     }
 
-    let parse_source_ref = if !is_remote
-        && !canonical_url_hint.is_empty()
-        && (infer_ocds_jurisdiction(source_ref, None) == "Union of India"
-            || infer_format_from_ref(source_ref).is_none())
-    {
+    let parse_source_ref = if !is_remote && !canonical_url_hint.is_empty() {
         canonical_url_hint.clone()
     } else {
         source_ref.to_string()
     };
+
+    let assume_currency_inr = ctx.get("assume_currency_inr") == Some(&Value::Bool(true))
+        || ctx
+            .get("jurisdiction")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|j| {
+                let jl = j.to_ascii_lowercase();
+                jl.starts_with("state:")
+                    || jl.starts_with("ut:")
+                    || matches!(jl.as_str(), "union of india" | "india" | "in")
+            });
 
     let initial_fmt = infer_format_with_override(
         raw_bytes,
@@ -2491,6 +2666,7 @@ fn process_primary_bytes(
             &inner_fmt,
             requested_archive_member.as_deref(),
             wants_html_visible_text,
+            assume_currency_inr,
             max_decompressed_bytes,
             max_compression_ratio,
             max_zip_members,
@@ -2508,6 +2684,7 @@ fn process_primary_bytes(
             &initial_fmt,
             requested_archive_member.as_deref(),
             wants_html_visible_text,
+            assume_currency_inr,
             max_decompressed_bytes,
             max_compression_ratio,
             max_zip_members,
@@ -2521,7 +2698,13 @@ fn process_primary_bytes(
     };
 
     // Mandatory pre-filter, pre-cache PII scrubbing on ALL primary records & raw_text!
-    let (scrubbed_primary_records, rec_redactions) = scrub_records(&dispatch_res.records);
+    let (mut scrubbed_primary_records, rec_redactions) = scrub_records(&dispatch_res.records);
+    if dispatch_res.resolved_fmt == "pdf" {
+        for r in &mut scrubbed_primary_records {
+            r.entry("document".to_string())
+                .or_insert_with(|| Value::String("primary".into()));
+        }
+    }
     let (scrubbed_raw_text, text_redactions) = scrub_pii_with_tags(&dispatch_res.raw_text);
     let mut primary_redactions = Vec::new();
     for tag in rec_redactions.into_iter().chain(text_redactions) {
@@ -2575,6 +2758,7 @@ pub fn load_dataset_from_bytes(
     let is_demo = detect_demo_sample(
         &processed.raw_text_unscrubbed,
         processed.parsed_json.as_ref(),
+        &scrubbed_records,
     );
     let prov_ref = if !is_remote && !processed.canonical_url_hint.is_empty() {
         processed.parse_source_ref.as_str()
@@ -2583,6 +2767,7 @@ pub fn load_dataset_from_bytes(
     };
     let prov = resolve_provenance(
         prov_ref,
+        None,
         &opts.context,
         &processed.sha256,
         processed.resolved_expected_sha.as_deref(),
@@ -2612,6 +2797,7 @@ pub fn load_dataset_from_bytes(
         source_landing_page: prov.source_landing_page,
         mirror_name: prov.mirror_name,
         retrieval_url: prov.retrieval_url,
+        final_url: prov.final_url,
         fetched_at: Some(fetched_at),
         source_locator: processed.source_locator,
         provenance: prov.map,
@@ -2635,6 +2821,14 @@ pub async fn load_dataset_with_validator<F>(
 where
     F: FnMut(&str) -> Result<(), ConnectorError> + Send,
 {
+    load_dataset_with_validator_inner(source, opts, &mut url_validator).await
+}
+
+async fn load_dataset_with_validator_inner(
+    source: &str,
+    opts: &LoadDatasetOptions,
+    url_validator: &mut (dyn FnMut(&str) -> Result<(), ConnectorError> + Send),
+) -> Result<LoadedDataset, ConnectorError> {
     let source_ref = source.trim();
     let ctx = &opts.context;
 
@@ -2777,7 +2971,8 @@ where
                 min_request_interval: opts.min_request_interval,
                 ..Default::default()
             };
-            let fetched = fetch_url_with_validator(source_ref, &fetch_opts, url_validator).await?;
+            let fetched =
+                fetch_url_with_validator(source_ref, &fetch_opts, |u| url_validator(u)).await?;
             raw_bytes = fetched.bytes;
             content_type = fetched.content_type;
             fetched_at = utc_now_iso();
@@ -2903,6 +3098,11 @@ where
     }
 
     // Optional secondary dataset join (fail closed on secondary digest mismatch!)
+    let primary_is_demo = detect_demo_sample(
+        &processed.raw_text_unscrubbed,
+        processed.parsed_json.as_ref(),
+        &processed.records,
+    );
     let mut records = processed.records;
     let secondary_ref = opts
         .secondary_url
@@ -2931,6 +3131,7 @@ where
     let mut secondary_digest_verified: Option<bool> = None;
     let mut secondary_provenance: Option<Value> = None;
     let mut secondary_redactions: Vec<String> = Vec::new();
+    let mut sec_is_demo = false;
 
     if !secondary_ref.is_empty() && secondary_ref == source_ref {
         if let Some(ref exp_sec) = resolved_sec_expected_sha {
@@ -2946,6 +3147,7 @@ where
             secondary_digest_verified = processed.digest_verified;
         }
         secondary_sha256 = Some(processed.sha256.clone());
+        sec_is_demo = primary_is_demo;
     } else if !secondary_ref.is_empty() {
         let mut sec_ctx = Map::new();
         sec_ctx.insert(
@@ -3023,27 +3225,30 @@ where
             allow_pdftotext_fallback: opts.allow_pdftotext_fallback,
         };
 
-        let sec_ds = Box::pin(load_dataset(&secondary_ref, &sec_opts)).await?;
+        let sec_ds = Box::pin(load_dataset_with_validator_inner(
+            &secondary_ref,
+            &sec_opts,
+            url_validator,
+        ))
+        .await?;
         secondary_sha256 = Some(sec_ds.sha256.clone());
         secondary_digest_verified = sec_ds.digest_verified;
         secondary_provenance = Some(Value::Object(sec_ds.provenance.clone()));
         secondary_redactions = sec_ds.pii_redactions.clone();
+        sec_is_demo = sec_ds.is_demo_sample;
 
-        if val_to_str(ctx.get("secondary_document")) == "pages"
+        let allow_secondary_pages = ctx.get("union_budget").is_some_and(Value::is_object)
+            || val_to_str(ctx.get("methodology")).eq_ignore_ascii_case("UB1")
+            || ctx.get("allow_secondary_pages") == Some(&Value::Bool(true));
+
+        if (val_to_str(ctx.get("secondary_document")) == "pages"
+            && allow_secondary_pages
             && processed.resolved_fmt == "pdf"
-            && sec_ds.format == "pdf"
-        {
-            for r in &mut records {
-                r.insert("document".into(), Value::String("primary".into()));
-            }
-            for mut r in sec_ds.records {
-                r.insert("document".into(), Value::String("secondary".into()));
-                records.push(r);
-            }
-        } else if (ctx
-            .get("parliaments_to_do_list")
-            .is_some_and(Value::is_object)
             && sec_ds.format == "pdf")
+            || (ctx
+                .get("parliaments_to_do_list")
+                .is_some_and(Value::is_object)
+                && sec_ds.format == "pdf")
             || ctx.get("only_one_bid").is_some_and(Value::is_object)
         {
             for r in &mut records {
@@ -3085,10 +3290,7 @@ where
     }
 
     let scrubbed_records = apply_context_filters(records, ctx);
-    let is_demo = detect_demo_sample(
-        &processed.raw_text_unscrubbed,
-        processed.parsed_json.as_ref(),
-    );
+    let is_demo = primary_is_demo || sec_is_demo;
 
     let mut combined_redactions = Vec::new();
     let mut seen_tags: HashSet<String> = HashSet::new();
@@ -3109,6 +3311,7 @@ where
     };
     let prov = resolve_provenance(
         prov_ref,
+        is_remote.then_some(final_url.as_str()),
         ctx,
         &processed.sha256,
         processed.resolved_expected_sha.as_deref(),
@@ -3138,6 +3341,7 @@ where
         source_landing_page: prov.source_landing_page,
         mirror_name: prov.mirror_name,
         retrieval_url: prov.retrieval_url,
+        final_url: prov.final_url,
         fetched_at: Some(fetched_at),
         source_locator: processed.source_locator,
         provenance: prov.map,
@@ -3850,5 +4054,268 @@ mod tests {
             .await
             .expect_err("default LoadDatasetOptions must block robots.txt disallowed path");
         assert!(matches!(err, ConnectorError::AccessDenied(_)));
+    }
+
+    #[tokio::test]
+    async fn demo_sample_false_and_secondary_propagation_f032_f103() {
+        let tmp = tempfile::tempdir().expect("tmp");
+
+        // F103: JSON with `"is_demo_sample": false` must return false even with DEMO_SAMPLE in notes
+        let json_false = serde_json::to_vec(&json!({
+            "is_demo_sample": false,
+            "notes": "unrelated DEMO_SAMPLE description",
+            "records": [{"id": "R1"}]
+        }))
+        .unwrap();
+        let ds_json = load_dataset_from_bytes(
+            &json_false,
+            "real.json",
+            "application/json",
+            &LoadDatasetOptions::default(),
+        )
+        .unwrap();
+        assert!(!ds_json.is_demo_sample);
+
+        // F103: CSV with `is_demo_sample: false`
+        let csv_false = b"id,is_demo_sample\n1,false\n";
+        let ds_csv = load_dataset_from_bytes(
+            csv_false,
+            "real.csv",
+            "text/csv",
+            &LoadDatasetOptions::default(),
+        )
+        .unwrap();
+        assert!(!ds_csv.is_demo_sample);
+
+        // F032: secondary is_demo_sample propagates to combined dataset
+        let p_path = tmp.path().join("primary.csv");
+        let s_path = tmp.path().join("secondary.json");
+        fs::write(&p_path, b"purchaser_name,amount\nClean Corp,1000\n").unwrap();
+        fs::write(
+            &s_path,
+            serde_json::to_vec(&json!({
+                "is_demo_sample": true,
+                "records": [{"company_name": "Clean Corp", "csr_total": 5.0}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ds_joined = load_dataset(
+            p_path.to_str().unwrap(),
+            &LoadDatasetOptions {
+                allow_local_files: true,
+                secondary_url: Some(s_path.to_str().unwrap().to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ds_joined.is_demo_sample);
+    }
+
+    #[tokio::test]
+    async fn scanned_pdf_image_blocks_raw_cache_f035() {
+        use lopdf::{dictionary, Object, Stream};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cdir = tmp.path().join("pdf_cache");
+
+        // Build PDF with text AND an embedded raster Image XObject
+        let mut doc =
+            lopdf::Document::load_mem(&crate::formats::build_minimal_test_pdf("Clean header text"))
+                .unwrap();
+        let img_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+            },
+            vec![255, 0, 0],
+        );
+        let _img_id = doc.add_object(Object::Stream(img_stream));
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+        let sha = compute_sha256(&pdf_bytes);
+
+        let (addr, _h) = serve_bytes(pdf_bytes, "application/pdf").await;
+        let url = format!("http://{addr}/scanned.pdf");
+        let opts = LoadDatasetOptions {
+            expected_sha256: Some(sha.clone()),
+            use_cache: true,
+            cache_dir: Some(cdir.clone()),
+            allow_private_urls: true,
+            require_https: false,
+            min_request_interval: Duration::ZERO,
+            ..Default::default()
+        };
+        let ds = load_dataset(&url, &opts).await.expect("pdf loads");
+        assert_eq!(ds.format, "pdf");
+        let uh = compute_sha256(url.as_bytes());
+        assert!(!cdir.join(format!("{uh}.bin")).exists());
+        assert!(read_pinned_mem_cache(&url, Some(&sha), 10_000_000)
+            .unwrap()
+            .is_none());
+        evict_pinned_mem_cache(&url, None);
+    }
+
+    #[tokio::test]
+    async fn redirect_final_url_and_secondary_validator_f115_f116() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let csv_body = b"buyer,amount\nPWD,100\n";
+        let sha = compute_sha256(csv_body);
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /robots.txt ") {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    } else if req.starts_with("GET /start.csv ") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final.csv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .into_bytes()
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            csv_body.len()
+                        )
+                        .into_bytes()
+                        .into_iter()
+                        .chain(csv_body.iter().copied())
+                        .collect()
+                    };
+                    let _ = sock.write_all(&resp).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let start_url = format!("http://{addr}/start.csv");
+        let final_url = format!("http://{addr}/final.csv");
+        let opts = LoadDatasetOptions {
+            expected_sha256: Some(sha),
+            allow_private_urls: true,
+            require_https: false,
+            respect_robots: false,
+            min_request_interval: Duration::ZERO,
+            ..Default::default()
+        };
+        let ds = load_dataset(&start_url, &opts)
+            .await
+            .expect("redirect load");
+        assert_eq!(ds.retrieval_url.as_deref(), Some(start_url.as_str()));
+        assert_eq!(ds.final_url.as_deref(), Some(final_url.as_str()));
+        assert_eq!(
+            ds.provenance.get("final_url").and_then(Value::as_str),
+            Some(final_url.as_str())
+        );
+
+        // F116: url_validator enforced on secondary dataset URL
+        let sec_blocked_url = format!("http://{addr}/blocked-sec.csv");
+        let opts_sec = LoadDatasetOptions {
+            secondary_url: Some(sec_blocked_url.clone()),
+            allow_private_urls: true,
+            require_https: false,
+            respect_robots: false,
+            min_request_interval: Duration::ZERO,
+            ..Default::default()
+        };
+        let err = load_dataset_with_validator(&final_url, &opts_sec, |u| {
+            if u.contains("blocked-sec") {
+                return Err(ConnectorError::SsrfBlocked("secondary blocked".into()));
+            }
+            Ok(())
+        })
+        .await
+        .expect_err("secondary URL must be validated");
+        assert!(matches!(err, ConnectorError::SsrfBlocked(_)));
+    }
+
+    #[tokio::test]
+    async fn source_url_hint_and_ub1_secondary_pages_gate_f107_f007() {
+        let tmp = tempfile::tempdir().expect("tmp");
+
+        // F107: local filename with state name + extension still honors source_url_hint
+        let local_csv = tmp.path().join("assam_tenders.csv");
+        fs::write(
+            &local_csv,
+            b"ocid,tender/id,tender/value/amount\nocds-1,T1,1000\n",
+        )
+        .unwrap();
+        let ds_hint = load_dataset(
+            local_csv.to_str().unwrap(),
+            &LoadDatasetOptions {
+                allow_local_files: true,
+                source_url_hint: Some("https://data.example.org/tenders.csv".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ds_hint.records[0].get("source_url"),
+            Some(&json!("https://data.example.org/tenders.csv"))
+        );
+
+        // F007: secondary_document="pages" gated to UB1 (or explicit opt-in)
+        let pdf1 = tmp.path().join("p1.pdf");
+        let pdf2 = tmp.path().join("p2.pdf");
+        fs::write(
+            &pdf1,
+            crate::formats::build_minimal_test_pdf("Primary page 1"),
+        )
+        .unwrap();
+        fs::write(
+            &pdf2,
+            crate::formats::build_minimal_test_pdf("Secondary page 1"),
+        )
+        .unwrap();
+
+        let mut non_ub_ctx = Map::new();
+        non_ub_ctx.insert("secondary_document".into(), json!("pages"));
+        let ds_non_ub = load_dataset(
+            pdf1.to_str().unwrap(),
+            &LoadDatasetOptions {
+                allow_local_files: true,
+                secondary_url: Some(pdf2.to_str().unwrap().to_string()),
+                context: non_ub_ctx,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds_non_ub.records.len(), 1);
+        assert_eq!(
+            ds_non_ub.records[0].get("document"),
+            Some(&json!("primary"))
+        );
+
+        let mut ub_ctx = Map::new();
+        ub_ctx.insert("secondary_document".into(), json!("pages"));
+        ub_ctx.insert("union_budget".into(), json!({"financial_year": "2023-24"}));
+        let ds_ub = load_dataset(
+            pdf1.to_str().unwrap(),
+            &LoadDatasetOptions {
+                allow_local_files: true,
+                secondary_url: Some(pdf2.to_str().unwrap().to_string()),
+                context: ub_ctx,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds_ub.records.len(), 2);
+        assert_eq!(ds_ub.records[0].get("document"), Some(&json!("primary")));
+        assert_eq!(ds_ub.records[1].get("document"), Some(&json!("secondary")));
     }
 }

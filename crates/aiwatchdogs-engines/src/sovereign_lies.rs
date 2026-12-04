@@ -118,6 +118,18 @@ static MULTI_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("valid static regex"));
 static NON_ALNUM_SPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-z0-9\s]+").expect("valid static regex"));
+static EXPOSURE_CURRENCY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(?:rs\.?|inr|₹|rupees)\s*([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?|thousands?|billions?|bn|millions?|mn)?\b|\b([\d,]+(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?)\b)",
+    )
+    .expect("valid EXPOSURE_CURRENCY_RE")
+});
+static ARREARS_DOCUMENTARY_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:arrears?|overdue|pending|dues?|unpaid|outstanding|liabilit(?:y|ies)|shortfall|unfunded|unspent|unreleased|undisbursed|non[\s-]?payment|non[\s-]?disbursal|backlog|default|deficit|withheld|paused|stopped|stoppage|delay(?:ed)?|incomplete|zero|nil|revised\s+estimate|actuals|prior\s+period\s+adjustment|cut|slashed|curtailed|less\s+than)\b",
+    )
+    .expect("valid ARREARS_DOCUMENTARY_CUE_RE")
+});
 static DASH_VARIANTS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\u{2010}-\u{2015}\u{2212}]").expect("valid static regex"));
 static QUOTE_SINGLE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -922,6 +934,112 @@ fn extract_num_or_nil_cells(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn exposure_scale_multiplier(unit: Option<&str>) -> f64 {
+    let u = unit.unwrap_or("").trim().to_ascii_lowercase();
+    if u.starts_with("crore") || u.starts_with("cr") {
+        10_000_000.0
+    } else if u.starts_with("lakh") || u.starts_with("lac") {
+        100_000.0
+    } else if u.starts_with("billion") || u == "bn" {
+        1_000_000_000.0
+    } else if u.starts_with("million") || u == "mn" {
+        1_000_000.0
+    } else if u.starts_with("thousand") {
+        1_000.0
+    } else {
+        1.0
+    }
+}
+
+fn verify_exposure_inr_in_sources(
+    exposure_inr: f64,
+    segments: &[TextSegment],
+    records: &[Record],
+    metric_unit: &str,
+) -> bool {
+    if !(exposure_inr.is_finite() && exposure_inr > 0.0) {
+        return false;
+    }
+    let tol = (exposure_inr * 0.005).max(1.0);
+    let matches_val = |v: f64| v.is_finite() && (v - exposure_inr).abs() <= tol;
+    for seg in segments {
+        for caps in EXPOSURE_CURRENCY_RE.captures_iter(&seg.raw_text) {
+            let num_str = caps
+                .get(1)
+                .or_else(|| caps.get(3))
+                .map(|m| m.as_str().replace(',', ""));
+            let unit_str = caps.get(2).or_else(|| caps.get(4)).map(|m| m.as_str());
+            if let Some(base) = num_str.and_then(|s| s.parse::<f64>().ok()) {
+                if matches_val(base * exposure_scale_multiplier(unit_str)) {
+                    return true;
+                }
+            }
+        }
+    }
+    let unit_mult = exposure_scale_multiplier((!metric_unit.is_empty()).then_some(metric_unit));
+    for row in records {
+        if is_page_text_record(row) {
+            continue;
+        }
+        for (k, v) in row {
+            if SKIP_FLATTEN_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            if let Some(f) = v.as_f64() {
+                if matches_val(f) || (unit_mult > 1.0 && matches_val(f * unit_mult)) {
+                    return true;
+                }
+            } else if let Some(s) = v.as_str() {
+                let clean = s.replace(',', "").trim().to_string();
+                if let Ok(f) = clean.parse::<f64>() {
+                    if matches_val(f) || (unit_mult > 1.0 && matches_val(f * unit_mult)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_bare_extension_token(tok: &str) -> bool {
+    matches!(
+        tok.trim().to_ascii_lowercase().as_str(),
+        "extended" | "extension" | "extend" | "extensions" | "continued" | "continuation"
+    )
+}
+
+fn verify_arrears_documentary_evidence(
+    walkback_tokens: &[String],
+    walkback_segments: &[TextSegment],
+    walkback_pool: &[Record],
+) -> (bool, &'static str) {
+    if !walkback_tokens.is_empty() && walkback_tokens.iter().all(|t| is_bare_extension_token(t)) {
+        return (false, "bare_extension_not_arrears");
+    }
+    let seg_has_cue = walkback_segments
+        .iter()
+        .any(|s| ARREARS_DOCUMENTARY_CUE_RE.is_match(&s.raw_text));
+    if seg_has_cue {
+        return (true, "");
+    }
+    for rec in walkback_pool {
+        if is_page_text_record(rec) {
+            continue;
+        }
+        let flat = flatten_record_text(rec, 0);
+        if ARREARS_DOCUMENTARY_CUE_RE.is_match(&flat)
+            || rec.values().any(|v| {
+                let s = val_to_str(Some(v));
+                !s.trim().is_empty() && is_zero_or_nil_token(&s)
+            })
+        {
+            return (true, "");
+        }
+    }
+    (false, "arrears_evidence_not_documented")
 }
 
 fn verify_numeric_funding_binding(
@@ -2115,6 +2233,25 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
     }
 
+    // F044: arrears_or_unfunded_promise requires explicit overdue/arrears/pending/shortfall
+    // documentary evidence (bare "extended"/"extension" tokens alone are insufficient).
+    if walkback_mechanism == "arrears_or_unfunded_promise" {
+        let (arr_ok, arr_reason) = verify_arrears_documentary_evidence(
+            &walkback_tokens,
+            &walkback_segments,
+            &walkback_pool,
+        );
+        if !arr_ok {
+            return uneval(
+                meta,
+                arr_reason,
+                format!(
+                    "P8 unevaluable ({case_key}): arrears_or_unfunded_promise requires explicit overdue/arrears/pending-dues documentary evidence ({arr_reason})."
+                ),
+            );
+        }
+    }
+
     // Premature discontinuation date verification
     let mut announced_end_dt: Option<NaiveDate> = None;
     let mut actual_end_dt: Option<NaiveDate> = None;
@@ -2184,10 +2321,35 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let s = clean_scheme_text(&val_to_str(spec.get("statutory_anchor")), Some(200));
         (!s.is_empty()).then_some(s)
     };
-    let estimated_exposure_inr = parse_optional_exposure(spec.get("estimated_exposure_inr"));
+    let explicit_exposure_inr = parse_optional_exposure(spec.get("estimated_exposure_inr"));
     let exposure_basis = {
         let s = clean_scheme_text(&val_to_str(spec.get("exposure_basis")), Some(200));
         (!s.is_empty()).then_some(s)
+    };
+    let all_verified_exposure_segments: Vec<TextSegment> = promise_segments
+        .iter()
+        .cloned()
+        .chain(walkback_segments.iter().cloned())
+        .collect();
+    let (
+        estimated_exposure_inr,
+        estimated_exposure_inr_verified,
+        unverified_estimated_exposure_claimed,
+    ) = match explicit_exposure_inr {
+        Some(c) if c > 0.0 => {
+            if verify_exposure_inr_in_sources(
+                c,
+                &all_verified_exposure_segments,
+                &walkback_pool,
+                &metric_unit,
+            ) {
+                (Some(c), true, None)
+            } else {
+                (None, false, Some(c))
+            }
+        }
+        Some(c) => (Some(c), true, None),
+        None => (None, false, None),
     };
     let audited_inr = clamp_nonneg_finite(estimated_exposure_inr.unwrap_or(0.0));
     let is_sgb_anchor = spec.get("is_sgb_anchor") == Some(&Value::Bool(true));
@@ -2540,6 +2702,16 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         "estimated_exposure_inr".into(),
         json!(estimated_exposure_inr),
     );
+    metrics.insert(
+        "estimated_exposure_inr_verified".into(),
+        json!(estimated_exposure_inr_verified),
+    );
+    if let Some(claimed_exp) = unverified_estimated_exposure_claimed {
+        metrics.insert(
+            "unverified_estimated_exposure_claimed".into(),
+            json!(claimed_exp),
+        );
+    }
     metrics.insert("exposure_basis".into(), json!(exposure_basis));
     metrics.insert("statutory_anchor".into(), json!(statutory_anchor));
     metrics.insert(
@@ -2757,5 +2929,149 @@ mod tests {
             out2.engine_meta.get("reason"),
             Some(&json!("primary_sha256_mismatch"))
         );
+    }
+
+    #[test]
+    fn f004_ungrounded_estimated_exposure_is_not_emitted_or_escalated() {
+        let records = vec![
+            rec(json!({
+                "document": "primary",
+                "page": 1,
+                "raw_text": "Original notification promised 2.5% interest payout on Sovereign Gold Bond tranches."
+            })),
+            rec(json!({
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "Subsequent notification: premature redemption window narrowed for series tranches."
+            })),
+        ];
+        let mut ctx = Context::new();
+        ctx.insert(
+            "sovereign_lies".into(),
+            json!({
+                "case_key": "sgb-ungrounded-exp",
+                "scheme_name": "Gold Savings Bond",
+                "walkback_mechanism": "eligibility_narrowing",
+                "retroactive_impact": "eligibility_narrowing",
+                "estimated_exposure_inr": 60_000_000_000.0,
+                "exposure_basis": "Published figure not present in document",
+                "promise_date": "2020-04-01",
+                "walkback_date": "2024-07-23",
+                "promise_evidence_tokens": ["2.5% interest", "tranches"],
+                "walkback_evidence_tokens": ["redemption window", "narrowed"]
+            }),
+        );
+        let out = run_p8(&records, &ctx).expect("run_p8");
+        assert_eq!(out.leads.len(), 1);
+        let lead = &out.leads[0];
+        assert_eq!(lead.monetary_exposure_inr, 0.0);
+        assert_eq!(out.monetary_audited_inr, 0.0);
+        assert_eq!(lead.severity, Severity::Medium);
+        assert_eq!(
+            lead.anomaly_metrics.get("estimated_exposure_inr"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            lead.anomaly_metrics.get("estimated_exposure_inr_verified"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            lead.anomaly_metrics
+                .get("unverified_estimated_exposure_claimed"),
+            Some(&json!(60_000_000_000.0))
+        );
+        assert!(!lead
+            .summary
+            .contains("Officially published exposure figure:"));
+
+        // Document stating "Rs 6,000 crore" (60,000,000,000) verifies and escalates cleanly.
+        let records_ok = vec![
+            records[0].clone(),
+            rec(json!({
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "Subsequent notification: redemption window narrowed across Rs 6,000 crore outstanding series."
+            })),
+        ];
+        let out_ok = run_p8(&records_ok, &ctx).expect("run_p8 ok");
+        assert_eq!(out_ok.leads[0].monetary_exposure_inr, 60_000_000_000.0);
+        assert_eq!(out_ok.leads[0].severity, Severity::Critical);
+    }
+
+    #[test]
+    fn f044_rejects_bare_scheme_extension_for_arrears_mechanism() {
+        let records = vec![
+            rec(json!({
+                "document": "primary",
+                "page": 1,
+                "raw_text": "Cabinet initially approved Jal Jeevan Mission coverage targets for rural households."
+            })),
+            rec(json!({
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "Lok Sabha reply: Extension of Jal Jeevan Mission has been extended up to 2028 to complete works."
+            })),
+        ];
+        let mut ctx = Context::new();
+        ctx.insert(
+            "sovereign_lies".into(),
+            json!({
+                "case_key": "jjm-extension",
+                "scheme_name": "Jal Jeevan Mission",
+                "walkback_mechanism": "arrears_or_unfunded_promise",
+                "retroactive_impact": "unfulfilled_arrears",
+                "promise_date": "2019-08-15",
+                "walkback_date": "2025-02-01",
+                "promise_evidence_tokens": ["Jal Jeevan Mission", "rural households"],
+                "walkback_evidence_tokens": ["extended", "extension"]
+            }),
+        );
+        let out = run_p8(&records, &ctx).expect("run_p8 extension");
+        assert!(out.leads.is_empty());
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(
+            out.engine_meta.get("reason"),
+            Some(&json!("bare_extension_not_arrears"))
+        );
+
+        // Even with non-extension token alongside, document lacking any overdue/arrears cue fails closed.
+        let mut ctx2 = ctx.clone();
+        ctx2.get_mut("sovereign_lies")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "walkback_evidence_tokens".into(),
+                json!(["Jal Jeevan Mission", "extension"]),
+            );
+        let out2 = run_p8(&records, &ctx2).expect("run_p8 no arrears doc");
+        assert!(out2.leads.is_empty());
+        assert_eq!(out2.unevaluable_count, 1);
+        assert_eq!(
+            out2.engine_meta.get("reason"),
+            Some(&json!("arrears_evidence_not_documented"))
+        );
+
+        // Explicit overdue/pending arrears evidence succeeds cleanly.
+        let records_arrears = vec![
+            records[0].clone(),
+            rec(json!({
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "Lok Sabha reply: Pending arrears of Rs 400 crore remain unpaid under Jal Jeevan Mission."
+            })),
+        ];
+        let mut ctx3 = ctx.clone();
+        ctx3.get_mut("sovereign_lies")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "walkback_evidence_tokens".into(),
+                json!(["pending", "arrears"]),
+            );
+        let out3 = run_p8(&records_arrears, &ctx3).expect("run_p8 real arrears");
+        assert_eq!(out3.leads.len(), 1);
+        assert_eq!(out3.unevaluable_count, 0);
     }
 }

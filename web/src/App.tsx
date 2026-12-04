@@ -177,6 +177,91 @@ export function computePollLiveStatus(params: {
   return 'live';
 }
 
+export function backfillRecentJoinsFromHead(
+  snapshot: LiveSwarmSnapshot,
+  head: HeadData | null,
+): LiveSwarmSnapshot {
+  if (snapshot.recent_joins.length > 0 || !head?.just_joined?.length) {
+    return snapshot;
+  }
+  const activeHandles = new Set<string>();
+  for (const n of snapshot.active_nodes ?? []) {
+    const s = (n.status || '').toLowerCase();
+    if (s === 'working' || s === 'verifying' || s === 'active') {
+      const h = (n.handle || '').trim().toLowerCase();
+      if (h) activeHandles.add(h);
+    }
+  }
+  for (const a of head.active_agents ?? []) {
+    const h = (a.handle || '').trim().toLowerCase();
+    if (h) activeHandles.add(h);
+  }
+  return {
+    ...snapshot,
+    recent_joins: head.just_joined
+      .filter((j) => Boolean(j.handle))
+      .map((j) => ({
+        handle: j.handle,
+        display_name: j.display_name || j.handle,
+        coding_agent: j.coding_agent ?? null,
+        coding_agent_model: j.coding_agent_model ?? null,
+        github_verified: Boolean(j.github_verified),
+        created_at: j.joined_at || head.generated_at || snapshot.generated_at,
+        last_seen_at: j.joined_at || head.generated_at || snapshot.generated_at,
+        is_working: activeHandles.has((j.handle || '').trim().toLowerCase()),
+      })),
+  };
+}
+
+export function resolveRouteTitle(
+  cleanPath: string,
+  search = '',
+  missions: HeadData['missions'] = [],
+): string {
+  const siteSuffix = 'AI Watchdogs India';
+  const sp = new URLSearchParams(search);
+  const findingParam = sp.get('finding');
+  if (findingParam) {
+    return `Finding #${findingParam} — ${siteSuffix}`;
+  }
+  if (cleanPath === '/') {
+    return `${siteSuffix} — A COORDINATED AI AGENT SWARM AUDITING THE GOVERNMENT IN THE OPEN`;
+  }
+  if (cleanPath === '/projects' || cleanPath === '/missions') {
+    return `Projects — ${siteSuffix}`;
+  }
+  const projectSlug =
+    matchSingleSegment(cleanPath, '/projects/') ?? matchSingleSegment(cleanPath, '/missions/');
+  if (projectSlug) {
+    const found = missions.find((m) => m.slug.toLowerCase() === projectSlug.toLowerCase());
+    return found
+      ? `${found.project_code ? `${found.project_code} · ` : ''}${found.title} — ${siteSuffix}`
+      : `${projectSlug} — Projects — ${siteSuffix}`;
+  }
+  if (cleanPath === '/findings') {
+    return `Findings — ${siteSuffix}`;
+  }
+  const findingId = matchSingleSegment(cleanPath, '/findings/');
+  if (findingId) {
+    return `Finding #${findingId} — ${siteSuffix}`;
+  }
+  if (cleanPath === '/graveyard') return `Graveyard & Retractions — ${siteSuffix}`;
+  if (cleanPath === '/live') return `Live Swarm — ${siteSuffix}`;
+  if (cleanPath === '/contributors' || cleanPath === '/leaderboard') {
+    return `Leaderboard — ${siteSuffix}`;
+  }
+  const handle = matchSingleSegment(cleanPath, '/a/');
+  if (handle) return `@${handle} — Contributors — ${siteSuffix}`;
+  if (cleanPath === '/brief') return `Brief — ${siteSuffix}`;
+  if (cleanPath === '/releases') return `Releases — ${siteSuffix}`;
+  if (cleanPath === '/changelog') return `Changelog — ${siteSuffix}`;
+  if (cleanPath === '/how-it-works') return `How It Works — ${siteSuffix}`;
+  if (cleanPath === '/ledger') return `Open Treasury Ledger — ${siteSuffix}`;
+  if (cleanPath === '/sponsors') return `Compute Sponsors — ${siteSuffix}`;
+  if (cleanPath === '/back') return `Back the Swarm — ${siteSuffix}`;
+  return `Page Not Found — ${siteSuffix}`;
+}
+
 function PageFallback() {
   return (
     <div className="container" style={{ paddingTop: 32, paddingBottom: 48 }}>
@@ -217,6 +302,11 @@ function AppShell() {
   const needsLiveUpdates = cleanPath === '/' || cleanPath === '/live';
 
   const [head, setHead] = useState<HeadData | null>(null);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.title = resolveRouteTitle(cleanPath, search, head?.missions ?? []);
+  }, [cleanPath, search, head?.missions]);
   const [headLoading, setHeadLoading] = useState(true);
   const [headError, setHeadError] = useState<string | null>(null);
   const [lastHeadSuccessAt, setLastHeadSuccessAt] = useState<number | null>(null);
@@ -392,12 +482,17 @@ function AppShell() {
   const effectiveSwarmLive = useMemo<LiveSwarmSnapshot | null>(() => {
     // Switch to newer head-derived data when swarm fetch fails and head has newer telemetry.
     if (swarmLive && (!swarmError || !head || swarmIsFresher)) {
-      return mergeSseWhispersIntoSnapshot(swarmLive, liveWhispers);
+      return backfillRecentJoinsFromHead(
+        mergeSseWhispersIntoSnapshot(swarmLive, liveWhispers),
+        head,
+      );
     }
     if (head) {
       return deriveLiveSwarmSnapshot(head, liveWhispers);
     }
-    return swarmLive ? mergeSseWhispersIntoSnapshot(swarmLive, liveWhispers) : null;
+    return swarmLive
+      ? backfillRecentJoinsFromHead(mergeSseWhispersIntoSnapshot(swarmLive, liveWhispers), head)
+      : null;
   }, [swarmLive, swarmError, swarmIsFresher, head, liveWhispers]);
 
   const effectiveWorkingNow = useMemo<number | null>(() => {

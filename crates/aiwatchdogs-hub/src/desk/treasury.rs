@@ -613,8 +613,16 @@ impl DeskService {
                         .await
                     }
                 };
-                let Ok(rows) = rows_res else {
-                    break;
+                let rows = match rows_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(std::io::Error::other(format!(
+                                "treasury ledger CSV query failed: {e}"
+                            ))))
+                            .await;
+                        return;
+                    }
                 };
                 if rows.is_empty() {
                     break;
@@ -635,15 +643,32 @@ impl DeskService {
                             sanitize_csv_cell(&val_str)
                         })
                         .collect();
-                    let _ = wtr.write_record(&record);
+                    if let Err(e) = wtr.write_record(&record) {
+                        let _ = tx
+                            .send(Err(std::io::Error::other(format!(
+                                "treasury ledger CSV serialization failed: {e}"
+                            ))))
+                            .await;
+                        return;
+                    }
                     next_cursor = Some((
                         r.get_str("entry_date"),
                         r.get_str("created_at"),
                         r.get_str("id"),
                     ));
                 }
-                if let Ok(buf) = wtr.into_inner() {
-                    if tx.send(Ok(bytes::Bytes::from(buf))).await.is_err() {
+                match wtr.into_inner() {
+                    Ok(buf) => {
+                        if tx.send(Ok(bytes::Bytes::from(buf))).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(std::io::Error::other(format!(
+                                "treasury ledger CSV flush failed: {e}"
+                            ))))
+                            .await;
                         return;
                     }
                 }

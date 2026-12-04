@@ -227,17 +227,128 @@ impl DeskService {
             .await
     }
 
-    /// Count currently available queued tasks matching optional methodology/task_type filters,
-    /// excluding tasks for which the authenticated caller is listed in `excluded_handles_json`
-    /// or fails upstream swarm independence (B-ARCH-2).
+    pub async fn count_open_ai_tasks_for_claim(
+        &self,
+        params: &ClaimParams,
+        opts: &ClaimFilterOptions,
+    ) -> i64 {
+        let mut ai_params = params.clone();
+        ai_params.document_reading = true;
+        ai_params.swarm_tasks = true;
+        ai_params.mode = Some("investigate".to_string());
+        let ai_methods = vec!["S1".to_string(), "R1".to_string(), "X1".to_string()];
+        ai_params.supported_methodologies = Some(match params.supported_methodologies {
+            Some(ref user_ms) if !user_ms.is_empty() => {
+                let user_set: HashSet<String> = user_ms
+                    .iter()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .collect();
+                ai_methods
+                    .into_iter()
+                    .filter(|m| user_set.contains(m))
+                    .collect()
+            }
+            _ => ai_methods,
+        });
+        let mut ai_opts = opts.clone();
+        if let Some(ref pm) = ai_opts.primary_methodologies {
+            let mut filtered: HashSet<String> = pm
+                .iter()
+                .filter(|m| matches!(m.as_str(), "S1" | "R1" | "X1"))
+                .cloned()
+                .collect();
+            for m in ["S1", "R1", "X1"] {
+                if params
+                    .supported_methodologies
+                    .as_ref()
+                    .is_none_or(|v| v.iter().any(|x| x.eq_ignore_ascii_case(m)))
+                {
+                    filtered.insert(m.to_string());
+                }
+            }
+            ai_opts.primary_methodologies = Some(filtered);
+        }
+        self.count_open_tasks_matching_claim(&ai_params, &ai_opts)
+            .await
+    }
+
+    fn append_difficulty_sql(difficulties: Option<&Vec<String>>, sql: &mut String) {
+        let Some(diffs) = difficulties else {
+            return;
+        };
+        if diffs.is_empty() {
+            return;
+        }
+        let mut want_easy = false;
+        let mut want_solid = false;
+        let mut want_hard = false;
+        for raw in diffs {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "easy" | "quick" => want_easy = true,
+                "solid" | "standard" | "medium" => want_solid = true,
+                "hard" | "deep" => want_hard = true,
+                _ => {}
+            }
+        }
+        if want_easy && want_solid && want_hard {
+            return;
+        }
+        if !want_easy && !want_solid && !want_hard {
+            sql.push_str(" AND 1 = 0");
+            return;
+        }
+        let hard_expr = "(LOWER(t.task_type) != 'peer_verify' AND (UPPER(t.methodology_code) IN ('R1', 'X1') OR (t.estimated_tokens IS NOT NULL AND t.estimated_tokens >= 30000)))";
+        let easy_expr = "(LOWER(t.task_type) != 'peer_verify' AND NOT (UPPER(t.methodology_code) IN ('R1', 'X1') OR (t.estimated_tokens IS NOT NULL AND t.estimated_tokens >= 30000)) AND (UPPER(t.methodology_code) = 'W1' OR (t.estimated_tokens IS NOT NULL AND t.estimated_tokens > 0 AND t.estimated_tokens <= 5000)))";
+        let solid_expr = "(LOWER(t.task_type) = 'peer_verify' OR (NOT (UPPER(t.methodology_code) IN ('R1', 'X1') OR (t.estimated_tokens IS NOT NULL AND t.estimated_tokens >= 30000)) AND NOT (UPPER(t.methodology_code) = 'W1' OR (t.estimated_tokens IS NOT NULL AND t.estimated_tokens > 0 AND t.estimated_tokens <= 5000))))";
+        let mut branches = Vec::new();
+        if want_easy {
+            branches.push(easy_expr);
+        }
+        if want_solid {
+            branches.push(solid_expr);
+        }
+        if want_hard {
+            branches.push(hard_expr);
+        }
+        sql.push_str(&format!(" AND ({})", branches.join(" OR ")));
+    }
+
+    /// Count currently available queued tasks matching optional methodology/task_type filters.
     pub async fn count_open_tasks_filtered(
         &self,
         token: Option<&str>,
         methods: Option<&HashSet<String>>,
         types: Option<&HashSet<String>>,
     ) -> i64 {
+        let params = ClaimParams {
+            token: token.map(ToString::to_string),
+            mode: Some("auto".to_string()),
+            website_observations: methods.is_some_and(|m| m.contains("W1")),
+            document_reading: methods.is_some_and(|m| m.contains("R1")),
+            swarm_tasks: methods
+                .is_some_and(|m| m.contains("S1") || m.contains("R1") || m.contains("X1")),
+            supported_methodologies: methods.map(|ms| ms.iter().cloned().collect()),
+            allowed_task_types: types.map(|ts| ts.iter().cloned().collect()),
+            ..Default::default()
+        };
+        self.count_open_tasks_matching_claim(&params, &ClaimFilterOptions::default())
+            .await
+    }
+
+    /// Count open tasks matching the EXACT same filters, ruleset, opt-ins, and independence rules
+    /// as `claim_next_task_with_options` without a fixed 500-row cap (F052 + F130).
+    pub async fn count_open_tasks_matching_claim(
+        &self,
+        params: &ClaimParams,
+        opts: &ClaimFilterOptions,
+    ) -> i64 {
         let now = utc_now_iso();
-        let caller = if let Some(tok) = token.filter(|s| !s.trim().is_empty()) {
+        let caller = if let Some(tok) = params
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             self.authenticate_agent(Some(tok), false)
                 .await
                 .ok()
@@ -246,123 +357,423 @@ impl DeskService {
             None
         };
 
-        let mut sql = format!(
-            "SELECT t.id, t.methodology_code, t.task_type, t.excluded_handles_json, \
-             t.payload_json, t.source_release_task_id \
-             FROM tasks t \
-             JOIN missions m ON m.id = t.mission_id \
-             WHERE t.status = 'queued' AND m.status = 'active' \
-             AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
-             AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
-        );
-        let mut qparams = vec![DbValue::from(now.as_str())];
-        if let Some(ms) = methods {
-            if ms.is_empty() {
-                return 0;
-            }
-            let placeholders = vec!["?"; ms.len()].join(", ");
-            sql.push_str(&format!(
-                " AND UPPER(t.methodology_code) IN ({placeholders})"
-            ));
-            for m in ms {
-                qparams.push(DbValue::from(m.to_ascii_uppercase()));
-            }
-        }
-        if let Some(ts) = types {
-            if ts.is_empty() {
-                return 0;
-            }
-            let placeholders = vec!["?"; ts.len()].join(", ");
-            sql.push_str(&format!(" AND LOWER(t.task_type) IN ({placeholders})"));
-            for t in ts {
-                qparams.push(DbValue::from(t.to_ascii_lowercase()));
-            }
-        }
+        let preferred_slug = params
+            .preferred_mission
+            .as_deref()
+            .map(|s| self.resolve_slug(s))
+            .filter(|s| !s.is_empty());
+        let mode = params
+            .mode
+            .as_deref()
+            .unwrap_or("auto")
+            .trim()
+            .to_ascii_lowercase();
+        let allowed_methods: Option<HashSet<String>> =
+            params.supported_methodologies.as_ref().map(|v| {
+                v.iter()
+                    .map(|m| m.trim().to_ascii_uppercase())
+                    .filter(|m| !m.is_empty())
+                    .collect()
+            });
+        let allowed_types: Option<HashSet<String>> = params.allowed_task_types.as_ref().map(|v| {
+            v.iter()
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect()
+        });
+        let review_filter = params
+            .review_type_filter
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let allow_legacy_ruleset = opts.allow_legacy_ruleset
+            || params
+                .methodology_rulesets
+                .as_ref()
+                .and_then(|m| m.get("*"))
+                .is_some_and(|v| v.eq_ignore_ascii_case("allow_legacy"));
 
-        let Some(agent) = caller else {
-            let count_sql = sql.replacen(
-                "SELECT t.id, t.methodology_code, t.task_type, t.excluded_handles_json, t.payload_json, t.source_release_task_id",
-                "SELECT COUNT(*) AS c",
-                1,
-            );
-            let read = self.db.read().await;
-            return read
-                .query_opt(&count_sql, &qparams)
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0);
+        let phase_order: Vec<&str> = match mode.as_str() {
+            "verify" => vec!["peer_verify"],
+            "investigate" => vec!["primary"],
+            _ => vec!["peer_verify", "primary"],
         };
+        let require_gh_quorum = require_github_verified_quorum();
+        let caller_identity = caller.as_ref().map(|agent| ParticipantIdentity {
+            source_label: "candidate".into(),
+            handle: agent.get_str("handle"),
+            coding_agent: agent.get_str("coding_agent"),
+            coding_agent_model: agent.get_str("coding_agent_model"),
+            github_verified: agent.get_bool("github_verified"),
+            github_user_id: agent.get_str("github_user_id"),
+            registered_ip_hash: agent.get_str("registered_ip_hash"),
+        });
 
-        let cand_handle = norm_attr(&agent.get_str("handle"));
-        let cand_harness = norm_harness(&agent.get_str("coding_agent"));
-        let cand_model = norm_model(&agent.get_str("coding_agent_model"));
         let read = self.db.read().await;
-        sql.push_str(" LIMIT 500");
-        let Ok(rows) = read.query_all(&sql, &qparams).await else {
-            return 0;
-        };
-
         let mut eligible = 0i64;
-        for row in rows {
-            let excl = loads_json(
-                row.get_opt_str("excluded_handles_json").as_deref(),
-                json!([]),
-            );
-            if excl.as_array().is_some_and(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .any(|h| norm_attr(h) == cand_handle)
-            }) {
+        for phase in phase_order {
+            if phase == "peer_verify"
+                && require_gh_quorum
+                && caller_identity.as_ref().is_some_and(|c| !c.github_verified)
+            {
                 continue;
             }
-            let method = row.get_str("methodology_code").to_ascii_uppercase();
-            if matches!(method.as_str(), "R1" | "X1") {
-                let payload = loads_json(row.get_opt_str("payload_json").as_deref(), json!({}));
-                let upstream_ids = Self::collect_upstream_swarm_task_ids(&payload, &method, &row);
-                let mut conflict = false;
-                for up_id in upstream_ids {
-                    if let Ok(Some(up_row)) = read
-                        .query_opt(
-                            "SELECT t.claimed_by_handle, \
-                             COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
-                             COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam \
-                             FROM tasks t \
-                             LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
-                             LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
-                             WHERE t.id = ? LIMIT 1",
-                            &[DbValue::from(up_id.as_str())],
-                        )
-                        .await
-                    {
-                        let up_handle = up_row.get_str("claimed_by_handle");
-                        if up_handle.trim().is_empty() {
+            let mut sql = format!(
+                "SELECT t.id, t.methodology_code, t.task_type, t.excluded_handles_json, \
+                 t.target_finding_id, t.payload_json, t.source_release_task_id \
+                 FROM tasks t \
+                 JOIN missions m ON m.id = t.mission_id \
+                 WHERE t.status = 'queued' AND m.status = 'active' \
+                 AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
+                 AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+            );
+            let mut base_params = vec![DbValue::from(now.as_str())];
+            if phase == "peer_verify" {
+                sql.push_str(" AND t.task_type = 'peer_verify'");
+            } else {
+                sql.push_str(" AND t.task_type != 'peer_verify'");
+                if !params.website_observations {
+                    sql.push_str(" AND UPPER(t.methodology_code) != 'W1'");
+                }
+                if !params.document_reading && !params.swarm_tasks {
+                    sql.push_str(" AND UPPER(t.methodology_code) != 'R1'");
+                }
+                if !params.swarm_tasks {
+                    sql.push_str(" AND UPPER(t.methodology_code) NOT IN ('S1', 'X1')");
+                }
+            }
+            if let Some(ref slug) = preferred_slug {
+                sql.push_str(" AND t.mission_slug = ?");
+                base_params.push(DbValue::from(slug.as_str()));
+            }
+            if let Some(max_tok) = params.max_estimated_tokens {
+                sql.push_str(" AND (t.estimated_tokens IS NULL OR t.estimated_tokens <= ?)");
+                base_params.push(DbValue::Int(max_tok));
+            }
+            Self::append_difficulty_sql(params.difficulties.as_ref(), &mut sql);
+
+            if let Some(ref types) = allowed_types {
+                if types.is_empty() {
+                    continue;
+                }
+                let mut sorted_types: Vec<&String> = types.iter().collect();
+                sorted_types.sort();
+                let ph = vec!["?"; sorted_types.len()].join(", ");
+                sql.push_str(&format!(" AND LOWER(t.task_type) IN ({ph})"));
+                for t in sorted_types {
+                    base_params.push(DbValue::from(t.as_str()));
+                }
+            }
+            let phase_methods = if phase == "peer_verify" {
+                opts.review_methodologies
+                    .as_ref()
+                    .or(allowed_methods.as_ref())
+            } else {
+                opts.primary_methodologies
+                    .as_ref()
+                    .or(allowed_methods.as_ref())
+            };
+            if let Some(methods) = phase_methods {
+                if methods.is_empty() {
+                    continue;
+                }
+                let mut sorted_methods: Vec<&String> = methods.iter().collect();
+                sorted_methods.sort();
+                let ph = vec!["?"; sorted_methods.len()].join(", ");
+                sql.push_str(&format!(" AND UPPER(t.methodology_code) IN ({ph})"));
+                for m in sorted_methods {
+                    base_params.push(DbValue::from(m.as_str()));
+                }
+            }
+
+            let needs_row_inspection = caller_identity.is_some()
+                || (phase == "peer_verify"
+                    && (review_filter.is_some()
+                        || (!allow_legacy_ruleset && params.methodology_rulesets.is_some())));
+            if !needs_row_inspection {
+                let count_sql = sql.replacen(
+                    "SELECT t.id, t.methodology_code, t.task_type, t.excluded_handles_json, t.target_finding_id, t.payload_json, t.source_release_task_id",
+                    "SELECT COUNT(*) AS c",
+                    1,
+                );
+                eligible += read
+                    .query_opt(&count_sql, &base_params)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0);
+                continue;
+            }
+
+            const PAGE_SIZE: i64 = 1000;
+            const MAX_PAGES: usize = 50;
+            let mut last_id: Option<String> = None;
+            for _ in 0..MAX_PAGES {
+                let mut page_params = base_params.clone();
+                let page_sql = if let Some(ref lid) = last_id {
+                    page_params.push(DbValue::from(lid.as_str()));
+                    page_params.push(DbValue::Int(PAGE_SIZE));
+                    format!("{sql} AND t.id > ? ORDER BY t.id ASC LIMIT ?")
+                } else {
+                    page_params.push(DbValue::Int(PAGE_SIZE));
+                    format!("{sql} ORDER BY t.id ASC LIMIT ?")
+                };
+                let Ok(rows) = read.query_all(&page_sql, &page_params).await else {
+                    break;
+                };
+                let fetched = rows.len() as i64;
+                let mut next_last: Option<String> = None;
+                for row in rows {
+                    let row_id = row.get_str("id");
+                    next_last = Some(row_id.clone());
+                    let method = row.get_str("methodology_code").to_ascii_uppercase();
+                    let payload = loads_json(row.get_opt_str("payload_json").as_deref(), json!({}));
+
+                    if let Some(ref cand) = caller_identity {
+                        let cand_handle = norm_attr(&cand.handle);
+                        let excl = loads_json(
+                            row.get_opt_str("excluded_handles_json").as_deref(),
+                            json!([]),
+                        );
+                        if excl.as_array().is_some_and(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .any(|h| norm_attr(h) == cand_handle)
+                        }) {
                             continue;
                         }
-                        if norm_attr(&up_handle) == cand_handle {
-                            conflict = true;
-                            break;
-                        }
-                        if method == "R1" {
-                            let oh = norm_harness(&up_row.get_str("ca"));
-                            let om = norm_model(&up_row.get_str("cam"));
-                            if (!oh.is_empty() && oh == cand_harness)
-                                || (!om.is_empty() && om == cand_model)
+                    }
+
+                    if phase == "peer_verify" {
+                        let rev_type = payload
+                            .get("review_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("computational_reproduction")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if let Some(ref rf) = review_filter {
+                            if (rf == "adjudication" && rev_type != "adjudication")
+                                || (rf == "verify" && rev_type == "adjudication")
                             {
-                                conflict = true;
-                                break;
+                                continue;
+                            }
+                        }
+                        if let Some(fid) = row.get_opt_str("target_finding_id") {
+                            if !allow_legacy_ruleset {
+                                if let Some(rulesets) = &params.methodology_rulesets {
+                                    if let Some(expected_rs) = rulesets.get(&method) {
+                                        if let Ok(Some(frow)) = read
+                                            .query_opt(
+                                                "SELECT ruleset_version FROM findings WHERE id = ?",
+                                                &[DbValue::from(fid.as_str())],
+                                            )
+                                            .await
+                                        {
+                                            let f_rs = frow.get_str("ruleset_version");
+                                            if !f_rs.is_empty()
+                                                && !expected_rs.is_empty()
+                                                && f_rs != *expected_rs
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref cand) = caller_identity {
+                                if !Self::read_peer_verify_eligible(
+                                    &read,
+                                    &fid,
+                                    cand,
+                                    require_gh_quorum,
+                                    &now,
+                                )
+                                .await
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+                    } else if matches!(method.as_str(), "R1" | "X1") {
+                        if let Some(ref cand) = caller_identity {
+                            if !Self::read_swarm_eligible(
+                                &read, &row_id, &method, &payload, &row, cand,
+                            )
+                            .await
+                            {
+                                continue;
                             }
                         }
                     }
+
+                    eligible += 1;
                 }
-                if conflict {
-                    continue;
+                if fetched < PAGE_SIZE || next_last.is_none() {
+                    break;
                 }
+                last_id = next_last;
             }
-            eligible += 1;
         }
         eligible
+    }
+
+    async fn read_peer_verify_eligible(
+        read: &crate::db::DbRead<'_>,
+        finding_id: &str,
+        cand: &ParticipantIdentity,
+        require_gh: bool,
+        now: &str,
+    ) -> bool {
+        let Ok(Some(f)) = read
+            .query_opt(
+                "SELECT f.id, f.submitted_by, f.submitted_coding_agent, f.submitted_coding_agent_model, \
+                 a.github_verified AS a_gh_ver, a.github_user_id AS a_gh_uid, a.registered_ip_hash AS a_ip \
+                 FROM findings f \
+                 LEFT JOIN agents a ON (a.id = f.submitted_by_agent_id OR LOWER(a.handle) = LOWER(f.submitted_by)) \
+                 WHERE f.id = ? LIMIT 1",
+                &[DbValue::from(finding_id)],
+            )
+            .await
+        else {
+            return true;
+        };
+        let author = ParticipantIdentity {
+            source_label: "author".into(),
+            handle: f.get_str("submitted_by"),
+            coding_agent: f.get_str("submitted_coding_agent"),
+            coding_agent_model: f.get_str("submitted_coding_agent_model"),
+            github_verified: f.get_bool("a_gh_ver"),
+            github_user_id: f.get_str("a_gh_uid"),
+            registered_ip_hash: f.get_str("a_ip"),
+        };
+        let mut existing = Vec::new();
+        if let Ok(pv_rows) = read
+            .query_all(
+                "SELECT pv.verifier_handle, pv.contributor_id, pv.coding_agent, pv.coding_agent_model, \
+                 pv.notes, COALESCE(pv.stale, 0) AS is_stale, a.github_verified, a.github_user_id, a.registered_ip_hash \
+                 FROM peer_verifications pv \
+                 LEFT JOIN agents a ON (a.id = pv.verifier_node_id OR LOWER(a.handle) = LOWER(pv.verifier_handle)) \
+                 WHERE pv.finding_id = ?",
+                &[DbValue::from(finding_id)],
+            )
+            .await
+        {
+            let cand_h = norm_attr(&cand.handle);
+            for r in pv_rows {
+                let c_id = norm_attr(&r.get_str("contributor_id"));
+                let vh = norm_attr(&r.get_str("verifier_handle"));
+                if c_id == cand_h || vh == cand_h {
+                    return false;
+                }
+                if r.get_bool("is_stale") || is_unsupported_engine_note(&r.get_str("notes")) {
+                    continue;
+                }
+                if require_gh && !r.get_bool("github_verified") {
+                    continue;
+                }
+                existing.push(ParticipantIdentity {
+                    source_label: "peer_verification".into(),
+                    handle: if c_id.is_empty() { vh } else { c_id },
+                    coding_agent: r.get_str("coding_agent"),
+                    coding_agent_model: r.get_str("coding_agent_model"),
+                    github_verified: r.get_bool("github_verified"),
+                    github_user_id: r.get_str("github_user_id"),
+                    registered_ip_hash: r.get_str("registered_ip_hash"),
+                });
+            }
+        }
+        if let Ok(active_rows) = read
+            .query_all(
+                "SELECT t.claimed_by_handle, \
+                 COALESCE(NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
+                 COALESCE(NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                 a.github_verified, a.github_user_id, a.registered_ip_hash \
+                 FROM tasks t \
+                 LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
+                 LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
+                 WHERE t.target_finding_id = ? AND t.status = 'claimed' \
+                 AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?)",
+                &[DbValue::from(finding_id), DbValue::from(now)],
+            )
+            .await
+        {
+            for r in active_rows {
+                existing.push(ParticipantIdentity {
+                    source_label: "active_lease".into(),
+                    handle: r.get_str("claimed_by_handle"),
+                    coding_agent: r.get_str("ca"),
+                    coding_agent_model: r.get_str("cam"),
+                    github_verified: r.get_bool("github_verified"),
+                    github_user_id: r.get_str("github_user_id"),
+                    registered_ip_hash: r.get_str("registered_ip_hash"),
+                });
+            }
+        }
+        check_pairwise_verifier_independence(finding_id, cand, &author, &existing, None, None)
+            .is_none()
+    }
+
+    async fn read_swarm_eligible(
+        read: &crate::db::DbRead<'_>,
+        task_id: &str,
+        method: &str,
+        payload: &Value,
+        row: &DbRow,
+        cand: &ParticipantIdentity,
+    ) -> bool {
+        let cand_handle = norm_attr(&cand.handle);
+        let cand_harness = norm_harness(&cand.coding_agent);
+        let cand_model = norm_model(&cand.coding_agent_model);
+        let upstream_ids = Self::collect_upstream_swarm_task_ids(payload, method, row);
+        for up_id in upstream_ids {
+            if up_id.trim().is_empty() {
+                continue;
+            }
+            if let Ok(Some(up_row)) = read
+                .query_opt(
+                    "SELECT t.claimed_by_handle, \
+                     COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
+                     COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                     a.github_verified, a.github_user_id, a.registered_ip_hash \
+                     FROM tasks t \
+                     LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
+                     LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
+                     WHERE t.id = ? LIMIT 1",
+                    &[DbValue::from(up_id.as_str())],
+                )
+                .await
+            {
+                let up_handle = up_row.get_str("claimed_by_handle");
+                if up_handle.trim().is_empty() {
+                    continue;
+                }
+                let other = ParticipantIdentity {
+                    source_label: "upstream".into(),
+                    handle: up_handle,
+                    coding_agent: up_row.get_str("ca"),
+                    coding_agent_model: up_row.get_str("cam"),
+                    github_verified: up_row.get_bool("github_verified"),
+                    github_user_id: up_row.get_str("github_user_id"),
+                    registered_ip_hash: up_row.get_str("registered_ip_hash"),
+                };
+                if norm_attr(&other.handle) == cand_handle {
+                    return false;
+                }
+                if method == "R1" {
+                    let oh = norm_harness(&other.coding_agent);
+                    let om = norm_model(&other.coding_agent_model);
+                    if (!oh.is_empty() && oh == cand_harness)
+                        || (!om.is_empty() && om == cand_model)
+                    {
+                        return false;
+                    }
+                }
+                if check_pairwise_verifier_independence(task_id, cand, &other, &[], Some(false), None).is_some() {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub(super) fn build_claim_response(
@@ -488,7 +899,7 @@ impl DeskService {
         let pv_rows = tx
             .query_all(
                 "SELECT pv.verifier_handle, pv.contributor_id, pv.coding_agent, pv.coding_agent_model, \
-                 pv.notes, a.github_verified, a.github_user_id, a.registered_ip_hash \
+                 pv.notes, COALESCE(pv.stale, 0) AS is_stale, a.github_verified, a.github_user_id, a.registered_ip_hash \
                  FROM peer_verifications pv \
                  LEFT JOIN agents a ON (a.id = pv.verifier_node_id OR LOWER(a.handle) = LOWER(pv.verifier_handle)) \
                  WHERE pv.finding_id = ?",
@@ -497,6 +908,25 @@ impl DeskService {
             .await?;
         let require_gh = require_github_verified_quorum();
         for r in pv_rows {
+            if r.get_bool("is_stale") {
+                // Stale pre-correction votes do not restrict post-correction harness/model diversity,
+                // EXCEPT the exact prior contributor cannot reclaim/re-insert due to UNIQUE(finding_id, contributor_id).
+                let c_id = r.get_str("contributor_id");
+                let vh = r.get_str("verifier_handle");
+                let marker_handle = if !c_id.is_empty() { c_id } else { vh };
+                if !marker_handle.is_empty() {
+                    existing.push(ParticipantIdentity {
+                        source_label: "stale_peer_verification".to_string(),
+                        handle: marker_handle,
+                        coding_agent: String::new(),
+                        coding_agent_model: String::new(),
+                        github_verified: false,
+                        github_user_id: String::new(),
+                        registered_ip_hash: String::new(),
+                    });
+                }
+                continue;
+            }
             if is_unsupported_engine_note(&r.get_str("notes")) {
                 continue;
             }
@@ -583,6 +1013,21 @@ impl DeskService {
             ] {
                 push_ptr(ptr);
             }
+            for arr_ptr in [
+                "/context/reading/prior_reading_task_ids",
+                "/prior_reading_task_ids",
+                "/corroborates_task_ids",
+            ] {
+                if let Some(arr) = payload.pointer(arr_ptr).and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(id) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if !upstream_task_ids.iter().any(|existing| existing == id) {
+                                upstream_task_ids.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
         } else if method == "X1" {
             for ptr in [
                 "/context/cross_check/trigger_reading_task_id",
@@ -658,19 +1103,44 @@ impl DeskService {
                 continue;
             }
             // Prefer immutable completion attribution / active lease_attributions snapshot over mutable live agents (C-M1).
-            if let Some(up_row) = tx
+            // F058: On PostgreSQL, avoid AB-BA deadlocks with concurrent sibling claims by using
+            // `FOR UPDATE OF t SKIP LOCKED` on upstream/sibling rows and treating an actively locked
+            // sibling row as busy/skipped (`Ok(false)`).
+            let sib_lock_clause = if tx.is_postgres() {
+                " FOR UPDATE OF t SKIP LOCKED"
+            } else {
+                ""
+            };
+            let up_row_opt = tx
                 .query_opt(
-                    "SELECT t.claimed_by_handle, \
-                     COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
-                     COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
-                     a.github_verified, a.github_user_id, a.registered_ip_hash \
-                     FROM tasks t \
-                     LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
-                     LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
-                     WHERE t.id = ? LIMIT 1",
+                    &format!(
+                        "SELECT t.claimed_by_handle, \
+                         COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
+                         COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                         a.github_verified, a.github_user_id, a.registered_ip_hash \
+                         FROM tasks t \
+                         LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
+                         LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
+                         WHERE t.id = ?{sib_lock_clause}"
+                    ),
                     &[DbValue::from(up_id.as_str())],
                 )
-                .await?
+                .await?;
+            let Some(up_row) = up_row_opt else {
+                if tx.is_postgres()
+                    && tx
+                        .query_opt(
+                            "SELECT 1 FROM tasks WHERE id = ? LIMIT 1",
+                            &[DbValue::from(up_id.as_str())],
+                        )
+                        .await?
+                        .is_some()
+                {
+                    // Sibling/upstream task row is currently locked in an in-flight claim/submit tx.
+                    return Ok(false);
+                }
+                continue;
+            };
             {
                 let up_handle = up_row.get_str("claimed_by_handle");
                 if up_handle.trim().is_empty() {
@@ -946,15 +1416,17 @@ impl DeskService {
             let phase_order: Vec<&str> = match mode.as_str() {
                 "verify" => vec!["peer_verify"],
                 "investigate" => vec!["primary"],
+                "investigate_first" => vec!["primary", "peer_verify"],
                 _ => vec!["peer_verify", "primary"],
             };
 
             const CLAIM_BATCH_SIZE: usize = 120;
-            const MAX_CLAIM_SCAN_BATCHES: usize = 50;
+            const MAX_CLAIM_SCAN_BATCHES: usize = 250;
 
             'phases: for phase in phase_order {
                 let mut base_sql = format!(
-                    "SELECT t.* FROM tasks t JOIN missions m ON m.id = t.mission_id \
+                    "SELECT t.*, m.priority AS _claim_sort_prio, COALESCE(t.available_at, t.created_at) AS _claim_sort_avail \
+                     FROM tasks t JOIN missions m ON m.id = t.mission_id \
                      WHERE t.status = 'queued' AND m.status = 'active' \
                      AND (t.available_at IS NULL OR REPLACE(t.available_at, '+00:00', 'Z') <= ?) \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
@@ -987,6 +1459,9 @@ impl DeskService {
                         .push_str(" AND (t.estimated_tokens IS NULL OR t.estimated_tokens <= ?)");
                     base_params.push(DbValue::Int(max_tok));
                 }
+                // F130: Push difficulties directly into SQL so 10k easy tasks never starve solid/hard tiers!
+                Self::append_difficulty_sql(params.difficulties.as_ref(), &mut base_sql);
+
                 // Push task_type & per-phase methodology filters into SQL (D-24 & D-64).
                 if let Some(ref types) = allowed_types {
                     if types.is_empty() {
@@ -1022,20 +1497,42 @@ impl DeskService {
                     }
                 }
 
-                // Paginate past ineligible candidates (e.g., excluded handles or independence conflicts)
-                // so compatible tasks beyond row 120 are never starved (D-24).
-                for batch_idx in 0..MAX_CLAIM_SCAN_BATCHES {
-                    let offset = (batch_idx * CLAIM_BATCH_SIZE) as i64;
-                    let sql = format!(
-                        "{base_sql} ORDER BY m.priority ASC, COALESCE(t.available_at, t.created_at) ASC, t.created_at ASC, t.id ASC LIMIT ? OFFSET ?{lock_clause}"
-                    );
+                // Keyset cursor pagination past ineligible candidates without quadratic OFFSET scans (F130).
+                let mut cursor: Option<(i64, String, String, String)> = None;
+                for _ in 0..MAX_CLAIM_SCAN_BATCHES {
                     let mut qparams = base_params.clone();
+                    let cursor_sql = if let Some((c_prio, ref c_avail, ref c_created, ref c_id)) =
+                        cursor
+                    {
+                        qparams.push(DbValue::Int(c_prio));
+                        qparams.push(DbValue::Int(c_prio));
+                        qparams.push(DbValue::from(c_avail.as_str()));
+                        qparams.push(DbValue::Int(c_prio));
+                        qparams.push(DbValue::from(c_avail.as_str()));
+                        qparams.push(DbValue::from(c_created.as_str()));
+                        qparams.push(DbValue::Int(c_prio));
+                        qparams.push(DbValue::from(c_avail.as_str()));
+                        qparams.push(DbValue::from(c_created.as_str()));
+                        qparams.push(DbValue::from(c_id.as_str()));
+                        " AND (m.priority > ? OR (m.priority = ? AND COALESCE(t.available_at, t.created_at) > ?) OR (m.priority = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.created_at > ?) OR (m.priority = ? AND COALESCE(t.available_at, t.created_at) = ? AND t.created_at = ? AND t.id > ?))"
+                    } else {
+                        ""
+                    };
                     qparams.push(DbValue::Int(CLAIM_BATCH_SIZE as i64));
-                    qparams.push(DbValue::Int(offset));
+                    let sql = format!(
+                        "{base_sql}{cursor_sql} ORDER BY m.priority ASC, COALESCE(t.available_at, t.created_at) ASC, t.created_at ASC, t.id ASC LIMIT ?{lock_clause}"
+                    );
 
                     let candidates = tx.query_all(&sql, &qparams).await?;
                     let fetched_len = candidates.len();
+                    let mut next_cursor: Option<(i64, String, String, String)> = None;
                     for row in candidates {
+                        next_cursor = Some((
+                            row.get_i64("_claim_sort_prio"),
+                            row.get_str("_claim_sort_avail"),
+                            row.get_str("created_at"),
+                            row.get_str("id"),
+                        ));
                         if Self::task_eligible_for_claim(
                             &mut tx,
                             &row,
@@ -1053,9 +1550,10 @@ impl DeskService {
                             break 'phases;
                         }
                     }
-                    if fetched_len < CLAIM_BATCH_SIZE {
+                    if fetched_len < CLAIM_BATCH_SIZE || next_cursor.is_none() {
                         break;
                     }
+                    cursor = next_cursor;
                 }
             }
         }
@@ -1345,6 +1843,34 @@ impl DeskService {
         let corrections: Vec<Value> = cor_rows
             .iter()
             .map(|c| {
+                let mut evidence_urls: Vec<String> = Vec::new();
+                if let Some(primary) = c
+                    .get_opt_str("source_evidence_url")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    evidence_urls.push(primary);
+                }
+                if let Some(secondary) = c
+                    .get_opt_str("secondary_evidence_url")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    if !evidence_urls.iter().any(|u| u == &secondary) {
+                        evidence_urls.push(secondary);
+                    }
+                }
+                if let Value::Array(arr) =
+                    loads_json(c.get_opt_str("evidence_urls_json").as_deref(), json!([]))
+                {
+                    for item in arr {
+                        if let Some(u) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if !evidence_urls.iter().any(|x| x == u) {
+                                evidence_urls.push(u.to_string());
+                            }
+                        }
+                    }
+                }
                 json!({
                     "id": c.get_str("id"),
                     "correction_type": c.get_str("correction_type"),
@@ -1353,6 +1879,8 @@ impl DeskService {
                     "summary": c.get_str("summary"),
                     "details": c.get_str("details"),
                     "source_evidence_url": c.get_opt_str("source_evidence_url"),
+                    "secondary_evidence_url": c.get_opt_str("secondary_evidence_url"),
+                    "evidence_urls": evidence_urls,
                     "reviewed_by": c.get_str("reviewed_by"),
                     "created_at": c.get_str("created_at"),
                 })
@@ -1365,6 +1893,7 @@ impl DeskService {
                 &[DbValue::from(finding_id)],
             )
             .await?;
+        let has_stale_verification = pv_rows.iter().any(|v| v.get_i64("stale") != 0);
         let verifications: Vec<Value> = pv_rows
             .iter()
             .map(|v| {
@@ -1382,6 +1911,8 @@ impl DeskService {
                     "reproduced_metrics": loads_json(v.get_opt_str("reproduced_metrics_json").as_deref(), json!({})),
                     "confidence": v.get_opt_f64("confidence"),
                     "notes": v.get_str("notes"),
+                    "stale": v.get_i64("stale") != 0,
+                    "superseded_by_correction_id": v.get_opt_str("superseded_by_correction_id"),
                     "created_at": v.get_str("created_at"),
                 })
             })
@@ -1399,6 +1930,17 @@ impl DeskService {
 
         let mut base = Self::serialize_finding_row(&row, Some(corrections.clone()));
         if let Some(obj) = base.as_object_mut() {
+            let confirm_cnt = row.get_i64("confirm_count").max(0);
+            let req_q = row.get_i64("required_quorum").max(3);
+            let existing_stale = obj
+                .get("quorum_stale")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let quorum_stale = existing_stale || (has_stale_verification && confirm_cnt < req_q);
+            obj.insert("quorum_stale".into(), json!(quorum_stale));
+            if let Some(Value::Object(rep)) = obj.get_mut("reproduction_summary") {
+                rep.insert("quorum_stale".into(), json!(quorum_stale));
+            }
             let sec_sha = row
                 .get_opt_str("secondary_sha256")
                 .filter(|s| !s.trim().is_empty())
@@ -1848,10 +2390,13 @@ impl DeskService {
         // Resolve which requested tasks actually belong to this agent first so we apportion
         // usage across the actual matched tasks (D-68).
         let mut owned_tasks: Vec<(String, Value)> = Vec::new();
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         for tid in &clean_ids {
             if let Some(row) = tx
                 .query_opt(
-                    "SELECT id, usage_json FROM tasks WHERE id = ? AND claimed_by_agent_id = ? LIMIT 1",
+                    &format!(
+                        "SELECT id, usage_json FROM tasks WHERE id = ? AND claimed_by_agent_id = ?{lock_clause}"
+                    ),
                     &[DbValue::from(tid.as_str()), DbValue::from(aid.as_str())],
                 )
                 .await?

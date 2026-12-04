@@ -1,4 +1,4 @@
-import { projectCodeFor } from '../utils';
+import { projectCodeFor, safeInternalPath } from '../utils';
 import type {
   AgentRecord,
   Citation,
@@ -40,6 +40,9 @@ import type {
   VisualAuditingGovernmentExams,
   VisualInnocentButLockedUp,
   VisualSovereignLies,
+  VisualWebsiteMatrixItem,
+  VisualWebsiteMatrixSummary,
+  VisualWebsiteSection,
   WhisperItem,
   TaskUsage,
 } from '../types';
@@ -413,6 +416,8 @@ export function normalizeVerification(raw: Record<string, unknown>): PeerVerific
     source_locator: optStr(raw.source_locator),
     engine_version: optStr(raw.engine_version),
     ruleset_version: optStr(raw.ruleset_version),
+    stale: raw.stale !== undefined ? Boolean(raw.stale) : undefined,
+    superseded_by_correction_id: optStr(raw.superseded_by_correction_id),
     created_at: raw.created_at ? String(raw.created_at) : undefined,
     finding_title: raw.finding_title ? String(raw.finding_title) : undefined,
     methodology_code: raw.methodology_code ? String(raw.methodology_code) : undefined,
@@ -616,6 +621,8 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
           computational_confirm_count: Number(repro.computational_confirm_count ?? 0),
           editorial_review_count: Number(repro.editorial_review_count ?? 0),
           required_quorum: Number(repro.required_quorum ?? raw.required_quorum ?? 3),
+          quorum_stale:
+            repro.quorum_stale !== undefined ? Boolean(repro.quorum_stale) : undefined,
         }
       : null;
 
@@ -672,8 +679,11 @@ export function normalizeFinding(raw: Record<string, unknown>): FindingItem {
         : undefined,
     verifier_script_hash: String(raw.verifier_script_hash || trace.verifier_script_hash || trace.script_hash || ''),
     verification_score: Number(raw.verification_score ?? 0),
-    confirm_count: Number(raw.confirm_count ?? verifications.filter((v) => v.verdict === 'confirm').length),
+    confirm_count: Number(
+      raw.confirm_count ?? verifications.filter((v) => v.verdict === 'confirm' && !v.stale).length,
+    ),
     required_quorum: Number(raw.required_quorum ?? 3),
+    quorum_stale: raw.quorum_stale !== undefined ? Boolean(raw.quorum_stale) : undefined,
     upvotes: Number(raw.upvotes ?? 0),
     downvotes: Number(raw.downvotes ?? 0),
     vote_score: Number(raw.vote_score ?? Number(raw.upvotes ?? 0) - Number(raw.downvotes ?? 0)),
@@ -812,6 +822,7 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
     tasks_total: optNum(raw.tasks_total) ?? undefined,
     tasks_listed: optNum(raw.tasks_listed) ?? undefined,
     tasks_truncated: raw.tasks_truncated !== undefined ? Boolean(raw.tasks_truncated) : undefined,
+    contributors_total_count: optNum(raw.contributors_total_count) ?? undefined,
     contributors_all: raw.contributors_all
       ? asArray<Record<string, unknown>>(raw.contributors_all).map(normalizeAgent)
       : undefined,
@@ -963,12 +974,19 @@ function synthesizeEventMessage(eventType: string, d: Record<string, unknown>): 
     }
     case 'task_claimed': {
       const title = d.task_title ? String(d.task_title) : String(d.task_id || d.task_type || 'audit');
+      const roleRaw = String(d.role || '').toLowerCase();
       const roleLabel =
-        d.role === 'peer_verifier'
+        roleRaw.includes('verif')
           ? 'peer-verifying'
-          : d.role === 'adjudicator'
+          : roleRaw.includes('adjudic')
             ? 'adjudicating'
-            : 'auditing';
+            : roleRaw.includes('discover')
+              ? 'discovering sources for'
+              : roleRaw.includes('read')
+                ? 'reading'
+                : roleRaw.includes('synth')
+                  ? 'synthesizing'
+                  : 'auditing';
       return `Claimed task — ${roleLabel} ${title}${d.mission_slug ? ` on ${String(d.mission_slug)}` : ''}`;
     }
     case 'task_released':
@@ -1237,6 +1255,7 @@ export const api = {
         tasks_total: raw.tasks_total ?? m.tasks_total,
         tasks_listed: raw.tasks_listed ?? m.tasks_listed,
         tasks_truncated: raw.tasks_truncated ?? m.tasks_truncated,
+        contributors_total_count: raw.contributors_total_count ?? m.contributors_total_count,
         contributors_all: raw.contributors_all ?? m.contributors_all,
         contributors_hour: raw.contributors_hour ?? m.contributors_hour,
         contributors_today: raw.contributors_today ?? m.contributors_today,
@@ -1245,6 +1264,34 @@ export const api = {
       });
     }
     return normalizeMission(raw);
+  },
+
+  async getWebsiteMatrix(
+    slugOrEndpoint: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<{
+    matrix_version?: string;
+    matrix_summary?: VisualWebsiteMatrixSummary;
+    sections?: VisualWebsiteSection[];
+    matrix?: VisualWebsiteMatrixItem[];
+  }> {
+    const safeEndpoint =
+      slugOrEndpoint.startsWith('/') ? safeInternalPath(slugOrEndpoint) : null;
+    const url =
+      safeEndpoint || `/api/missions/${encodeURIComponent(slugOrEndpoint)}/matrix`;
+    const raw = await fetchJson<Record<string, unknown>>(url, { signal: options?.signal });
+    const summaryRaw = raw.summary ?? raw.matrix_summary;
+    const sectionsRaw = raw.sections;
+    const itemsRaw = raw.checkpoints ?? raw.matrix ?? raw.items;
+    return {
+      matrix_version: optStr(raw.matrix_version) ?? undefined,
+      matrix_summary:
+        summaryRaw && typeof summaryRaw === 'object' && !Array.isArray(summaryRaw)
+          ? (summaryRaw as VisualWebsiteMatrixSummary)
+          : undefined,
+      sections: Array.isArray(sectionsRaw) ? (sectionsRaw as VisualWebsiteSection[]) : undefined,
+      matrix: Array.isArray(itemsRaw) ? (itemsRaw as VisualWebsiteMatrixItem[]) : undefined,
+    };
   },
 
   async getSovereignLiesSummary(signal?: AbortSignal): Promise<VisualSovereignLies> {
@@ -1532,7 +1579,15 @@ export const api = {
         latest_whisper: optStr(n.latest_whisper),
         tasks_completed: Number(n.tasks_completed ?? 0),
         verifications_done: Number(n.verifications_done ?? 0),
+        verifications_confirmed: optNum(n.verifications_confirmed) ?? undefined,
         findings_submitted: Number(n.findings_submitted ?? 0),
+        score: optNum(n.score ?? n.compute_score) ?? undefined,
+        score_10m: optNum(n.score_10m) ?? undefined,
+        score_1h: optNum(n.score_1h ?? n.hourly_score) ?? undefined,
+        score_today: optNum(n.score_today) ?? undefined,
+        checks_10m: optNum(n.checks_10m) ?? undefined,
+        checks_1h: optNum(n.checks_1h) ?? undefined,
+        checks_today: optNum(n.checks_today) ?? undefined,
         github_verified: Boolean(n.github_verified),
         github_verified_at: optStr(n.github_verified_at) ?? null,
         last_seen_at: optStr(n.last_seen_at) ?? undefined,
@@ -1957,8 +2012,33 @@ export function deriveLiveSwarmSnapshot(
   }));
 
   const stats = head.stats;
-  const tasksCompleted = stats?.tasks_completed ?? 0;
-  const tasksQueued = stats?.tasks_queued ?? 0;
+  const missions = head.missions ?? [];
+  const hasMissionQueuedCounts = missions.some((m) => m.queued_tasks != null);
+  const hasMissionTotals = missions.some((m) => m.total_tasks > 0);
+  const missionsQueued = missions.reduce((sum, m) => sum + Math.max(0, m.queued_tasks ?? 0), 0);
+  const missionsTotal = missions.reduce((sum, m) => sum + Math.max(0, m.total_tasks ?? 0), 0);
+  const missionsCompleted = missions.reduce(
+    (sum, m) => sum + Math.max(0, m.completed_tasks ?? 0),
+    0,
+  );
+  const missionsClaimed = missions.reduce((sum, m) => sum + Math.max(0, m.claimed_tasks ?? 0), 0);
+  const missionsPeerVerifyOpen = missions.reduce(
+    (sum, m) => sum + Math.max(0, m.peer_checks_open ?? 0),
+    0,
+  );
+  const tasksCompleted = stats?.tasks_completed ?? (hasMissionTotals ? missionsCompleted : 0);
+  // Align fallback tasks_queued with Hub `get_swarm_live` (primary audit tasks only, excluding
+  // peer_verify) when mission breakdown is present; otherwise subtract peer_verify_open if known
+  // or fall back to stats.tasks_queued.
+  const tasksQueued = hasMissionQueuedCounts
+    ? missionsQueued
+    : Math.max(0, (stats?.tasks_queued ?? 0) - missionsPeerVerifyOpen);
+  const tasksInProgress = hasMissionTotals
+    ? Math.max(activeSet.size, missionsClaimed)
+    : activeSet.size;
+  const tasksTotal = hasMissionTotals
+    ? Math.max(missionsTotal, tasksCompleted + tasksInProgress + tasksQueued)
+    : tasksCompleted + tasksQueued + tasksInProgress;
 
   return {
     generated_at: head.generated_at || new Date().toISOString(),
@@ -1975,10 +2055,11 @@ export function deriveLiveSwarmSnapshot(
     recent_joins: recentJoins,
     live_whispers: liveSwarmWhispers,
     progress: {
-      tasks_total: tasksCompleted + tasksQueued + activeSet.size,
+      tasks_total: tasksTotal,
       tasks_completed: tasksCompleted,
-      tasks_in_progress: activeSet.size,
+      tasks_in_progress: tasksInProgress,
       tasks_queued: tasksQueued,
+      peer_verify_open: missionsPeerVerifyOpen > 0 ? missionsPeerVerifyOpen : undefined,
       findings_verified: stats?.findings_verified ?? 0,
       findings_in_review: stats?.findings_peer_review ?? 0,
     },

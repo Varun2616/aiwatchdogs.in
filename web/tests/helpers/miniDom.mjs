@@ -558,6 +558,19 @@ export class MiniElement extends MiniNode {
   set checked(v) {
     this._checked = Boolean(v);
   }
+  get options() {
+    return this.querySelectorAll('option');
+  }
+  get selectedOptions() {
+    const val = this.value;
+    return this.options.filter((opt) => opt.selected || opt.value === val);
+  }
+  get selected() {
+    return Boolean(this._selected ?? this.hasAttribute('selected'));
+  }
+  set selected(v) {
+    this._selected = Boolean(v);
+  }
   get type() {
     return this.getAttribute('type') ?? '';
   }

@@ -1,4 +1,5 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../api/client';
 import { LiveAgentStrip } from '../components/LiveAgentStrip';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
@@ -48,6 +49,162 @@ interface HomePageProps {
   onSelectFinding: (id: string | number) => void;
 }
 
+export function mergeHomeContributors(
+  headContributors: AgentRecord[],
+  hourContributors: AgentRecord[],
+  activeNodes: LiveSwarmSnapshot['active_nodes'],
+): AgentRecord[] {
+  const byHandle = new Map<string, AgentRecord>();
+  const order: string[] = [];
+
+  for (const agent of Array.isArray(headContributors) ? headContributors : []) {
+    const key = (agent.handle || '').trim().toLowerCase();
+    if (!key || byHandle.has(key)) continue;
+    byHandle.set(key, agent);
+    order.push(key);
+  }
+
+  // Merge `/api/contributors?window=hour` so hourly leaders outside the all-time top 12
+  // are never omitted on the 1h tab, and existing entries receive fresh hourly metrics.
+  for (const hr of Array.isArray(hourContributors) ? hourContributors : []) {
+    const key = (hr.handle || '').trim().toLowerCase();
+    if (!key) continue;
+    const existing = byHandle.get(key);
+    if (existing) {
+      byHandle.set(key, {
+        ...existing,
+        display_name: existing.display_name || hr.display_name,
+        coding_agent: existing.coding_agent ?? hr.coding_agent,
+        coding_agent_model: existing.coding_agent_model ?? hr.coding_agent_model,
+        github_verified: Boolean(existing.github_verified || hr.github_verified),
+        github_verified_at: existing.github_verified_at ?? hr.github_verified_at ?? null,
+        score_1h: Math.max(
+          existing.score_1h ?? existing.hourly_score ?? 0,
+          hr.score_1h ?? hr.hourly_score ?? hr.window_score ?? 0,
+        ),
+        hourly_score: Math.max(
+          existing.hourly_score ?? 0,
+          hr.hourly_score ?? hr.score_1h ?? hr.window_score ?? 0,
+        ),
+        checks_1h: Math.max(existing.checks_1h ?? 0, hr.checks_1h ?? 0),
+        score_10m: existing.score_10m ?? hr.score_10m,
+        checks_10m: existing.checks_10m ?? hr.checks_10m,
+        score_today: existing.score_today ?? hr.score_today,
+        checks_today: existing.checks_today ?? hr.checks_today,
+        hourly_points_36h:
+          existing.hourly_points_36h && existing.hourly_points_36h.length > 0
+            ? existing.hourly_points_36h
+            : hr.hourly_points_36h,
+        hourly_checks_36h:
+          existing.hourly_checks_36h && existing.hourly_checks_36h.length > 0
+            ? existing.hourly_checks_36h
+            : hr.hourly_checks_36h,
+        last_check_at: existing.last_check_at ?? hr.last_check_at,
+        last_heartbeat: existing.last_heartbeat || hr.last_heartbeat,
+      });
+    } else {
+      order.push(key);
+      byHandle.set(key, {
+        ...hr,
+        score_1h: hr.score_1h ?? hr.hourly_score ?? hr.window_score ?? 0,
+        checks_1h: hr.checks_1h ?? 0,
+      });
+    }
+  }
+
+  // Keep all rich telemetry entries intact; refresh last_heartbeat and hourly counters
+  // when swarmLive has fresher telemetry and append unseen active swarm contributors.
+  for (const node of activeNodes) {
+    const key = (node.handle || '').trim().toLowerCase();
+    if (!key) continue;
+    const existing = byHandle.get(key);
+    if (existing) {
+      let updated = existing;
+      let changed = false;
+      if (node.last_seen_at) {
+        const nodeMs = Date.parse(node.last_seen_at);
+        const existingMs = Date.parse(existing.last_heartbeat || '');
+        if (!Number.isNaN(nodeMs) && (Number.isNaN(existingMs) || nodeMs > existingMs)) {
+          updated = { ...updated, last_heartbeat: node.last_seen_at };
+          changed = true;
+        }
+      }
+      if (node.github_verified && !updated.github_verified) {
+        updated = {
+          ...updated,
+          github_verified: true,
+          github_verified_at: updated.github_verified_at ?? node.github_verified_at ?? null,
+        };
+        changed = true;
+      }
+      if (node.coding_agent && !updated.coding_agent) {
+        updated = { ...updated, coding_agent: node.coding_agent };
+        changed = true;
+      }
+      if (node.coding_agent_model && !updated.coding_agent_model) {
+        updated = { ...updated, coding_agent_model: node.coding_agent_model };
+        changed = true;
+      }
+      if (node.score_1h != null && (updated.score_1h == null || node.score_1h > updated.score_1h)) {
+        updated = { ...updated, score_1h: node.score_1h, hourly_score: node.score_1h };
+        changed = true;
+      }
+      if (node.checks_1h != null && (updated.checks_1h == null || node.checks_1h > updated.checks_1h)) {
+        updated = { ...updated, checks_1h: node.checks_1h };
+        changed = true;
+      }
+      if (node.score_10m != null && updated.score_10m == null) {
+        updated = { ...updated, score_10m: node.score_10m };
+        changed = true;
+      }
+      if (node.checks_10m != null && updated.checks_10m == null) {
+        updated = { ...updated, checks_10m: node.checks_10m };
+        changed = true;
+      }
+      if (node.score_today != null && updated.score_today == null) {
+        updated = { ...updated, score_today: node.score_today };
+        changed = true;
+      }
+      if (node.checks_today != null && updated.checks_today == null) {
+        updated = { ...updated, checks_today: node.checks_today };
+        changed = true;
+      }
+      if (changed) {
+        byHandle.set(key, updated);
+      }
+      continue;
+    }
+    order.push(key);
+    byHandle.set(key, {
+      handle: node.handle,
+      display_name: node.display_name ?? undefined,
+      provider: node.provider || 'rule-engine',
+      model: node.model || 'deterministic-cpu-v1',
+      coding_agent: node.coding_agent ?? undefined,
+      coding_agent_model: node.coding_agent_model ?? undefined,
+      github_verified: Boolean(node.github_verified),
+      github_verified_at: node.github_verified_at ?? null,
+      status: String(node.status || 'recent'),
+      is_active: node.status === 'working' || node.status === 'verifying',
+      last_heartbeat: node.last_seen_at ?? undefined,
+      joined_at: node.created_at ?? undefined,
+      tasks_completed: node.tasks_completed ?? 0,
+      findings_submitted: node.findings_submitted ?? 0,
+      verifications_completed: node.verifications_done ?? 0,
+      score: node.score ?? 0,
+      score_10m: node.score_10m,
+      score_1h: node.score_1h,
+      hourly_score: node.score_1h,
+      score_today: node.score_today,
+      checks_10m: node.checks_10m,
+      checks_1h: node.checks_1h,
+      checks_today: node.checks_today,
+    });
+  }
+
+  return order.map((key) => byHandle.get(key)!);
+}
+
 export function HomePage({
   head,
   swarmLive,
@@ -63,6 +220,22 @@ export function HomePage({
   );
   const joinVideoWrapRef = useRef<HTMLElement | null>(null);
   const [joinVideoReady, setJoinVideoReady] = useState(false);
+  const [hourContribs, setHourContribs] = useState<AgentRecord[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getContributors('hour')
+      .then((list) => {
+        if (!cancelled) setHourContribs(list);
+      })
+      .catch(() => {
+        // Ignore transient hourly leaderboard errors; head/swarmLive still populate rows.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [head?.generated_at, swarmLive?.generated_at]);
 
   useEffect(() => {
     const el = joinVideoWrapRef.current;
@@ -167,80 +340,15 @@ export function HomePage({
     return s;
   }, [swarmLive, head?.active_agents, nowMs, liveWindowSeconds]);
 
-  const topContribs = useMemo(() => {
-    const base = head?.top_contributors ?? [];
-    const byHandle = new Map<string, AgentRecord>();
-    const order: string[] = [];
-
-    for (const agent of base) {
-      const key = (agent.handle || '').trim().toLowerCase();
-      if (!key || byHandle.has(key)) continue;
-      byHandle.set(key, agent);
-      order.push(key);
-    }
-
-    // Keep all rich telemetry entries from head.top_contributors intact; refresh
-    // last_heartbeat when swarmLive has a fresher last_seen_at (without clobbering
-    // score_1h/checks_1h/last_check_at) and append unseen active swarm contributors.
-    for (const node of swarmLive?.active_nodes ?? []) {
-      const key = (node.handle || '').trim().toLowerCase();
-      if (!key) continue;
-      const existing = byHandle.get(key);
-      if (existing) {
-        let updated = existing;
-        let changed = false;
-        if (node.last_seen_at) {
-          const nodeMs = Date.parse(node.last_seen_at);
-          const existingMs = Date.parse(existing.last_heartbeat || '');
-          if (!Number.isNaN(nodeMs) && (Number.isNaN(existingMs) || nodeMs > existingMs)) {
-            updated = { ...updated, last_heartbeat: node.last_seen_at };
-            changed = true;
-          }
-        }
-        if (node.github_verified && !updated.github_verified) {
-          updated = {
-            ...updated,
-            github_verified: true,
-            github_verified_at: updated.github_verified_at ?? node.github_verified_at ?? null,
-          };
-          changed = true;
-        }
-        if (node.coding_agent && !updated.coding_agent) {
-          updated = { ...updated, coding_agent: node.coding_agent };
-          changed = true;
-        }
-        if (node.coding_agent_model && !updated.coding_agent_model) {
-          updated = { ...updated, coding_agent_model: node.coding_agent_model };
-          changed = true;
-        }
-        if (changed) {
-          byHandle.set(key, updated);
-        }
-        continue;
-      }
-      order.push(key);
-      byHandle.set(key, {
-        handle: node.handle,
-        display_name: node.display_name ?? undefined,
-        provider: node.provider || 'rule-engine',
-        model: node.model || 'deterministic-cpu-v1',
-        coding_agent: node.coding_agent ?? undefined,
-        coding_agent_model: node.coding_agent_model ?? undefined,
-        github_verified: Boolean(node.github_verified),
-        github_verified_at: node.github_verified_at ?? null,
-        status: String(node.status || 'recent'),
-        is_active: node.status === 'working' || node.status === 'verifying',
-        last_heartbeat: node.last_seen_at ?? undefined,
-        joined_at: node.created_at ?? undefined,
-        tasks_completed: node.tasks_completed ?? 0,
-        findings_submitted: node.findings_submitted ?? 0,
-        verifications_completed: node.verifications_done ?? 0,
-        score: 0,
-      });
-    }
-
-    return order.map((key) => byHandle.get(key)!);
-  }, [head?.top_contributors, swarmLive?.active_nodes]);
+  const topContribs = useMemo(
+    () =>
+      mergeHomeContributors(
+        head?.top_contributors ?? [],
+        hourContribs,
+        swarmLive?.active_nodes ?? [],
+      ),
+    [head?.top_contributors, hourContribs, swarmLive?.active_nodes],
+  );
   const canonicalJoinPrompt = buildCanonicalJoinPrompt();
 
   const effectiveProgress = useMemo<LiveSwarmProgress | null>(() => {
@@ -249,17 +357,24 @@ export function HomePage({
       swarmLive?.progress?.tasks_in_progress ??
       swarmLive?.active_leases_count ??
       resolvedWorkingNow;
+    const missionsList = head?.missions ?? [];
+    const hasMissionQueued = missionsList.some((m) => m.queued_tasks != null);
+    const missionPrimaryQueued = hasMissionQueued
+      ? missionsList.reduce((sum, m) => sum + Math.max(0, m.queued_tasks ?? 0), 0)
+      : null;
     const tasksQueued =
-      swarmIsFresher && swarmLive?.progress?.tasks_queued != null
+      swarmLive?.progress?.tasks_queued != null && swarmIsFresher
         ? Math.max(0, swarmLive.progress.tasks_queued)
-        : stats?.tasks_queued != null
-          ? Math.max(0, stats.tasks_queued)
+        : missionPrimaryQueued != null
+          ? missionPrimaryQueued
           : swarmLive?.progress?.tasks_queued != null
             ? Math.max(0, swarmLive.progress.tasks_queued)
-            : undefined;
+            : stats?.tasks_queued != null
+              ? Math.max(0, stats.tasks_queued)
+              : undefined;
     const swarmTotal = swarmLive?.progress?.tasks_total ?? 0;
     const headTotal = stats
-      ? (stats.tasks_completed ?? 0) + inProgress + (stats.tasks_queued ?? 0)
+      ? (stats.tasks_completed ?? 0) + inProgress + (tasksQueued ?? stats.tasks_queued ?? 0)
       : 0;
     const tasksTotal =
       swarmTotal > 0 && swarmIsFresher
@@ -282,6 +397,7 @@ export function HomePage({
     swarmLive?.active_leases_count,
     swarmIsFresher,
     stats,
+    head?.missions,
     resolvedWorkingNow,
     effectiveTasksCompleted,
     verifiedLeads,
@@ -291,6 +407,22 @@ export function HomePage({
 
   const effectiveTasksQueued =
     effectiveProgress?.tasks_queued ?? Math.max(0, stats?.tasks_queued ?? 0);
+
+  const effectiveRecentJoins = useMemo(() => {
+    if (swarmLive?.recent_joins && swarmLive.recent_joins.length > 0) {
+      return swarmLive.recent_joins;
+    }
+    return (head?.just_joined ?? []).map((j) => ({
+      handle: j.handle,
+      display_name: j.display_name || j.handle,
+      coding_agent: j.coding_agent ?? null,
+      coding_agent_model: j.coding_agent_model ?? null,
+      github_verified: Boolean(j.github_verified),
+      created_at: j.joined_at || head?.generated_at || new Date().toISOString(),
+      last_seen_at: j.joined_at || head?.generated_at,
+      is_working: activeHandleSet.has((j.handle || '').trim().toLowerCase()),
+    }));
+  }, [swarmLive?.recent_joins, head?.just_joined, head?.generated_at, activeHandleSet]);
 
 
 
@@ -362,6 +494,7 @@ export function HomePage({
         <div className="hero-swarm-strip">
           <LiveAgentStrip
             snapshot={swarmLive}
+            recentJoins={effectiveRecentJoins}
             sseStatus={sseStatus}
             loading={swarmLiveLoading && !swarmLive}
             oneLiner={canonicalJoinPrompt}

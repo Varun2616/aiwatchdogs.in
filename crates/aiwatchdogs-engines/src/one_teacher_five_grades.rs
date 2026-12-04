@@ -477,22 +477,26 @@ pub fn evaluate_state_metrics(
         return (false, triggered, "", "", Severity::Low);
     }
 
-    let (signal_category, rule_triggered) =
-        if high_share && (severe_overcrowding || gov_primary_understaffed) {
-            (
-                "severe_concentration_and_overcrowding",
-                "P5-CONCENTRATION-OVERCROWDING",
-            )
-        } else if high_share {
-            ("high_single_teacher_concentration", "P5-HIGH-CONCENTRATION")
-        } else if severe_overcrowding {
-            (
-                "severe_single_teacher_overcrowding",
-                "P5-SEVERE-OVERCROWDING",
-            )
-        } else {
-            ("gov_primary_understaffed", "P5-GOV-PRIMARY-UNDERSTAFFED")
-        };
+    let (signal_category, rule_triggered) = if high_share && severe_overcrowding {
+        (
+            "severe_concentration_and_overcrowding",
+            "P5-CONCENTRATION-OVERCROWDING",
+        )
+    } else if high_share && gov_primary_understaffed {
+        (
+            "high_concentration_and_understaffing",
+            "P5-CONCENTRATION-UNDERSTAFFING",
+        )
+    } else if high_share {
+        ("high_single_teacher_concentration", "P5-HIGH-CONCENTRATION")
+    } else if severe_overcrowding {
+        (
+            "severe_single_teacher_overcrowding",
+            "P5-SEVERE-OVERCROWDING",
+        )
+    } else {
+        ("gov_primary_understaffed", "P5-GOV-PRIMARY-UNDERSTAFFED")
+    };
 
     let severity = if (high_share && share_pct >= 15.0)
         || (m.single_teacher_schools >= MIN_SINGLE_TEACHER_SCHOOLS_FOR_PTR && per_teacher >= 45.0)
@@ -695,6 +699,10 @@ pub fn run_p5(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "{state_name} ({academic_year}): {} single-teacher schools ({share_pct:.1}% of schools, {} students)",
             format_int_commas(m.single_teacher_schools),
             format_int_commas(m.single_teacher_enrolments)
+        ),
+        "high_concentration_and_understaffing" => format!(
+            "{state_name} ({academic_year}): {} single-teacher schools ({share_pct:.1}% of schools, gov primary avg {gov_avg_str} teachers/school)",
+            format_int_commas(m.single_teacher_schools)
         ),
         "high_single_teacher_concentration" => format!(
             "{state_name} ({academic_year}): {} single-teacher schools ({share_pct:.1}% concentration)",
@@ -1060,5 +1068,52 @@ Daman & Diu 350 70000 3000 23 9 200 2 4 15 300
         let (flagged_c, _, _, _, sev_c) = evaluate_state_metrics(&crit_understaffed);
         assert!(flagged_c);
         assert_eq!(sev_c, Severity::Critical);
+    }
+
+    #[test]
+    fn f079_distinguishes_concentration_understaffing_from_overcrowding() {
+        // Reproduces Himachal Pradesh 2025-26 / Karnataka 2025-26 pattern:
+        // high_share >= 10% AND gov_primary_understaffed < 2.0, while students_per_single_teacher <= 30.0.
+        let mut hp_like = UdiseStateMetrics {
+            academic_year: "2025-26".into(),
+            state_name: "Himachal Pradesh".into(),
+            state_key: "himachal-pradesh".into(),
+            table_2_2_page: 32,
+            table_3_3_page: 42,
+            table_4_3_page: 54,
+            table_5_2_page: 86,
+            total_schools: 15_000,
+            total_enrolments: 500_000,
+            total_teachers: 50_000,
+            overall_ptr: 10,
+            avg_teachers_per_school: 3,
+            avg_enrolments_per_school: 33,
+            zero_enrolment_schools: 0,
+            teachers_in_zero_enrolment_schools: 0,
+            single_teacher_schools: 2_000,     // 13.33% >= 10%
+            single_teacher_enrolments: 30_420, // 15.21 students/school <= 30.0
+            gov_total_schools: 12_000,
+            gov_primary_1_5_schools: 10_000,
+            gov_upper_primary_1_8_schools: 2_000,
+            gov_total_teachers: 30_000,
+            gov_primary_1_5_teachers: 18_000, // 1.80 < 2.0
+            gov_upper_primary_1_8_teachers: 12_000,
+            gov_total_enrolments: 300_000,
+            gov_primary_enrolments: 150_000,
+        };
+        let (flagged, triggered, cat, rule, _) = evaluate_state_metrics(&hp_like);
+        assert!(flagged);
+        assert_eq!(cat, "high_concentration_and_understaffing");
+        assert_eq!(rule, "P5-CONCENTRATION-UNDERSTAFFING");
+        assert!(triggered.contains(&"single_teacher_share_ge_10pct"));
+        assert!(triggered.contains(&"gov_primary_avg_teachers_lt_2"));
+        assert!(!triggered.contains(&"students_per_single_teacher_gt_30"));
+
+        // Strictly > 30.0 students per single-teacher school -> overcrowding!
+        hp_like.single_teacher_enrolments = 62_000; // 31.0 > 30.0
+        let (flagged2, _, cat2, rule2, _) = evaluate_state_metrics(&hp_like);
+        assert!(flagged2);
+        assert_eq!(cat2, "severe_concentration_and_overcrowding");
+        assert_eq!(rule2, "P5-CONCENTRATION-OVERCROWDING");
     }
 }

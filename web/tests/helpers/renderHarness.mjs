@@ -206,10 +206,30 @@ const INTERACTIVE_TAGS = new Set(['a', 'button', 'input', 'select', 'textarea'])
  * - Every `role="dialog"` has an accessible name (`aria-label` or `aria-labelledby`).
  * - Every `<button>` has an explicit `type` and accessible name (text, `aria-label`, or `aria-labelledby`).
  */
-export function assertRenderedA11y(html, context = 'component', { allowUnmountedControls = false, allowGenericSpanAriaLabel = false } = {}) {
+export function assertRenderedA11y(
+  html,
+  context = 'component',
+  {
+    allowUnmountedControls = false,
+    allowGenericSpanAriaLabel = false,
+    requireHeadingOrder = false,
+    requireLandmarks = false,
+  } = {},
+) {
   const tree = parseHtml(html);
   const allEls = findAll(tree, () => true);
   const ids = new Set(allEls.map((el) => el.attrs.id).filter(Boolean));
+  const labelForIds = new Set(
+    allEls.filter((el) => el.tag === 'label' && el.attrs.for).map((el) => el.attrs.for),
+  );
+  const hasAncestorTag = (el, tagName) => {
+    let anc = el.parent;
+    while (anc && anc.tag !== '#root') {
+      if (anc.tag === tagName) return true;
+      anc = anc.parent;
+    }
+    return false;
+  };
 
   for (const el of allEls) {
     if (el.tag === 'img') {
@@ -278,6 +298,32 @@ export function assertRenderedA11y(html, context = 'component', { allowUnmounted
       }
     }
 
+    if (el.tag === 'a') {
+      const imgWithAlt = findOne(el, (child) => child.tag === 'img' && Boolean((child.attrs.alt || '').trim()));
+      const linkName = (el.attrs['aria-label'] || el.attrs.title || nodeText(el)).trim();
+      assert.ok(
+        linkName.length > 0 || Boolean(el.attrs['aria-labelledby']) || Boolean(imgWithAlt),
+        `[${context}] <a href="${el.attrs.href || ''}"> lacks an accessible name`,
+      );
+    }
+
+    if (
+      (el.tag === 'input' &&
+        !['hidden', 'submit', 'button', 'reset'].includes((el.attrs.type || 'text').toLowerCase())) ||
+      el.tag === 'select' ||
+      el.tag === 'textarea'
+    ) {
+      const hasLabel =
+        Boolean((el.attrs['aria-label'] || '').trim()) ||
+        Boolean(el.attrs['aria-labelledby']) ||
+        Boolean(el.attrs.id && labelForIds.has(el.attrs.id)) ||
+        hasAncestorTag(el, 'label');
+      assert.ok(
+        hasLabel,
+        `[${context}] <${el.tag} id="${el.attrs.id || ''}" name="${el.attrs.name || ''}"> lacks an accessible label`,
+      );
+    }
+
     if (INTERACTIVE_TAGS.has(el.tag)) {
       let anc = el.parent;
       while (anc && anc.tag !== '#root') {
@@ -289,6 +335,28 @@ export function assertRenderedA11y(html, context = 'component', { allowUnmounted
         anc = anc.parent;
       }
     }
+  }
+
+  if (requireHeadingOrder) {
+    const headings = allEls.filter((el) => /^h[1-6]$/.test(el.tag));
+    const h1Count = headings.filter((el) => el.tag === 'h1').length;
+    assert.ok(h1Count <= 1, `[${context}] Expected at most 1 <h1>, got ${h1Count}`);
+    let prevLevel = 0;
+    for (const h of headings) {
+      const level = Number(h.tag.slice(1));
+      if (prevLevel > 0) {
+        assert.ok(
+          level <= prevLevel + 1,
+          `[${context}] Heading level skipped from <h${prevLevel}> to <h${level}>`,
+        );
+      }
+      prevLevel = level;
+    }
+  }
+
+  if (requireLandmarks) {
+    const mains = allEls.filter((el) => el.tag === 'main' || el.attrs.role === 'main');
+    assert.equal(mains.length, 1, `[${context}] Expected exactly 1 <main> landmark, got ${mains.length}`);
   }
 
   return tree;
@@ -338,4 +406,78 @@ export async function mountDom(renderFn, { url = 'https://aiwatchdogs.in/' } = {
     },
     cleanup,
   };
+}
+
+function parseHexColor(hex) {
+  const clean = String(hex || '').trim().replace(/^#/, '');
+  if (!/^[0-9a-f]{3}$|^[0-9a-f]{6}$/i.test(clean)) {
+    throw new Error(`Unsupported color format for contrast check: ${hex}`);
+  }
+  const full = clean.length === 3 ? clean.replace(/(.)/g, '$1$1') : clean;
+  return [
+    parseInt(full.slice(0, 2), 16) / 255,
+    parseInt(full.slice(2, 4), 16) / 255,
+    parseInt(full.slice(4, 6), 16) / 255,
+  ];
+}
+
+export function relativeLuminance(hex) {
+  const [r, g, b] = parseHexColor(hex).map((c) =>
+    c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4,
+  );
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+export function contrastRatio(fgHex, bgHex) {
+  const l1 = relativeLuminance(fgHex);
+  const l2 = relativeLuminance(bgHex);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+export function parseCssThemeVars(cssText) {
+  const cleanCss = String(cssText || '').replace(/\/\*[\s\S]*?\*\//g, '');
+  const extractBlock = (selectorRe) => {
+    const vars = {};
+    let m;
+    while ((m = selectorRe.exec(cleanCss)) !== null) {
+      let depth = 0;
+      let i = m.index + m[0].length - 1;
+      let body = '';
+      for (; i < cleanCss.length; i++) {
+        const ch = cleanCss[i];
+        if (ch === '{') depth++;
+        else if (ch === '}') {
+          depth--;
+          if (depth === 0) break;
+        }
+        if (depth >= 1 && !(depth === 1 && ch === '{')) body += ch;
+      }
+      for (const decl of body.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+        vars[decl[1].trim()] = decl[2].trim();
+      }
+    }
+    return vars;
+  };
+  return {
+    light: extractBlock(/(?:^|\n)\s*:root\s*\{/g),
+    dark: extractBlock(/:root\[data-theme="dark"\]\s*\{/g),
+  };
+}
+
+export function assertWcagContrast(vars, pairs, minRatio = 4.5, context = 'theme') {
+  const results = [];
+  for (const [fgVar, bgVar, label = `${fgVar} on ${bgVar}`] of pairs) {
+    const fg = vars[fgVar];
+    const bg = vars[bgVar];
+    assert.ok(fg && bg, `[${context}] Missing CSS vars for ${label}: ${fgVar}=${fg}, ${bgVar}=${bg}`);
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(
+      ratio >= minRatio,
+      `[${context}] WCAG AA contrast failed for ${label} (${fg} on ${bg}): ${ratio.toFixed(2)}:1 < ${minRatio}:1`,
+    );
+    results.push({ label, ratio });
+  }
+  return results;
 }

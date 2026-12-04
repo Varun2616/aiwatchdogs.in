@@ -5,15 +5,15 @@
   "hook": "The government made a promise when it launched the scheme. Did it keep it?",
   "generated_on": "2026-11-27",
   "as_of_date": "2026-11-27",
-  "total_tasks": 1000,
+  "total_tasks": 991,
   "unique_schemes_covered": 322,
   "states_and_uts_covered": 36,
   "sgb_tasks_count": 73,
   "cleared_control_tasks_embedded": 119,
-  "documents_count": 668,
+  "documents_count": 659,
   "by_jurisdiction_level": {
     "union": {
-      "tasks": 500,
+      "tasks": 491,
       "cleared_controls": 81
     },
     "state": {
@@ -42,7 +42,7 @@
       "tasks": 18
     },
     "arrears_or_unfunded_promise": {
-      "tasks": 435
+      "tasks": 426
     },
     "grandfathered_or_honored": {
       "tasks": 119
@@ -54,28 +54,28 @@
     "mid_stream_active_scheme": 194,
     "prospective_discontinuation": 106,
     "retroactive_existing_holders": 62,
-    "unfulfilled_arrears": 438
+    "unfulfilled_arrears": 429
   },
   "by_category": [
     {
       "category": "welfare_health_public_services",
       "label": "Welfare, Health & Public Services",
-      "tasks": 252
+      "tasks": 249
     },
     {
       "category": "ev_housing_farm_subsidies",
       "label": "EV, Housing & Farm Subsidies",
-      "tasks": 241
+      "tasks": 239
     },
     {
       "category": "scholarships_education",
       "label": "Scholarships & Education",
-      "tasks": 102
+      "tasks": 101
     },
     {
       "category": "industrial_export_incentives",
       "label": "Industrial & Export Incentives",
-      "tasks": 97
+      "tasks": 94
     },
     {
       "category": "cash_transfers_guarantees",
@@ -103,7 +103,7 @@
       "jurisdiction": "Union of India",
       "jurisdiction_level": "union",
       "state_or_ut": null,
-      "tasks": 500,
+      "tasks": 491,
       "cleared_controls": 81
     },
     {
@@ -375,7 +375,7 @@
       "scheme_name": "National Social Assistance Programme (NSAP) Frozen Beneficiary Cap & Rate",
       "scheme_slug": "nsap-pension-cap-rate-stagnation",
       "jurisdiction": "Multi-State (36 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "pensions_retirement",
       "walkback_mechanism": "eligibility_narrowing",
       "retroactive_impact": "mid_stream_active_scheme",
@@ -386,7 +386,7 @@
       "scheme_name": "Pre-Matric (Classes I–VIII) & Post-Matric Minority Scholarships",
       "scheme_slug": "minority-scholarships-post-2021-cutoff",
       "jurisdiction": "Multi-State (34 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "scholarships_education",
       "walkback_mechanism": "premature_discontinuation",
       "retroactive_impact": "prospective_discontinuation",
@@ -430,7 +430,7 @@
       "scheme_name": "MGNREGA Statutory Delay Compensation Claims (Schedule II, 0.05%/Day)",
       "scheme_slug": "mgnrega-delay-compensation-backlog",
       "jurisdiction": "Multi-State (28 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "welfare_health_public_services",
       "walkback_mechanism": "arrears_or_unfunded_promise",
       "retroactive_impact": "unfulfilled_arrears",
@@ -449,21 +449,10 @@
       "is_sgb_anchor": false
     },
     {
-      "scheme_name": "Pradhan Mantri Awas Yojana (PMAY-U CLSS & PMAY-G)",
-      "scheme_slug": "pmay-urban-clss-housing",
-      "jurisdiction": "Union of India",
-      "jurisdiction_level": "union",
-      "scheme_category": "ev_housing_farm_subsidies",
-      "walkback_mechanism": "arrears_or_unfunded_promise",
-      "retroactive_impact": "unfulfilled_arrears",
-      "tasks": 23,
-      "is_sgb_anchor": false
-    },
-    {
       "scheme_name": "Ayushman Arogya Mandir (AB-PMJAY) Rural CHO Staffing Shortfall",
       "scheme_slug": "ayushman-arogya-mandir-cho-vacancies",
       "jurisdiction": "Multi-State (22 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "welfare_health_public_services",
       "walkback_mechanism": "arrears_or_unfunded_promise",
       "retroactive_impact": "unfulfilled_arrears",
@@ -471,10 +460,21 @@
       "is_sgb_anchor": false
     },
     {
+      "scheme_name": "Pradhan Mantri Awas Yojana (PMAY-U CLSS & PMAY-G)",
+      "scheme_slug": "pmay-urban-clss-housing",
+      "jurisdiction": "Union of India",
+      "jurisdiction_level": "union",
+      "scheme_category": "ev_housing_farm_subsidies",
+      "walkback_mechanism": "grandfathered_or_honored",
+      "retroactive_impact": "grandfathered_or_honored",
+      "tasks": 22,
+      "is_sgb_anchor": false
+    },
+    {
       "scheme_name": "GST (Compensation to States) Act 2017 Bi-Monthly Compensation Arrears",
       "scheme_slug": "gst-compensation-statutory-arrears",
       "jurisdiction": "Multi-State (20 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "tax_exempt_instruments",
       "walkback_mechanism": "arrears_or_unfunded_promise",
       "retroactive_impact": "unfulfilled_arrears",
@@ -504,21 +504,10 @@
       "is_sgb_anchor": false
     },
     {
-      "scheme_name": "Jal Jeevan Mission (Har Ghar Jal)",
-      "scheme_slug": "jal-jeevan-mission",
-      "jurisdiction": "Union of India",
-      "jurisdiction_level": "union",
-      "scheme_category": "welfare_health_public_services",
-      "walkback_mechanism": "arrears_or_unfunded_promise",
-      "retroactive_impact": "unfulfilled_arrears",
-      "tasks": 18,
-      "is_sgb_anchor": false
-    },
-    {
       "scheme_name": "PM-KUSUM Solar Agricultural Pump & Feeder Subsidy Delivery",
       "scheme_slug": "pm-kusum-solar-delivery-gap",
       "jurisdiction": "Multi-State (18 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "ev_housing_farm_subsidies",
       "walkback_mechanism": "arrears_or_unfunded_promise",
       "retroactive_impact": "unfulfilled_arrears",
@@ -548,10 +537,21 @@
       "is_sgb_anchor": false
     },
     {
+      "scheme_name": "Jal Jeevan Mission (Har Ghar Jal)",
+      "scheme_slug": "jal-jeevan-mission",
+      "jurisdiction": "Union of India",
+      "jurisdiction_level": "union",
+      "scheme_category": "welfare_health_public_services",
+      "walkback_mechanism": "arrears_or_unfunded_promise",
+      "retroactive_impact": "unfulfilled_arrears",
+      "tasks": 15,
+      "is_sgb_anchor": false
+    },
+    {
       "scheme_name": "PMFBY & RWBCIS Crop Insurance Pending Farmer Claims (2022–25)",
       "scheme_slug": "pmfby-pending-crop-claims-2025",
       "jurisdiction": "Multi-State (15 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "ev_housing_farm_subsidies",
       "walkback_mechanism": "arrears_or_unfunded_promise",
       "retroactive_impact": "unfulfilled_arrears",
@@ -564,9 +564,9 @@
       "jurisdiction": "Union of India",
       "jurisdiction_level": "union",
       "scheme_category": "scholarships_education",
-      "walkback_mechanism": "arrears_or_unfunded_promise",
-      "retroactive_impact": "unfulfilled_arrears",
-      "tasks": 15,
+      "walkback_mechanism": "grandfathered_or_honored",
+      "retroactive_impact": "grandfathered_or_honored",
+      "tasks": 14,
       "is_sgb_anchor": false
     },
     {
@@ -575,27 +575,16 @@
       "jurisdiction": "Union of India",
       "jurisdiction_level": "union",
       "scheme_category": "welfare_health_public_services",
-      "walkback_mechanism": "midstream_benefit_cut",
-      "retroactive_impact": "mid_stream_active_scheme",
+      "walkback_mechanism": "grandfathered_or_honored",
+      "retroactive_impact": "grandfathered_or_honored",
       "tasks": 14,
-      "is_sgb_anchor": false
-    },
-    {
-      "scheme_name": "Kisan Credit Card (KCC) Interest Subvention & Fertilizer Subsidy (NBS)",
-      "scheme_slug": "kcc-miss-fertilizer-agri-subsidy",
-      "jurisdiction": "Union of India",
-      "jurisdiction_level": "union",
-      "scheme_category": "ev_housing_farm_subsidies",
-      "walkback_mechanism": "arrears_or_unfunded_promise",
-      "retroactive_impact": "unfulfilled_arrears",
-      "tasks": 12,
       "is_sgb_anchor": false
     },
     {
       "scheme_name": "PM-KISAN Direct Income Transfer Disbursement Contraction",
       "scheme_slug": "pm-kisan-instalment-contraction",
       "jurisdiction": "Multi-State (12 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "ev_housing_farm_subsidies",
       "walkback_mechanism": "eligibility_narrowing",
       "retroactive_impact": "eligibility_narrowing",
@@ -636,10 +625,21 @@
       "is_sgb_anchor": false
     },
     {
+      "scheme_name": "Kisan Credit Card (KCC) Interest Subvention & Fertilizer Subsidy (NBS)",
+      "scheme_slug": "kcc-miss-fertilizer-agri-subsidy",
+      "jurisdiction": "Union of India",
+      "jurisdiction_level": "union",
+      "scheme_category": "ev_housing_farm_subsidies",
+      "walkback_mechanism": "midstream_benefit_cut",
+      "retroactive_impact": "mid_stream_active_scheme",
+      "tasks": 11,
+      "is_sgb_anchor": false
+    },
+    {
       "scheme_name": "FAME India Phase-II EV Adoption Shortfall (2019–2024)",
       "scheme_slug": "fame2-low-ev-adoption-share",
       "jurisdiction": "Multi-State (10 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "ev_housing_farm_subsidies",
       "walkback_mechanism": "arrears_or_unfunded_promise",
       "retroactive_impact": "unfulfilled_arrears",
@@ -650,7 +650,7 @@
       "scheme_name": "MGNREGS FY 2024-25 Prior-Year Wage Liabilities 100% Cleared",
       "scheme_slug": "mgnregs-fy2425-wages-cleared",
       "jurisdiction": "Multi-State (10 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "welfare_health_public_services",
       "walkback_mechanism": "grandfathered_or_honored",
       "retroactive_impact": "grandfathered_or_honored",
@@ -685,8 +685,8 @@
       "jurisdiction": "Union of India",
       "jurisdiction_level": "union",
       "scheme_category": "pensions_retirement",
-      "walkback_mechanism": "premature_discontinuation",
-      "retroactive_impact": "prospective_discontinuation",
+      "walkback_mechanism": "grandfathered_or_honored",
+      "retroactive_impact": "grandfathered_or_honored",
       "tasks": 9,
       "is_sgb_anchor": false
     },
@@ -716,7 +716,7 @@
       "scheme_name": "National Family Benefit Scheme (NFBS) Bereavement Grant Non-Release",
       "scheme_slug": "nsap-nfbs-zero-release",
       "jurisdiction": "Multi-State (8 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "welfare_health_public_services",
       "walkback_mechanism": "arrears_or_unfunded_promise",
       "retroactive_impact": "unfulfilled_arrears",
@@ -749,7 +749,7 @@
       "scheme_name": "Samagra Shiksha School Education Central Grant Reduction (FY 2024-25)",
       "scheme_slug": "samagra-shiksha-central-grant-drop",
       "jurisdiction": "Multi-State (8 States & UTs)",
-      "jurisdiction_level": "state",
+      "jurisdiction_level": "multi_state",
       "scheme_category": "scholarships_education",
       "walkback_mechanism": "midstream_benefit_cut",
       "retroactive_impact": "mid_stream_active_scheme",
@@ -768,36 +768,36 @@
       "is_sgb_anchor": false
     },
     {
+      "scheme_name": "PM-KUSUM Component-B Solar Pump Target Honored",
+      "scheme_slug": "pm-kusum-delivery-honored",
+      "jurisdiction": "Multi-State (7 States & UTs)",
+      "jurisdiction_level": "multi_state",
+      "scheme_category": "ev_housing_farm_subsidies",
+      "walkback_mechanism": "grandfathered_or_honored",
+      "retroactive_impact": "grandfathered_or_honored",
+      "tasks": 7,
+      "is_sgb_anchor": false
+    },
+    {
       "scheme_name": "Export & Industrial Incentives (MEIS, RoDTEP, SEZ, NEIDS & ATUFS)",
       "scheme_slug": "export-industrial-meis-sez-tufs",
       "jurisdiction": "Union of India",
       "jurisdiction_level": "union",
       "scheme_category": "industrial_export_incentives",
       "walkback_mechanism": "premature_discontinuation",
-      "retroactive_impact": "prospective_discontinuation",
-      "tasks": 7,
+      "retroactive_impact": "mid_stream_active_scheme",
+      "tasks": 6,
       "is_sgb_anchor": false
     },
     {
-      "scheme_name": "Industrial & Export Incentive Schemes (RoDTEP, SEZ, NEIDS/UNNATI, Textiles TUFS & PLI)",
-      "scheme_slug": "export-sez-rodtep-tufs-industrial-expanded",
+      "scheme_name": "PM-POSHAN (Mid-Day Meal) & Saksham Anganwadi / ICDS",
+      "scheme_slug": "pm-poshan-icds-anganwadi-welfare",
       "jurisdiction": "Union of India",
       "jurisdiction_level": "union",
-      "scheme_category": "industrial_export_incentives",
+      "scheme_category": "welfare_health_public_services",
       "walkback_mechanism": "arrears_or_unfunded_promise",
       "retroactive_impact": "unfulfilled_arrears",
-      "tasks": 7,
-      "is_sgb_anchor": false
-    },
-    {
-      "scheme_name": "PM-KUSUM Component-B Solar Pump Target Honored",
-      "scheme_slug": "pm-kusum-delivery-honored",
-      "jurisdiction": "Multi-State (7 States & UTs)",
-      "jurisdiction_level": "state",
-      "scheme_category": "ev_housing_farm_subsidies",
-      "walkback_mechanism": "grandfathered_or_honored",
-      "retroactive_impact": "grandfathered_or_honored",
-      "tasks": 7,
+      "tasks": 6,
       "is_sgb_anchor": false
     }
   ],
@@ -825,12 +825,12 @@
     "portal_url": "https://www.rbi.org.in/commonperson/English/Scripts/FAQs.aspx?Id=1658"
   },
   "dry_run_summary": {
-    "tasks_tested": 1000,
-    "leads": 881,
+    "tasks_tested": 991,
+    "leads": 872,
     "cleared": 119,
     "unevaluable": 0,
     "by_signal": {
-      "arrears_or_unfunded_promise": 435,
+      "arrears_or_unfunded_promise": 426,
       "eligibility_narrowing": 120,
       "lockin_or_exit_restriction": 18,
       "midstream_benefit_cut": 143,
@@ -838,9 +838,9 @@
       "retroactive_tax_reversal": 62
     },
     "by_severity": {
-      "critical": 89,
-      "high": 627,
-      "medium": 165
+      "critical": 88,
+      "high": 618,
+      "medium": 166
     }
   }
 }

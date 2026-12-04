@@ -1,5 +1,28 @@
 use super::*;
 
+#[derive(Default)]
+pub(super) struct ReadingPipelineAdvance {
+    pub spawned_second_r1: Option<String>,
+    pub spawned_x1: Option<String>,
+    pub spawned_tiebreaker_r1: Option<String>,
+    pub reading_disagreement: bool,
+    pub disagreement_summary: Option<String>,
+}
+
+struct X1SpawnSpec<'a> {
+    pair_ids_in: [String; 2],
+    trigger_r1_id: &'a str,
+    mission_id: &'a str,
+    mission_slug: &'a str,
+    r1_title: &'a str,
+    r1_payload: &'a Value,
+    reading_ctx: &'a Value,
+    dataset_key: &'a str,
+    financial_quantity_type: &'a str,
+    source_release_task_id: Option<&'a str>,
+    now: &'a str,
+}
+
 impl DeskService {
     pub(super) async fn record_score_event(
         tx: &mut DbTx<'_>,
@@ -427,6 +450,8 @@ impl DeskService {
         let now = iso_utc(now_dt);
 
         let mut envelopes: Vec<Value> = Vec::new();
+        let mut whisper_finding_id: Option<String> = None;
+        let mut stored_output = payload.clone();
         // Open with bump_generation=false so idempotent replays do not invalidate ReadCache (D-101).
         let mut tx = self.db.tx_no_bump().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
@@ -582,6 +607,67 @@ impl DeskService {
                     ));
                 }
 
+                // F011 + F058: Re-check swarm independence and validate Stage 3 X1 submissions against
+                // assigned Stage 2 readings via swarm_verifier::verify_cross_check_submission.
+                if method_up == "X1" {
+                    Self::verify_swarm_submit_independence_on_tx(
+                        &mut tx, &task, &agent, &handle, &snap_ca, &snap_cam,
+                    )
+                    .await?;
+                    let assigned_readings =
+                        Self::fetch_verified_readings_for_task_on_tx(&mut tx, &task, None)
+                            .await?
+                            .unwrap_or_default();
+                    let sub_val = json!({
+                        "outcome": "finding",
+                        "findings": raw_findings,
+                        "metrics": payload.get("metrics"),
+                    });
+                    let mut x1_ctx = parent_task_payload
+                        .pointer("/context/cross_check")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(req_rid) = parent_task_payload
+                        .pointer("/context/cross_check/required_reading_id")
+                        .or_else(|| {
+                            parent_task_payload
+                                .pointer("/context/cross_check/trigger_reading_task_id")
+                        })
+                        .or_else(|| parent_task_payload.get("trigger_reading_task_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(obj) = x1_ctx.as_object_mut() {
+                            obj.entry("required_reading_id".to_string())
+                                .or_insert_with(|| json!(req_rid));
+                        }
+                    }
+                    let x1_outcome = swarm_verifier::verify_cross_check_submission(
+                        &sub_val,
+                        &assigned_readings,
+                        &x1_ctx,
+                    );
+                    if !x1_outcome.accepted {
+                        return Err(HubError::unprocessable(format!(
+                            "X1 cross-check finding failed verification: {}",
+                            x1_outcome.errors.join("; ")
+                        )));
+                    }
+                }
+
+                let parent_expected_sha = parent_task_payload
+                    .get("expected_sha256")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let parent_secondary_expected = parent_task_payload
+                    .get("secondary_expected_sha256")
+                    .or_else(|| parent_task_payload.get("secondary_sha256"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+
                 let mut created_ids = Vec::new();
                 let mut created_objs = Vec::new();
                 for (idx, rf) in raw_findings.iter().enumerate() {
@@ -654,18 +740,51 @@ impl DeskService {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let source_url = rf.get("source_url").and_then(Value::as_str).unwrap_or("");
-                    let artifact_sha = rf
+                    let submitted_artifact_sha = rf
                         .get("artifact_sha256")
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| !s.is_empty());
-                    let secondary_sha = rf
+                    if let Some(ref got) = submitted_artifact_sha {
+                        if got.len() != 64 || !got.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(HubError::unprocessable(
+                                "finding.artifact_sha256 must be a 64-character hexadecimal SHA-256 digest.",
+                            ));
+                        }
+                        if let Some(ref exp) = parent_expected_sha {
+                            if got != exp {
+                                return Err(HubError::unprocessable(format!(
+                                    "finding.artifact_sha256 ('{got}') does not match task's pinned expected_sha256 ('{exp}')."
+                                )));
+                            }
+                        }
+                    }
+                    // DOCD-NEW-N3 + DOCD-NEW-N6: Default from task expected_sha256 when omitted.
+                    let artifact_sha =
+                        submitted_artifact_sha.or_else(|| parent_expected_sha.clone());
+
+                    let submitted_secondary_sha = rf
                         .get("secondary_sha256")
                         .or_else(|| rf.pointer("/provenance/secondary_sha256"))
-                        .or_else(|| parent_task_payload.get("secondary_expected_sha256"))
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| !s.is_empty());
+                    if let Some(ref got_sec) = submitted_secondary_sha {
+                        if got_sec.len() != 64 || !got_sec.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(HubError::unprocessable(
+                                "finding.secondary_sha256 must be a 64-character hexadecimal SHA-256 digest.",
+                            ));
+                        }
+                        if let Some(ref exp_sec) = parent_secondary_expected {
+                            if got_sec != exp_sec {
+                                return Err(HubError::unprocessable(format!(
+                                    "finding.secondary_sha256 ('{got_sec}') does not match task's pinned secondary_expected_sha256 ('{exp_sec}')."
+                                )));
+                            }
+                        }
+                    }
+                    let secondary_sha =
+                        submitted_secondary_sha.or_else(|| parent_secondary_expected.clone());
                     let is_demo = rf
                         .get("is_demo_sample")
                         .and_then(Value::as_bool)
@@ -819,6 +938,7 @@ impl DeskService {
                 )
                 .await?;
 
+                whisper_finding_id = created_ids.first().cloned();
                 json!({
                     "status": "completed",
                     "finding_id": created_ids.first().cloned(),
@@ -847,6 +967,64 @@ impl DeskService {
                     )));
                 }
                 let metrics = payload.get("metrics").cloned().unwrap_or_else(|| json!({}));
+                // F026: Reject outcome='cleared' when metrics.records_scanned == 0 on record methodologies.
+                if !matches!(method_up.as_str(), "W1" | "S1" | "R1")
+                    && metrics
+                        .get("records_scanned")
+                        .or_else(|| payload.get("records_scanned"))
+                        .and_then(Value::as_i64)
+                        == Some(0)
+                {
+                    return Err(HubError::unprocessable(
+                        "Cannot mark audit cleared when metrics.records_scanned == 0; release as content_not_found or unevaluable_source instead.",
+                    ));
+                }
+                // F011 + F058: Re-check swarm independence & enforce Stage 3 X1 cleared verification.
+                if method_up == "X1" {
+                    Self::verify_swarm_submit_independence_on_tx(
+                        &mut tx, &task, &agent, &handle, &snap_ca, &snap_cam,
+                    )
+                    .await?;
+                    let assigned_readings =
+                        Self::fetch_verified_readings_for_task_on_tx(&mut tx, &task, None)
+                            .await?
+                            .unwrap_or_default();
+                    let sub_val = json!({
+                        "outcome": "cleared",
+                        "metrics": metrics,
+                    });
+                    let mut x1_ctx = parent_task_payload
+                        .pointer("/context/cross_check")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(req_rid) = parent_task_payload
+                        .pointer("/context/cross_check/required_reading_id")
+                        .or_else(|| {
+                            parent_task_payload
+                                .pointer("/context/cross_check/trigger_reading_task_id")
+                        })
+                        .or_else(|| parent_task_payload.get("trigger_reading_task_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(obj) = x1_ctx.as_object_mut() {
+                            obj.entry("required_reading_id".to_string())
+                                .or_insert_with(|| json!(req_rid));
+                        }
+                    }
+                    let x1_outcome = swarm_verifier::verify_cross_check_submission(
+                        &sub_val,
+                        &assigned_readings,
+                        &x1_ctx,
+                    );
+                    if !x1_outcome.accepted {
+                        return Err(HubError::unprocessable(format!(
+                            "X1 cross-check cleared submission failed verification: {}",
+                            x1_outcome.errors.join("; ")
+                        )));
+                    }
+                }
                 // Reject cleared submissions when unevaluable records remain (D-15 defense-in-depth).
                 let uneval_cnt = metrics
                     .get("unevaluable_count")
@@ -908,13 +1086,32 @@ impl DeskService {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                let cleared_sha = payload
-                    .get("artifact_sha256")
-                    .or_else(|| metrics.get("artifact_sha256"))
-                    .or_else(|| parent_task_payload.get("expected_sha256"))
+                let parent_expected_sha = parent_task_payload
+                    .get("expected_sha256")
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty());
+                let submitted_cleared_sha = payload
+                    .get("artifact_sha256")
+                    .or_else(|| metrics.get("artifact_sha256"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                if let Some(ref got) = submitted_cleared_sha {
+                    if got.len() != 64 || !got.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(HubError::unprocessable(
+                            "cleared artifact_sha256 must be a 64-character hexadecimal SHA-256 digest.",
+                        ));
+                    }
+                    if let Some(ref exp) = parent_expected_sha {
+                        if got != exp {
+                            return Err(HubError::unprocessable(format!(
+                                "cleared artifact_sha256 ('{got}') does not match task's pinned expected_sha256 ('{exp}')."
+                            )));
+                        }
+                    }
+                }
+                let cleared_sha = submitted_cleared_sha.or(parent_expected_sha);
                 let cleared_is_demo = payload
                     .get("is_demo_sample")
                     .or_else(|| metrics.get("is_demo_sample"))
@@ -1018,6 +1215,7 @@ impl DeskService {
                     envelopes.push(env);
                 }
 
+                whisper_finding_id = Some(cleared_fid.clone());
                 json!({
                     "status": "cleared",
                     "task_id": tid,
@@ -1075,17 +1273,33 @@ impl DeskService {
                         "outcome='reading_extraction' is only valid for primary R1 document reading tasks (got task_type='{task_type_low}', methodology='{method}')."
                     )));
                 }
+                // F058: Re-verify paired R1 / S1 independence at submit time.
+                Self::verify_swarm_submit_independence_on_tx(
+                    &mut tx, &task, &agent, &handle, &snap_ca, &snap_cam,
+                )
+                .await?;
                 let ext = payload
                     .get("extraction")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 validate_submission_neutrality_and_pii(&ext, "extraction")?;
-                self.validate_r1_extraction_completeness(&parent_task_payload, &ext, payload)?;
+                let verification_mode =
+                    self.validate_r1_extraction_completeness(&parent_task_payload, &ext, payload)?;
+                if let Some(out_obj) = stored_output.as_object_mut() {
+                    out_obj.insert("verification_mode".into(), json!(verification_mode));
+                }
+                // F018 + DOCD-NEW-N8: Award 25-pt document_reading_verified ONLY when deterministic
+                // verification against pinned page_texts ran and passed ("verified").
+                let score_event_name = if verification_mode == "verified" {
+                    "document_reading_verified"
+                } else {
+                    "document_reading_structural"
+                };
                 let pts = Self::record_score_event(
                     &mut tx,
                     Some(&aid),
                     &handle,
-                    "document_reading_verified",
+                    score_event_name,
                     Some(&tid),
                     &now,
                 )
@@ -1101,16 +1315,22 @@ impl DeskService {
                 )
                 .await?;
 
-                // D-7: Dual-reading progression — if this R1 reading belongs to a paired release/swarm
-                // pipeline, spawn a 2nd independent R1 if missing, or spawn the Stage 3 X1 cross-check
-                // task once both independent R1 readings are completed!
-                let (spawned_second_r1, spawned_x1) = Self::advance_reading_pipeline_on_tx(
+                // D-7 + F003: Dual-reading progression — verify agreement via
+                // swarm_verifier::verify_generalized_reading_agreement before spawning Stage 3 X1!
+                let adv = Self::advance_reading_pipeline_on_tx(
                     &mut tx,
+                    &self.broker,
+                    &mut envelopes,
                     &tid,
                     &mid,
                     &mslug,
                     &task.get_str("title"),
                     &parent_task_payload,
+                    &ext,
+                    &handle,
+                    &snap_ca,
+                    &snap_cam,
+                    &agent,
                     &parent_dataset_key,
                     &parent_fq_type,
                     parent_source_rel.as_deref(),
@@ -1122,8 +1342,12 @@ impl DeskService {
                     "status": "completed",
                     "task_id": tid,
                     "points_awarded": pts,
-                    "spawned_second_reading_task_id": spawned_second_r1,
-                    "spawned_cross_check_task_id": spawned_x1,
+                    "verification_mode": verification_mode,
+                    "spawned_second_reading_task_id": adv.spawned_second_r1,
+                    "spawned_cross_check_task_id": adv.spawned_x1,
+                    "spawned_tiebreaker_reading_task_id": adv.spawned_tiebreaker_r1,
+                    "reading_disagreement": adv.reading_disagreement,
+                    "disagreement_summary": adv.disagreement_summary,
                 })
             }
 
@@ -1319,32 +1543,39 @@ impl DeskService {
                     }
                 }
 
-                // Confirm checks, reproduced_metrics consistency, and mandatory observed artifact digest(s)
+                // DOCD-NEW-N6: Always prefer the task's pinned expected_sha256 FIRST over
+                // finding_row.artifact_sha256 so an author's divergent digest cannot override source bytes.
                 let mut source_changed = false;
                 let finding_prov = loads_json(
                     finding_row.get_opt_str("provenance_json").as_deref(),
                     json!({}),
                 );
-                let finding_sha = finding_row
-                    .get_opt_str("artifact_sha256")
+                let finding_sha = parent_task_payload
+                    .get("expected_sha256")
+                    .and_then(Value::as_str)
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty())
                     .or_else(|| {
-                        parent_task_payload
-                            .get("expected_sha256")
-                            .and_then(Value::as_str)
+                        finding_row
+                            .get_opt_str("artifact_sha256")
                             .map(|s| s.trim().to_ascii_lowercase())
                             .filter(|s| !s.is_empty())
                     });
-                let finding_secondary_sha = finding_row
-                    .get_opt_str("secondary_sha256")
+                let finding_secondary_sha = parent_task_payload
+                    .get("secondary_expected_sha256")
+                    .or_else(|| parent_task_payload.get("secondary_sha256"))
+                    .and_then(Value::as_str)
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty())
                     .or_else(|| {
-                        parent_task_payload
-                            .get("secondary_expected_sha256")
-                            .or_else(|| parent_task_payload.get("secondary_sha256"))
-                            .or_else(|| finding_prov.get("secondary_sha256"))
+                        finding_row
+                            .get_opt_str("secondary_sha256")
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        finding_prov
+                            .get("secondary_sha256")
                             .or_else(|| finding_prov.get("secondary_expected_sha256"))
                             .and_then(Value::as_str)
                             .map(|s| s.trim().to_ascii_lowercase())
@@ -1487,13 +1718,14 @@ impl DeskService {
                 )
                 .await?;
 
-                // Re-evaluate full 3-of-3 pairwise quorum
+                // Re-evaluate full 3-of-3 pairwise quorum using only non-stale votes (FP-3 + DOCD-NEW-N10).
                 let all_votes_rows = tx
                     .query_all(
                         "SELECT pv.*, a.github_verified, a.github_user_id, a.registered_ip_hash \
                          FROM peer_verifications pv \
                          LEFT JOIN agents a ON (a.id = pv.verifier_node_id OR LOWER(a.handle) = LOWER(pv.verifier_handle)) \
-                         WHERE pv.finding_id = ? ORDER BY pv.created_at ASC, pv.id ASC",
+                         WHERE pv.finding_id = ? AND COALESCE(pv.stale, 0) = 0 \
+                         ORDER BY pv.created_at ASC, pv.id ASC",
                         &[DbValue::from(finding_id.as_str())],
                     )
                     .await?;
@@ -1577,10 +1809,15 @@ impl DeskService {
                         .await?;
                         Self::cancel_remaining_peer_verify_tasks(&mut tx, &finding_id, &tid, &now)
                             .await?;
-                        // D-8: Scrub quarantined finding titles from peer_verify task rows as defense-in-depth.
+                        // D-8 + F010: Scrub quarantined finding titles and delete whispers.
                         tx.execute(
                             "UPDATE tasks SET title = 'Verify lead: [Quarantined finding]' \
                              WHERE target_finding_id = ? AND task_type = 'peer_verify'",
+                            &[DbValue::from(finding_id.as_str())],
+                        )
+                        .await?;
+                        tx.execute(
+                            "DELETE FROM whispers WHERE finding_id = ?",
                             &[DbValue::from(finding_id.as_str())],
                         )
                         .await?;
@@ -1602,12 +1839,17 @@ impl DeskService {
 
                 if !quarantined_now {
                     if eval.qualified_confirms >= req_quorum && eval.meets_consensus {
-                        new_status = "verified".to_string();
+                        new_status = if prev_status == "corrected" || prev_status == "rti_filed" {
+                            prev_status.clone()
+                        } else {
+                            "verified".to_string()
+                        };
                         tx.execute(
-                            "UPDATE findings SET status = 'verified', verified_at = COALESCE(verified_at, ?), \
+                            "UPDATE findings SET status = ?, verified_at = COALESCE(verified_at, ?), \
                              ever_published = 1, confirm_count = ?, dispute_count = ?, verification_score = ? \
                              WHERE id = ?",
                             &[
+                                DbValue::from(new_status.as_str()),
                                 DbValue::from(now.as_str()),
                                 DbValue::Int(eval.qualified_confirms as i64),
                                 DbValue::Int(eval.dispute_count as i64),
@@ -1616,7 +1858,7 @@ impl DeskService {
                             ],
                         )
                         .await?;
-                        if prev_status != "verified" && prev_status != "rti_filed" {
+                        if !matches!(prev_status.as_str(), "verified" | "rti_filed" | "corrected") {
                             let author_aid = finding_row.get_opt_str("submitted_by_agent_id");
                             let author_h = finding_row.get_str("submitted_by");
                             let _ = Self::record_score_event(
@@ -1882,6 +2124,9 @@ impl DeskService {
                     envelopes.push(env);
                 }
 
+                if !quarantined_now {
+                    whisper_finding_id = Some(finding_id.clone());
+                }
                 json!({
                     "status": "completed",
                     "verification_id": pv_id,
@@ -1918,7 +2163,7 @@ impl DeskService {
                  completed_at = ?, updated_at = ? \
                  WHERE id = ? AND status = 'claimed' AND lease_id = ?",
                 &[
-                    DbValue::from(dumps_json(payload)),
+                    DbValue::from(dumps_json(&stored_output)),
                     DbValue::from(idem.as_deref()),
                     DbValue::from(dumps_json(&response)),
                     DbValue::from(usage_json_str.as_str()),
@@ -1948,14 +2193,15 @@ impl DeskService {
         if !clean_whisper.is_empty() {
             let wid = format!("wh-{}", rand_hex(6));
             tx.execute(
-                "INSERT INTO whispers (id, agent_handle, provider, model, mission_slug, event_type, message, created_at) \
-                 VALUES (?, ?, ?, ?, ?, 'submit', ?, ?)",
+                "INSERT INTO whispers (id, agent_handle, provider, model, mission_slug, finding_id, event_type, message, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, 'submit', ?, ?)",
                 &[
                     DbValue::from(wid.as_str()),
                     DbValue::from(handle.as_str()),
                     DbValue::from(agent.get_str("provider").as_str()),
                     DbValue::from(agent.get_str("model").as_str()),
                     DbValue::from(mslug.as_str()),
+                    DbValue::from(whisper_finding_id.as_deref()),
                     DbValue::from(clean_whisper.as_str()),
                     DbValue::from(now.as_str()),
                 ],
@@ -2152,7 +2398,7 @@ impl DeskService {
         task_payload: &Value,
         ext: &Value,
         submit_payload: &Value,
-    ) -> Result<(), HubError> {
+    ) -> Result<&'static str, HubError> {
         let Some(ext_obj) = ext.as_object() else {
             return Err(HubError::unprocessable(
                 "outcome='reading_extraction' requires a non-empty JSON object in 'extraction'.",
@@ -2268,7 +2514,7 @@ impl DeskService {
                         outcome.errors.join("; ")
                     )));
                 }
-                return Ok(());
+                return Ok("verified");
             }
         }
 
@@ -2309,7 +2555,7 @@ impl DeskService {
                 "Reading extraction contains empty items ({non_empty_items} valid of {min_rows} required)."
             )));
         }
-        Ok(())
+        Ok("structural_only")
     }
 
     /// D-7: Spawn two independent Stage 2 (`R1`) reading tasks per verified source discovered in
@@ -2452,22 +2698,275 @@ impl DeskService {
     /// reading (if not yet paired in a dual-reading pipeline) or the Stage 3 `X1` cross-check task
     /// once both independent `R1` readings are completed.
     #[allow(clippy::too_many_arguments)]
+    pub(super) async fn verify_swarm_submit_independence_on_tx(
+        tx: &mut DbTx<'_>,
+        task: &DbRow,
+        agent: &DbRow,
+        handle: &str,
+        snap_ca: &str,
+        snap_cam: &str,
+    ) -> Result<(), HubError> {
+        let payload = loads_json(task.get_opt_str("payload_json").as_deref(), json!({}));
+        let method = task.get_str("methodology_code").to_ascii_uppercase();
+        let tid = task.get_str("id");
+        let cand = ParticipantIdentity {
+            source_label: "submitter".into(),
+            handle: handle.to_string(),
+            coding_agent: snap_ca.to_string(),
+            coding_agent_model: snap_cam.to_string(),
+            github_verified: agent.get_bool("github_verified"),
+            github_user_id: agent.get_str("github_user_id"),
+            registered_ip_hash: agent.get_str("registered_ip_hash"),
+        };
+        let cand_handle = norm_attr(&cand.handle);
+        let cand_harness = norm_harness(&cand.coding_agent);
+        let cand_model = norm_model(&cand.coding_agent_model);
+
+        for up_id in Self::collect_upstream_swarm_task_ids(&payload, &method, task) {
+            if up_id.trim().is_empty() || up_id == tid {
+                continue;
+            }
+            if let Some(up_row) = tx
+                .query_opt(
+                    "SELECT t.claimed_by_handle, \
+                     COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
+                     COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                     a.github_verified, a.github_user_id, a.registered_ip_hash \
+                     FROM tasks t \
+                     LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
+                     LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
+                     WHERE t.id = ? LIMIT 1",
+                    &[DbValue::from(up_id.as_str())],
+                )
+                .await?
+            {
+                let up_handle = up_row.get_str("claimed_by_handle");
+                if up_handle.trim().is_empty() {
+                    continue;
+                }
+                let other = ParticipantIdentity {
+                    source_label: "upstream".into(),
+                    handle: up_handle,
+                    coding_agent: up_row.get_str("ca"),
+                    coding_agent_model: up_row.get_str("cam"),
+                    github_verified: up_row.get_bool("github_verified"),
+                    github_user_id: up_row.get_str("github_user_id"),
+                    registered_ip_hash: up_row.get_str("registered_ip_hash"),
+                };
+                if norm_attr(&other.handle) == cand_handle {
+                    return Err(HubError::conflict(format!(
+                        "Swarm task '{tid}' violates author/reader independence against upstream task '{up_id}' (same handle)."
+                    )));
+                }
+                if method == "R1" {
+                    let oh = norm_harness(&other.coding_agent);
+                    let om = norm_model(&other.coding_agent_model);
+                    if (!oh.is_empty() && oh == cand_harness)
+                        || (!om.is_empty() && om == cand_model)
+                    {
+                        return Err(HubError::conflict(format!(
+                            "Paired R1 task '{tid}' requires a distinct coding_agent and model from upstream R1 task '{up_id}'."
+                        )));
+                    }
+                }
+                if let Some(reason) =
+                    check_pairwise_verifier_independence(&tid, &cand, &other, &[], Some(false), None)
+                {
+                    return Err(HubError::conflict(reason));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn spawn_x1_from_agreeing_readings(
+        tx: &mut DbTx<'_>,
+        spec: X1SpawnSpec<'_>,
+    ) -> Result<Option<String>, DbError> {
+        let mut pair_ids = spec.pair_ids_in.to_vec();
+        pair_ids.sort();
+        let pair_hash = compute_sha256(pair_ids.join("|").as_bytes());
+        let x1_id = format!("tsk-sw-x1-{}", &pair_hash[..12]);
+        let discovered_by = spec
+            .reading_ctx
+            .get("discovered_by_task_id")
+            .or_else(|| spec.r1_payload.get("discovered_by_task_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let doc_title = spec
+            .r1_payload
+            .get("artifact_title")
+            .or_else(|| spec.reading_ctx.get("document_title"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(spec.r1_title);
+
+        let mut x1_payload = json!({
+            "hub_spawned": true,
+            "reading_task_ids": pair_ids,
+            "trigger_reading_task_id": spec.trigger_r1_id,
+            "required_reading_id": spec.trigger_r1_id,
+            "discovered_by_task_id": discovered_by,
+            "context": {
+                "cross_check": {
+                    "reading_task_ids": pair_ids,
+                    "trigger_reading_task_id": spec.trigger_r1_id,
+                    "required_reading_id": spec.trigger_r1_id,
+                    "discovered_by_task_id": discovered_by,
+                    "document_title": doc_title,
+                }
+            }
+        });
+        if let Some(obj) = x1_payload.as_object_mut() {
+            copy_parent_provenance_into_payload(obj, spec.r1_payload);
+        }
+
+        let affected = tx
+            .execute(
+                "INSERT INTO tasks (\
+                    id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
+                    payload_json, source_release_task_id, dataset_key, financial_quantity_type, \
+                    status, work_type, estimated_tokens, estimate_basis, created_at, updated_at\
+                 ) VALUES (?, ?, ?, 'X1', 'anomaly_scan', ?, ?, ?, ?, ?, ?, 'queued', 'cross_check', \
+                           90000, 'Stage 3 independent cross-check of dual R1 readings', ?, ?) \
+                 ON CONFLICT(id) DO NOTHING",
+                &[
+                    DbValue::from(x1_id.as_str()),
+                    DbValue::from(spec.mission_id),
+                    DbValue::from(spec.mission_slug),
+                    DbValue::from(format!("Cross-check dual readings: {doc_title}")),
+                    DbValue::from(format!(
+                        "Independently cross-check the two verified Stage 2 readings ({}) for '{doc_title}' and submit findings or clearance.",
+                        pair_ids.join(", ")
+                    )),
+                    DbValue::from(dumps_json(&x1_payload)),
+                    DbValue::from(spec.source_release_task_id),
+                    DbValue::from(spec.dataset_key),
+                    DbValue::from(spec.financial_quantity_type),
+                    DbValue::from(spec.now),
+                    DbValue::from(spec.now),
+                ],
+            )
+            .await?;
+        if affected > 0 {
+            tx.execute(
+                "UPDATE missions SET total_tasks = total_tasks + 1 WHERE id = ?",
+                &[DbValue::from(spec.mission_id)],
+            )
+            .await?;
+            return Ok(Some(x1_id));
+        }
+        Ok(None)
+    }
+
+    /// D-7 + F003: After an `R1` reading extraction completes, schedule either the second independent `R1`
+    /// reading (if not yet paired) or compare paired readings via `verify_generalized_reading_agreement`
+    /// before spawning `X1` (spawning a tie-breaker `-r3` R1 + recording `"reading_disagreement"` on mismatch).
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn advance_reading_pipeline_on_tx(
         tx: &mut DbTx<'_>,
+        broker: &SSEBroker,
+        envelopes: &mut Vec<Value>,
         r1_task_id: &str,
         mission_id: &str,
         mission_slug: &str,
         r1_title: &str,
         r1_payload: &Value,
+        current_ext: &Value,
+        current_handle: &str,
+        current_ca: &str,
+        current_cam: &str,
+        current_agent: &DbRow,
         dataset_key: &str,
         financial_quantity_type: &str,
         source_release_task_id: Option<&str>,
         now: &str,
-    ) -> Result<(Option<String>, Option<String>), DbError> {
+    ) -> Result<ReadingPipelineAdvance, DbError> {
         let reading_ctx = r1_payload
             .pointer("/context/reading")
             .cloned()
             .unwrap_or_else(|| json!({}));
+
+        // Subcase 2B: Tie-breaker 3rd reading (`prior_reading_task_ids`) completes.
+        let prior_ids: Vec<String> = r1_payload
+            .pointer("/context/reading/prior_reading_task_ids")
+            .or_else(|| r1_payload.get("prior_reading_task_ids"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != r1_task_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !prior_ids.is_empty() {
+            for pid in &prior_ids {
+                if let Some(prow) = tx
+                    .query_opt(
+                        "SELECT id, status, output_json FROM tasks WHERE id = ? LIMIT 1",
+                        &[DbValue::from(pid.as_str())],
+                    )
+                    .await?
+                {
+                    if prow.get_str("status") != "completed" {
+                        continue;
+                    }
+                    let pout = loads_json(prow.get_opt_str("output_json").as_deref(), json!({}));
+                    let pext = pout.get("extraction").unwrap_or(&pout);
+                    let agree = swarm_verifier::verify_generalized_reading_agreement(
+                        pext,
+                        current_ext,
+                        &reading_ctx,
+                    );
+                    if agree.accepted {
+                        let x1 = Self::spawn_x1_from_agreeing_readings(
+                            tx,
+                            X1SpawnSpec {
+                                pair_ids_in: [pid.clone(), r1_task_id.to_string()],
+                                trigger_r1_id: r1_task_id,
+                                mission_id,
+                                mission_slug,
+                                r1_title,
+                                r1_payload,
+                                reading_ctx: &reading_ctx,
+                                dataset_key,
+                                financial_quantity_type,
+                                source_release_task_id,
+                                now,
+                            },
+                        )
+                        .await?;
+                        return Ok(ReadingPipelineAdvance {
+                            spawned_x1: x1,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            let summary = format!(
+                "Tie-breaker reading '{r1_task_id}' disagreed with both prior readings ({}); escalating for manual adjudication.",
+                prior_ids.join(", ")
+            );
+            let mut ev_map = Map::new();
+            ev_map.insert("task_id".into(), json!(r1_task_id));
+            ev_map.insert("prior_reading_task_ids".into(), json!(prior_ids));
+            ev_map.insert("mission_slug".into(), json!(mission_slug));
+            ev_map.insert("escalated_for_adjudication".into(), json!(true));
+            ev_map.insert("summary".into(), json!(summary));
+            if let Ok(env) = broker
+                .persist_event(tx, "reading_disagreement", ev_map, Some(now), None)
+                .await
+            {
+                envelopes.push(env);
+            }
+            return Ok(ReadingPipelineAdvance {
+                reading_disagreement: true,
+                disagreement_summary: Some(summary),
+                ..Default::default()
+            });
+        }
+
         let sibling_id = reading_ctx
             .get("second_model_for_task_id")
             .or_else(|| r1_payload.get("second_model_for_task_id"))
@@ -2487,7 +2986,7 @@ impl DeskService {
             || r1_payload.get("discovered_by_task_id").is_some();
 
         if !is_dual_pipeline {
-            return Ok((None, None));
+            return Ok(ReadingPipelineAdvance::default());
         }
 
         // Case 1: Standalone R1 in a dual-reading pipeline with no sibling yet -> spawn 2nd independent R1.
@@ -2539,27 +3038,110 @@ impl DeskService {
                     &[DbValue::from(mission_id)],
                 )
                 .await?;
-                return Ok((Some(r2_id), None));
+                return Ok(ReadingPipelineAdvance {
+                    spawned_second_r1: Some(r2_id),
+                    ..Default::default()
+                });
             }
-            return Ok((None, None));
+            return Ok(ReadingPipelineAdvance::default());
         };
 
-        // Case 2: Sibling R1 exists — check whether sibling is already completed; if so, spawn Stage 3 X1!
-        let sib_done = tx
+        // Case 2: Sibling R1 exists — load sibling extraction & participant attribution to verify
+        // both pairwise independence (F058) and extraction agreement (F003) before spawning Stage 3 X1!
+        let Some(sib_row) = tx
             .query_opt(
-                "SELECT id, status FROM tasks WHERE id = ? LIMIT 1",
+                "SELECT t.id, t.status, t.output_json, t.claimed_by_handle, \
+                 COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(la.coding_agent, ''), a.coding_agent, '') AS ca, \
+                 COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(la.coding_agent_model, ''), a.coding_agent_model, '') AS cam, \
+                 a.github_verified, a.github_user_id, a.registered_ip_hash \
+                 FROM tasks t \
+                 LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
+                 LEFT JOIN agents a ON (a.id = t.claimed_by_agent_id OR LOWER(a.handle) = LOWER(t.claimed_by_handle)) \
+                 WHERE t.id = ? LIMIT 1",
                 &[DbValue::from(sib_id.as_str())],
             )
             .await?
-            .is_some_and(|r| r.get_str("status") == "completed");
-        if !sib_done {
-            return Ok((None, None));
+        else {
+            return Ok(ReadingPipelineAdvance::default());
+        };
+        if sib_row.get_str("status") != "completed" {
+            return Ok(ReadingPipelineAdvance::default());
         }
 
-        let mut pair_ids = vec![r1_task_id.to_string(), sib_id];
+        let sib_out = loads_json(sib_row.get_opt_str("output_json").as_deref(), json!({}));
+        let sib_ext = sib_out.get("extraction").unwrap_or(&sib_out);
+
+        let cur_ident = ParticipantIdentity {
+            source_label: "reader2".into(),
+            handle: current_handle.to_string(),
+            coding_agent: current_ca.to_string(),
+            coding_agent_model: current_cam.to_string(),
+            github_verified: current_agent.get_bool("github_verified"),
+            github_user_id: current_agent.get_str("github_user_id"),
+            registered_ip_hash: current_agent.get_str("registered_ip_hash"),
+        };
+        let sib_ident = ParticipantIdentity {
+            source_label: "reader1".into(),
+            handle: sib_row.get_str("claimed_by_handle"),
+            coding_agent: sib_row.get_str("ca"),
+            coding_agent_model: sib_row.get_str("cam"),
+            github_verified: sib_row.get_bool("github_verified"),
+            github_user_id: sib_row.get_str("github_user_id"),
+            registered_ip_hash: sib_row.get_str("registered_ip_hash"),
+        };
+        let indep_conflict = if norm_attr(&cur_ident.handle) == norm_attr(&sib_ident.handle)
+            || (!norm_harness(&cur_ident.coding_agent).is_empty()
+                && norm_harness(&cur_ident.coding_agent) == norm_harness(&sib_ident.coding_agent))
+            || (!norm_model(&cur_ident.coding_agent_model).is_empty()
+                && norm_model(&cur_ident.coding_agent_model)
+                    == norm_model(&sib_ident.coding_agent_model))
+        {
+            Some("Paired readers share handle, coding_agent, or model".to_string())
+        } else {
+            check_pairwise_verifier_independence(
+                r1_task_id,
+                &cur_ident,
+                &sib_ident,
+                &[],
+                Some(false),
+                None,
+            )
+        };
+
+        let agree_outcome = swarm_verifier::verify_generalized_reading_agreement(
+            sib_ext,
+            current_ext,
+            &reading_ctx,
+        );
+        if indep_conflict.is_none() && agree_outcome.accepted {
+            let x1 = Self::spawn_x1_from_agreeing_readings(
+                tx,
+                X1SpawnSpec {
+                    pair_ids_in: [r1_task_id.to_string(), sib_id],
+                    trigger_r1_id: r1_task_id,
+                    mission_id,
+                    mission_slug,
+                    r1_title,
+                    r1_payload,
+                    reading_ctx: &reading_ctx,
+                    dataset_key,
+                    financial_quantity_type,
+                    source_release_task_id,
+                    now,
+                },
+            )
+            .await?;
+            return Ok(ReadingPipelineAdvance {
+                spawned_x1: x1,
+                ..Default::default()
+            });
+        }
+
+        // Disagreement (or independence conflict) -> settle cleanly without X1, record event, spawn -r3!
+        let mut pair_ids = vec![r1_task_id.to_string(), sib_id.clone()];
         pair_ids.sort();
         let pair_hash = compute_sha256(pair_ids.join("|").as_bytes());
-        let x1_id = format!("tsk-sw-x1-{}", &pair_hash[..12]);
+        let r3_id = format!("tsk-sw-r1-{}-r3", &pair_hash[..12]);
         let discovered_by = reading_ctx
             .get("discovered_by_task_id")
             .or_else(|| r1_payload.get("discovered_by_task_id"))
@@ -2572,43 +3154,60 @@ impl DeskService {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(r1_title);
 
-        let mut x1_payload = json!({
-            "hub_spawned": true,
-            "reading_task_ids": pair_ids,
-            "trigger_reading_task_id": r1_task_id,
-            "discovered_by_task_id": discovered_by,
-            "context": {
-                "cross_check": {
-                    "reading_task_ids": pair_ids,
-                    "trigger_reading_task_id": r1_task_id,
-                    "discovered_by_task_id": discovered_by,
-                    "document_title": doc_title,
+        let mut reasons: Vec<String> = Vec::new();
+        if let Some(ic) = indep_conflict {
+            reasons.push(ic);
+        }
+        if !agree_outcome.accepted {
+            reasons.extend(agree_outcome.errors.clone());
+        }
+        let summary = if reasons.is_empty() {
+            "Paired Stage 2 readings disagreed on extracted values.".to_string()
+        } else {
+            reasons.join("; ")
+        };
+
+        let mut r3_payload = r1_payload.clone();
+        if let Some(obj) = r3_payload.as_object_mut() {
+            obj.insert("hub_spawned".into(), json!(true));
+            obj.insert("prior_reading_task_ids".into(), json!(pair_ids));
+            obj.insert("corroborates_task_ids".into(), json!(pair_ids));
+            obj.remove("corroborates_task_id");
+            obj.remove("second_model_for_task_id");
+            let ctx = obj.entry("context").or_insert_with(|| json!({}));
+            if let Some(cobj) = ctx.as_object_mut() {
+                let rctx = cobj.entry("reading").or_insert_with(|| json!({}));
+                if let Some(robj) = rctx.as_object_mut() {
+                    robj.insert("dual_reading".into(), json!(true));
+                    robj.insert("slot".into(), json!(3));
+                    robj.insert("tiebreaker".into(), json!(true));
+                    robj.insert("prior_reading_task_ids".into(), json!(pair_ids));
+                    robj.remove("second_model_for_task_id");
+                    if !discovered_by.is_empty() {
+                        robj.insert("discovered_by_task_id".into(), json!(discovered_by));
+                    }
                 }
             }
-        });
-        if let Some(obj) = x1_payload.as_object_mut() {
-            copy_parent_provenance_into_payload(obj, r1_payload);
         }
-
-        let affected = tx
+        let r3_affected = tx
             .execute(
                 "INSERT INTO tasks (\
                     id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
                     payload_json, source_release_task_id, dataset_key, financial_quantity_type, \
                     status, work_type, estimated_tokens, estimate_basis, created_at, updated_at\
-                 ) VALUES (?, ?, ?, 'X1', 'anomaly_scan', ?, ?, ?, ?, ?, ?, 'queued', 'cross_check', \
-                           90000, 'Stage 3 independent cross-check of dual R1 readings', ?, ?) \
+                 ) VALUES (?, ?, ?, 'R1', 'ingest_parse', ?, ?, ?, ?, ?, ?, 'queued', 'extract_data', \
+                           120000, 'Third independent tie-breaker reading after R1 disagreement', ?, ?) \
                  ON CONFLICT(id) DO NOTHING",
                 &[
-                    DbValue::from(x1_id.as_str()),
+                    DbValue::from(r3_id.as_str()),
                     DbValue::from(mission_id),
                     DbValue::from(mission_slug),
-                    DbValue::from(format!("Cross-check dual readings: {doc_title}")),
+                    DbValue::from(format!("Tie-breaker reading (3/3): {doc_title}")),
                     DbValue::from(format!(
-                        "Independently cross-check the two verified Stage 2 readings ({}) for '{doc_title}' and submit findings or clearance.",
+                        "Independently re-read '{doc_title}' ({}) because initial Stage 2 readings disagreed.",
                         pair_ids.join(", ")
                     )),
-                    DbValue::from(dumps_json(&x1_payload)),
+                    DbValue::from(dumps_json(&r3_payload)),
                     DbValue::from(source_release_task_id),
                     DbValue::from(dataset_key),
                     DbValue::from(financial_quantity_type),
@@ -2617,14 +3216,32 @@ impl DeskService {
                 ],
             )
             .await?;
-        if affected > 0 {
+        if r3_affected > 0 {
             tx.execute(
                 "UPDATE missions SET total_tasks = total_tasks + 1 WHERE id = ?",
                 &[DbValue::from(mission_id)],
             )
             .await?;
-            return Ok((None, Some(x1_id)));
         }
-        Ok((None, None))
+
+        let mut ev_map = Map::new();
+        ev_map.insert("reading_task_ids".into(), json!(pair_ids));
+        ev_map.insert("trigger_reading_task_id".into(), json!(r1_task_id));
+        ev_map.insert("tiebreaker_reading_task_id".into(), json!(r3_id));
+        ev_map.insert("mission_slug".into(), json!(mission_slug));
+        ev_map.insert("summary".into(), json!(summary));
+        if let Ok(env) = broker
+            .persist_event(tx, "reading_disagreement", ev_map, Some(now), None)
+            .await
+        {
+            envelopes.push(env);
+        }
+
+        Ok(ReadingPipelineAdvance {
+            spawned_tiebreaker_r1: Some(r3_id),
+            reading_disagreement: true,
+            disagreement_summary: Some(summary),
+            ..Default::default()
+        })
     }
 }

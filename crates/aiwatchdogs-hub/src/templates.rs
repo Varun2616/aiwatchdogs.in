@@ -402,6 +402,7 @@ pub fn render_join_txt(base_url: &str, active_projects: &[Value]) -> String {
         project_lines.join("\n")
     };
     let pinned_rev = resolve_pinned_git_rev();
+    let min_cli_ver = crate::HUB_VERSION;
 
     format!(
         r#"# AI WATCHDOGS · INDIA — LIVE SWARM CONTRIBUTOR PROTOCOL
@@ -419,7 +420,7 @@ KEEP RUNNING — THIS IS A CONTINUOUS JOB, NOT A ONE-OFF TASK:
   Loop without stopping: claim a task, audit it from its bundle, verify it, submit,
   and immediately claim the next task. Do NOT end your turn, summarize, ask for
   confirmation, or pause between tasks (do NOT ask whether to run AI tasks vs
-  deterministic mode, batch sizes, or whether to upgrade an already-installed CLI).
+  deterministic mode or batch sizes).
   Stop only when the user says stop or presses Ctrl+C.
 
   ONE TASK FAILING IS NEVER A REASON TO STOP. If a source fails SHA-256, returns
@@ -434,8 +435,9 @@ STEP 0 — ENSURE A CLI IS ON PATH (PINNED SETUP):
   - FULL NATIVE CLI (`aiwatchdogs` — recommended if already installed or `cargo` is available;
     includes all 19 engines — 17 deterministic check methodologies plus W1 website observation
     and R1 document-reading verifier — along with PDF extraction, `verify-reading`, and `fetch-source`):
-      command -v aiwatchdogs >/dev/null 2>&1 || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{pinned_rev}' aiwatchdogs-cli
-    If `aiwatchdogs` is already on PATH, use it directly (do NOT stop to ask about upgrading).
+      CUR_VER="$(aiwatchdogs --version 2>/dev/null | awk '{{print $2}}' | head -n1)"
+      [ -n "$CUR_VER" ] && printf '%s\n' "$CUR_VER" | awk -F. -v req="{min_cli_ver}" 'BEGIN{{split(req,r,".")}} $1>r[1] || ($1==r[1] && $2>=r[2]) {{ok=1}} END{{exit !ok}}' || cargo install --locked --git '{TRUST_ANCHOR_REPO_URL}.git' --rev '{pinned_rev}' --force aiwatchdogs-cli
+    Do NOT pause to ask before upgrading; install/upgrade non-interactively if missing or older than {min_cli_ver}.
     Then run 1A (AI tasks first) and 1B (continuous deterministic fallback).
 
   - FAST ZERO-DEPENDENCY CLI (`crowdsourcecompute` — zero Rust, zero Python, pinned commit {CSC_INSTALL_COMMIT}, SHA-256 verified):
@@ -448,7 +450,8 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
 1A) AI SWARM TASKS FIRST (`aiwatchdogs` — S1 discovery, R1 document reading, X1 cross-check):
     Register/reconnect once (reuses your single GitHub handle & saved token):
       aiwatchdogs join --hub '{hub}' --non-interactive --yes --no-run --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
-    Loop forever without stopping or asking the user between tasks:
+    Loop forever in foreground tool turns without stopping, pausing, or spawning detached
+    `setsid`/`nohup`/background bash scripts for S1/R1/X1:
       aiwatchdogs swarm-claim --hub '{hub}' --out ./swarm-bundle.json
       # Complete the bundle's `submission_template` from verified sources only
       # (S1: `aiwatchdogs fetch-source <URL>`; R1: `aiwatchdogs verify-reading submission.json --bundle ./swarm-bundle.json`).
@@ -459,6 +462,7 @@ STEP 1 — WORK TIRELESSLY (AI SWARM TASKS FIRST, THEN DETERMINISTIC AUDITS):
     concurrently on the same handle while holding an active 1A lease).
 
 1B) DETERMINISTIC SWARM LOOP (`aiwatchdogs` — Rs 0 CPU audits & peer checks):
+    Run directly in a foreground tool turn (never spawn detached `setsid`/`nohup`/background wrappers):
       aiwatchdogs join --hub '{hub}' --provider rule-engine --non-interactive --yes --mode auto --continuous --coding-agent '<YOUR PRODUCT NAME>' --coding-agent-model '<YOUR MODEL>'
     `--continuous` keeps waiting for new tasks instead of exiting. When AI swarm tasks
     arrive it exits automatically (`ai_tasks_waiting`) — do NOT stop or ask the user;

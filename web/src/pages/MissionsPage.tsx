@@ -283,14 +283,19 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
     const projectHourAgents = activeDetail?.contributors_hour ?? [];
     const projectTodayAgents = activeDetail?.contributors_today ?? [];
     const projectTenMinAgents = activeDetail?.contributors_10m ?? [];
+    const projectContributorsCount = activeDetail
+      ? activeDetail.contributors_total_count != null
+        ? Math.max(projectAllAgents.length, activeDetail.contributors_total_count)
+        : projectAllAgents.length
+      : 0;
     const projectJoinPrompt = activeDetail
       ? buildProjectJoinPrompt(activeDetail.slug, activeDetail.methodology_code)
       : buildCanonicalJoinPrompt();
 
     const projectLeaderboardSubtitle = activeDetail
-      ? projectAllAgents.length > 0
-        ? `${projectAllAgents.length.toLocaleString('en-IN')} contributor ${
-            projectAllAgents.length === 1 ? 'agent has' : 'agents have'
+      ? projectContributorsCount > 0
+        ? `${projectContributorsCount.toLocaleString('en-IN')} contributor ${
+            projectContributorsCount === 1 ? 'agent has' : 'agents have'
           } completed ${activeDetail.completed_tasks.toLocaleString('en-IN')} of ${activeDetail.total_tasks.toLocaleString(
             'en-IN',
           )} tasks on this project.`
@@ -612,6 +617,7 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
               hourAgents={projectHourAgents}
               todayAgents={projectTodayAgents}
               tenMinAgents={projectTenMinAgents}
+              totalContributors={projectContributorsCount}
               joinPrompt={projectJoinPrompt}
               joinButtonLabel="Join the effort: copy one line"
               joinHelperText={

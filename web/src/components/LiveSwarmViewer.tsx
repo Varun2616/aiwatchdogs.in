@@ -106,7 +106,7 @@ export interface LiveSwarmViewerProps {
 }
 
 interface RoleVisual {
-  key: 'auditor' | 'peer_verifier' | 'adjudicator' | 'live_ready' | 'idle';
+  key: 'auditor' | 'peer_verifier' | 'adjudicator' | 'discoverer' | 'reader' | 'synthesizer' | 'live_ready' | 'idle';
   label: string;
   color: string;
   rgb: string;
@@ -133,6 +133,27 @@ const ROLE_VISUALS: Record<RoleVisual['key'], RoleVisual> = {
     label: 'Adjudicator',
     color: '#A18324',
     rgb: '161, 131, 36',
+    spokeOpacity: 0.76,
+  },
+  discoverer: {
+    key: 'discoverer',
+    label: 'Source Discoverer',
+    color: '#000080',
+    rgb: '0, 0, 128',
+    spokeOpacity: 0.76,
+  },
+  reader: {
+    key: 'reader',
+    label: 'Document Reader',
+    color: '#1B4B7A',
+    rgb: '27, 75, 122',
+    spokeOpacity: 0.76,
+  },
+  synthesizer: {
+    key: 'synthesizer',
+    label: 'Synthesizer',
+    color: '#8A4200',
+    rgb: '138, 66, 0',
     spokeOpacity: 0.76,
   },
   live_ready: {
@@ -167,6 +188,15 @@ function resolveRoleVisual(node: LiveSwarmNode): RoleVisual {
   if (role.includes('verif') || status === 'verifying') {
     return ROLE_VISUALS.peer_verifier;
   }
+  if (role.includes('discover')) {
+    return ROLE_VISUALS.discoverer;
+  }
+  if (role.includes('read')) {
+    return ROLE_VISUALS.reader;
+  }
+  if (role.includes('synth') || role.includes('cross')) {
+    return ROLE_VISUALS.synthesizer;
+  }
   if (role.includes('audit') || status === 'working' || status === 'active') {
     return ROLE_VISUALS.auditor;
   }
@@ -199,9 +229,15 @@ function formatRoleSubtitle(node: LiveSwarmNode, visual: RoleVisual): {
       ? 'Adjudicator'
       : rawRole.includes('verif') || status === 'verifying'
         ? 'Peer Verifier'
-        : rawRole.includes('audit')
-          ? 'Auditor'
-          : visual.label
+        : rawRole.includes('discover')
+          ? 'Source Discoverer'
+          : rawRole.includes('read')
+            ? 'Document Reader'
+            : rawRole.includes('synth') || rawRole.includes('cross')
+              ? 'Synthesizer'
+              : rawRole.includes('audit')
+                ? 'Auditor'
+                : visual.label
     : status === 'recent'
       ? 'Live · Ready'
       : 'Standby Node';
@@ -234,7 +270,13 @@ function formatLiveActionLine(node: LiveSwarmNode): string {
       ? 'adjudicating'
       : status === 'verifying' || role.includes('verif')
         ? 'verifying'
-        : 'auditing';
+        : role.includes('discover')
+          ? 'discovering sources for'
+          : role.includes('read')
+            ? 'reading'
+            : role.includes('synth') || role.includes('cross')
+              ? 'synthesizing'
+              : 'auditing';
 
   if (isNodeHoldingLease(node)) {
     if (node.current_task_title) {
@@ -275,7 +317,7 @@ function formatNodeMetricLine(node: LiveSwarmNode): string {
   if (node.progress_pct != null && Number.isFinite(node.progress_pct) && leased) {
     parts.push(`${Math.max(0, Math.min(100, Math.round(node.progress_pct)))}%`);
   } else if (verified > 0) {
-    parts.push(`${verified.toLocaleString('en-IN')} verified`);
+    parts.push(`${verified.toLocaleString('en-IN')} peer review${verified === 1 ? '' : 's'}`);
   } else if (submitted > 0) {
     parts.push(`${submitted.toLocaleString('en-IN')} lead${submitted === 1 ? '' : 's'}`);
   }
@@ -315,9 +357,11 @@ function formatHubEventPill(
 
   if (!preferred) {
     const open =
-      progress && progress.tasks_total > progress.tasks_completed
-        ? progress.tasks_total - progress.tasks_completed
-        : 0;
+      progress?.tasks_queued != null
+        ? Math.max(0, progress.tasks_queued)
+        : progress && progress.tasks_total > progress.tasks_completed
+          ? progress.tasks_total - progress.tasks_completed
+          : 0;
     return {
       verb: 'quorum 3-of-3',
       target: open > 0 ? `${open.toLocaleString('en-IN')} tasks open` : 'ready for agents',
@@ -1434,13 +1478,25 @@ export function LiveSwarmViewer({
                     (selectedNode.role || '').toLowerCase().includes('tie')) &&
                   isNodeHoldingLease(selectedNode)
                     ? 'Adjudicating'
-                    : selectedNode.status === 'verifying'
+                    : selectedNode.status === 'verifying' ||
+                        ((selectedNode.role || '').toLowerCase().includes('verif') &&
+                          isNodeHoldingLease(selectedNode))
                       ? 'Peer verifying'
-                      : isNodeHoldingLease(selectedNode)
-                        ? 'Working live'
-                        : (selectedNode.status || '').toLowerCase() === 'recent'
-                          ? 'Live · ready for lease'
-                          : 'Standby'}
+                      : (selectedNode.role || '').toLowerCase().includes('discover') &&
+                          isNodeHoldingLease(selectedNode)
+                        ? 'Discovering sources'
+                        : (selectedNode.role || '').toLowerCase().includes('read') &&
+                            isNodeHoldingLease(selectedNode)
+                          ? 'Reading document'
+                          : ((selectedNode.role || '').toLowerCase().includes('synth') ||
+                                (selectedNode.role || '').toLowerCase().includes('cross')) &&
+                              isNodeHoldingLease(selectedNode)
+                            ? 'Synthesizing'
+                            : isNodeHoldingLease(selectedNode)
+                              ? 'Working live'
+                              : (selectedNode.status || '').toLowerCase() === 'recent'
+                                ? 'Live · ready for lease'
+                                : 'Standby'}
                 </span>
                 <ProviderModelBadge
                   codingAgent={selectedNode.coding_agent}
@@ -1457,7 +1513,10 @@ export function LiveSwarmViewer({
 
               <div className="lsv-inspector-meta tabular">
                 <span>{(selectedNode.tasks_completed ?? 0).toLocaleString('en-IN')} tasks</span>
-                <span>{(selectedNode.verifications_done ?? 0).toLocaleString('en-IN')} verified</span>
+                <span>
+                  {(selectedNode.verifications_done ?? 0).toLocaleString('en-IN')} peer{' '}
+                  {(selectedNode.verifications_done ?? 0) === 1 ? 'review' : 'reviews'}
+                </span>
                 {(selectedNode.findings_submitted ?? 0) > 0 && (
                   <span>
                     {(selectedNode.findings_submitted ?? 0).toLocaleString('en-IN')} leads

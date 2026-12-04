@@ -17,20 +17,20 @@ Audit **1,000 SHA-256-pinned Indian government scheme commitments** spanning the
 - **Primary Launch Record:** https://www.indiabudget.gov.in/budget2016-2017/ub2016-17/fb/bill.pdf
 - **Walk-Back Record:** https://www.indiabudget.gov.in/doc/Finance_Bill.pdf
 
-## Corpus Coverage (`1000` Tasks · All 28 States + 8 UTs + Union · Live Byte-Stability Verified)
-- **Jurisdiction Tier Split:** Union of India: `500` · States (28/28): `419` · Union Territories (8/8): `81`
+## Corpus Coverage (`991` Tasks · All 28 States + 8 UTs + Union · Live Byte-Stability Verified)
+- **Jurisdiction Tier Split:** Union of India: `491` · States (28/28): `419` · Union Territories (8/8): `81`
 - **Sovereign Gold Bond Cohort:** `73` tasks (Flagship Anchor #1 + ALL 67/67 SGB Tranches 2015-16 Series I through 2023-24 Series IV + CAG Gold Reserve Fund & statutory indexation/discontinuation checks)
 - **Walk-Back Mechanism Breakdown:**
   - `retroactive_tax_reversal`: `62`
   - `midstream_benefit_cut`: `143`
-  - `premature_discontinuation`: `113`
+  - `premature_discontinuation`: `103`
   - `eligibility_narrowing`: `120`
   - `lockin_or_exit_restriction`: `18`
-  - `arrears_or_unfunded_promise`: `425`
+  - `arrears_or_unfunded_promise`: `426`
   - `grandfathered_or_honored` (Cleared benchmark): `119`
-- **Deterministic Dry-Run (`as_of_date=2026-11-27`):** `881` leads · `119` cleared · `0` unevaluable (across all `1000` tasks)
-- **Verified Byte-Stable Source Domains (668 unique pinned URLs):**
-  - `sansad.in`: `441` unique SHA-256-pinned documents
+- **Deterministic Dry-Run (`as_of_date=2026-11-27`):** `872` leads · `119` cleared · `0` unevaluable (across all `991` tasks)
+- **Verified Byte-Stable Source Domains (659 unique pinned URLs):**
+  - `sansad.in`: `432` unique SHA-256-pinned documents
   - `cag.gov.in`: `108` unique SHA-256-pinned documents
   - `prsindia.org`: `58` unique SHA-256-pinned documents
   - `nsearchives.nseindia.com`: `25` unique SHA-256-pinned documents

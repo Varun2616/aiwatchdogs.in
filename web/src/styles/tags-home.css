@@ -650,6 +650,14 @@
   color: var(--saffron-ink);
 }
 
+.vote-error {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--ep-disputed-fg);
+}
+
 .pulse-featured {
   margin-top: 26px;
   padding-bottom: 4px;

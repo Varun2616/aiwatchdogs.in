@@ -66,6 +66,7 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
   locRef.current = loc;
   const hashTimerRef = useRef<number | null>(null);
   const hashRafRef = useRef<number | null>(null);
+  const focusRafRef = useRef<number | null>(null);
 
   const cancelPendingHashScroll = useCallback(() => {
     if (hashTimerRef.current !== null) {
@@ -109,6 +110,20 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
     [cancelPendingHashScroll],
   );
 
+  const focusMainLandmark = useCallback(() => {
+    if (focusRafRef.current !== null) {
+      window.cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = null;
+    }
+    focusRafRef.current = window.requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      const main = document.getElementById('main-content');
+      if (main && typeof main.focus === 'function') {
+        main.focus({ preventScroll: true });
+      }
+    });
+  }, []);
+
   useEffect(() => {
     const onPop = () => {
       const prev = locRef.current;
@@ -121,6 +136,9 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
         scrollToHashWhenMounted(nextHash);
       } else {
         cancelPendingHashScroll();
+        if (nextPathname !== prev.pathname) {
+          focusMainLandmark();
+        }
       }
     };
     window.addEventListener('popstate', onPop);
@@ -130,8 +148,12 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
     return () => {
       window.removeEventListener('popstate', onPop);
       cancelPendingHashScroll();
+      if (focusRafRef.current !== null) {
+        window.cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
     };
-  }, [cancelPendingHashScroll, scrollToHashWhenMounted]);
+  }, [cancelPendingHashScroll, focusMainLandmark, scrollToHashWhenMounted]);
 
   const navigate = useCallback(
     (to: string, opts?: { replace?: boolean; preserveScroll?: boolean }) => {
@@ -173,8 +195,11 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
         cancelPendingHashScroll();
         window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
       }
+      if (nextPathname !== prevPathname && !opts?.preserveScroll && !nextHash) {
+        focusMainLandmark();
+      }
     },
-    [cancelPendingHashScroll, scrollToHashWhenMounted],
+    [cancelPendingHashScroll, focusMainLandmark, scrollToHashWhenMounted],
   );
 
   return (

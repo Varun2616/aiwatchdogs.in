@@ -27,7 +27,7 @@ cd aiwatchdogs.in
 # 1. Fetch locked Rust workspace dependencies and install web npm dependencies
 make install
 
-# 2. Run rustfmt check, Clippy (-D warnings), debug Rust tests (matching CI), web tests, tsc, and Vite build
+# 2. Run rustfmt check, Clippy (-D warnings), debug Rust tests (matching CI), editorial correction tests, web tests, tsc, and Vite build
 make test
 # Optional: also run release-profile Rust tests, workflow checks, and coverage
 make test-release && make test-workflows && make coverage
@@ -171,9 +171,10 @@ cargo test --locked --workspace
 # Optional release-profile parity check:
 cargo test --locked --workspace --release
 
-# 2. Validate project manifests, changelog parity, and GitHub workflows
+# 2. Validate project manifests, changelog parity, editorial correction script tests, and GitHub workflows
 cargo run --release --locked --bin aiwatchdogs -- project validate
 cargo run --release --locked --bin aiwatchdogs -- changelog-check
+python3 -m unittest audits/2026-12-02-ub1-p1/test_apply_corrections.py
 make test-workflows
 
 # 3. Frontend tests (with coverage), TypeScript check & production bundle build

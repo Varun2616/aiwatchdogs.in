@@ -9,6 +9,7 @@ export interface ProjectLeaderboardProps {
   hourAgents: AgentRecord[];
   todayAgents?: AgentRecord[];
   tenMinAgents?: AgentRecord[];
+  totalContributors?: number;
   joinPrompt: string;
   joinButtonLabel?: string;
   joinHelperText?: string;
@@ -24,6 +25,7 @@ export function ProjectLeaderboard({
   hourAgents,
   todayAgents = [],
   tenMinAgents = [],
+  totalContributors,
   joinPrompt,
   joinButtonLabel = 'Join the effort: copy one line',
   joinHelperText = 'Paste one line to start free ₹0 checks (auto-uses your public GitHub handle).',
@@ -103,7 +105,7 @@ export function ProjectLeaderboard({
       title={title}
       subtitle={subtitle}
       contributors={mergedContributors}
-      totalContributors={mergedContributors.length}
+      totalContributors={totalContributors ?? mergedContributors.length}
       totalChecks={totalTasks}
       maxRows={compact ? 5 : 10}
       defaultMetric={scoreUnit === 'tasks' ? 'checks' : 'points'}

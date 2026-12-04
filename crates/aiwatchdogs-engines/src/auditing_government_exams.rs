@@ -206,6 +206,33 @@ static EXAM_SUBJECT_ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static PURE_DATE_OR_NUM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[\d\s.,/\-:]+$").expect("valid static regex"));
+static P9_REF_ORDINAL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})(?:st|nd|rd|th)\b").expect("valid static regex"));
+static P9_REF_ISO_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").expect("valid static regex"));
+static P9_REF_DMY_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b").expect("valid static regex")
+});
+static P9_REF_D_MON_Y_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?,?\s+(\d{4})\b")
+        .expect("valid static regex")
+});
+static P9_REF_MON_D_Y_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2}),?\s+(\d{4})\b")
+        .expect("valid static regex")
+});
+static P9_NOTICE_DATED_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:notice|press\s+release|corrigendum|addendum|notification|circular|office\s+order)\s+dated\b")
+        .expect("valid static regex")
+});
+static TIME_SPAN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b\d{1,2}:\d{2}(?::\d{2})?\b").expect("valid static regex"));
+static CANDIDATE_NUM_SCALE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(\d[\d,]*(?:\.\d+)?)\s*(crores?|crs?|lakhs?|lacs?|millions?|mn|thousands?|k)?\b",
+    )
+    .expect("valid static regex")
+});
 
 const GENERIC_EXAM_STOPWORDS: &[&str] = &[
     "the",
@@ -1256,6 +1283,162 @@ fn parse_iso_date(val: Option<&Value>) -> Option<NaiveDate> {
         return None;
     }
     NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()
+}
+
+fn month_name_to_num(raw: &str) -> Option<u32> {
+    let low = raw.trim_end_matches('.').to_ascii_lowercase();
+    if low.starts_with("jan") {
+        Some(1)
+    } else if low.starts_with("feb") {
+        Some(2)
+    } else if low.starts_with("mar") {
+        Some(3)
+    } else if low.starts_with("apr") {
+        Some(4)
+    } else if low == "may" {
+        Some(5)
+    } else if low.starts_with("jun") {
+        Some(6)
+    } else if low.starts_with("jul") {
+        Some(7)
+    } else if low.starts_with("aug") {
+        Some(8)
+    } else if low.starts_with("sep") {
+        Some(9)
+    } else if low.starts_with("oct") {
+        Some(10)
+    } else if low.starts_with("nov") {
+        Some(11)
+    } else if low.starts_with("dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+fn extract_p9_ref_dates(text: &str) -> Vec<NaiveDate> {
+    let cleaned = P9_REF_ORDINAL_RE.replace_all(text, "$1");
+    let mut dates = Vec::new();
+    for caps in P9_REF_ISO_RE.captures_iter(&cleaned) {
+        if let (Some(y), Some(m), Some(d)) = (
+            caps.get(1).and_then(|v| v.as_str().parse::<i32>().ok()),
+            caps.get(2).and_then(|v| v.as_str().parse::<u32>().ok()),
+            caps.get(3).and_then(|v| v.as_str().parse::<u32>().ok()),
+        ) {
+            if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d) {
+                dates.push(dt);
+            }
+        }
+    }
+    for caps in P9_REF_DMY_NUM_RE.captures_iter(&cleaned) {
+        if let (Some(d), Some(m), Some(y)) = (
+            caps.get(1).and_then(|v| v.as_str().parse::<u32>().ok()),
+            caps.get(2).and_then(|v| v.as_str().parse::<u32>().ok()),
+            caps.get(3).and_then(|v| v.as_str().parse::<i32>().ok()),
+        ) {
+            if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d) {
+                dates.push(dt);
+            }
+        }
+    }
+    for caps in P9_REF_D_MON_Y_RE.captures_iter(&cleaned) {
+        if let (Some(d), Some(m), Some(y)) = (
+            caps.get(1).and_then(|v| v.as_str().parse::<u32>().ok()),
+            caps.get(2).and_then(|v| month_name_to_num(v.as_str())),
+            caps.get(3).and_then(|v| v.as_str().parse::<i32>().ok()),
+        ) {
+            if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d) {
+                dates.push(dt);
+            }
+        }
+    }
+    for caps in P9_REF_MON_D_Y_RE.captures_iter(&cleaned) {
+        if let (Some(m), Some(d), Some(y)) = (
+            caps.get(1).and_then(|v| month_name_to_num(v.as_str())),
+            caps.get(2).and_then(|v| v.as_str().parse::<u32>().ok()),
+            caps.get(3).and_then(|v| v.as_str().parse::<i32>().ok()),
+        ) {
+            if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d) {
+                dates.push(dt);
+            }
+        }
+    }
+    dates
+}
+
+fn candidate_scale_multiplier(unit: Option<&str>) -> f64 {
+    let u = unit.unwrap_or("").trim().to_ascii_lowercase();
+    if u.starts_with("crore") || u.starts_with("cr") {
+        10_000_000.0
+    } else if u.starts_with("lakh") || u.starts_with("lac") {
+        100_000.0
+    } else if u.starts_with("million") || u == "mn" {
+        1_000_000.0
+    } else if u.starts_with("thousand") || u == "k" {
+        1_000.0
+    } else {
+        1.0
+    }
+}
+
+fn verify_affected_candidates_in_segments<'a, I>(count: i64, segments: I) -> bool
+where
+    I: IntoIterator<Item = &'a TextSegment>,
+{
+    if count <= 0 {
+        return false;
+    }
+    let target = count as f64;
+    let scaled_tol = (target * 0.005).max(1.0);
+    for seg in segments {
+        // Mask out dates and clock times so calendar days (e.g. 29.06.2024) never match small counts.
+        let s0 = P9_REF_ORDINAL_RE.replace_all(&seg.raw_text, "$1");
+        let s1 = P9_REF_ISO_RE.replace_all(&s0, " ");
+        let s2 = P9_REF_DMY_NUM_RE.replace_all(&s1, " ");
+        let s3 = P9_REF_D_MON_Y_RE.replace_all(&s2, " ");
+        let s4 = P9_REF_MON_D_Y_RE.replace_all(&s3, " ");
+        let masked = TIME_SPAN_RE.replace_all(&s4, " ");
+
+        for caps in CANDIDATE_NUM_SCALE_RE.captures_iter(&masked) {
+            let Some(m) = caps.get(1) else { continue };
+            let start = m.start();
+            let end = caps.get(0).map(|x| x.end()).unwrap_or(m.end());
+            let prev_sep = masked[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(c, '.' | '/' | '-' | ':'));
+            let next_sep = masked[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, '.' | '/' | '-' | ':'));
+            if prev_sep || next_sep {
+                continue;
+            }
+            let unit = caps.get(2).map(|u| u.as_str());
+            let mult = candidate_scale_multiplier(unit);
+            let num_clean = m.as_str().replace(',', "");
+            let Ok(base) = num_clean.parse::<f64>() else {
+                continue;
+            };
+            if !base.is_finite() {
+                continue;
+            }
+            if unit.is_some() {
+                if ((base * mult) - target).abs() <= scaled_tol {
+                    return true;
+                }
+            } else if !num_clean.contains('.') {
+                if let Ok(exact) = num_clean.parse::<i64>() {
+                    if exact == count {
+                        return true;
+                    }
+                }
+            } else if (base - target).abs() <= 1e-6 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn norm_search(text: &str) -> String {
@@ -2706,7 +2889,7 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             &case_key,
         ));
     }
-    let affected_candidates_count =
+    let explicit_candidates_count =
         parse_optional_nonneg_int(spec.get("affected_candidates_count"), MAX_CANDIDATES_COUNT);
     let affected_candidates_basis = {
         let s = clean_exam_text(spec.get("affected_candidates_basis"), Some(240));
@@ -2720,6 +2903,72 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let schedule_document_ref = clean_exam_text(spec.get("schedule_document_ref"), Some(200));
     let outcome_summary = clean_exam_text(spec.get("outcome_summary"), Some(600));
     let outcome_document_ref = clean_exam_text(spec.get("outcome_document_ref"), Some(200));
+
+    // F043: Reject tasks whose explicit notice_date contradicts explicit dates cited in outcome_document_ref
+    // (or explicit "notice/press release dated ..." outcome evidence tokens when outcome_document_ref lacks dates).
+    if let Some(nd) = explicit_notice_dt {
+        let ref_dates = extract_p9_ref_dates(&outcome_document_ref);
+        if !ref_dates.is_empty() && !ref_dates.contains(&nd) {
+            meta.insert(
+                "notice_date".into(),
+                json!(nd.format("%Y-%m-%d").to_string()),
+            );
+            meta.insert("outcome_document_ref".into(), json!(outcome_document_ref));
+            return Ok(make_unevaluable(
+                meta,
+                "notice_date_ref_mismatch",
+                format!(
+                    "P9 unevaluable ({case_key}): notice_date ({}) contradicts explicit date(s) cited in outcome_document_ref.",
+                    nd.format("%Y-%m-%d")
+                ),
+                &case_key,
+            ));
+        }
+        if ref_dates.is_empty() {
+            let mut dated_tok_dates: Vec<NaiveDate> = Vec::new();
+            for tok in &outcome_tokens {
+                if P9_NOTICE_DATED_TOKEN_RE.is_match(tok) {
+                    dated_tok_dates.extend(extract_p9_ref_dates(tok));
+                }
+            }
+            if !dated_tok_dates.is_empty() && !dated_tok_dates.contains(&nd) {
+                meta.insert(
+                    "notice_date".into(),
+                    json!(nd.format("%Y-%m-%d").to_string()),
+                );
+                return Ok(make_unevaluable(
+                    meta,
+                    "notice_date_ref_mismatch",
+                    format!(
+                        "P9 unevaluable ({case_key}): notice_date ({}) contradicts explicit notice date cited in outcome_evidence_tokens.",
+                        nd.format("%Y-%m-%d")
+                    ),
+                    &case_key,
+                ));
+            }
+        }
+    }
+
+    // F004: Require documentary numeric match in retrieved document text before using or presenting
+    // spec.affected_candidates_count as documentary evidence or severity escalation.
+    let (
+        affected_candidates_count,
+        affected_candidates_count_verified,
+        unverified_affected_candidates_claimed,
+    ) = match explicit_candidates_count {
+        Some(c) if c > 0 => {
+            if verify_affected_candidates_in_segments(
+                c,
+                schedule_segments.iter().chain(outcome_segments.iter()),
+            ) {
+                (Some(c), true, None)
+            } else {
+                (None, false, Some(c))
+            }
+        }
+        Some(c) => (Some(c), true, None),
+        None => (None, false, None),
+    };
     let statutory_anchor = {
         let s = clean_exam_text(spec.get("statutory_anchor"), Some(200));
         if s.is_empty() {
@@ -3071,6 +3320,16 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         "affected_candidates_count".into(),
         json!(affected_candidates_count),
     );
+    anomaly_metrics.insert(
+        "affected_candidates_count_verified".into(),
+        json!(affected_candidates_count_verified),
+    );
+    if let Some(claimed_cnt) = unverified_affected_candidates_claimed {
+        anomaly_metrics.insert(
+            "unverified_affected_candidates_claimed".into(),
+            json!(claimed_cnt),
+        );
+    }
     anomaly_metrics.insert(
         "affected_candidates_basis".into(),
         json!(affected_candidates_basis),
@@ -3565,6 +3824,10 @@ mod tests {
         spec_postponed.insert("actual_or_event_date".into(), json!("2026-12-15"));
         spec_postponed.insert("notice_date".into(), json!("2026-10-15"));
         spec_postponed.insert(
+            "outcome_document_ref".into(),
+            json!("Public Notice dated 15.10.2026"),
+        );
+        spec_postponed.insert(
             "schedule_evidence_tokens".into(),
             json!(["UGC-NET", "02.11.2026"]),
         );
@@ -3869,5 +4132,129 @@ mod tests {
             "IBPS Corrigendum-CRP-RRB-XIV SHA must appear exactly once in documents.csv"
         );
         assert!(!csv_text.contains("p9-doc-220c3200405f"));
+    }
+
+    #[test]
+    fn f004_ungrounded_affected_candidates_does_not_escalate_or_emit_count() {
+        let mut spec = base_spec("delayed", "administrative_or_logistical", false);
+        spec.insert("is_anchor_case".into(), json!(false));
+        spec.insert("delay_days".into(), json!(10));
+        spec.insert("affected_candidates_count".into(), json!(908580));
+        spec.insert(
+            "affected_candidates_basis".into(),
+            json!("Approx. appeared candidates reported in notice"),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        let recs = vec![page_rec(
+            "primary",
+            "Public Notice: UGC-NET scheduled on 18.06.2024 is delayed to 19.06.2024 due to administrative reasons.",
+            None,
+        )];
+        let out = run_p9(&recs, &ctx).expect("run_p9 succeeds");
+        assert_eq!(out.leads.len(), 1);
+        let lead = &out.leads[0];
+        assert_eq!(lead.severity, Severity::Medium);
+        assert_eq!(
+            lead.anomaly_metrics.get("affected_candidates_count"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            lead.anomaly_metrics
+                .get("affected_candidates_count_verified"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            lead.anomaly_metrics
+                .get("unverified_affected_candidates_claimed"),
+            Some(&json!(908580))
+        );
+        assert!(!lead.summary.contains("Documented affected candidates:"));
+
+        // When the document explicitly prints the candidate count ("9,08,580"), it verifies & escalates.
+        let recs_ok = vec![page_rec(
+            "primary",
+            "Public Notice: UGC-NET scheduled on 18.06.2024 is delayed to 19.06.2024 affecting 9,08,580 appeared candidates.",
+            None,
+        )];
+        let out_ok = run_p9(&recs_ok, &ctx).expect("run_p9 succeeds");
+        assert_eq!(out_ok.leads[0].severity, Severity::Critical);
+        assert_eq!(
+            out_ok.leads[0]
+                .anomaly_metrics
+                .get("affected_candidates_count"),
+            Some(&json!(908580))
+        );
+        assert_eq!(
+            out_ok.leads[0]
+                .anomaly_metrics
+                .get("affected_candidates_count_verified"),
+            Some(&json!(true))
+        );
+    }
+
+    #[test]
+    fn f043_rejects_contradictory_notice_date_while_preserving_valid_and_null_cases() {
+        // Contradictory notice_date vs outcome_document_ref -> unevaluable
+        let mut spec_bad = base_spec("delayed", "administrative_or_logistical", false);
+        spec_bad.insert("notice_date".into(), json!("2025-04-01"));
+        spec_bad.insert(
+            "outcome_document_ref".into(),
+            json!("NTA Press Release dated 06 May 2025"),
+        );
+        let mut ctx_bad = Map::new();
+        ctx_bad.insert("auditing_government_exams".into(), Value::Object(spec_bad));
+        let recs = vec![page_rec(
+            "primary",
+            "UGC-NET scheduled 18.06.2024 delayed per Press Release dated 19.06.2024.",
+            None,
+        )];
+        let out_bad = run_p9(&recs, &ctx_bad).expect("run_p9");
+        assert_eq!(out_bad.unevaluable_count, 1);
+        assert_eq!(
+            out_bad.engine_meta.get("reason"),
+            Some(&json!("notice_date_ref_mismatch"))
+        );
+
+        // Valid p9-...-0283 pattern: notice_date matches outcome_document_ref, while outcome_evidence_tokens
+        // contains merit-validity date ("31st December 2026") -> MUST NOT reject!
+        let mut spec_0283 = base_spec("flawless_conduct", "none_flawless", false);
+        spec_0283.insert("scheduled_date".into(), json!("2026-11-14"));
+        spec_0283.insert("conduct_date".into(), json!("2026-11-14"));
+        spec_0283.insert("actual_or_event_date".into(), json!("2026-11-14"));
+        spec_0283.insert("notice_date".into(), json!("2026-11-14"));
+        spec_0283.insert("delay_days".into(), json!(0));
+        spec_0283.insert(
+            "outcome_document_ref".into(),
+            json!("Administration of UT of Dadra & Nagar Haveli Official Notice (2026-11-14)"),
+        );
+        spec_0283.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["14th November 2026", "Notification"]),
+        );
+        spec_0283.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["31st December 2026", "merit"]),
+        );
+        let mut ctx_0283 = Map::new();
+        ctx_0283.insert("as_of_date".into(), json!("2026-11-28"));
+        ctx_0283.insert("auditing_government_exams".into(), Value::Object(spec_0283));
+        let recs_0283 = vec![page_rec(
+            "primary",
+            "Official Notification dated 14th November 2026 regarding merit list valid up to 31st December 2026.",
+            None,
+        )];
+        let out_0283 = run_p9(&recs_0283, &ctx_0283).expect("run_p9 0283");
+        assert_eq!(out_0283.cleared_count, 1);
+        assert_eq!(out_0283.unevaluable_count, 0);
+
+        // Valid notice_date: null -> MUST NOT reject!
+        let mut spec_null = base_spec("delayed", "administrative_or_logistical", false);
+        spec_null.insert("notice_date".into(), Value::Null);
+        let mut ctx_null = Map::new();
+        ctx_null.insert("auditing_government_exams".into(), Value::Object(spec_null));
+        let out_null = run_p9(&recs, &ctx_null).expect("run_p9 null notice_date");
+        assert_eq!(out_null.leads.len(), 1);
+        assert_eq!(out_null.unevaluable_count, 0);
     }
 }

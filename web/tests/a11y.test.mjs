@@ -5,10 +5,12 @@ import test from 'node:test';
 import React from 'react';
 import {
   assertRenderedA11y,
+  assertWcagContrast,
   findAll,
   findOne,
   loadWebModules,
   mountDom,
+  parseCssThemeVars,
   parseHtml,
   renderHtml,
   webDir,
@@ -27,6 +29,12 @@ const mods = await loadWebModules([
   'src/components/Footer.tsx',
   'src/components/PublicLeaderboard.tsx',
   'src/components/AgentView.tsx',
+  'src/components/FindingCard.tsx',
+  'src/components/FindingDrawer.tsx',
+  'src/pages/FindingsPage.tsx',
+  'src/pages/TreasurySponsorsPage.tsx',
+  'src/pages/BriefPage.tsx',
+  'src/App.tsx',
 ]);
 
 const { RouterProvider } = mods['src/router.tsx'];
@@ -439,4 +447,118 @@ test('FindingsPage canonical SLUG_PROJECT_CODES covers P1..P29 cleanly', () => {
   assert.equal(SLUG_PROJECT_CODES['auditing-government-exams'], 'P9');
   assert.equal(SLUG_PROJECT_CODES['innocent-but-locked-up'], 'P10');
   assert.ok(Object.keys(SLUG_PROJECT_CODES).length >= 25);
+});
+
+test('DOCD-L14: WCAG 2.1 AA contrast ratios hold across light and dark tokens', () => {
+  const tokensCss = fs.readFileSync(path.join(webDir, 'src/styles/tokens.css'), 'utf8');
+  const themes = parseCssThemeVars(tokensCss);
+
+  const pairs = [
+    ['--ink', '--paper', 'primary text on paper'],
+    ['--ink-2', '--paper', 'secondary text on paper'],
+    ['--ink-3', '--paper', 'muted text on paper'],
+    ['--ink-4', '--paper', 'subtle text on paper'],
+    ['--ink', '--sunk', 'primary text on sunk surface'],
+    ['--ink-2', '--sunk', 'secondary text on sunk surface'],
+    ['--ink-3', '--sunk', 'muted text on sunk surface'],
+    ['--saffron-ink', '--paper', 'saffron ink on paper'],
+    ['--navy-ink', '--paper', 'navy ink on paper'],
+    ['--flag-green-deep', '--paper', 'green ink on paper'],
+    ['--red', '--paper', 'error red on paper'],
+    ['--red', '--red-bg', 'error red on red-bg'],
+    ['--ep-verified-fg', '--ep-verified-bg', 'verified badge'],
+    ['--ep-review-fg', '--ep-review-bg', 'review badge'],
+    ['--ep-cleared-fg', '--ep-cleared-bg', 'cleared badge'],
+    ['--ep-disputed-fg', '--ep-disputed-bg', 'disputed badge'],
+    ['--x-7ee081', '--x-181715', 'terminal status green on dark bar'],
+  ];
+
+  assertWcagContrast(themes.light, pairs, 4.5, 'tokens.css light');
+  assertWcagContrast(themes.dark, pairs, 4.5, 'tokens.css dark');
+});
+
+test('DOCD-L14: rendered shell & page views satisfy landmarks, heading hierarchy, form labels, and link names', () => {
+  const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
+  const { TreasurySponsorsPage } = mods['src/pages/TreasurySponsorsPage.tsx'];
+  const { BriefPage } = mods['src/pages/BriefPage.tsx'];
+  const { FindingCard } = mods['src/components/FindingCard.tsx'];
+
+  const wrapPage = (pageEl) =>
+    wrapProviders(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(Header, { onOpenJoin: () => {} }),
+        React.createElement('main', { id: 'main-content', tabIndex: -1 }, pageEl),
+        React.createElement(Footer, { visitorCount: 42 }),
+      ),
+    );
+
+  const fullPages = [
+    ['FindingsPage', renderHtml(wrapPage(React.createElement(FindingsPage, { onSelectFinding: () => {}, refreshTick: 0 })))],
+    ['TreasurySponsorsPage', renderHtml(wrapPage(React.createElement(TreasurySponsorsPage, { mode: 'back' })))],
+    ['BriefPage', renderHtml(wrapPage(React.createElement(BriefPage, { onOpenJoin: () => {} })))],
+  ];
+
+  for (const [name, html] of fullPages) {
+    assertRenderedA11y(html, name, {
+      requireHeadingOrder: true,
+      requireLandmarks: true,
+      allowUnmountedControls: true,
+    });
+  }
+
+  const cardHtml = renderHtml(
+    wrapProviders(
+      React.createElement(FindingCard, {
+        finding: {
+          id: 'f-a11y-1',
+          project_slug: 'public-contracts',
+          title: 'Accessible finding card',
+          severity: 'high',
+          status: 'verified',
+          confirm_count: 3,
+          required_quorum: 3,
+          created_at: '2026-04-01T00:00:00Z',
+        },
+        onSelect: () => {},
+      }),
+    ),
+  );
+  assertRenderedA11y(cardHtml, 'FindingCard', {
+    requireHeadingOrder: true,
+    allowUnmountedControls: true,
+  });
+});
+
+test('F141 (live DOM): VoteButtons renders accessible visible role="alert" error feedback when voteOnFinding rejects', async () => {
+  const origVote = api.voteOnFinding;
+  api.voteOnFinding = async () => {
+    throw new Error('Rate limited (429)');
+  };
+  const mounted = await mountDom(() =>
+    wrapProviders(
+      React.createElement(VoteButtons, {
+        findingId: 'f-vote-err',
+        initialUp: 4,
+        initialDown: 1,
+      }),
+    ),
+  );
+  try {
+    const upBtn = mounted.container.querySelector('.vote-btn[aria-label^="Upvote"]');
+    assert.ok(upBtn, 'Upvote button should render');
+    await mounted.act(async () => {
+      upBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const alertEl = mounted.container.querySelector('[role="alert"]');
+    assert.ok(alertEl, 'Expected visible role="alert" element on vote rejection');
+    assert.equal(alertEl.getAttribute('aria-live'), 'polite');
+    assert.match(alertEl.textContent, /Vote not saved:.*Rate limited \(429\)/i);
+  } finally {
+    api.voteOnFinding = origVote;
+    await mounted.cleanup();
+  }
 });

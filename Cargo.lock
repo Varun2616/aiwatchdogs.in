@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "aiwatchdogs-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aiwatchdogs-connectors",
  "aiwatchdogs-core",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "aiwatchdogs-connectors"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aiwatchdogs-core",
  "chrono",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "aiwatchdogs-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "aiwatchdogs-engines"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aiwatchdogs-connectors",
  "aiwatchdogs-core",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "aiwatchdogs-hub"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aiwatchdogs-core",
  "aiwatchdogs-engines",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "aiwatchdogs-projects"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aiwatchdogs-core",
  "chrono",

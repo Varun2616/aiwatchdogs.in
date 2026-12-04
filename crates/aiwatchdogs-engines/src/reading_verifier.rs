@@ -672,6 +672,22 @@ fn parse_pos_page(val: Option<&Value>) -> Option<usize> {
     }
 }
 
+fn unwrap_extraction_wrapper(submission: &Value) -> Value {
+    if let Some(obj) = submission.as_object() {
+        let has_payload_keys = obj.contains_key("rows")
+            || obj.contains_key("sections")
+            || obj.contains_key("records")
+            || obj.contains_key("findings")
+            || obj.contains_key("document_sha256");
+        if !has_payload_keys {
+            if let Some(inner) = obj.get("extraction").filter(|v| v.is_object()) {
+                return inner.clone();
+            }
+        }
+    }
+    submission.clone()
+}
+
 /// Deterministically verify an AI-extracted Union Budget SBE table submission.
 pub fn verify_budget_extraction(
     submission: &Value,
@@ -710,7 +726,7 @@ pub fn verify_budget_extraction(
     }
 
     // Strip NUL bytes BEFORE privacy/neutrality/schema checks
-    let clean_sub = strip_nul_chars_value(submission);
+    let clean_sub = strip_nul_chars_value(&unwrap_extraction_wrapper(submission));
     let sub_obj = match clean_sub.as_object() {
         Some(o) => o,
         None => {
@@ -1436,10 +1452,11 @@ pub fn verify_document_extraction(
     let opts = parse_options(context);
 
     // Strip NUL bytes BEFORE dispatching to either SBE or generalized branches!
-    let clean_sub = if submission.is_object() {
-        strip_nul_chars_value(submission)
+    let unwrapped_sub = unwrap_extraction_wrapper(submission);
+    let clean_sub = if unwrapped_sub.is_object() {
+        strip_nul_chars_value(&unwrapped_sub)
     } else {
-        submission.clone()
+        unwrapped_sub
     };
 
     if opts.document_type == "union_budget_sbe" {
@@ -2443,5 +2460,72 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.contains("missing required field 'scheme_code'")));
+    }
+
+    #[test]
+    fn f101_unwraps_extraction_wrapper_in_document_and_budget_verifiers() {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1,
+            "Budget 2024-25 Total\n1. Road Works 100.00\nGrand Total 100.00\n".into(),
+        );
+        let wrapped_sbe = json!({
+            "outcome": "reading_extraction",
+            "whisper": "Read page 1 cleanly",
+            "extraction": {
+                "document_sha256": SHA_A,
+                "page": 1,
+                "column_headers": ["Budget 2024-25"],
+                "printed_grand_total": {"be": 100.0},
+                "rows": [{
+                    "page": 1,
+                    "label": "Road Works",
+                    "be": 100.0,
+                    "verbatim_quote": "1. Road Works 100.00"
+                }]
+            }
+        });
+        let sbe_ctx = json!({
+            "document_type": "union_budget_sbe",
+            "expected_sha256": SHA_A,
+            "expected_grand_total": {"be": 100.0}
+        });
+        let res_sbe = verify_budget_extraction(&wrapped_sbe, &pages, &sbe_ctx);
+        assert!(
+            res_sbe.accepted,
+            "wrapped SBE must pass: {:?}",
+            res_sbe.errors
+        );
+        let res_doc_sbe = verify_document_extraction(&wrapped_sbe, &pages, &sbe_ctx);
+        assert!(
+            res_doc_sbe.accepted,
+            "verify_document_extraction SBE wrapper must pass: {:?}",
+            res_doc_sbe.errors
+        );
+
+        let mut gen_pages = BTreeMap::new();
+        gen_pages.insert(1, "Scheme Alpha allocated 50.00 crore in FY2024-25.".into());
+        let wrapped_gen = json!({
+            "outcome": "reading_extraction",
+            "extraction": {
+                "document_sha256": SHA_A,
+                "page": 1,
+                "rows": [{
+                    "page": 1,
+                    "label": "Scheme Alpha",
+                    "amount_printed": "50.00",
+                    "amount_inr": 500_000_000.0,
+                    "unit": "crore",
+                    "verbatim_quote": "Scheme Alpha allocated 50.00 crore in FY2024-25."
+                }]
+            }
+        });
+        let gen_ctx = json!({"document_type": "audit_report", "expected_sha256": SHA_A});
+        let res_gen = verify_document_extraction(&wrapped_gen, &gen_pages, &gen_ctx);
+        assert!(
+            res_gen.accepted,
+            "wrapped generalized extraction must pass: {:?}",
+            res_gen.errors
+        );
     }
 }

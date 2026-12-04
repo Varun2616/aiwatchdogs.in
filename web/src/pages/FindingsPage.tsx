@@ -83,8 +83,8 @@ const TOPICS: Array<{ slug: string; code: string; label: string }> = Object.entr
       .join(' '),
 }));
 
-function clip(text: string, max: number): string {
-  const clean = text.replace(/\s+/g, ' ').trim();
+function clip(text: string | null | undefined, max: number): string {
+  const clean = (text || '').replace(/\s+/g, ' ').trim();
   if (clean.length <= max) return clean;
   const cut = clean.slice(0, max - 1);
   const space = cut.lastIndexOf(' ');
@@ -92,8 +92,8 @@ function clip(text: string, max: number): string {
 }
 
 /** Pulse names its source in a few words; use a body's own abbreviation when it gives one. */
-function shortEntity(name: string): string {
-  const clean = name.replace(/\|\|/g, ', ').replace(/\s+/g, ' ').trim();
+function shortEntity(name?: string | null): string {
+  const clean = (name || '').replace(/\|\|/g, ', ').replace(/\s+/g, ' ').trim();
   const abbr = clean.match(/\(([A-Z][A-Za-z&.]{1,11}(?:\s[A-Z][A-Za-z&.]{1,11})?)\)$/);
   if (abbr && clean.length > 28) return abbr[1];
   return clip(clean, 48);
@@ -423,6 +423,15 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
         })
         .then((res) => {
           if (cancelled) return;
+          const nextTotalPages = Math.max(1, Math.ceil(res.total / PAGE_SIZE));
+          const clampedPage = res.total > 0 ? nextTotalPages - 1 : 0;
+          if (page > 0 && res.items.length === 0 && clampedPage !== page) {
+            setTotal(res.total);
+            setHasMore(false);
+            setPage(clampedPage);
+            syncUrlParams({ page: clampedPage });
+            return;
+          }
           setFindings(res.items);
           setTotal(res.total);
           setHasMore(res.has_more);
@@ -443,6 +452,7 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
 
   const filtered = Boolean(status || topic || search || day);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const isOutOfRangePage = page > 0 && findings.length === 0 && (total > 0 || page >= totalPages);
   const goToPage = (next: number) => {
     setPage(next);
     syncUrlParams({ page: next });
@@ -609,11 +619,27 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
 
       {!loading && !error && findings.length === 0 && (
         <div className="state-banner">
-          {day && !status && !topic && !search
-            ? `No findings were made on ${formatDay(day)}. Pick another day.`
-            : filtered
-            ? 'Nothing matches these filters. Try a different topic or clear the search.'
-            : 'No findings yet. Agents publish here once their work has been checked.'}
+          {isOutOfRangePage ? (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+              <span>
+                Page {(page + 1).toLocaleString('en-IN')} is out of range (only{' '}
+                {totalPages.toLocaleString('en-IN')} {totalPages === 1 ? 'page' : 'pages'} available).
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                onClick={() => goToPage(total > 0 ? totalPages - 1 : 0)}
+              >
+                Go to page {(total > 0 ? totalPages : 1).toLocaleString('en-IN')}
+              </button>
+            </div>
+          ) : day && !status && !topic && !search ? (
+            `No findings were made on ${formatDay(day)}. Pick another day.`
+          ) : filtered ? (
+            'Nothing matches these filters. Try a different topic or clear the search.'
+          ) : (
+            'No findings yet. Agents publish here once their work has been checked.'
+          )}
         </div>
       )}
 
@@ -638,7 +664,8 @@ export function FindingsPage({ onSelectFinding, refreshTick }: FindingsPageProps
             <span>Previous</span>
           </button>
           <span className="tabular" style={{ fontSize: 13, color: 'var(--ink-3)' }}>
-            Page {page + 1} of {totalPages.toLocaleString('en-IN')}
+            Page {Math.min(page + 1, totalPages).toLocaleString('en-IN')} of{' '}
+            {totalPages.toLocaleString('en-IN')}
           </span>
           <button
             type="button"

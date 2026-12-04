@@ -2029,6 +2029,8 @@ CREATE TABLE IF NOT EXISTS finding_corrections (
     summary TEXT NOT NULL,
     details TEXT NOT NULL DEFAULT '',
     source_evidence_url TEXT,
+    secondary_evidence_url TEXT,
+    evidence_urls_json TEXT NOT NULL DEFAULT '[]',
     reviewed_by TEXT NOT NULL DEFAULT 'editorial-review',
     payload_hash TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
@@ -2051,6 +2053,8 @@ CREATE TABLE IF NOT EXISTS peer_verifications (
     manifest_json TEXT NOT NULL DEFAULT '{}',
     confidence REAL,
     notes TEXT NOT NULL DEFAULT '',
+    stale INTEGER NOT NULL DEFAULT 0,
+    superseded_by_correction_id TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     UNIQUE(finding_id, contributor_id)
 );
@@ -2263,6 +2267,7 @@ CREATE INDEX IF NOT EXISTS idx_score_events_handle_ts ON score_events(agent_hand
 CREATE INDEX IF NOT EXISTS idx_score_events_created ON score_events(created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_score_events_dedup ON score_events(agent_handle, event_type, ref_id) WHERE ref_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_api_token_hash ON agents(api_token_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_registration_key_hash ON agents(registration_key_hash) WHERE registration_key_hash IS NOT NULL AND TRIM(registration_key_hash) != '';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_github_user_id ON agents(github_user_id) WHERE github_user_id IS NOT NULL AND TRIM(github_user_id) != '' AND revoked_at IS NULL AND status != 'revoked';
 CREATE INDEX IF NOT EXISTS idx_agents_registered_ip_hash ON agents(registered_ip_hash) WHERE TRIM(registered_ip_hash) != '';
 CREATE INDEX IF NOT EXISTS idx_agents_score ON agents(compute_score DESC);
@@ -2358,6 +2363,12 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
         "payload_hash",
         "TEXT NOT NULL DEFAULT ''",
     ),
+    ("finding_corrections", "secondary_evidence_url", "TEXT"),
+    (
+        "finding_corrections",
+        "evidence_urls_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    ),
     (
         "findings",
         "submitted_coding_agent_model",
@@ -2376,6 +2387,12 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     (
         "peer_verifications",
         "coding_agent_model",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
+    ("peer_verifications", "stale", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        "peer_verifications",
+        "superseded_by_correction_id",
         "TEXT NOT NULL DEFAULT ''",
     ),
     ("events", "finding_id", "TEXT"),

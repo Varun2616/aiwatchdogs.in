@@ -31,6 +31,8 @@ pub const DEFAULT_TIMEOUT_SECS: f64 = 60.0;
 pub const MAX_ROBOTS_BYTES: usize = 512 * 1024;
 /// Default polite spacing interval (seconds) when `strict-polite-1rps` applies.
 pub const DEFAULT_POLITE_INTERVAL_SECS: f64 = 1.0;
+/// Maximum allowed `Crawl-delay` or `Request-rate` spacing honored from `robots.txt` (seconds).
+pub const MAX_CRAWL_DELAY_SECONDS: f64 = 30.0;
 
 const CAPTCHA_MARKERS: &[&str] = &[
     "recaptcha",
@@ -96,21 +98,51 @@ pub async fn polite_wait(host: &str, min_interval: Duration) {
     if min_interval.is_zero() {
         return;
     }
+    struct RateLimitRollback {
+        key: String,
+        target: Instant,
+        prev: Option<Instant>,
+        armed: bool,
+    }
+    impl Drop for RateLimitRollback {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let mut guard = RATE_LIMIT_MAP.lock();
+            if guard.get(&self.key).copied() == Some(self.target) {
+                if let Some(prev) = self.prev {
+                    guard.insert(self.key.clone(), prev);
+                } else {
+                    guard.remove(&self.key);
+                }
+            }
+        }
+    }
+
     let key = host.trim().to_ascii_lowercase();
-    let sleep_until = {
+    let (sleep_until, prev) = {
         let mut guard = RATE_LIMIT_MAP.lock();
         let now = Instant::now();
-        let target = match guard.get(&key).copied() {
+        let prev = guard.get(&key).copied();
+        let target = match prev {
             Some(last) if last + min_interval > now => last + min_interval,
             _ => now,
         };
-        guard.insert(key, target);
-        target
+        guard.insert(key.clone(), target);
+        (target, prev)
+    };
+    let mut rollback = RateLimitRollback {
+        key,
+        target: sleep_until,
+        prev,
+        armed: true,
     };
     let now = Instant::now();
     if sleep_until > now {
         tokio::time::sleep(sleep_until.duration_since(now)).await;
     }
+    rollback.armed = false;
 }
 
 /// Validate URL syntax/policy and resolve DNS via `tokio::net::lookup_host`, verifying ALL
@@ -237,21 +269,28 @@ pub struct RobotsRules {
 impl RobotsRules {
     /// Parse a `robots.txt` document body.
     pub fn parse(body: &str) -> Self {
+        let body = body.strip_prefix('\u{feff}').unwrap_or(body);
         let mut groups: Vec<RobotsGroup> = Vec::new();
         let mut current = RobotsGroup::default();
         let mut seen_non_agent = false;
 
         for raw_line in body.lines() {
-            let line = match raw_line.find('#') {
-                Some(idx) => &raw_line[..idx],
-                None => raw_line,
-            }
-            .trim();
-            if line.is_empty() {
-                if !current.agents.is_empty() {
+            let trimmed_raw = raw_line.trim();
+            if trimmed_raw.is_empty() {
+                if seen_non_agent && !current.agents.is_empty() {
                     groups.push(std::mem::take(&mut current));
                     seen_non_agent = false;
                 }
+                continue;
+            }
+            if trimmed_raw.starts_with('#') {
+                continue;
+            }
+            let line = match trimmed_raw.find('#') {
+                Some(idx) => trimmed_raw[..idx].trim(),
+                None => trimmed_raw,
+            };
+            if line.is_empty() {
                 continue;
             }
             let Some((raw_field, raw_val)) = line.split_once(':') else {
@@ -293,7 +332,7 @@ impl RobotsRules {
                     if !current.agents.is_empty() {
                         if let Ok(d) = val.parse::<f64>() {
                             if d.is_finite() && d >= 0.0 {
-                                current.crawl_delay = Some(d);
+                                current.crawl_delay = Some(d.min(MAX_CRAWL_DELAY_SECONDS));
                             }
                         }
                     }
@@ -482,6 +521,7 @@ where
 {
     let parsed_target =
         Url::parse(target_url).map_err(|e| ConnectorError::InvalidUrl(e.to_string()))?;
+    let scheme = parsed_target.scheme().to_ascii_lowercase();
     let host_raw = parsed_target
         .host_str()
         .ok_or_else(|| ConnectorError::InvalidUrl("URL missing host".to_string()))?
@@ -491,16 +531,21 @@ where
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_string();
+    let effective_port = parsed_target
+        .port_or_known_default()
+        .unwrap_or(match scheme.as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => 0,
+        });
+    let cache_key = format!("{scheme}|{host_key}|{effective_port}");
 
-    if !robots_cache.contains_key(&host_key) {
+    if !robots_cache.contains_key(&cache_key) {
         let port_part = parsed_target
             .port()
             .map(|p| format!(":{p}"))
             .unwrap_or_default();
-        let mut current_robots = format!(
-            "{}://{host_raw}{port_part}/robots.txt",
-            parsed_target.scheme()
-        );
+        let mut current_robots = format!("{scheme}://{host_raw}{port_part}/robots.txt");
         let mut body = String::new();
         let mut fetched_ok = false;
 
@@ -523,7 +568,16 @@ where
                 ))
             })??;
 
-            polite_wait(&host_r, opts.min_request_interval).await;
+            tokio::time::timeout_at(
+                tokio_deadline,
+                polite_wait(&host_r, opts.min_request_interval),
+            )
+            .await
+            .map_err(|_| {
+                ConnectorError::Timeout(format!(
+                    "robots.txt polite wait for '{host_key}' exceeded wall-clock deadline."
+                ))
+            })?;
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -618,10 +672,10 @@ where
             )));
         }
 
-        robots_cache.insert(host_key.clone(), RobotsRules::parse(&body));
+        robots_cache.insert(cache_key.clone(), RobotsRules::parse(&body));
     }
 
-    let rules = robots_cache.get(&host_key);
+    let rules = robots_cache.get(&cache_key);
     if let Some(r) = rules {
         if !r.can_fetch(target_url, &opts.user_agent) {
             return Err(ConnectorError::AccessDenied(format!(
@@ -631,14 +685,25 @@ where
         }
         let mut delay_secs = opts.min_request_interval.as_secs_f64();
         if let Some(cd) = r.crawl_delay(&opts.user_agent) {
-            delay_secs = delay_secs.max(cd);
+            if cd.is_finite() && cd >= 0.0 {
+                delay_secs = delay_secs.max(cd.min(MAX_CRAWL_DELAY_SECONDS));
+            }
         }
         if let Some((reqs, secs)) = r.request_rate(&opts.user_agent) {
             if reqs > 0 {
-                delay_secs = delay_secs.max(f64::from(secs) / f64::from(reqs));
+                let rate_delay = f64::from(secs) / f64::from(reqs);
+                if rate_delay.is_finite() && rate_delay >= 0.0 {
+                    delay_secs = delay_secs.max(rate_delay.min(MAX_CRAWL_DELAY_SECONDS));
+                }
             }
         }
-        return Ok(Duration::from_secs_f64(delay_secs.max(0.0)));
+        let safe_delay = if delay_secs.is_finite() && delay_secs >= 0.0 {
+            Duration::try_from_secs_f64(delay_secs)
+                .unwrap_or_else(|_| Duration::from_secs_f64(MAX_CRAWL_DELAY_SECONDS))
+        } else {
+            Duration::ZERO
+        };
+        return Ok(safe_delay);
     }
 
     Ok(opts.min_request_interval)
@@ -778,9 +843,24 @@ where
                         &mut url_validator,
                     )
                     .await?;
-                    polite_wait(&host_nodot, delay).await;
+                    tokio::time::timeout_at(tokio_deadline, polite_wait(&host_nodot, delay))
+                        .await
+                        .map_err(|_| {
+                            ConnectorError::Timeout(format!(
+                                "Polite wait for {current_url} exceeded total wall-clock deadline."
+                            ))
+                        })?;
                 } else if !opts.min_request_interval.is_zero() {
-                    polite_wait(&host_nodot, opts.min_request_interval).await;
+                    tokio::time::timeout_at(
+                        tokio_deadline,
+                        polite_wait(&host_nodot, opts.min_request_interval),
+                    )
+                    .await
+                    .map_err(|_| {
+                        ConnectorError::Timeout(format!(
+                            "Polite wait for {current_url} exceeded total wall-clock deadline."
+                        ))
+                    })?;
                 }
 
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1323,6 +1403,133 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(850),
             "default FetchOptions must enforce polite spacing between requests (elapsed={elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn robots_parse_handles_comments_blank_lines_and_clamps_crawl_delay_f108_f109() {
+        // F109: comments and blank lines between User-agent lines must not split group or drop rules
+        let rules = RobotsRules::parse(
+            "User-agent: CustomBot\n\
+             # comment between user-agents\n\
+             \n\
+             User-agent: *\n\
+             # comment before disallow\n\
+             Disallow: /secret/\n\
+             Crawl-delay: 9999999999999999999999999\n\
+             Request-rate: 1/999999\n\
+             \n\
+             Disallow: /orphan/\n",
+        );
+        assert!(!rules.can_fetch("https://example.gov.in/secret/a.csv", USER_AGENT));
+        assert!(!rules.can_fetch("https://example.gov.in/secret/a.csv", "CustomBot/1.0"));
+        assert!(rules.can_fetch("https://example.gov.in/orphan/a.csv", USER_AGENT));
+        assert_eq!(rules.crawl_delay(USER_AGENT), Some(MAX_CRAWL_DELAY_SECONDS));
+
+        // Negative, NaN, and Inf Crawl-delay rejected cleanly
+        let bad_delays = RobotsRules::parse(
+            "User-agent: *\nCrawl-delay: -5\n\nUser-agent: Other\nCrawl-delay: NaN\n\nUser-agent: Third\nCrawl-delay: inf\n",
+        );
+        assert_eq!(bad_delays.crawl_delay(USER_AGENT), None);
+        assert_eq!(bad_delays.crawl_delay("Other/1.0"), None);
+        assert_eq!(bad_delays.crawl_delay("Third/1.0"), None);
+    }
+
+    #[tokio::test]
+    async fn robots_cache_keyed_by_scheme_host_port_and_polite_wait_respects_deadline_f108_f110() {
+        // F110: Same host on two different ports must use separate robots_cache entries
+        let (addr1, _h1) = spawn_one_shot_http(|req| async move {
+            if req.starts_with("GET /robots.txt ") {
+                let b = b"User-agent: *\nAllow: /\n";
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len())
+                    .into_bytes()
+                    .into_iter()
+                    .chain(b.iter().copied())
+                    .collect()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+            }
+        })
+        .await;
+        let (addr2, _h2) = spawn_one_shot_http(|req| async move {
+            if req.starts_with("GET /robots.txt ") {
+                let b = b"User-agent: *\nDisallow: /private\n";
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len())
+                    .into_bytes()
+                    .into_iter()
+                    .chain(b.iter().copied())
+                    .collect()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+            }
+        })
+        .await;
+
+        let opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            respect_robots: true,
+            min_request_interval: Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let mut cache: HashMap<String, RobotsRules> = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut noop = |_: &str| Ok(());
+        check_robots_permission(
+            &format!("http://{addr1}/private"),
+            &opts,
+            deadline,
+            &mut cache,
+            &mut noop,
+        )
+        .await
+        .expect("port 1 allows /private");
+        let err = check_robots_permission(
+            &format!("http://{addr2}/private"),
+            &opts,
+            deadline,
+            &mut cache,
+            &mut noop,
+        )
+        .await
+        .expect_err("port 2 disallows /private");
+        assert!(matches!(err, ConnectorError::AccessDenied(_)));
+
+        // F108: Excessive Crawl-delay (even 1e30) is clamped and bounded by total_timeout
+        let (addr_slow, _hs) = spawn_one_shot_http(|req| async move {
+            if req.starts_with("GET /robots.txt ") {
+                let b = b"User-agent: *\nCrawl-delay: 1e30\n";
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len())
+                    .into_bytes()
+                    .into_iter()
+                    .chain(b.iter().copied())
+                    .collect()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+            }
+        })
+        .await;
+
+        let slow_opts = FetchOptions {
+            require_https: false,
+            allow_private: true,
+            respect_robots: true,
+            min_request_interval: Duration::from_millis(10),
+            timeout: Duration::from_secs(10),
+            total_timeout: Some(Duration::from_millis(200)),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let err_to = fetch_url(&format!("http://{addr_slow}/data"), &slow_opts)
+            .await
+            .expect_err("must timeout at total_timeout instead of sleeping 30s");
+        assert!(matches!(err_to, ConnectorError::Timeout(_)));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "must abort promptly at deadline (elapsed={:?})",
+            started.elapsed()
         );
     }
 }

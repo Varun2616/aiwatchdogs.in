@@ -1512,6 +1512,7 @@ export interface MissionItem {
   enlisted_pr_url?: string;
   planned_tasks?: PlannedTask[];
   token_summary?: TokenSummary;
+  contributors_total_count?: number;
   contributors_all?: AgentRecord[];
   contributors_hour?: AgentRecord[];
   contributors_today?: AgentRecord[];
@@ -1649,6 +1650,7 @@ export interface ReproductionSummary {
   computational_confirm_count: number;
   editorial_review_count: number;
   required_quorum: number;
+  quorum_stale?: boolean;
 }
 
 export interface PeerVerification {
@@ -1681,6 +1683,8 @@ export interface PeerVerification {
   source_locator?: string | null;
   engine_version?: string | null;
   ruleset_version?: string | null;
+  stale?: boolean;
+  superseded_by_correction_id?: string | null;
   created_at?: string;
   finding_title?: string;
   methodology_code?: string;
@@ -1763,6 +1767,7 @@ export interface FindingItem {
   verification_score?: number;
   confirm_count?: number;
   required_quorum?: number;
+  quorum_stale?: boolean;
   /** Reader votes: up, down, and the net score (up minus down). */
   upvotes?: number;
   downvotes?: number;
@@ -1877,7 +1882,16 @@ export interface LiveData {
 
 export type LiveSwarmNodeStatus = 'working' | 'verifying' | 'recent' | 'idle';
 
-export type LiveSwarmRole = 'auditor' | 'peer_verifier' | 'adjudicator' | string | null;
+export type LiveSwarmRole =
+  | 'auditor'
+  | 'verifier'
+  | 'peer_verifier'
+  | 'adjudicator'
+  | 'discoverer'
+  | 'reader'
+  | 'synthesizer'
+  | string
+  | null;
 
 export interface LiveSwarmNode {
   handle: string;
@@ -1895,7 +1909,15 @@ export interface LiveSwarmNode {
   latest_whisper?: string | null;
   tasks_completed: number;
   verifications_done: number;
+  verifications_confirmed?: number;
   findings_submitted: number;
+  score?: number;
+  score_10m?: number;
+  score_1h?: number;
+  score_today?: number;
+  checks_10m?: number;
+  checks_1h?: number;
+  checks_today?: number;
   github_verified?: boolean;
   github_verified_at?: string | null;
   last_seen_at?: string;

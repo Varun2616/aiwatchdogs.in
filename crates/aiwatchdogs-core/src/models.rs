@@ -296,6 +296,8 @@ pub struct LoadedDataset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrieval_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_locator: Option<String>,
@@ -340,6 +342,9 @@ impl LoadedDataset {
                         .unwrap_or_else(|| self.source_ref.clone()),
                 ),
             );
+            if let Some(ref final_url) = self.final_url {
+                p.insert("final_url".into(), Value::String(final_url.clone()));
+            }
             p.insert(
                 "observed_sha256".into(),
                 Value::String(self.observed_sha256.clone()),

@@ -39,7 +39,7 @@ use aiwatchdogs_core::safety::{
 };
 use aiwatchdogs_engines::gov_pages::observe_site;
 use aiwatchdogs_engines::registry::{
-    is_supported_methodology, list_engines, run_engine, ENGINE_VERSION,
+    get_engine_script_hash, is_supported_methodology, list_engines, run_engine, ENGINE_VERSION,
 };
 
 use crate::config::{
@@ -49,14 +49,11 @@ use crate::config::{
 };
 use crate::providers::{
     enrich_finding_summary, is_paid_provider, parse_nonneg_int_strict,
-    parse_retry_after_header_with_cap, resolve_provider_config, BudgetTracker, ProviderInfo,
+    parse_retry_after_header_with_cap, try_resolve_provider_config, BudgetTracker, ProviderInfo,
 };
-use crate::reading::{
-    extract_pdf_pages_for_reading, extract_records_to_reading_pages, run_llm_budget_extraction,
-    ReadingError,
-};
+use crate::reading::{extract_records_to_reading_pages, run_llm_budget_extraction, ReadingError};
 
-pub const CLI_USER_AGENT: &str = "AIWatchdogs-India-AgentCLI/1.0";
+pub const CLI_USER_AGENT: &str = concat!("AIWatchdogs-India-AgentCLI/", env!("CARGO_PKG_VERSION"));
 pub const MAX_HUB_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 pub const MATH_TOLERANCE: f64 = 0.01;
 
@@ -430,8 +427,16 @@ fn local_ruleset_version(code: &str) -> Option<String> {
         .map(|e| e.ruleset_version)
 }
 
-/// Describe an explicit engine/ruleset version conflict between a finding and this CLI build.
+/// Describe an explicit engine/ruleset/script_hash conflict between a finding and this CLI build.
 pub fn finding_version_mismatch(
+    finding: &Map<String, Value>,
+    methodology_code: &str,
+) -> Option<String> {
+    finding_version_mismatch_with_context(finding, methodology_code, None)
+}
+
+/// Check only explicit `ruleset_version` / `engine_version` mismatch before dataset/context loading.
+fn finding_engine_or_ruleset_mismatch(
     finding: &Map<String, Value>,
     methodology_code: &str,
 ) -> Option<String> {
@@ -466,6 +471,64 @@ pub fn finding_version_mismatch(
         return Some(format!(
             "engine '{found_engine}' (this CLI runs '{ENGINE_VERSION}')"
         ));
+    }
+    None
+}
+
+/// Describe an explicit engine/ruleset/script_hash conflict between a finding and this CLI build
+/// for the given deterministic engine task context.
+pub fn finding_version_mismatch_with_context(
+    finding: &Map<String, Value>,
+    methodology_code: &str,
+    task_context: Option<&Map<String, Value>>,
+) -> Option<String> {
+    local_ruleset_version(methodology_code)?;
+    if let Some(conflict) = finding_engine_or_ruleset_mismatch(finding, methodology_code) {
+        return Some(conflict);
+    }
+    let trace = finding.get("agent_trace").and_then(Value::as_object);
+    let found_script_hash = finding
+        .get("script_hash")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            finding
+                .get("verifier_script_hash")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            trace
+                .and_then(|t| t.get("script_hash"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            trace
+                .and_then(|t| t.get("verifier_script_hash"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    if !found_script_hash.is_empty() {
+        let empty_ctx = Map::new();
+        let ctx_ref = task_context.unwrap_or(&empty_ctx);
+        let norm_code = methodology_code.trim().to_ascii_uppercase();
+        if let Ok(local_script_hash) = get_engine_script_hash(&norm_code, ctx_ref) {
+            if !local_script_hash.is_empty()
+                && !found_script_hash.eq_ignore_ascii_case(&local_script_hash)
+            {
+                let found_short: String = found_script_hash.chars().take(12).collect();
+                let local_short: String = local_script_hash.chars().take(12).collect();
+                return Some(format!(
+                    "script_hash '{found_short}' (this CLI runs '{local_short}')"
+                ));
+            }
+        }
     }
     None
 }
@@ -574,7 +637,7 @@ fn is_finite_number(val: Option<&Value>) -> Option<f64> {
 
 fn within_tolerance(expected: f64, actual: f64, rel_tol: f64) -> bool {
     let diff = (expected - actual).abs();
-    let scale = expected.abs().max(actual.abs()).max(1.0);
+    let scale = expected.abs().max(actual.abs());
     diff <= (rel_tol * scale).max(1e-6)
 }
 
@@ -584,6 +647,8 @@ fn norm_exact(val: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Bool(b)) => b.to_string(),
         Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Object(m)) if m.is_empty() => return String::new(),
+        Some(Value::Array(a)) if a.is_empty() => return String::new(),
         Some(other) => other.to_string(),
     };
     raw.split_whitespace()
@@ -1230,6 +1295,29 @@ pub fn build_task_context(
         ctx.remove(*forbidden);
     }
 
+    // F007: secondary_document == "pages" is strictly gated to UB1.
+    let explicit_method = ctx
+        .get("methodology_code")
+        .or_else(|| payload.get("methodology_code"))
+        .or_else(|| finding.and_then(|f| f.get("methodology_code")))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if ctx
+        .get("secondary_document")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("pages"))
+    {
+        let allow_ub1 = if !explicit_method.is_empty() {
+            explicit_method == "UB1"
+        } else {
+            ctx.get("union_budget").is_some_and(Value::is_object)
+        };
+        if !allow_ub1 {
+            ctx.remove("secondary_document");
+        }
+    }
+
     ctx
 }
 
@@ -1301,29 +1389,82 @@ fn scrub_citations(
         let Some(mut obj) = scrubbed_val.as_object().cloned() else {
             continue;
         };
-        obj.entry("sha256".to_string())
-            .or_insert_with(|| Value::String(dataset.sha256.clone()));
-        obj.entry("source_ref".to_string())
-            .or_insert_with(|| Value::String(ref_url.to_string()));
-        if let Some(canon) = canonical_url {
-            obj.entry("canonical_url".to_string())
-                .or_insert_with(|| Value::String(canon.to_string()));
-            if is_http_url(canon) {
-                obj.entry("dataset_url".to_string())
-                    .or_insert_with(|| Value::String(canon.to_string()));
+
+        // F007: Preserve document role tags and keep secondary citation provenance isolated from primary.
+        let doc_role = obj
+            .get("role")
+            .or_else(|| obj.get("document_role"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or_else(|| {
+                obj.get("document")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| matches!(s.as_str(), "primary" | "secondary"))
+            });
+        if let Some(ref role) = doc_role {
+            obj.entry("role".to_string())
+                .or_insert_with(|| Value::String(role.clone()));
+        }
+
+        if doc_role.as_deref() == Some("secondary") {
+            let sec_sha = obj
+                .get("source_sha256")
+                .or_else(|| obj.get("secondary_sha256"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| secondary_sha256.map(ToString::to_string));
+            if let Some(ref ssha) = sec_sha {
+                obj.entry("source_sha256".to_string())
+                    .or_insert_with(|| Value::String(ssha.clone()));
+                obj.entry("sha256".to_string())
+                    .or_insert_with(|| Value::String(ssha.clone()));
+                obj.entry("secondary_sha256".to_string())
+                    .or_insert_with(|| Value::String(ssha.clone()));
             }
-        }
-        if let Some(src) = source_url {
-            obj.entry("source_url".to_string())
-                .or_insert_with(|| Value::String(src.to_string()));
-        }
-        if let Some(sec) = secondary_url {
-            obj.entry("secondary_url".to_string())
-                .or_insert_with(|| Value::String(sec.to_string()));
-        }
-        if let Some(sec_sha) = secondary_sha256 {
-            obj.entry("secondary_sha256".to_string())
-                .or_insert_with(|| Value::String(sec_sha.to_string()));
+            let sec_ref = obj
+                .get("source_url")
+                .or_else(|| obj.get("secondary_url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| secondary_url.map(ToString::to_string));
+            if let Some(ref sref) = sec_ref {
+                obj.entry("source_url".to_string())
+                    .or_insert_with(|| Value::String(sref.clone()));
+                obj.entry("source_ref".to_string())
+                    .or_insert_with(|| Value::String(sref.clone()));
+                obj.entry("secondary_url".to_string())
+                    .or_insert_with(|| Value::String(sref.clone()));
+            }
+        } else {
+            obj.entry("sha256".to_string())
+                .or_insert_with(|| Value::String(dataset.sha256.clone()));
+            obj.entry("source_ref".to_string())
+                .or_insert_with(|| Value::String(ref_url.to_string()));
+            if let Some(canon) = canonical_url {
+                obj.entry("canonical_url".to_string())
+                    .or_insert_with(|| Value::String(canon.to_string()));
+                if is_http_url(canon) {
+                    obj.entry("dataset_url".to_string())
+                        .or_insert_with(|| Value::String(canon.to_string()));
+                }
+            }
+            if let Some(src) = source_url {
+                obj.entry("source_url".to_string())
+                    .or_insert_with(|| Value::String(src.to_string()));
+            }
+            if let Some(sec) = secondary_url {
+                obj.entry("secondary_url".to_string())
+                    .or_insert_with(|| Value::String(sec.to_string()));
+            }
+            if let Some(sec_sha) = secondary_sha256 {
+                obj.entry("secondary_sha256".to_string())
+                    .or_insert_with(|| Value::String(sec_sha.to_string()));
+            }
         }
         cleaned.push(Value::Object(obj));
     }
@@ -1417,8 +1558,8 @@ fn extract_record_ids_from_map(obj: &Map<String, Value>) -> HashMap<String, Stri
 
 fn extract_record_ids_from_lead(lead: &AuditLead) -> HashMap<String, String> {
     let mut ids = HashMap::new();
-    if let Some(ref loc) = lead.source_locator {
-        let norm = norm_str_exact(loc);
+    if let Some(loc) = extract_source_locator(lead, None) {
+        let norm = norm_str_exact(&loc);
         if !norm.is_empty() {
             ids.insert("source_locator".to_string(), norm);
         }
@@ -1427,7 +1568,15 @@ fn extract_record_ids_from_lead(lead: &AuditLead) -> HashMap<String, String> {
         if ids.contains_key(*key) {
             continue;
         }
-        let norm = norm_exact(lead.anomaly_metrics.get(*key));
+        let mut norm = norm_exact(lead.anomaly_metrics.get(*key));
+        if norm.is_empty() {
+            for cit in &lead.citations {
+                norm = norm_exact(cit.extra.get(*key));
+                if !norm.is_empty() {
+                    break;
+                }
+            }
+        }
         if !norm.is_empty() {
             ids.insert((*key).to_string(), norm);
         }
@@ -1687,6 +1836,7 @@ fn match_reproduced_lead_strict<'a>(
         submitted
             .get("verifier_script_hash")
             .filter(|v| !v.is_null())
+            .or_else(|| submitted.get("script_hash").filter(|v| !v.is_null()))
             .or_else(|| trace.and_then(|t| t.get("verifier_script_hash")))
             .or_else(|| trace.and_then(|t| t.get("script_hash"))),
     );
@@ -1791,29 +1941,63 @@ fn match_reproduced_lead_strict<'a>(
         };
     }
 
+    // F096: Require an overlapping RECORD_IDENTIFIER_KEYS match (and zero conflicts)
+    // whenever candidates or the submission carry record identifiers.
+    let mut any_cand_has_ids = false;
     let mut final_candidates: Vec<&AuditLead> = Vec::new();
     for cand in period_candidates {
         let cand_ids = extract_record_ids_from_lead(cand);
-        let mismatch = sub_ids
-            .iter()
-            .any(|(k, s_val)| cand_ids.get(k).map(|c| c != s_val).unwrap_or(false));
-        if !mismatch {
-            final_candidates.push(cand);
+        if !cand_ids.is_empty() {
+            any_cand_has_ids = true;
         }
+        let conflict = sub_ids
+            .iter()
+            .any(|(k, s_val)| cand_ids.get(k).is_some_and(|c| c != s_val));
+        if conflict {
+            continue;
+        }
+        if !sub_ids.is_empty() || !cand_ids.is_empty() {
+            let overlap = sub_ids
+                .iter()
+                .any(|(k, s_val)| cand_ids.get(k).is_some_and(|c| c == s_val));
+            if !overlap {
+                continue;
+            }
+        }
+        final_candidates.push(cand);
     }
 
     if final_candidates.is_empty() {
+        let (repro_st, metric_st, msg) = if sub_ids.is_empty() && any_cand_has_ids {
+            (
+                CHECK_UNRECORDED,
+                CHECK_UNRECORDED,
+                format!(
+                    "Submitted finding omits required record identifier/source_locator binding for entity={:?}.",
+                    submitted
+                        .get("entity_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                ),
+            )
+        } else {
+            (
+                CHECK_FAIL,
+                CHECK_FAIL,
+                format!(
+                    "Record identifier/source_locator mismatch for entity={:?}.",
+                    submitted
+                        .get("entity_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                ),
+            )
+        };
         return MatchResult {
             matched_lead: None,
-            deterministic_reproduction: CHECK_FAIL,
-            metric_tolerance: CHECK_FAIL,
-            reasons: vec![format!(
-                "Record identifier/source_locator mismatch for entity={:?}.",
-                submitted
-                    .get("entity_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-            )],
+            deterministic_reproduction: repro_st,
+            metric_tolerance: metric_st,
+            reasons: vec![msg],
             reproduced_summary: Map::new(),
         };
     }
@@ -2604,14 +2788,16 @@ impl AgentRunner {
             opts.allow_insecure_http,
         )?;
 
-        let provider_cfg = opts.provider_cfg.unwrap_or_else(|| {
-            resolve_provider_config(
+        let provider_cfg = match opts.provider_cfg {
+            Some(cfg) => cfg,
+            None => try_resolve_provider_config(
                 Some(&config.provider),
                 Some(&config.model),
                 None,
                 config.allow_paid_provider,
             )
-        });
+            .map_err(|e| HubError::Config(format!("Invalid LLM provider configuration: {e}")))?,
+        };
 
         let ledger_path = match opts.config_path.as_deref() {
             Some(p) => Some(get_spend_ledger_path(Some(p))),
@@ -2783,19 +2969,21 @@ impl AgentRunner {
             .cloned()
     }
 
-    fn note_lease(&self, lease_id: &str, lease_expires_at: Option<&str>) {
-        let legacy_path = self.legacy_lease_note_path();
-        let per_lease_path = self.per_lease_note_path(lease_id);
+    fn write_lease_note_files(
+        legacy_path: Option<&Path>,
+        per_lease_path: Option<&Path>,
+        hub_origin: &str,
+        handle: &str,
+        lease_id: &str,
+        lease_expires_at: Option<&str>,
+    ) {
         if legacy_path.is_none() && per_lease_path.is_none() {
             return;
         }
         let pid = std::process::id();
         let mut note = Map::new();
-        note.insert(
-            "hub".to_string(),
-            json!(self.config.normalized_hub_origin()),
-        );
-        note.insert("handle".to_string(), json!(self.config.handle));
+        note.insert("hub".to_string(), json!(hub_origin));
+        note.insert("handle".to_string(), json!(handle));
         note.insert("lease_id".to_string(), json!(lease_id));
         note.insert("pid".to_string(), json!(pid));
         if let Some(st) = pid_start_time(pid) {
@@ -2817,17 +3005,17 @@ impl AgentRunner {
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false);
                 if !is_sym && ensure_private_dir(parent, true).is_ok() {
-                    let _ = atomic_write_text_0600(&path, &payload);
+                    let _ = atomic_write_text_0600(path, &payload);
                 }
             }
         }
 
         if let Some(legacy) = legacy_path {
-            let is_sym = fs::symlink_metadata(&legacy)
+            let is_sym = fs::symlink_metadata(legacy)
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false);
             if !is_sym {
-                let owned_by_live_sibling = Self::read_lease_note(&legacy)
+                let owned_by_live_sibling = Self::read_lease_note(legacy)
                     .map(|existing| {
                         let owner_pid = existing.get("pid").and_then(Value::as_u64);
                         owner_pid.map(|p| p != u64::from(pid)).unwrap_or(false)
@@ -2835,10 +3023,24 @@ impl AgentRunner {
                     })
                     .unwrap_or(false);
                 if !owned_by_live_sibling {
-                    let _ = atomic_write_text_0600(&legacy, &payload);
+                    let _ = atomic_write_text_0600(legacy, &payload);
                 }
             }
         }
+    }
+
+    fn note_lease(&self, lease_id: &str, lease_expires_at: Option<&str>) {
+        let legacy_path = self.legacy_lease_note_path();
+        let per_lease_path = self.per_lease_note_path(lease_id);
+        let hub_origin = self.config.normalized_hub_origin();
+        Self::write_lease_note_files(
+            legacy_path.as_deref(),
+            per_lease_path.as_deref(),
+            &hub_origin,
+            &self.config.handle,
+            lease_id,
+            lease_expires_at,
+        );
     }
 
     fn unlink_note_if_safe(path: &Path, lease_id: Option<&str>) {
@@ -3072,14 +3274,14 @@ impl AgentRunner {
         if !self.provider_cfg.available {
             return false;
         }
+        let prov = self.provider_cfg.provider.trim().to_ascii_lowercase();
+        if prov.is_empty() || prov == "rule-engine" {
+            return false;
+        }
         if is_paid_provider(&self.provider_cfg) {
             return self.budget_tracker.has_remaining_budget();
         }
-        if self.enable_document_reading {
-            return true;
-        }
-        let prov = self.provider_cfg.provider.trim().to_ascii_lowercase();
-        !prov.is_empty() && prov != "rule-engine"
+        self.enable_document_reading || !prov.is_empty()
     }
 
     /// Register or reconnect handle with Hub and atomically persist config ONLY on HTTP 2xx.
@@ -3414,6 +3616,9 @@ impl AgentRunner {
             return Ok(true);
         }
         self.hub.ensure_success("/api/desk/beat", &resp)?;
+        if let Some(exp) = Self::extract_lease_expires_at(&resp) {
+            self.note_lease(lease_id, Some(&exp));
+        }
         self.emit(
             "heartbeat",
             &json!({
@@ -3423,6 +3628,16 @@ impl AgentRunner {
             }),
         );
         Ok(true)
+    }
+
+    fn extract_lease_expires_at(resp: &HubResponse) -> Option<String> {
+        resp.json_value().ok().and_then(|v| {
+            v.get("lease_expires_at")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
     }
 
     /// Spawn a background Tokio lease keepalive task that stops immediately on `stop()`
@@ -3451,6 +3666,10 @@ impl AgentRunner {
         let last_heartbeat_at = Arc::clone(&self.last_heartbeat_at);
         let beat_lock = Arc::clone(&self.beat_lock);
         let on_event = self.on_event.clone();
+        let legacy_note_path = self.legacy_lease_note_path();
+        let per_lease_note_path = self.per_lease_note_path(lease_id);
+        let hub_origin = self.config.normalized_hub_origin();
+        let handle_name = self.config.handle.clone();
         let stop_flag_bg = Arc::clone(&stop_flag);
         let stop_notify_bg = Arc::clone(&stop_notify);
 
@@ -3518,7 +3737,20 @@ impl AgentRunner {
                         }
                         break;
                     }
-                    Ok(_) => {}
+                    Ok(resp) => {
+                        if (200..300).contains(&resp.status) {
+                            if let Some(exp) = Self::extract_lease_expires_at(&resp) {
+                                Self::write_lease_note_files(
+                                    legacy_note_path.as_deref(),
+                                    per_lease_note_path.as_deref(),
+                                    &hub_origin,
+                                    &handle_name,
+                                    &lease_id_owned,
+                                    Some(&exp),
+                                );
+                            }
+                        }
+                    }
                     Err(HubError::Stopped) => break,
                     Err(_) => {}
                 }
@@ -3868,6 +4100,31 @@ impl AgentRunner {
         }
     }
 
+    fn enforce_secondary_document_gating(
+        ctx: &mut Map<String, Value>,
+        methodology_code: &str,
+        for_loader: bool,
+    ) {
+        let norm = methodology_code.trim().to_ascii_uppercase();
+        let is_pages = ctx
+            .get("secondary_document")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("pages"));
+        if norm == "UB1" {
+            if for_loader && is_pages {
+                ctx.insert("methodology".to_string(), Value::String("UB1".to_string()));
+            }
+        } else if !norm.is_empty() {
+            if is_pages {
+                ctx.remove("secondary_document");
+            }
+            if for_loader {
+                ctx.remove("allow_secondary_pages");
+                ctx.remove("union_budget");
+            }
+        }
+    }
+
     async fn load_task_dataset(
         &self,
         payload: &Map<String, Value>,
@@ -3875,6 +4132,7 @@ impl AgentRunner {
         secondary_expected_sha256: Option<&str>,
         as_of_date: Option<&str>,
         allow_finding_fallback: bool,
+        methodology_code: Option<&str>,
     ) -> Result<LoadedDataset, TaskExecError> {
         if let Some(ref loader) = self.custom_dataset_loader {
             return loader(
@@ -3921,6 +4179,19 @@ impl AgentRunner {
                 as_of_date,
                 allow_finding_fallback,
             );
+            let eff_method = methodology_code
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    load_ctx
+                        .get("methodology_code")
+                        .or_else(|| payload.get("methodology_code"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                })
+                .unwrap_or("")
+                .to_string();
+            Self::enforce_secondary_document_gating(&mut load_ctx, &eff_method, true);
             if let Some(sha) = expected_sha256.filter(|s| !s.trim().is_empty()) {
                 load_ctx.insert(
                     "expected_sha256".to_string(),
@@ -3984,7 +4255,9 @@ impl AgentRunner {
             // while enforcing the exact same expected SHA-256 digest(s).
             let retryable = matches!(
                 primary_err,
-                ConnectorError::Http(_) | ConnectorError::DigestMismatch { .. }
+                ConnectorError::Http(_)
+                    | ConnectorError::HttpStatus { .. }
+                    | ConnectorError::DigestMismatch { .. }
             );
             if retryable {
                 let pri_fallbacks = derive_fallback_urls(target, payload, false);
@@ -4231,6 +4504,7 @@ impl AgentRunner {
             as_of_date.as_deref(),
             true,
         );
+        Self::enforce_secondary_document_gating(&mut engine_context, &methodology_code, false);
 
         let hb_ok = self
             .heartbeat(
@@ -4256,6 +4530,7 @@ impl AgentRunner {
                 (!expected_secondary_sha.is_empty()).then_some(expected_secondary_sha.as_str()),
                 as_of_date.as_deref(),
                 true,
+                Some(methodology_code.as_str()),
             )
             .await?;
 
@@ -4400,20 +4675,15 @@ impl AgentRunner {
             };
             let table_pages = extract_usize_vec("table_pages");
             let target_pages = extract_usize_vec("target_pages");
-            let mut page_texts = extract_pdf_pages_for_reading(
+            let reading_pages = extract_records_to_reading_pages(
                 &dataset.records,
                 table_pages.as_deref(),
                 target_pages.as_deref(),
-            );
-            if page_texts.is_empty() && !dataset.records.is_empty() {
-                page_texts = extract_records_to_reading_pages(
-                    &dataset.records,
-                    table_pages.as_deref(),
-                    target_pages.as_deref(),
-                    200,
-                    25,
-                );
-            }
+                200,
+                25,
+            )
+            .map_err(TaskExecError::ReadingVerificationFailed)?;
+            let page_texts = reading_pages.pages;
             if page_texts.is_empty() {
                 return Err(TaskExecError::ReadingVerificationFailed(
                     "No readable PDF pages or structured records were extracted for R1 document reading."
@@ -4645,9 +4915,10 @@ impl AgentRunner {
             "pii_redactions_count": dataset.pii_redactions.len(),
         });
 
-        if engine_res.leads.is_empty() && unevaluable_count > 0 {
+        if engine_res.leads.is_empty() && (engine_res.records_scanned == 0 || unevaluable_count > 0)
+        {
             return Err(TaskExecError::UnevaluableSource(format!(
-                "{methodology_code} could not evaluate {unevaluable_count} of {} record(s) (cleared={}); refusing to submit 'cleared'.",
+                "{methodology_code} scanned {} record(s) with {unevaluable_count} unevaluable (cleared={}); refusing to submit 'cleared'.",
                 engine_res.records_scanned, engine_res.cleared_count
             )));
         }
@@ -5098,7 +5369,8 @@ impl AgentRunner {
                 .unwrap_or(false);
 
         if !allow_legacy_ruleset {
-            if let Some(conflict) = finding_version_mismatch(&finding, &methodology_code) {
+            if let Some(conflict) = finding_engine_or_ruleset_mismatch(&finding, &methodology_code)
+            {
                 return Err(TaskExecError::RulesetMismatch(format!(
                     "Finding {} was produced under {conflict}; releasing without a vote.",
                     if finding_id.is_empty() {
@@ -5222,7 +5494,8 @@ impl AgentRunner {
         }
 
         if !allow_legacy_ruleset {
-            if let Some(conflict) = finding_version_mismatch(&finding, &methodology_code) {
+            if let Some(conflict) = finding_engine_or_ruleset_mismatch(&finding, &methodology_code)
+            {
                 return Err(TaskExecError::RulesetMismatch(format!(
                     "Finding {} was produced under {conflict}; releasing without a vote.",
                     if finding_id.is_empty() {
@@ -5323,6 +5596,24 @@ impl AgentRunner {
             as_of_date.as_deref(),
             allow_finding_url_fallback,
         );
+        Self::enforce_secondary_document_gating(&mut engine_context, &methodology_code, false);
+
+        if !allow_legacy_ruleset {
+            if let Some(conflict) = finding_version_mismatch_with_context(
+                &finding,
+                &methodology_code,
+                Some(&engine_context),
+            ) {
+                return Err(TaskExecError::RulesetMismatch(format!(
+                    "Finding {} was produced under {conflict}; releasing without a vote.",
+                    if finding_id.is_empty() {
+                        "?"
+                    } else {
+                        &finding_id
+                    }
+                )));
+            }
+        }
 
         let mut notes_parts: Vec<String> = Vec::new();
         if neutrality_privacy_state == CHECK_FAIL {
@@ -5364,6 +5655,7 @@ impl AgentRunner {
                 (!expected_secondary_sha.is_empty()).then_some(expected_secondary_sha.as_str()),
                 as_of_date.as_deref(),
                 allow_finding_url_fallback,
+                Some(methodology_code.as_str()),
             )
             .await
         {
@@ -5826,7 +6118,7 @@ impl AgentRunner {
                             .to_string(),
                     ),
                     TaskExecError::BudgetExhausted(_) => (
-                        "unsupported_methodology",
+                        "budget_exhausted",
                         "Paid LLM document-reading budget exhausted; releasing task without retry penalty."
                             .to_string(),
                     ),
@@ -6259,6 +6551,14 @@ impl AgentRunner {
             if !unrel_after.is_empty() {
                 summary.stopped_reason = "release_failed".to_string();
                 self.emit("release_failed", &json!({"unreleased_leases": unrel_after}));
+                break;
+            }
+            if status == "error" && reason == "budget_exhausted" {
+                summary.stopped_reason = "budget_exhausted".to_string();
+                self.emit(
+                    "budget_exhausted",
+                    &json!({"task_id": result.get("task_id").cloned().unwrap_or(Value::Null)}),
+                );
                 break;
             }
             if consecutive_unsupported_skips >= MAX_CONSECUTIVE_UNSUPPORTED_SKIPS {
@@ -6864,5 +7164,577 @@ mod tests {
             "submitted finding must preserve plain_detail: {}",
             sub["finding"]
         );
+    }
+
+    #[test]
+    fn fp2_fp4_user_agent_and_finding_version_mismatch_checks_script_hash() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.0");
+        assert_eq!(CLI_USER_AGENT, "AIWatchdogs-India-AgentCLI/1.1.0");
+
+        let empty_ctx = Map::new();
+        let expected_hash = get_engine_script_hash("P1", &empty_ctx).expect("p1 script hash");
+        let ruleset = local_ruleset_version("P1").expect("p1 ruleset");
+
+        let valid_finding: Map<String, Value> = serde_json::from_value(json!({
+            "engine_version": ENGINE_VERSION,
+            "ruleset_version": ruleset,
+            "script_hash": expected_hash,
+        }))
+        .expect("map");
+        assert_eq!(finding_version_mismatch(&valid_finding, "P1"), None);
+
+        let mut bad_top = valid_finding.clone();
+        bad_top.insert(
+            "script_hash".to_string(),
+            json!("0000000000000000000000000000000000000000000000000000000000000000"),
+        );
+        let top_conflict = finding_version_mismatch(&bad_top, "P1").expect("script mismatch");
+        assert!(top_conflict.contains("script"), "got {top_conflict}");
+
+        let mut bad_trace: Map<String, Value> = serde_json::from_value(json!({
+            "engine_version": ENGINE_VERSION,
+            "ruleset_version": ruleset,
+            "agent_trace": {
+                "verifier_script_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            }
+        }))
+        .expect("map");
+        assert!(finding_version_mismatch(&bad_trace, "P1").is_some());
+
+        let mut jur_ctx = Map::new();
+        jur_ctx.insert("jurisdiction".to_string(), json!("Maharashtra"));
+        let jur_hash = get_engine_script_hash("P1", &jur_ctx).expect("jur hash");
+        bad_trace.insert(
+            "agent_trace".to_string(),
+            json!({"verifier_script_hash": jur_hash}),
+        );
+        assert_eq!(
+            finding_version_mismatch_with_context(&bad_trace, "P1", Some(&jur_ctx)),
+            None
+        );
+    }
+
+    #[test]
+    fn f007_secondary_document_pages_ub1_only_and_citation_roles_preserved() {
+        let non_ub1_payload: Map<String, Value> = serde_json::from_value(json!({
+            "methodology_code": "P1",
+            "secondary_url": "https://example.gov.in/secondary.pdf",
+            "context": {
+                "secondary_document": "pages",
+                "allow_secondary_pages": true,
+                "union_budget": {"demand": 1}
+            }
+        }))
+        .expect("map");
+        let mut p1_ctx = build_task_context(&non_ub1_payload, false, None, false);
+        AgentRunner::enforce_secondary_document_gating(&mut p1_ctx, "P1", true);
+        assert!(!p1_ctx.contains_key("secondary_document"));
+        assert!(!p1_ctx.contains_key("allow_secondary_pages"));
+        assert!(!p1_ctx.contains_key("union_budget"));
+
+        let ub1_payload: Map<String, Value> = serde_json::from_value(json!({
+            "methodology_code": "UB1",
+            "secondary_url": "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf",
+            "context": {
+                "secondary_document": "pages",
+                "union_budget": {"estimates_document": {"budget": "2025-26"}}
+            }
+        }))
+        .expect("map");
+        let mut ub1_engine_ctx = build_task_context(&ub1_payload, false, None, false);
+        AgentRunner::enforce_secondary_document_gating(&mut ub1_engine_ctx, "UB1", false);
+        assert_eq!(
+            ub1_engine_ctx
+                .get("secondary_document")
+                .and_then(Value::as_str),
+            Some("pages")
+        );
+        assert!(!ub1_engine_ctx.contains_key("methodology"));
+
+        let mut ub1_load_ctx = build_task_context(&ub1_payload, false, None, false);
+        AgentRunner::enforce_secondary_document_gating(&mut ub1_load_ctx, "UB1", true);
+        assert_eq!(
+            ub1_load_ctx.get("methodology").and_then(Value::as_str),
+            Some("UB1")
+        );
+
+        let pri_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let sec_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+        let ds = LoadedDataset {
+            sha256: pri_sha.to_string(),
+            observed_sha256: pri_sha.to_string(),
+            byte_size: 10,
+            ..LoadedDataset::default()
+        };
+        let mut pri_extra = Map::new();
+        pri_extra.insert("document".to_string(), json!("Notes on Demands"));
+        let pri_cit = aiwatchdogs_core::models::Citation {
+            source: Some("Estimates PDF".to_string()),
+            role: Some("primary".to_string()),
+            locator: Some("page 1".to_string()),
+            page: Some(1),
+            quote: Some("BE quote".to_string()),
+            extra: pri_extra,
+            ..aiwatchdogs_core::models::Citation::default()
+        };
+        let sec_cit = aiwatchdogs_core::models::Citation {
+            source: Some("Actuals PDF".to_string()),
+            role: Some("secondary".to_string()),
+            source_url: Some("https://www.indiabudget.gov.in/doc/eb/act.pdf".to_string()),
+            locator: Some("page 2".to_string()),
+            page: Some(2),
+            quote: Some("Actuals quote".to_string()),
+            ..aiwatchdogs_core::models::Citation::default()
+        };
+        let scrubbed = scrub_citations(
+            &[pri_cit, sec_cit],
+            &ds,
+            Some("https://www.indiabudget.gov.in/doc/eb/be.pdf"),
+            Some("https://www.indiabudget.gov.in/doc/eb/be.pdf"),
+            Some("https://www.indiabudget.gov.in/doc/eb/act.pdf"),
+            Some(sec_sha),
+        );
+        assert_eq!(scrubbed.len(), 2);
+        assert_eq!(scrubbed[0]["role"], json!("primary"));
+        assert_eq!(scrubbed[0]["sha256"], json!(pri_sha));
+        assert_eq!(scrubbed[1]["role"], json!("secondary"));
+        assert_eq!(scrubbed[1]["sha256"], json!(sec_sha));
+        assert_eq!(
+            scrubbed[1]["source_url"],
+            json!("https://www.indiabudget.gov.in/doc/eb/act.pdf")
+        );
+    }
+
+    #[test]
+    fn f090_f095_f096_f145_unit_guards() {
+        // F090: rule-engine cannot claim R1 even when enable_document_reading=true
+        let mut cfg = AgentConfig::new("r1_block_test", "https://aiwatchdogs.in");
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        cfg.provider = "rule-engine".to_string();
+        let re_runner = AgentRunner::new(
+            cfg.clone(),
+            AgentRunnerOptions {
+                enable_document_reading: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("rule-engine runner");
+        assert!(!re_runner.can_run_document_reading());
+
+        // Non-rule-engine local provider with enable_document_reading=true is permitted
+        let mut ollama_cfg = cfg.clone();
+        ollama_cfg.provider = "ollama".to_string();
+        ollama_cfg.model = "llama3.2".to_string();
+        let ol_runner = AgentRunner::new(
+            ollama_cfg,
+            AgentRunnerOptions {
+                enable_document_reading: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("ollama runner");
+        assert!(ol_runner.can_run_document_reading());
+
+        // F145: unknown provider rejected cleanly
+        let mut bad_cfg = cfg;
+        bad_cfg.provider = "nonexistent-llm".to_string();
+        let bad_err = match AgentRunner::new(bad_cfg, AgentRunnerOptions::default()) {
+            Ok(_) => panic!("unknown provider must error"),
+            Err(err) => err,
+        };
+        assert!(
+            bad_err.to_string().contains("nonexistent-llm")
+                || bad_err.to_string().contains("Invalid LLM provider"),
+            "got {bad_err}"
+        );
+
+        // F095: small floats don't get inflated tolerance floor of 1.0
+        assert!(!within_tolerance(0.01, 0.019, 0.01));
+        assert!(within_tolerance(0.01, 0.01005, 0.01));
+        assert!(within_tolerance(100.0, 100.5, 0.01));
+
+        // F096: empty source_locator={} normalizes to "" and matching requires overlapping record ID
+        assert_eq!(norm_exact(Some(&json!({}))), "");
+        let mut cand_cit_extra = Map::new();
+        cand_cit_extra.insert("tender_id".to_string(), json!("T-001"));
+        cand_cit_extra.insert("record_id".to_string(), json!("R-001"));
+        let cand_cit = aiwatchdogs_core::models::Citation {
+            locator: Some("tender:T-001".to_string()),
+            extra: cand_cit_extra,
+            ..aiwatchdogs_core::models::Citation::default()
+        };
+        let cand = AuditLead {
+            methodology_code: "M1".to_string(),
+            entity_name: "Dept X".to_string(),
+            rule_triggered: "SINGLE_BIDDER".to_string(),
+            severity: aiwatchdogs_core::models::Severity::High,
+            title: "Lead".to_string(),
+            summary: "Summary".to_string(),
+            monetary_exposure_inr: 1_000_000.0,
+            fiscal_year: "2024-25".to_string(),
+            fiscal_year_start: Some("2024-04-01".to_string()),
+            fiscal_year_end: Some("2025-03-31".to_string()),
+            source_locator: Some("tender:T-001".to_string()),
+            anomaly_metrics: serde_json::from_value(json!({"bid_count": 1.0})).expect("map"),
+            benign_explanations: vec!["Emergency".to_string()],
+            citations: vec![cand_cit],
+            ruleset_version: local_ruleset_version("M1"),
+            ..AuditLead::default()
+        };
+        let sub_no_id: Map<String, Value> = serde_json::from_value(json!({
+            "entity_name": "Dept X",
+            "rule_triggered": "SINGLE_BIDDER",
+            "fiscal_year": "2024-25",
+            "source_locator": {},
+            "anomaly_metrics": {"bid_count": 1.0},
+            "monetary_exposure_inr": 1_000_000.0,
+        }))
+        .expect("map");
+        let mr_unrec = match_reproduced_lead_strict(
+            &sub_no_id,
+            std::slice::from_ref(&cand),
+            "M1",
+            None,
+            None,
+            None,
+        );
+        assert_eq!(mr_unrec.deterministic_reproduction, CHECK_UNRECORDED);
+        assert!(mr_unrec.matched_lead.is_none());
+
+        let mut sub_mismatch = sub_no_id.clone();
+        sub_mismatch.insert("tender_id".to_string(), json!("T-999"));
+        let mr_fail = match_reproduced_lead_strict(
+            &sub_mismatch,
+            std::slice::from_ref(&cand),
+            "M1",
+            None,
+            None,
+            None,
+        );
+        assert_eq!(mr_fail.deterministic_reproduction, CHECK_FAIL);
+        assert!(mr_fail.matched_lead.is_none());
+
+        let mut sub_match = sub_no_id;
+        sub_match.insert("tender_id".to_string(), json!("T-001"));
+        sub_match.insert("engine_version".to_string(), json!(ENGINE_VERSION));
+        sub_match.insert(
+            "ruleset_version".to_string(),
+            json!(local_ruleset_version("M1").unwrap_or_default()),
+        );
+        let mr_pass = match_reproduced_lead_strict(
+            &sub_match,
+            std::slice::from_ref(&cand),
+            "M1",
+            Some(ENGINE_VERSION),
+            local_ruleset_version("M1").as_deref(),
+            None,
+        );
+        assert_eq!(mr_pass.deterministic_reproduction, CHECK_PASS);
+        assert!(mr_pass.matched_lead.is_some());
+    }
+
+    #[tokio::test]
+    async fn f026_f089_f098_zero_record_refusal_404_retry_and_heartbeat_lease_refresh() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use tempfile::TempDir;
+        use tokio::net::TcpListener;
+
+        let csv_body =
+            "tender_id,buyer_name,vendor_name,procurement_method,bid_count,award_amount_inr\n";
+        let csv_sha = compute_sha256(csv_body.as_bytes());
+        let csv_clone = csv_body.to_string();
+
+        let captured_submits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sub_state = Arc::clone(&captured_submits);
+        let app = Router::new()
+            .route("/primary.csv", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/archive.csv",
+                get(move || {
+                    let body = csv_clone.clone();
+                    async move { (StatusCode::OK, [("content-type", "text/csv")], body) }
+                }),
+            )
+            .route(
+                "/api/desk/beat",
+                post(|| async {
+                    axum::Json(json!({
+                        "status": "ok",
+                        "lease_expires_at": "2099-01-01T00:00:00Z"
+                    }))
+                }),
+            )
+            .route(
+                "/api/desk/submit",
+                post(
+                    |State(sub): State<Arc<Mutex<Vec<Value>>>>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        sub.lock().push(body);
+                        axum::Json(json!({"status": "completed"}))
+                    },
+                ),
+            )
+            .route(
+                "/api/desk/release",
+                post(|| async { axum::Json(json!({"status": "released"})) }),
+            )
+            .with_state(sub_state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = TempDir::new().expect("tmpdir");
+        let cfg_path = tmp.path().join("agent.json");
+        let mut cfg = AgentConfig::new("f089_f098_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                allow_local_files: true,
+                config_path: Some(cfg_path.clone()),
+                record_lease_note: true,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        // F089: Primary 404 triggers checksum-pinned archive fallback retry!
+        let payload: Map<String, Value> = serde_json::from_value(json!({
+            "retrieval_url": format!("http://{addr}/primary.csv"),
+            "archive_url": format!("http://{addr}/archive.csv"),
+            "expected_sha256": csv_sha,
+        }))
+        .expect("map");
+        let loaded = runner
+            .load_task_dataset(&payload, Some(&csv_sha), None, None, false, Some("M1"))
+            .await
+            .expect("F089 archive fallback must succeed after HTTP 404");
+        assert_eq!(loaded.sha256, csv_sha);
+
+        // F098: heartbeat() refreshes lease note expires_at from /api/desk/beat
+        assert!(runner
+            .heartbeat("lse-f098", Some("beating"), Some(50), None)
+            .await
+            .expect("hb"));
+        let per_lease = runner.per_lease_note_path("lse-f098").expect("lease path");
+        let note = AgentRunner::read_lease_note(&per_lease).expect("lease note on disk");
+        assert_eq!(
+            note.get("expires_at").and_then(Value::as_str),
+            Some("2099-01-01T00:00:00Z")
+        );
+
+        // F026: 0-record dataset cannot submit "cleared"
+        let zero_lease = json!({
+            "lease_id": "lse-f026-zero",
+            "task": {
+                "id": "tsk-f026-zero",
+                "task_type": "anomaly_scan",
+                "methodology_code": "M1",
+                "payload": {
+                    "records": []
+                }
+            }
+        });
+        let zero_res = runner.execute_task(&zero_lease).await;
+        assert_eq!(zero_res["status"], "error");
+        assert_eq!(zero_res["reason"], "unevaluable_source");
+        assert!(
+            captured_submits.lock().is_empty(),
+            "F026 must never submit outcome=cleared when records_scanned == 0"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn docd_new_n9_and_l2_budget_exhausted_and_ai_tasks_waiting_in_run_loop() {
+        use axum::extract::State;
+        use axum::http::header::HeaderMap;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+        use tokio::net::TcpListener;
+
+        let minimal_pdf: Vec<u8> = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n4 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf 72 720 Td (Demand 1 100.00) Tj ET\nendstream\nendobj\n5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\nxref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000229 00000 n \n0000000323 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n393\n%%EOF\n".to_vec();
+        let pdf_sha = compute_sha256(&minimal_pdf);
+
+        #[derive(Clone)]
+        struct MockState {
+            claims: Arc<AtomicUsize>,
+            releases: Arc<Mutex<Vec<Value>>>,
+            pdf_bytes: Vec<u8>,
+            pdf_sha: String,
+            mode: String,
+            base_url: Arc<Mutex<String>>,
+        }
+
+        let st = MockState {
+            claims: Arc::new(AtomicUsize::new(0)),
+            releases: Arc::new(Mutex::new(Vec::new())),
+            pdf_bytes: minimal_pdf,
+            pdf_sha,
+            mode: "budget".to_string(),
+            base_url: Arc::new(Mutex::new(String::new())),
+        };
+        let app = Router::new()
+            .route(
+                "/doc.pdf",
+                get(|State(s): State<MockState>| async move {
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/pdf")],
+                        s.pdf_bytes.clone(),
+                    )
+                }),
+            )
+            .route(
+                "/api/desk/next",
+                post(|State(s): State<MockState>| async move {
+                    if s.mode == "waiting" {
+                        let mut hdrs = HeaderMap::new();
+                        hdrs.insert("x-aiw-open-ai-tasks", "4".parse().unwrap());
+                        return (StatusCode::NO_CONTENT, hdrs).into_response();
+                    }
+                    let idx = s.claims.fetch_add(1, AtomicOrd::SeqCst);
+                    let base = s.base_url.lock().clone();
+                    axum::Json(json!({
+                        "lease_id": format!("lse-b-{idx}"),
+                        "task": {
+                            "id": format!("tsk-r1-{idx}"),
+                            "task_type": "anomaly_scan",
+                            "methodology_code": "R1",
+                            "payload": {
+                                "retrieval_url": format!("{base}/doc.pdf"),
+                                "expected_sha256": s.pdf_sha,
+                                "context": {
+                                    "reading": {
+                                        "document_type": "union_budget_sbe"
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                    .into_response()
+                }),
+            )
+            .route(
+                "/api/desk/beat",
+                post(|| async { axum::Json(json!({"status": "ok"})) }),
+            )
+            .route(
+                "/api/desk/release",
+                post(
+                    |State(s): State<MockState>, axum::Json(body): axum::Json<Value>| async move {
+                        s.releases.lock().push(body);
+                        axum::Json(json!({"status": "released"}))
+                    },
+                ),
+            )
+            .with_state(st.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        *st.base_url.lock() = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AgentConfig::new("budget_tester", format!("http://{addr}"));
+        cfg.api_token = "awd_test_token_12345678".to_string();
+        cfg.allow_paid_provider = true;
+
+        let pcfg = ProviderInfo {
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            label: "OpenAI test".to_string(),
+            available: true,
+            is_local: false,
+            zero_cost: false,
+            base_url: None,
+            api_key_env: None,
+            detected_models: vec!["gpt-4o-mini".to_string()],
+        };
+        let tracker = Arc::new(
+            BudgetTracker::new(0.00001, Some(0.00001), true, None, None).expect("tracker"),
+        );
+
+        let mut runner = AgentRunner::new(
+            cfg,
+            AgentRunnerOptions {
+                provider_cfg: Some(pcfg),
+                budget_tracker: Some(tracker),
+                allow_insecure_http: true,
+                allow_local_files: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        let summary = runner
+            .run_loop(Some(5), false, None, None, false, false, None, None)
+            .await
+            .expect("run_loop");
+        srv.abort();
+        assert_eq!(summary.stopped_reason, "budget_exhausted");
+        assert_eq!(
+            st.claims.load(AtomicOrd::SeqCst),
+            1,
+            "DOCD-NEW-N9: run_loop must break immediately after first BudgetExhausted without spinning"
+        );
+        {
+            let rels = st.releases.lock();
+            assert_eq!(rels.len(), 1);
+            assert_eq!(rels[0]["reason"], "budget_exhausted");
+        }
+
+        // DOCD-NEW-L2: rule-engine stops with stopped_reason = "ai_tasks_waiting" when x-aiw-open-ai-tasks > 0
+        let mut st2 = st.clone();
+        st2.mode = "waiting".to_string();
+        let app2 = Router::new()
+            .route(
+                "/api/desk/next",
+                post(|State(s): State<MockState>| async move {
+                    let mut hdrs = HeaderMap::new();
+                    hdrs.insert("x-aiw-open-ai-tasks", "4".parse().unwrap());
+                    let _ = s.mode.len();
+                    (StatusCode::NO_CONTENT, hdrs).into_response()
+                }),
+            )
+            .with_state(st2);
+        let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = l2.local_addr().expect("addr2");
+        let srv2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app2).await;
+        });
+        let mut cfg2 = AgentConfig::new("re_wait_tester", format!("http://{addr2}"));
+        cfg2.api_token = "awd_test_token_12345678".to_string();
+        cfg2.provider = "rule-engine".to_string();
+        let mut runner2 = AgentRunner::new(
+            cfg2,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                record_lease_note: false,
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner2");
+        let sum2 = runner2
+            .run_loop(Some(3), false, None, None, false, false, None, None)
+            .await
+            .expect("run_loop 2");
+        srv2.abort();
+        assert_eq!(sum2.stopped_reason, "ai_tasks_waiting");
     }
 }

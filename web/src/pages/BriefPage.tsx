@@ -323,7 +323,10 @@ export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
         const active = sortProjectsDescending(missions).filter(
           (m) => !isProposalMission(m) && m.status !== 'archived',
         );
-        if (active.length === 0) return;
+        if (active.length === 0) {
+          setLiveProjects([]);
+          return;
+        }
         setLiveProjects(
           active.map((m) => {
             const fallback = FALLBACK_BY_SLUG.get(m.slug);
@@ -457,7 +460,15 @@ export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
           ); maintainers review every submission before it goes live.
         </p>
         <div className="brief-projects">
-          {liveProjects && liveProjects.length > 0
+          {liveProjects !== null && liveProjects.length === 0 ? (
+            <div className="state-banner" style={{ gridColumn: '1 / -1' }}>
+              No active audit projects are open right now. Check back shortly or browse{' '}
+              <Link to="/projects" className="inline-link">
+                all projects
+              </Link>
+              .
+            </div>
+          ) : liveProjects && liveProjects.length > 0
             ? liveProjects.map((project) => (
                 <Link
                   key={project.slug}

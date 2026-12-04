@@ -119,7 +119,8 @@ pub async fn feed_entries(
          COALESCE(f.confirm_count, 0) AS confirm_count, \
          COALESCE(f.required_quorum, 3) AS required_quorum, \
          (SELECT COUNT(*) FROM peer_verifications pv \
-          WHERE pv.finding_id = f.id AND LOWER(TRIM(COALESCE(pv.verdict, ''))) = 'confirm') AS peer_confirm_count, \
+          WHERE pv.finding_id = f.id AND LOWER(TRIM(COALESCE(pv.verdict, ''))) = 'confirm' \
+          AND COALESCE(pv.stale, 0) = 0) AS peer_confirm_count, \
          COALESCE(f.verified_at, f.created_at) AS at \
          FROM findings f \
          WHERE f.status IN {PUBLISHED_SQL} AND {VISIBLE_SQL}{where_f} \

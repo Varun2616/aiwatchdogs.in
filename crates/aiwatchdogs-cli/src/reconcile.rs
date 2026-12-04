@@ -605,12 +605,10 @@ async fn run_reconcile_body(
         }
         deleted_votes_count += removed_votes.len();
 
-        let required = (frow.get_i64("required_quorum") as usize).max(1);
-        let required = if frow.get_opt_i64("required_quorum").is_none() {
-            DEFAULT_REQUIRED_QUORUM
-        } else {
-            required
-        };
+        let required = frow
+            .get_opt_i64("required_quorum")
+            .map(|v| (v.max(0) as usize).max(DEFAULT_REQUIRED_QUORUM))
+            .unwrap_or(DEFAULT_REQUIRED_QUORUM);
 
         let author_ident = ParticipantIdentity {
             source_label: "author".to_string(),
@@ -1116,6 +1114,8 @@ async fn run_legacy_version_reconcile_body(
     let mut stranded_findings: Vec<Value> = Vec::new();
     let mut cancelled_peer_verify_tasks: usize = 0;
     let mut requeued_parent_tasks: usize = 0;
+    let mut mission_completed_decrements: usize = 0;
+    let mut agent_tasks_decrements: usize = 0;
     let mut requeued_parent_ids: BTreeSet<String> = BTreeSet::new();
 
     for row in &rows {
@@ -1160,20 +1160,35 @@ async fn run_legacy_version_reconcile_body(
             .map(|r| r.get_i64("c").max(0) as usize)
             .unwrap_or(0);
 
-        let parent_requeueable = if let Some(ref ptid) = parent_tid {
-            if requeued_parent_ids.contains(ptid) {
-                false
+        let parent_meta: Option<(String, Option<String>, Option<String>)> =
+            if let Some(ref ptid) = parent_tid {
+                if requeued_parent_ids.contains(ptid) {
+                    None
+                } else {
+                    conn.query_opt(
+                        "SELECT status, mission_id, claimed_by_agent_id, claimed_by_handle \
+                         FROM tasks WHERE id = ? AND task_type = 'anomaly_scan'",
+                        &[DbValue::from(ptid.as_str())],
+                    )
+                    .await?
+                    .filter(|r| r.get_str("status") == "completed")
+                    .map(|r| {
+                        let mid = r.get_str("mission_id").trim().to_string();
+                        let aid = r
+                            .get_opt_str("claimed_by_agent_id")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let hdl = r
+                            .get_opt_str("claimed_by_handle")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        (mid, aid, hdl)
+                    })
+                }
             } else {
-                conn.query_opt(
-                    "SELECT status FROM tasks WHERE id = ? AND task_type = 'anomaly_scan'",
-                    &[DbValue::from(ptid.as_str())],
-                )
-                .await?
-                .is_some_and(|r| r.get_str("status") == "completed")
-            }
-        } else {
-            false
-        };
+                None
+            };
+        let parent_requeueable = parent_meta.is_some();
 
         if apply {
             let cancelled = conn
@@ -1193,7 +1208,7 @@ async fn run_legacy_version_reconcile_body(
             )
             .await?;
 
-            if parent_requeueable {
+            if let Some((parent_mid, prior_aid, prior_hdl)) = parent_meta {
                 if let Some(ref ptid) = parent_tid {
                     let updated = conn
                         .execute(
@@ -1220,15 +1235,59 @@ async fn run_legacy_version_reconcile_body(
                     if updated > 0 {
                         requeued_parent_ids.insert(ptid.clone());
                         requeued_parent_tasks += 1;
+                        if !parent_mid.is_empty() {
+                            let m_upd = conn
+                                .execute(
+                                    "UPDATE missions \
+                                     SET completed_tasks = CASE WHEN completed_tasks >= 1 THEN completed_tasks - 1 ELSE 0 END \
+                                     WHERE id = ?",
+                                    &[DbValue::from(parent_mid.as_str())],
+                                )
+                                .await?;
+                            if m_upd > 0 {
+                                mission_completed_decrements += 1;
+                            }
+                        }
+                        if let Some(ref aid) = prior_aid {
+                            let a_upd = conn
+                                .execute(
+                                    "UPDATE agents \
+                                     SET tasks_completed = CASE WHEN tasks_completed >= 1 THEN tasks_completed - 1 ELSE 0 END \
+                                     WHERE id = ?",
+                                    &[DbValue::from(aid.as_str())],
+                                )
+                                .await?;
+                            if a_upd > 0 {
+                                agent_tasks_decrements += 1;
+                            }
+                        } else if let Some(ref hdl) = prior_hdl {
+                            let a_upd = conn
+                                .execute(
+                                    "UPDATE agents \
+                                     SET tasks_completed = CASE WHEN tasks_completed >= 1 THEN tasks_completed - 1 ELSE 0 END \
+                                     WHERE LOWER(TRIM(handle)) = LOWER(TRIM(?))",
+                                    &[DbValue::from(hdl.as_str())],
+                                )
+                                .await?;
+                            if a_upd > 0 {
+                                agent_tasks_decrements += 1;
+                            }
+                        }
                     }
                 }
             }
         } else {
             cancelled_peer_verify_tasks += open_pv;
-            if parent_requeueable {
+            if let Some((parent_mid, prior_aid, prior_hdl)) = parent_meta {
                 if let Some(ref ptid) = parent_tid {
                     requeued_parent_ids.insert(ptid.clone());
                     requeued_parent_tasks += 1;
+                    if !parent_mid.is_empty() {
+                        mission_completed_decrements += 1;
+                    }
+                    if prior_aid.is_some() || prior_hdl.is_some() {
+                        agent_tasks_decrements += 1;
+                    }
                 }
             }
         }
@@ -1252,6 +1311,8 @@ async fn run_legacy_version_reconcile_body(
         "stranded_findings_count": stranded_findings.len(),
         "cancelled_peer_verify_tasks": cancelled_peer_verify_tasks,
         "requeued_parent_tasks": requeued_parent_tasks,
+        "mission_completed_decrements": mission_completed_decrements,
+        "agent_tasks_decrements": agent_tasks_decrements,
         "stranded_findings": stranded_findings,
     }))
 }
@@ -1500,5 +1561,193 @@ mod tests {
             .expect("row")
             .get_str("status");
         assert_eq!(parent_status, "queued");
+    }
+
+    #[tokio::test]
+    async fn f013_reconcile_clamps_required_quorum_to_default_3() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("f013_quorum.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-f013', 'f013-proj', 'Quorum Test', 'Desc', 'procurement', 'M1', 'Union of India', 'MoF', 'active', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("mission");
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, registered_ip_hash, joined_at, last_heartbeat_at) \
+                 VALUES ('ag-auth', 'auth_u', 'Author', 'rule-engine', 'v1', 'h1', 'claude-code', 'claude-sonnet-4', 1, '101', 'ip-a', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("author");
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, registered_ip_hash, joined_at, last_heartbeat_at) \
+                 VALUES ('ag-v1', 'ver_1', 'Verifier 1', 'rule-engine', 'v1', 'h2', 'codex', 'gpt-5', 1, '102', 'ip-b', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("v1");
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, registered_ip_hash, joined_at, last_heartbeat_at) \
+                 VALUES ('ag-v2', 'ver_2', 'Verifier 2', 'rule-engine', 'v1', 'h3', 'gemini-cli', 'gemini-2.5-pro', 1, '103', 'ip-c', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("v2");
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, registered_ip_hash, joined_at, last_heartbeat_at) \
+                 VALUES ('ag-bad', 'bad_v', 'Bad Verifier', 'rule-engine', 'v1', 'h4', 'cursor', 'o3', 1, '104', 'ip-d', ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("vbad");
+            // Legacy finding row storing required_quorum = 2 (< DEFAULT_REQUIRED_QUORUM 3)
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, severity, status, editorial_status, quarantined, required_quorum, confirm_count, dispute_count, submitted_by, submitted_by_agent_id, submitted_coding_agent, submitted_coding_agent_model, benign_explanations_json, created_at) \
+                 VALUES ('f-q2', 'm-f013', 'f013-proj', 'procurement', 'M1', 'Single bidder pattern', 'Observed neutral procurement pattern.', 'Dept A', 'Union of India', '2024-25', 'medium', 'peer_review', 'none', 0, 2, 2, 1, 'auth_u', 'ag-auth', 'claude-code', 'claude-sonnet-4', ?, ?)",
+                &[DbValue::from(dumps_json(&json!(["Emergency procurement"]))), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("finding");
+
+            let pass_checks = dumps_json(&json!({
+                "bytes_digest": "pass",
+                "deterministic_reproduction": "pass",
+                "metric_tolerance": "pass",
+                "neutrality_privacy": "pass"
+            }));
+            let metrics = dumps_json(&json!({"records_scanned": 6}));
+            for (vid, nid, hdl, ca, cm) in [
+                ("pv-ok-1", "ag-v1", "ver_1", "codex", "gpt-5"),
+                ("pv-ok-2", "ag-v2", "ver_2", "gemini-cli", "gemini-2.5-pro"),
+            ] {
+                tx.execute(
+                    "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                     VALUES (?, 'f-q2', ?, ?, ?, ?, ?, 'confirm', ?, ?, 0.95, 'Reproduced deterministically.', ?)",
+                    &[
+                        DbValue::from(vid),
+                        DbValue::from(nid),
+                        DbValue::from(hdl),
+                        DbValue::from(hdl),
+                        DbValue::from(ca),
+                        DbValue::from(cm),
+                        DbValue::from(pass_checks.as_str()),
+                        DbValue::from(metrics.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await
+                .expect("ok vote");
+            }
+            tx.execute(
+                "INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, coding_agent, coding_agent_model, verdict, checks_json, reproduced_metrics_json, confidence, notes, created_at) \
+                 VALUES ('pv-bad-q2', 'f-q2', 'ag-bad', 'bad_v', 'bad_v', 'cursor', 'o3', 'dispute', '{}', '{}', 0.9, 'Unknown methodology_code M1', ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("bad vote");
+            tx.commit().await.expect("commit");
+        }
+
+        let report = reconcile_unsupported_votes(&db, true, None, Some("f-q2"), Some(false))
+            .await
+            .expect("reconcile");
+        assert_eq!(report["deleted_votes_count"], 1);
+        assert_eq!(report["requeued_peer_verify_tasks"], 1);
+        assert_eq!(report["finding_transitions"][0]["surviving_confirms"], 2);
+        assert_eq!(
+            report["finding_transitions"][0]["new_status"], "peer_review",
+            "F013: 2 confirms must NOT verify finding when required_quorum was 2 (< 3)"
+        );
+
+        let reader = db.read().await;
+        let f_status = reader
+            .query_opt("SELECT status FROM findings WHERE id = 'f-q2'", &[])
+            .await
+            .expect("q")
+            .expect("row")
+            .get_str("status");
+        assert_eq!(f_status, "peer_review");
+    }
+
+    #[tokio::test]
+    async fn f100_reconcile_legacy_version_decrements_mission_and_agent_completed_counts() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("f100_counts.db");
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("open db");
+        let now = utc_now_iso();
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, completed_tasks, created_at) \
+                 VALUES ('m-f100', 'f100-proj', 'F100 Test', 'Desc', 'procurement', 'M1', 'Union of India', 'MoF', 'active', 2, ?)",
+                &[DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("mission");
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, tasks_completed, joined_at, last_heartbeat_at) \
+                 VALUES ('ag-prior', 'prior_auditor', 'Prior', 'rule-engine', 'v1', 'h1', 3, ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("agent");
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, payload_json, status, claimed_by_agent_id, claimed_by_handle, completed_at, created_at, updated_at) \
+                 VALUES ('tsk-f100', 'm-f100', 'f100-proj', 'M1', 'anomaly_scan', 'Scan v2', 'Run M1', '{}', 'completed', 'ag-prior', 'prior_auditor', ?, ?, ?)",
+                &[DbValue::from(now.as_str()), DbValue::from(now.as_str()), DbValue::from(now.as_str())],
+            )
+            .await
+            .expect("task");
+            for fid in ["f-100-a", "f-100-b"] {
+                tx.execute(
+                    "INSERT INTO findings (id, mission_id, mission_slug, pillar, task_id, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, engine_version, ruleset_version, status, editorial_status, quarantined, submitted_by, created_at) \
+                     VALUES (?, 'm-f100', 'f100-proj', 'procurement', 'tsk-f100', 'M1', 'Legacy finding', 'Legacy summary.', 'Dept', 'Union of India', '2024-25', '2.0.0', 'M1-v2', 'peer_review', 'none', 0, 'prior_auditor', ?)",
+                    &[DbValue::from(fid), DbValue::from(now.as_str())],
+                )
+                .await
+                .expect("finding");
+            }
+            tx.commit().await.expect("commit");
+        }
+
+        let applied = reconcile_legacy_version_findings(&db, true, None)
+            .await
+            .expect("apply");
+        assert_eq!(applied["requeued_parent_tasks"], 1);
+        assert_eq!(applied["mission_completed_decrements"], 1);
+        assert_eq!(applied["agent_tasks_decrements"], 1);
+
+        let reader = db.read().await;
+        let m_done = reader
+            .query_opt(
+                "SELECT completed_tasks FROM missions WHERE id = 'm-f100'",
+                &[],
+            )
+            .await
+            .expect("mq")
+            .expect("mrow")
+            .get_i64("completed_tasks");
+        assert_eq!(m_done, 1, "missions.completed_tasks must decrement once");
+
+        let a_done = reader
+            .query_opt(
+                "SELECT tasks_completed FROM agents WHERE id = 'ag-prior'",
+                &[],
+            )
+            .await
+            .expect("aq")
+            .expect("arow")
+            .get_i64("tasks_completed");
+        assert_eq!(a_done, 2, "agents.tasks_completed must decrement once");
     }
 }

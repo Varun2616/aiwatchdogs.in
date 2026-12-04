@@ -85,8 +85,14 @@ pub const TASK_SKIP_REASONS_EXCLUDE_RELEASER: &[&str] = &[
     "ruleset_mismatch",
     "unsupported_task_type",
     "unsupported_methodology",
+    "out_of_time",
+    "network_error",
     "protocol_other",
 ];
+
+/// Canonical task release reasons that do NOT exclude the releasing handle from
+/// reclaiming the task later (transient interruptions or agent token/cost budget limits).
+pub const TASK_RELEASE_REASONS_NON_EXCLUDING: &[&str] = &["interrupted", "budget_exhausted"];
 
 /// Compiled canonical handle syntax pattern: `\A[a-z0-9][a-z0-9_-]{1,31}\z`.
 pub static HANDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -186,7 +192,15 @@ mod tests {
         assert!(is_skip_reason_excluding_releaser(
             "reading_verification_failed"
         ));
+        assert!(is_skip_reason_excluding_releaser("unsupported_methodology"));
+        assert!(is_skip_reason_excluding_releaser("out_of_time"));
+        assert!(is_skip_reason_excluding_releaser("network_error"));
+        assert!(!is_skip_reason_excluding_releaser("interrupted"));
+        assert!(!is_skip_reason_excluding_releaser("budget_exhausted"));
         assert!(!is_skip_reason_excluding_releaser("network_timeout"));
         assert!(!is_skip_reason_excluding_releaser(""));
+        for &r in TASK_RELEASE_REASONS_NON_EXCLUDING {
+            assert!(!is_skip_reason_excluding_releaser(r));
+        }
     }
 }

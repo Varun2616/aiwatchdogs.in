@@ -201,6 +201,7 @@ impl HubError {
 
     pub fn upgrade_required(message: impl Into<String>, upgrade_header: impl Into<String>) -> Self {
         let mut err = Self::new(StatusCode::UPGRADE_REQUIRED, message);
+        err.error_code = Some("upgrade_required".to_string());
         err.headers
             .push(("Upgrade".to_string(), upgrade_header.into()));
         err
@@ -382,6 +383,14 @@ pub fn validate_hub_production_secrets(force: bool) -> Result<(), String> {
         return Ok(());
     }
     validate_production_crypto_secrets_opts(true)?;
+    let pepper = std::env::var("AIWATCHDOGS_TOKEN_PEPPER")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let ip_secret = std::env::var("AIWATCHDOGS_IP_HASH_SECRET")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let vote_salt = std::env::var("AIWATCHDOGS_VOTE_SALT")
         .unwrap_or_default()
         .trim()
@@ -396,6 +405,31 @@ pub fn validate_hub_production_secrets(force: bool) -> Result<(), String> {
         return Err(format!(
             "Production cryptographic secret validation failed: AIWATCHDOGS_VOTE_SALT must be at least {MIN_CRYPTO_SECRET_LENGTH} characters."
         ));
+    }
+    let low = vote_salt.to_ascii_lowercase();
+    if low.starts_with("replace-with-")
+        || low.contains("replace-with-64-hex-char-")
+        || matches!(
+            low.as_str(),
+            "changeme" | "change-me" | "placeholder" | "example-secret" | "your-secret-here"
+        )
+    {
+        return Err(
+            "Production cryptographic secret validation failed: AIWATCHDOGS_VOTE_SALT uses a placeholder template value and must be replaced with a real secret."
+                .to_string(),
+        );
+    }
+    if vote_salt == pepper {
+        return Err(
+            "Production cryptographic secret validation failed: AIWATCHDOGS_VOTE_SALT and AIWATCHDOGS_TOKEN_PEPPER must be distinct."
+                .to_string(),
+        );
+    }
+    if vote_salt == ip_secret {
+        return Err(
+            "Production cryptographic secret validation failed: AIWATCHDOGS_VOTE_SALT and AIWATCHDOGS_IP_HASH_SECRET must be distinct."
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -944,7 +978,7 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
                 .read()
                 .await
                 .query_opt(
-                    "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1",
+                    "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND status != 'archived'",
                     &[],
                 )
                 .await
@@ -1009,7 +1043,7 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
                             .read()
                             .await
                             .query_opt(
-                                "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1",
+                                "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND status != 'archived'",
                                 &[],
                             )
                             .await

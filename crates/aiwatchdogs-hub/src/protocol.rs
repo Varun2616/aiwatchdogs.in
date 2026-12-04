@@ -26,7 +26,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use crowdsourcecompute::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
-use rand::RngCore;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -404,11 +403,14 @@ fn unit_state_for_task_status(raw: &str, lease_expires_at: Option<&str>) -> &'st
 fn map_release_reason(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "source_integrity_failed" => "digest_mismatch".to_string(),
-        "source_unavailable" => "source_http_forbidden".to_string(),
+        "source_unavailable" | "source_http_403" | "source_403" => {
+            "source_http_forbidden".to_string()
+        }
         "content_not_found" | "statement_seems_false" => "content_not_found".to_string(),
         "policy_blocked" => "policy_blocked".to_string(),
         "ruleset_mismatch" => "ruleset_mismatch".to_string(),
         "out_of_time" => "out_of_time".to_string(),
+        "network_error" => "network_error".to_string(),
         "missing_prerequisite" => "missing_prerequisite".to_string(),
         "invalid_unit" => "unevaluable_source".to_string(),
         "exhausted" => "exhausted".to_string(),
@@ -706,12 +708,6 @@ pub async fn enforce_desk_write_rate_limit(
     desk.check_rate_limits(&refs, 60).await
 }
 
-fn rand_hex(n: usize) -> String {
-    let mut b = vec![0u8; n];
-    rand::thread_rng().fill_bytes(&mut b);
-    hex::encode(b)
-}
-
 fn unsupported_field_error(field: &str, msg: &str) -> HubError {
     HubError {
         status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -875,6 +871,9 @@ async fn v1_register(
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
+    if let Err(e) = crate::router::require_current_cli(&headers) {
+        return protocol_error_response(e);
+    }
     let client_ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&client_ip);
 
@@ -916,60 +915,6 @@ async fn v1_register(
         .take(128)
         .collect::<String>();
 
-    if let Err(e) = state
-        .desk
-        .check_rate_limit(&format!("agent_register_probe:{rate_ip}"), 60, 60)
-        .await
-    {
-        return protocol_error_response(e);
-    }
-
-    // Handleless Idempotency-Key recovery BEFORE generating a random pseudonym!
-    let mut recovered_handle: Option<String> = None;
-    let mut is_idem_retry = false;
-    if existing_tok.is_none() && clean_idem.len() >= 16 {
-        if let Ok(Some(matched)) = state
-            .desk
-            .lookup_agent_by_registration_key(&clean_idem)
-            .await
-        {
-            if let Some(cand_h) = matched.get("handle").and_then(Value::as_str) {
-                let low = cand_h.trim().to_ascii_lowercase();
-                if !low.is_empty() && (raw_handle_in.is_empty() || raw_handle_in == low) {
-                    recovered_handle = Some(low);
-                    is_idem_retry = true;
-                }
-            }
-        }
-    }
-
-    let handle = recovered_handle
-        .or(if raw_handle_in.is_empty() {
-            None
-        } else {
-            Some(raw_handle_in)
-        })
-        .unwrap_or_else(|| format!("civic-{}", rand_hex(3)));
-
-    if is_reserved_handle(&handle) || is_generic_agent_handle(&handle) {
-        return protocol_json(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!({
-                "error": "validation_failed",
-                "message": format!("Handle '{handle}' is reserved; put coding agent details in agent.harness."),
-                "violations": [format!("handle '{handle}' is reserved")],
-            }),
-            Some("no-store"),
-        );
-    }
-
-    let is_reconnect = existing_tok.is_some()
-        && state
-            .desk
-            .is_valid_reconnect_token(&handle, existing_tok.as_deref())
-            .await;
-
-    // B-ARCH-3: Align registration rate-limit buckets, windows, and env overrides with router.rs!
     let burst_limit = std::env::var("AIWATCHDOGS_REGISTER_RATE_LIMIT")
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
@@ -981,6 +926,7 @@ async fn v1_register(
         .filter(|&v| v >= 1)
         .unwrap_or(12)
         .max(burst_limit);
+    // F127: Single probe increment per request (matches /api/agents/register).
     if let Err(e) = state
         .desk
         .check_rate_limit(
@@ -992,6 +938,45 @@ async fn v1_register(
     {
         return protocol_error_response(e);
     }
+
+    // F053: Pre-check Idempotency-Key only to select the gentler reconnect rate-limit tier.
+    // Final idempotent lookup & handle generation are serialized atomically inside DeskService::register_agent!
+    let mut is_idem_retry = false;
+    if existing_tok.is_none() && clean_idem.len() >= 16 {
+        if let Ok(Some(matched)) = state
+            .desk
+            .lookup_agent_by_registration_key(&clean_idem)
+            .await
+        {
+            if let Some(cand_h) = matched.get("handle").and_then(Value::as_str) {
+                let low = cand_h.trim().to_ascii_lowercase();
+                if !low.is_empty() && (raw_handle_in.is_empty() || raw_handle_in == low) {
+                    is_idem_retry = true;
+                }
+            }
+        }
+    }
+
+    if !raw_handle_in.is_empty()
+        && (is_reserved_handle(&raw_handle_in) || is_generic_agent_handle(&raw_handle_in))
+    {
+        return protocol_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "validation_failed",
+                "message": format!("Handle '{raw_handle_in}' is reserved; put coding agent details in agent.harness."),
+                "violations": [format!("handle '{raw_handle_in}' is reserved")],
+            }),
+            Some("no-store"),
+        );
+    }
+
+    let is_reconnect = !raw_handle_in.is_empty()
+        && existing_tok.is_some()
+        && state
+            .desk
+            .is_valid_reconnect_token(&raw_handle_in, existing_tok.as_deref())
+            .await;
 
     let rl_res = if is_reconnect || is_idem_retry {
         state
@@ -1021,9 +1006,9 @@ async fn v1_register(
         return protocol_error_response(e);
     }
 
-    let reg_payload = json!({
-        "handle": handle,
-        "display_name": body.display_name.unwrap_or_else(|| handle.clone()),
+    let mut reg_payload = json!({
+        "handle": raw_handle_in,
+        "allow_autogenerated_handle": raw_handle_in.is_empty(),
         "provider": "rule-engine",
         "model": "crowdsourcecompute-v1",
         "coding_agent": harness,
@@ -1032,6 +1017,11 @@ async fn v1_register(
         "region": body.region.unwrap_or_else(|| "IN".to_string()),
         "capabilities": body.capabilities.unwrap_or_else(|| vec!["execute".into(), "verify".into()]),
     });
+    if let Some(dn) = body.display_name {
+        reg_payload["display_name"] = json!(dn);
+    } else if !raw_handle_in.is_empty() {
+        reg_payload["display_name"] = json!(raw_handle_in);
+    }
 
     let reg = match state
         .desk
@@ -1289,6 +1279,9 @@ async fn v1_claim(
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
+    if let Err(e) = crate::router::require_current_cli(&headers) {
+        return protocol_error_response(e);
+    }
     let tok = extract_protocol_token(&headers);
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) =
@@ -1393,7 +1386,7 @@ async fn v1_claim(
         let mode = if req.prefer_verify {
             "auto"
         } else {
-            "investigate"
+            "investigate_first"
         };
         let r1 = ev_methods.is_empty() || ev_methods.contains("R1") || caps_lower.contains("r1");
         let swarm = ev_methods.is_empty()
@@ -1433,7 +1426,7 @@ async fn v1_claim(
         } else if req.prefer_verify {
             "auto"
         } else {
-            "investigate"
+            "investigate_first"
         };
         let mut ttypes = Vec::new();
         if has_rev {
@@ -1499,40 +1492,33 @@ async fn v1_claim(
         )
     };
 
-    let open_methods_filter: Option<HashSet<String>> = eff_methods
-        .as_ref()
-        .map(|v| v.iter().map(|s| s.to_ascii_uppercase()).collect());
-    let open_types_filter: Option<HashSet<String>> = eff_types
-        .as_ref()
-        .map(|v| v.iter().map(|s| s.to_ascii_lowercase()).collect());
+    let claim_params = ClaimParams {
+        token: tok.clone(),
+        handle: None,
+        mode: Some(eff_mode),
+        preferred_mission: req.project,
+        max_estimated_tokens: req.max_estimated_tokens,
+        website_observations: eff_w1,
+        document_reading: eff_r1,
+        swarm_tasks: eff_swarm,
+        task_id: req.unit_id,
+        request_id: req_id,
+        supported_methodologies: eff_methods,
+        methodology_rulesets: req.engine_versions,
+        max_concurrent_leases: Some(max_concurrent),
+        allowed_task_types: eff_types,
+        review_type_filter: eff_review_filter,
+        difficulties: eff_difficulties,
+    };
+    let filter_opts = ClaimFilterOptions {
+        primary_methodologies: primary_methods,
+        review_methodologies: review_methods,
+        allow_legacy_ruleset: req.allow_legacy_ruleset,
+    };
 
     let claimed = match state
         .desk
-        .claim_next_task_with_options(
-            ClaimParams {
-                token: tok.clone(),
-                handle: None,
-                mode: Some(eff_mode),
-                preferred_mission: req.project,
-                max_estimated_tokens: req.max_estimated_tokens,
-                website_observations: eff_w1,
-                document_reading: eff_r1,
-                swarm_tasks: eff_swarm,
-                task_id: req.unit_id,
-                request_id: req_id,
-                supported_methodologies: eff_methods,
-                methodology_rulesets: req.engine_versions,
-                max_concurrent_leases: Some(max_concurrent),
-                allowed_task_types: eff_types,
-                review_type_filter: eff_review_filter,
-                difficulties: eff_difficulties,
-            },
-            ClaimFilterOptions {
-                primary_methodologies: primary_methods,
-                review_methodologies: review_methods,
-                allow_legacy_ruleset: req.allow_legacy_ruleset,
-            },
-        )
+        .claim_next_task_with_options(claim_params.clone(), filter_opts.clone())
         .await
     {
         Ok(c) => c,
@@ -1540,14 +1526,10 @@ async fn v1_claim(
     };
 
     let Some(claimed) = claimed else {
-        // B-ARCH-2: Report open units matching caller's requested kinds/methods & eligibility.
+        // B-ARCH-2 + F052: Report open units matching ALL caller filters, ruleset & independence checks.
         let open_units = state
             .desk
-            .count_open_tasks_filtered(
-                tok.as_deref(),
-                open_methods_filter.as_ref(),
-                open_types_filter.as_ref(),
-            )
+            .count_open_tasks_matching_claim(&claim_params, &filter_opts)
             .await;
         let mut h = protocol_headers(Some("no-store"));
         h.insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
@@ -1856,6 +1838,9 @@ async fn v1_submit(
     if let Err(e) = require_protocol_version(&headers, &base_url) {
         return protocol_error_response(e);
     }
+    if let Err(e) = crate::router::require_current_cli(&headers) {
+        return protocol_error_response(e);
+    }
     let tok = extract_protocol_token(&headers);
     let rate_ip = state.rate_key_ip(&state.extract_client_ip(&headers, peer));
     if let Err(e) =
@@ -1914,63 +1899,21 @@ async fn v1_submit(
     }
 
     let raw_outcome = body.outcome.trim().to_ascii_lowercase();
-    let mut art = body.artifact.as_object().cloned().unwrap_or_default();
+    let art = body.artifact.as_object().cloned().unwrap_or_default();
     if let Some(ref sha) = top_sha {
-        if let Some(inner) = art
-            .get("artifact_sha256")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-        {
-            if inner != *sha {
-                return protocol_error_response(HubError::with_code(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "artifact_sha256_mismatch",
-                    "Top-level artifact_sha256 does not match artifact.artifact_sha256.",
-                ));
-            }
+        // DOCD-NEW-N4: Top-level artifact_sha256 MUST equal canonical_body_sha (no expected_sha256-only bypass!).
+        if *sha != canonical_body_sha {
+            return protocol_error_response(HubError::with_code(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "artifact_sha256_mismatch",
+                "artifact_sha256 does not match the canonical SHA-256 digest of the submitted artifact.",
+            ));
         }
-        // Hub-enforced digest check (M-N6): top-level artifact_sha256 must match either the
-        // canonical SHA-256 of the submitted artifact JSON OR the lease's pinned source digest
-        // (except on verification disputes/refutations where reporting a changed source digest is valid).
-        let is_dispute_ver = matches!(raw_outcome.as_str(), "verification" | "refutation");
-        if !is_dispute_ver && *sha != canonical_body_sha {
-            let lease_expected_sha = {
-                let r = state.desk.db.read().await;
-                r.query_opt(
-                    "SELECT payload_json FROM tasks WHERE lease_id = ? LIMIT 1",
-                    &[DbValue::from(lease_id.as_str())],
-                )
-                .await
-                .ok()
-                .flatten()
-                .and_then(|row| row.get_opt_str("payload_json"))
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| {
-                    v.get("expected_sha256")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
-                })
-            };
-            let matches_pinned = lease_expected_sha.as_deref() == Some(sha.as_str());
-            if !matches_pinned {
-                return protocol_error_response(HubError::with_code(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "artifact_sha256_mismatch",
-                    "artifact_sha256 must match either the canonical SHA-256 of the submitted artifact body or the unit's pinned expected_sha256.",
-                ));
-            }
-        }
-        art.insert("artifact_sha256".to_string(), json!(sha));
     }
 
     let mut submit_payload = Map::new();
     submit_payload.insert("lease_id".into(), json!(lease_id));
     submit_payload.insert("submission_sha256".into(), json!(canonical_body_sha));
-    if let Some(ref sha) = top_sha {
-        submit_payload.insert("artifact_sha256".into(), json!(sha));
-    }
     if let Some(w) = art.get("whisper") {
         submit_payload.insert("whisper".into(), w.clone());
     }
@@ -1981,18 +1924,7 @@ async fn v1_submit(
         );
     }
 
-    let attach_top_sha = |v: &mut Value| {
-        if let (Some(ref sha), Some(obj)) = (&top_sha, v.as_object_mut()) {
-            let empty_inner = obj
-                .get("artifact_sha256")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_none_or(str::is_empty);
-            if empty_inner {
-                obj.insert("artifact_sha256".to_string(), json!(sha));
-            }
-        }
-    };
+    let attach_top_sha = |_v: &mut Value| {};
 
     match raw_outcome.as_str() {
         "discovery" | "source_discovery" => {

@@ -155,6 +155,7 @@ pub const CONDITIONAL_NA_FIELDS: &[&str] = &[
     "gov_email_domain",
     "rti_link",
     "pio_faa_disclosure",
+    "hindi_english_bilingual",
 ];
 
 pub const VALID_CHECK_STATES: &[&str] =
@@ -293,6 +294,19 @@ pub fn is_rti_sec24_exempt(domain: &str) -> bool {
         return false;
     }
     RTI_SEC24_EXEMPT_BASE_DOMAINS
+        .iter()
+        .any(|&base| host == base || host.ends_with(&format!(".{base}")))
+}
+
+/// Return true if `domain` belongs to a State, UT, municipal, or judiciary namespace
+/// excluded from the Union-only Official Languages Act 1963 bilingual mandate.
+pub fn is_non_union_domain(domain: &str) -> bool {
+    let trimmed = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = trimmed.strip_prefix("www.").unwrap_or(&trimmed);
+    if host.is_empty() {
+        return false;
+    }
+    NON_UNION_SUFFIXES
         .iter()
         .any(|&base| host == base || host.ends_with(&format!(".{base}")))
 }
@@ -594,6 +608,7 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
     }
 
     let rti_exempt = is_rti_sec24_exempt(&domain);
+    let non_union = is_non_union_domain(&domain);
     for (key, val) in checks {
         let state = val.as_str().unwrap_or("");
         if state == "unassessable" {
@@ -611,6 +626,11 @@ fn validate_observation_row(row: &Map<String, Value>) -> Result<(), String> {
             if matches!(key.as_str(), "rti_link" | "pio_faa_disclosure") && !rti_exempt {
                 return Err(
                     "RTI checks may only be not_applicable for Section 24 exempt hosts".to_string(),
+                );
+            }
+            if key == "hindi_english_bilingual" && !non_union {
+                return Err(
+                    "hindi_english_bilingual may only be not_applicable for non-Union State/UT/municipal/judiciary portals".to_string(),
                 );
             }
             if key == "gov_email_domain" && email_state == "observed" {
@@ -786,5 +806,31 @@ mod tests {
             "checks": unass_checks,
         });
         assert!(validate_website_report(&unass).is_ok());
+    }
+
+    #[test]
+    fn f017_hindi_english_bilingual_na_restricted_to_non_union_domains() {
+        assert!(is_non_union_domain("maharashtra.gov.in"));
+        assert!(is_non_union_domain("www.sub.kerala.gov.in."));
+        assert!(is_non_union_domain("ecourts.gov.in"));
+        assert!(!is_non_union_domain("union.nic.in"));
+        assert!(!is_non_union_domain("meity.gov.in"));
+
+        let mut state_row = valid_observed_row("maharashtra.gov.in");
+        state_row
+            .get_mut("checks")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("hindi_english_bilingual".into(), json!("not_applicable"));
+        assert!(validate_website_report(&Value::Object(state_row)).is_ok());
+
+        let mut union_row = valid_observed_row("meity.gov.in");
+        union_row
+            .get_mut("checks")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("hindi_english_bilingual".into(), json!("not_applicable"));
+        let err = validate_website_report(&Value::Object(union_row)).unwrap_err();
+        assert!(err.contains("hindi_english_bilingual"));
     }
 }

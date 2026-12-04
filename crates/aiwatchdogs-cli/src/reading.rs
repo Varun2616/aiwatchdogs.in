@@ -204,14 +204,102 @@ fn format_untrusted_metadata_block(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReadingPagesOutput {
+    pub pages: BTreeMap<usize, String>,
+    pub total_records: usize,
+    pub included_records: usize,
+    pub omitted_records: usize,
+    pub truncated: bool,
+}
+
+fn scope_pages_strict(
+    all_pages: &BTreeMap<usize, String>,
+    table_pages: Option<&[usize]>,
+    target_pages: Option<&[usize]>,
+) -> Result<BTreeMap<usize, String>, String> {
+    if let Some(tp) = target_pages {
+        if !tp.is_empty() {
+            if tp.contains(&0) {
+                return Err(
+                    "Requested target_pages contains invalid page 0 (pages are 1-based)."
+                        .to_string(),
+                );
+            }
+            let wanted: BTreeSet<usize> = tp.iter().copied().collect();
+            let missing: Vec<usize> = wanted
+                .iter()
+                .copied()
+                .filter(|p| !all_pages.contains_key(p))
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "Requested target_pages {missing:?} missing from extracted document pages ({} available).",
+                    all_pages.len()
+                ));
+            }
+            let scoped: BTreeMap<usize, String> = all_pages
+                .iter()
+                .filter(|(p, _)| wanted.contains(p))
+                .map(|(&p, t)| (p, t.clone()))
+                .collect();
+            return Ok(scoped);
+        }
+    }
+
+    if let Some(tp) = table_pages {
+        if !tp.is_empty() {
+            if tp.len() == 2 && tp[0] >= 1 && tp[0] <= tp[1] {
+                let (start_p, end_p) = (tp[0], tp[1]);
+                let missing: Vec<usize> = (start_p..=end_p)
+                    .filter(|p| !all_pages.contains_key(p))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(format!(
+                        "Requested table_pages [{start_p}, {end_p}] missing page(s) {missing:?} from extracted document pages ({} available).",
+                        all_pages.len()
+                    ));
+                }
+                let scoped: BTreeMap<usize, String> = all_pages
+                    .iter()
+                    .filter(|(&p, _)| p >= start_p && p <= end_p)
+                    .map(|(&p, t)| (p, t.clone()))
+                    .collect();
+                return Ok(scoped);
+            }
+            return Err(format!(
+                "Invalid table_pages range {tp:?}; expected [start_page, end_page] with 1 <= start <= end."
+            ));
+        }
+    }
+
+    Ok(all_pages.clone())
+}
+
 /// Build an ordered `{page_no: text}` map from PDF loader records, scoped to `target_pages` or `table_pages`.
+///
+/// Requires each record to carry a string `raw_text` field or `source_format == "pdf"` (never
+/// treating non-PDF structured rows with a numeric `page` column as blank PDF pages), and fails
+/// closed with `Err` if any requested `target_pages` or `table_pages` are missing.
 pub fn extract_pdf_pages_for_reading(
     records: &[Map<String, Value>],
     table_pages: Option<&[usize]>,
     target_pages: Option<&[usize]>,
-) -> BTreeMap<usize, String> {
+) -> Result<BTreeMap<usize, String>, String> {
     let mut all_pages: BTreeMap<usize, String> = BTreeMap::new();
     for rec in records {
+        let src_fmt = rec
+            .get("source_format")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let is_non_pdf_format = src_fmt
+            .as_deref()
+            .is_some_and(|f| !f.is_empty() && f != "pdf");
+        let has_raw_text = rec.get("raw_text").and_then(Value::as_str).is_some();
+        let is_pdf_format = src_fmt.as_deref() == Some("pdf");
+        if is_non_pdf_format || (!has_raw_text && !is_pdf_format) {
+            continue;
+        }
         let pno = rec
             .get("page")
             .and_then(Value::as_u64)
@@ -229,54 +317,46 @@ pub fn extract_pdf_pages_for_reading(
         }
     }
 
-    if let Some(tp) = target_pages {
-        let wanted: BTreeSet<usize> = tp.iter().copied().filter(|&p| p >= 1).collect();
-        if !wanted.is_empty() {
-            let scoped: BTreeMap<usize, String> = all_pages
-                .iter()
-                .filter(|(p, _)| wanted.contains(p))
-                .map(|(&p, t)| (p, t.clone()))
-                .collect();
-            if !scoped.is_empty() {
-                return scoped;
-            }
+    if all_pages.is_empty() {
+        if records.is_empty()
+            && (target_pages.is_some_and(|tp| !tp.is_empty())
+                || table_pages.is_some_and(|tp| !tp.is_empty()))
+        {
+            return scope_pages_strict(&all_pages, table_pages, target_pages);
         }
+        return Ok(BTreeMap::new());
     }
 
-    if let Some(tp) = table_pages {
-        if tp.len() == 2 && tp[0] >= 1 && tp[0] <= tp[1] {
-            let (start_p, end_p) = (tp[0], tp[1]);
-            let scoped: BTreeMap<usize, String> = all_pages
-                .iter()
-                .filter(|(&p, _)| p >= start_p && p <= end_p)
-                .map(|(&p, t)| (p, t.clone()))
-                .collect();
-            if !scoped.is_empty() {
-                return scoped;
-            }
-        }
-    }
-
-    all_pages
+    scope_pages_strict(&all_pages, table_pages, target_pages)
 }
 
 /// Shared PDF + structured-record (CSV/JSON/HTML) to numbered reading pages converter.
 ///
 /// Used identically by `read-claim`, `swarm-claim`, and autonomous R1 extraction so
-/// structured non-PDF datasets always materialize readable pages instead of empty bundles.
+/// structured non-PDF datasets always materialize readable pages with explicit truncation metadata.
 pub fn extract_records_to_reading_pages(
     records: &[Map<String, Value>],
     table_pages: Option<&[usize]>,
     target_pages: Option<&[usize]>,
     max_records: usize,
     rows_per_page: usize,
-) -> BTreeMap<usize, String> {
-    let page_texts = extract_pdf_pages_for_reading(records, table_pages, target_pages);
+) -> Result<ReadingPagesOutput, String> {
+    let page_texts = extract_pdf_pages_for_reading(records, table_pages, target_pages)?;
     if !page_texts.is_empty() || records.is_empty() {
-        return page_texts;
+        let included = page_texts.len();
+        return Ok(ReadingPagesOutput {
+            pages: page_texts,
+            total_records: records.len(),
+            included_records: included,
+            omitted_records: 0,
+            truncated: false,
+        });
     }
 
-    let limit = max_records.max(1).min(records.len());
+    let total_records = records.len();
+    let limit = max_records.max(1).min(total_records);
+    let omitted_records = total_records.saturating_sub(limit);
+    let truncated = omitted_records > 0;
     let chunk_size = rows_per_page.max(1);
     let mut pages = BTreeMap::new();
     for (idx, chunk) in records[..limit].chunks(chunk_size).enumerate() {
@@ -293,7 +373,14 @@ pub fn extract_records_to_reading_pages(
             .collect();
         pages.insert(page_no, lines.join("\n"));
     }
-    pages
+    let scoped = scope_pages_strict(&pages, table_pages, target_pages)?;
+    Ok(ReadingPagesOutput {
+        pages: scoped,
+        total_records,
+        included_records: limit,
+        omitted_records,
+        truncated,
+    })
 }
 
 fn clean_hex64(raw: &str) -> String {
@@ -803,6 +890,7 @@ where
         }
 
         let mut reconciled = false;
+        let mut parse_or_body_err: Option<String> = None;
         let call_res = call_llm_provider_with_usage(
             provider_cfg,
             &system_prompt,
@@ -837,8 +925,8 @@ where
                 }
                 text_opt
             }
-            Err(err @ ProviderError::Transient { .. }) => {
-                if err.was_billed_http_200() && is_paid_provider(provider_cfg) {
+            Err(err @ (ProviderError::Transient { .. } | ProviderError::Timeout(_))) => {
+                if err.was_potentially_billed() && is_paid_provider(provider_cfg) {
                     let fallback_cost =
                         calculate_actual_cost_usd(provider_cfg, None, None, true, None, est_cost);
                     let _ = budget_tracker.reconcile_call(
@@ -859,8 +947,25 @@ where
                 }
                 return Err(ReadingError::Transient(err));
             }
+            Err(
+                err @ (ProviderError::HttpStatus { .. }
+                | ProviderError::MissingApiKey(_)
+                | ProviderError::InvalidEndpoint(_)
+                | ProviderError::UnknownProvider(_)),
+            ) => {
+                if reservation_id.is_some() {
+                    budget_tracker.reconcile_call(
+                        provider_cfg,
+                        reservation_id.as_deref(),
+                        est_cost,
+                        Some(0.0),
+                        false,
+                    );
+                }
+                return Err(ReadingError::ExtractionFailed(err.to_string()));
+            }
             Err(err) => {
-                if err.was_billed_http_200() && is_paid_provider(provider_cfg) {
+                if err.was_potentially_billed() && is_paid_provider(provider_cfg) {
                     let fallback_cost =
                         calculate_actual_cost_usd(provider_cfg, None, None, true, None, est_cost);
                     total_cost += budget_tracker.reconcile_call(
@@ -872,6 +977,7 @@ where
                     );
                     reconciled = true;
                 }
+                parse_or_body_err = Some(err.to_string());
                 None
             }
         };
@@ -887,9 +993,9 @@ where
         }
 
         let Some(text) = raw_text else {
-            prev_errors = Some(vec![
+            prev_errors = Some(vec![parse_or_body_err.unwrap_or_else(|| {
                 "Provider returned empty response or HTTP error.".to_string()
-            ]);
+            })]);
             continue;
         };
 
@@ -1017,8 +1123,9 @@ pub fn render_pdf_pages_to_pngs(
     let tmp_pdf = tmp_dir.path().join("source.pdf");
     fs::write(&tmp_pdf, pdf_bytes).map_err(|e| format!("Could not write temp PDF: {e}"))?;
 
+    let total_requested = unique_pages.len();
     let mut rendered = BTreeMap::new();
-    let mut last_err: Option<String> = None;
+    let mut errors: Vec<String> = Vec::new();
     for pno in unique_pages {
         let prefix = out_dir.join(format!("page-{pno:03}"));
         let status = Command::new("pdftoppm")
@@ -1040,14 +1147,14 @@ pub fn render_pdf_pages_to_pngs(
         let out = match status {
             Ok(o) => o,
             Err(e) => {
-                last_err = Some(format!("failed launching pdftoppm for page {pno}: {e}"));
+                errors.push(format!("page {pno}: failed launching pdftoppm: {e}"));
                 continue;
             }
         };
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            last_err = Some(format!(
-                "pdftoppm exited with {} for page {pno}{}",
+            errors.push(format!(
+                "page {pno}: pdftoppm exited with {}{}",
                 out.status,
                 if stderr.is_empty() {
                     String::new()
@@ -1058,8 +1165,8 @@ pub fn render_pdf_pages_to_pngs(
             continue;
         }
         let png_path = prefix.with_extension("png");
-        if let Ok(pmeta) = fs::symlink_metadata(&png_path) {
-            if !pmeta.file_type().is_symlink() && pmeta.file_type().is_file() {
+        match fs::symlink_metadata(&png_path) {
+            Ok(pmeta) if !pmeta.file_type().is_symlink() && pmeta.file_type().is_file() => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -1067,12 +1174,35 @@ pub fn render_pdf_pages_to_pngs(
                 }
                 rendered.insert(pno, png_path.to_string_lossy().to_string());
             }
+            Ok(_) => {
+                errors.push(format!(
+                    "page {pno}: rendered path {} is a symlink or non-regular file",
+                    png_path.display()
+                ));
+            }
+            Err(e) => {
+                errors.push(format!(
+                    "page {pno}: pdftoppm produced no PNG at {}: {e}",
+                    png_path.display()
+                ));
+            }
         }
     }
+    if !errors.is_empty() {
+        for path_str in rendered.values() {
+            let _ = fs::remove_file(path_str);
+        }
+        return Err(format!(
+            "Failed rendering {} of {} requested PDF page(s): {}",
+            errors.len(),
+            total_requested,
+            errors.join("; ")
+        ));
+    }
     if rendered.is_empty() {
-        return Err(last_err.unwrap_or_else(|| {
-            "pdftoppm produced no PNG output files for the requested PDF pages.".to_string()
-        }));
+        return Err(
+            "pdftoppm produced no PNG output files for the requested PDF pages.".to_string(),
+        );
     }
     Ok(rendered)
 }
@@ -1164,6 +1294,19 @@ pub fn build_coding_agent_reading_bundle(
     page_texts: &BTreeMap<usize, String>,
     sha256: &str,
     page_images: &BTreeMap<usize, String>,
+) -> Value {
+    build_coding_agent_reading_bundle_with_meta(lease, page_texts, sha256, page_images, None)
+}
+
+/// Create a self-contained JSON bundle for interactive coding-agent extraction, embedding
+/// structured-dataset truncation metadata (`truncated`, `total_records`, `included_records`,
+/// `omitted_records`) when supplied by [`extract_records_to_reading_pages`].
+pub fn build_coding_agent_reading_bundle_with_meta(
+    lease: &Value,
+    page_texts: &BTreeMap<usize, String>,
+    sha256: &str,
+    page_images: &BTreeMap<usize, String>,
+    pages_meta: Option<&ReadingPagesOutput>,
 ) -> Value {
     let empty_map = Map::new();
     let task = lease
@@ -1304,7 +1447,7 @@ pub fn build_coding_agent_reading_bundle(
         .map(|(k, v)| (k.to_string(), Value::String(v.clone())))
         .collect();
 
-    json!({
+    let mut bundle = json!({
         "lease_id": lease.get("lease_id").cloned().unwrap_or(Value::Null),
         "lease_expires_at": lease.get("lease_expires_at").cloned().unwrap_or(Value::Null),
         "task_id": task.get("id").cloned().unwrap_or(Value::Null),
@@ -1321,7 +1464,27 @@ pub fn build_coding_agent_reading_bundle(
         "extraction_template": Value::Object(extraction_template),
         "page_texts": Value::Object(page_texts_obj),
         "page_images": Value::Object(page_images_obj),
-    })
+    });
+    if let Some(meta) = pages_meta {
+        if let Some(obj) = bundle.as_object_mut() {
+            obj.insert("truncated".into(), json!(meta.truncated));
+            obj.insert("total_records".into(), json!(meta.total_records));
+            obj.insert("included_records".into(), json!(meta.included_records));
+            obj.insert("omitted_records".into(), json!(meta.omitted_records));
+            if meta.truncated {
+                obj.insert(
+                    "truncation_warning".into(),
+                    json!(format!(
+                        "Structured dataset was truncated to {} of {} records ({} records omitted).",
+                        meta.included_records, meta.total_records, meta.omitted_records
+                    )),
+                );
+            }
+        }
+    } else if let Some(obj) = bundle.as_object_mut() {
+        obj.insert("truncated".into(), json!(false));
+    }
+    bundle
 }
 
 /// Create a unified self-contained work bundle for coding agents across S1, R1, X1, and X1 peer-verify.
@@ -1332,6 +1495,28 @@ pub fn build_coding_agent_swarm_bundle(
     page_images: &BTreeMap<usize, String>,
     verified_readings: &[Value],
     finding_detail: Option<&Value>,
+) -> Value {
+    build_coding_agent_swarm_bundle_with_meta(
+        lease,
+        page_texts,
+        sha256,
+        page_images,
+        verified_readings,
+        finding_detail,
+        None,
+    )
+}
+
+/// Create a unified self-contained swarm work bundle, propagating `pages_meta` truncation metadata
+/// into `R1` document-reading bundles when provided.
+pub fn build_coding_agent_swarm_bundle_with_meta(
+    lease: &Value,
+    page_texts: &BTreeMap<usize, String>,
+    sha256: Option<&str>,
+    page_images: &BTreeMap<usize, String>,
+    verified_readings: &[Value],
+    finding_detail: Option<&Value>,
+    pages_meta: Option<&ReadingPagesOutput>,
 ) -> Value {
     let empty_map = Map::new();
     let task = lease
@@ -1502,7 +1687,13 @@ pub fn build_coding_agent_swarm_bundle(
         let eff_sha = sha256
             .or_else(|| payload.get("expected_sha256").and_then(Value::as_str))
             .unwrap_or("");
-        let rbundle = build_coding_agent_reading_bundle(lease, page_texts, eff_sha, page_images);
+        let rbundle = build_coding_agent_reading_bundle_with_meta(
+            lease,
+            page_texts,
+            eff_sha,
+            page_images,
+            pages_meta,
+        );
         let ext_tmpl = rbundle
             .get("extraction_template")
             .cloned()
@@ -1766,7 +1957,7 @@ mod tests {
             "id": "f-x1-001",
             "title": "Verified capital underspend in Demand 1",
             "secondary_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "engine_version": "3.0.0",
+            "engine_version": "3.1.0",
             "ruleset_version": "X1-v3"
         });
 
@@ -1909,6 +2100,314 @@ mod tests {
         assert!(
             snap.session_spent_usd > 0.0 && snap.calls_made == 1,
             "HTTP 200 outer JSON parse error during reading must bill fallback cost: {snap:?}"
+        );
+    }
+
+    fn build_minimal_single_page_pdf(text: &str) -> Vec<u8> {
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let stream_body = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
+        let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+        let obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+        let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n";
+        let obj4 = format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{stream_body}\nendstream\nendobj\n",
+            stream_body.len()
+        );
+        let obj5 = "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n";
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for obj in [obj1, obj2, obj3, obj4.as_str(), obj5] {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(obj.as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
+                .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn f092_extract_pdf_pages_fails_closed_when_requested_pages_missing() {
+        let records = vec![
+            serde_json::from_value::<Map<String, Value>>(
+                json!({"page": 1, "raw_text": "Page one"}),
+            )
+            .expect("map1"),
+            serde_json::from_value::<Map<String, Value>>(
+                json!({"page": 2, "raw_text": "Page two"}),
+            )
+            .expect("map2"),
+        ];
+
+        assert!(extract_pdf_pages_for_reading(&records, None, Some(&[99])).is_err());
+        assert!(extract_pdf_pages_for_reading(&records, None, Some(&[1, 99])).is_err());
+        assert!(extract_pdf_pages_for_reading(&records, Some(&[2, 5]), None).is_err());
+
+        let scoped_target =
+            extract_pdf_pages_for_reading(&records, None, Some(&[2])).expect("page 2 ok");
+        assert_eq!(scoped_target.len(), 1);
+        assert_eq!(scoped_target.get(&2).map(String::as_str), Some("Page two"));
+
+        let scoped_table =
+            extract_pdf_pages_for_reading(&records, Some(&[1, 2]), None).expect("table 1..=2 ok");
+        assert_eq!(scoped_table.len(), 2);
+    }
+
+    #[test]
+    fn f093_extract_records_and_bundle_emit_truncation_metadata() {
+        let records: Vec<Map<String, Value>> = (1..=12)
+            .map(|i| {
+                let mut m = Map::new();
+                m.insert("scheme".into(), json!(format!("Scheme {i}")));
+                m.insert("amount".into(), json!(i * 10));
+                m
+            })
+            .collect();
+
+        let out = extract_records_to_reading_pages(&records, None, None, 5, 2)
+            .expect("extract truncated");
+        assert!(out.truncated);
+        assert_eq!(out.total_records, 12);
+        assert_eq!(out.included_records, 5);
+        assert_eq!(out.omitted_records, 7);
+        assert_eq!(out.pages.len(), 3);
+
+        let lease = json!({
+            "lease_id": "lse-f093",
+            "task": {
+                "id": "tsk-f093",
+                "mission_slug": "test-slug",
+                "title": "Read table",
+                "instructions": "Extract rows",
+                "payload": {"retrieval_url": "https://data.gov.in/table.json"}
+            }
+        });
+        let bundle = build_coding_agent_reading_bundle_with_meta(
+            &lease,
+            &out.pages,
+            &"a".repeat(64),
+            &BTreeMap::new(),
+            Some(&out),
+        );
+        assert_eq!(bundle["truncated"], json!(true));
+        assert_eq!(bundle["total_records"], json!(12));
+        assert_eq!(bundle["included_records"], json!(5));
+        assert_eq!(bundle["omitted_records"], json!(7));
+        assert!(bundle["truncation_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("5 of 12") && w.contains("7 records omitted")));
+
+        let full = extract_records_to_reading_pages(&records, None, None, 20, 5)
+            .expect("extract non-truncated");
+        assert!(!full.truncated);
+        assert_eq!(full.total_records, 12);
+        assert_eq!(full.omitted_records, 0);
+    }
+
+    #[test]
+    fn f094_structured_json_with_numeric_page_column_serializes_as_rows() {
+        let records = vec![
+            serde_json::from_value::<Map<String, Value>>(
+                json!({"page": 1, "scheme": "Health", "amount": 50}),
+            )
+            .expect("r1"),
+            serde_json::from_value::<Map<String, Value>>(
+                json!({"page": 1, "scheme": "Water", "amount": 75}),
+            )
+            .expect("r2"),
+        ];
+
+        let pdf_only = extract_pdf_pages_for_reading(&records, None, None).expect("pdf check");
+        assert!(
+            pdf_only.is_empty(),
+            "structured rows with numeric page column and no raw_text must not be treated as PDF pages"
+        );
+
+        let out = extract_records_to_reading_pages(&records, None, None, 200, 25)
+            .expect("structured rows");
+        let p1 = out.pages.get(&1).expect("page 1");
+        assert!(p1.contains("Health") && p1.contains("Water"));
+        assert!(!out.truncated);
+        assert_eq!(out.total_records, 2);
+    }
+
+    #[tokio::test]
+    async fn f031_run_llm_budget_extraction_reserves_gemini_thinking_budget() {
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            post(move || {
+                let h = Arc::clone(&hits_srv);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (axum::http::StatusCode::OK, "{}")
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = ProviderInfo {
+            provider: "gemini".to_string(),
+            model: "gemini-2.5-flash".to_string(),
+            label: "Gemini 2.5 Flash".to_string(),
+            available: true,
+            is_local: true, // permits loopback HTTP in unit test while keeping zero_cost = false
+            zero_cost: false,
+            base_url: Some(format!("http://{addr}/v1beta")),
+            api_key_env: None,
+            detected_models: vec!["gemini-2.5-flash".to_string()],
+        };
+        // 8192 output tokens alone cost ~$0.0205, whereas with +2048 thinking tokens (10240)
+        // it costs >= $0.0256, so a $0.022 cap MUST block BEFORE dispatching!
+        let tracker = BudgetTracker::new(0.022, Some(0.022), true, None, None).expect("tracker");
+        let mut pages = BTreeMap::new();
+        pages.insert(1usize, "Demand No. 1 Total 100.00".to_string());
+        let task = json!({
+            "id": "tsk-f031",
+            "title": "Read Demand 1",
+            "payload": {"context": {"reading": {"document_type": "union_budget_sbe"}}}
+        });
+
+        let res = run_llm_budget_extraction(
+            &task,
+            &pages,
+            &"a".repeat(64),
+            &cfg,
+            &tracker,
+            1,
+            Duration::from_secs(5),
+            None,
+            || false,
+        )
+        .await;
+        srv.abort();
+
+        assert!(
+            matches!(res, Err(ReadingError::BudgetExhausted(_))),
+            "F031: $0.022 budget must reject Gemini 2.5 Flash reading due to 2048 thinking tokens, got {res:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn f147_run_llm_budget_extraction_propagates_401_immediately() {
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let h = Arc::clone(&hits_srv);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":"bad_api_key"}"#,
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = ProviderInfo {
+            provider: "openai-compatible".to_string(),
+            model: "custom-paid-reader".to_string(),
+            label: "Mock Paid 401".to_string(),
+            available: true,
+            is_local: true,
+            zero_cost: false,
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_env: None,
+            detected_models: vec!["custom-paid-reader".to_string()],
+        };
+        let tracker = BudgetTracker::new(1.0, Some(1.0), true, None, None).expect("tracker");
+        let mut pages = BTreeMap::new();
+        pages.insert(1usize, "Demand No. 1 Total 100.00".to_string());
+        let task = json!({
+            "id": "tsk-f147",
+            "title": "Read Demand 1",
+            "payload": {"context": {"reading": {"document_type": "union_budget_sbe"}}}
+        });
+
+        let res = run_llm_budget_extraction(
+            &task,
+            &pages,
+            &"a".repeat(64),
+            &cfg,
+            &tracker,
+            3,
+            Duration::from_secs(5),
+            None,
+            || false,
+        )
+        .await;
+        srv.abort();
+
+        match res {
+            Err(ReadingError::ExtractionFailed(msg)) => {
+                assert!(
+                    msg.contains("401") && msg.contains("bad_api_key"),
+                    "F147: expected HTTP 401 + body snippet in error, got: {msg}"
+                );
+            }
+            other => panic!("expected ExtractionFailed with 401 details, got {other:?}"),
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "permanent 401 must stop immediately without wasting retries"
+        );
+        assert_eq!(tracker.snapshot().session_spent_usd, 0.0);
+    }
+
+    #[test]
+    fn f146_render_pdf_pages_to_pngs_fails_on_partial_page_failure() {
+        if !pdftoppm_available() {
+            return;
+        }
+        let tmp = TempDir::new().expect("tmp");
+        let pdf = build_minimal_single_page_pdf("Page 1 only");
+        let err = render_pdf_pages_to_pngs(&pdf, &[1, 99], tmp.path(), 150, 5)
+            .expect_err("partial failure on missing page 99 must return Err");
+        assert!(
+            err.contains("page 99") || err.contains("1 of 2"),
+            "unexpected F146 error message: {err}"
+        );
+        assert!(
+            !tmp.path().join("page-001.png").exists(),
+            "partial PNGs should be cleaned up on failure"
         );
     }
 }

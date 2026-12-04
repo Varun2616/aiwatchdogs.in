@@ -6,14 +6,17 @@ from __future__ import annotations
 import csv
 import io
 import os
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-import apply_corrections as mod
-
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import apply_corrections as mod
 
 
 class TestApplyCorrections(unittest.TestCase):
@@ -28,6 +31,7 @@ class TestApplyCorrections(unittest.TestCase):
     def test_all_14_revise_figures_update_title_and_canonical_ub1_keys(self) -> None:
         titles = mod.load_published_titles(HERE / "published.jsonl")
         evidence = mod.load_manifest_evidence(HERE / "manifest.jsonl")
+        v2_metrics_map = mod.load_manifest_v2_metrics(HERE / "manifest.jsonl")
         with (HERE / "financial_changes.csv").open("r", encoding="utf-8", newline="") as fh:
             rows = list(csv.DictReader(fh))
 
@@ -38,7 +42,15 @@ class TestApplyCorrections(unittest.TestCase):
             fid = row["finding_id"]
             orig_title = titles.get(fid)
             self.assertIsNotNone(orig_title, f"missing published title for {fid}")
-            payload = mod.build_payload(row, evidence.get(fid), "editorial-desk", orig_title)
+            v2_m = v2_metrics_map.get(fid)
+            self.assertIsNotNone(v2_m, f"missing manifest v2.metrics for {fid}")
+            payload = mod.build_payload(
+                row,
+                evidence.get(fid),
+                "editorial-desk",
+                orig_title,
+                v2_metrics=v2_m,
+            )
 
             # D-4: updated_title must be present and reflect v2 shortfall pct
             updated_title = str(payload.get("updated_title") or "")
@@ -46,26 +58,57 @@ class TestApplyCorrections(unittest.TestCase):
             self.assertIn(expected_pct, updated_title, f"title not updated for {fid}: {updated_title}")
             self.assertNotEqual(updated_title, orig_title, f"title unchanged for {fid}")
 
-            # A-U2: updated_anomaly_metrics must use canonical UB1 keys (never *_crore)
+            # A-U2 + F006: updated_anomaly_metrics must use canonical UB1 keys including rows_added and revised_cut
             metrics = payload.get("updated_anomaly_metrics")
             self.assertIsInstance(metrics, dict)
             assert isinstance(metrics, dict)
-            for canonical_key in ("budget_estimate", "revised_estimate", "actual", "unspent", "unspent_pct"):
+            for canonical_key in (
+                "budget_estimate",
+                "revised_estimate",
+                "actual",
+                "unspent",
+                "unspent_pct",
+                "rows_added",
+                "revised_cut",
+            ):
                 self.assertIn(canonical_key, metrics, f"missing {canonical_key} for {fid}")
             for bad_key in ("budget_estimate_crore", "revised_estimate_crore", "actual_crore", "unspent_crore"):
                 self.assertNotIn(bad_key, metrics, f"legacy key {bad_key} must not be sent for {fid}")
+
+            assert isinstance(v2_m, dict)
+            self.assertEqual(metrics["rows_added"], v2_m["rows_added"], f"rows_added mismatch for {fid}")
+            self.assertAlmostEqual(
+                float(metrics["revised_cut"]),  # type: ignore[arg-type]
+                round(float(row["v2_budget_estimate_crore"]) - float(row["v2_revised_estimate_crore"]), 2),
+                places=2,
+            )
 
             # Specific National Ganga Plan regression check from D-4
             if fid == "fnd-98d6040d5493":
                 self.assertIn("40.1% below the budget estimate", updated_title)
                 self.assertNotIn("51.9%", updated_title)
                 self.assertAlmostEqual(float(metrics["unspent"]), 1603.9, places=2)
+                self.assertEqual(metrics["rows_added"], 2)
+                self.assertAlmostEqual(float(metrics["revised_cut"]), 1600.0, places=2)
+
+            # Specific F006 regression check (fnd-0c026369196a: rows_added 2 -> 1, revised_cut 66.0 -> 57.0)
+            if fid == "fnd-0c026369196a":
+                self.assertEqual(metrics["rows_added"], 1)
+                self.assertAlmostEqual(float(metrics["revised_cut"]), 57.0, places=2)
 
     def test_finding_matches_payload_detects_stale_pre_fix_corrections(self) -> None:
         titles = mod.load_published_titles(HERE / "published.jsonl")
+        v2_metrics_map = mod.load_manifest_v2_metrics(HERE / "manifest.jsonl")
         with (HERE / "financial_changes.csv").open("r", encoding="utf-8", newline="") as fh:
-            ganga = next(r for r in csv.DictReader(fh) if r["finding_id"] == "fnd-98d6040d5493")
-        payload = mod.build_payload(ganga, None, "editorial-desk", titles["fnd-98d6040d5493"])
+            rows = list(csv.DictReader(fh))
+        ganga = next(r for r in rows if r["finding_id"] == "fnd-98d6040d5493")
+        payload = mod.build_payload(
+            ganga,
+            None,
+            "editorial-desk",
+            titles["fnd-98d6040d5493"],
+            v2_metrics=v2_metrics_map.get("fnd-98d6040d5493"),
+        )
 
         # Pre-fix finding has #47 marker in corrections, but still shows 51.9% title & old metrics -> MUST NOT skip!
         stale_live = {
@@ -95,6 +138,92 @@ class TestApplyCorrections(unittest.TestCase):
             "corrections": [{"summary": payload["summary"]}],
         }
         self.assertTrue(mod.finding_matches_payload(converged, payload))
+
+        # F006: Stale rows_added or revised_cut (even if headline 5 figures match) MUST NOT skip!
+        row_0c02 = next(r for r in rows if r["finding_id"] == "fnd-0c026369196a")
+        payload_0c02 = mod.build_payload(
+            row_0c02,
+            None,
+            "editorial-desk",
+            titles["fnd-0c026369196a"],
+            v2_metrics=v2_metrics_map.get("fnd-0c026369196a"),
+        )
+        stale_derived = {
+            "id": "fnd-0c026369196a",
+            "status": "corrected",
+            "title": payload_0c02["updated_title"],
+            "summary": payload_0c02["updated_summary"],
+            "monetary_exposure_inr": payload_0c02["updated_monetary_exposure_inr"],
+            "anomaly_metrics": {
+                **payload_0c02["updated_anomaly_metrics"],
+                "rows_added": 2,
+                "revised_cut": 66.0,
+            },
+            "rti_draft": {"status": "draft"},
+            "corrections": [{"summary": payload_0c02["summary"]}],
+        }
+        self.assertFalse(mod.finding_matches_payload(stale_derived, payload_0c02))
+        converged_0c02 = {
+            **stale_derived,
+            "anomaly_metrics": dict(payload_0c02["updated_anomaly_metrics"]),  # type: ignore[arg-type]
+        }
+        self.assertTrue(mod.finding_matches_payload(converged_0c02, payload_0c02))
+
+    def test_f045_malformed_numeric_cells_fail_fast(self) -> None:
+        with (HERE / "financial_changes.csv").open("r", encoding="utf-8", newline="") as fh:
+            ganga = next(r for r in csv.DictReader(fh) if r["finding_id"] == "fnd-98d6040d5493")
+
+        for bad_col, bad_val in (
+            ("v2_revised_estimate_crore", "not-a-number"),
+            ("v2_actual_crore", ""),
+            ("v2_gap_crore", "NaN"),
+            ("v2_budget_estimate_crore", "inf"),
+        ):
+            bad_row = dict(ganga)
+            bad_row[bad_col] = bad_val
+            with self.assertRaises(ValueError):
+                mod.build_payload(bad_row, None, "editorial-desk", "title")
+
+    def test_f121_dual_evidence_urls_in_payload_and_details(self) -> None:
+        evidence = mod.load_manifest_evidence(HERE / "manifest.jsonl")
+        titles = mod.load_published_titles(HERE / "published.jsonl")
+        with (HERE / "financial_changes.csv").open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+
+        two_url_count = 0
+        one_url_count = 0
+        for row in rows:
+            fid = row["finding_id"]
+            urls = evidence.get(fid, [])
+            self.assertGreaterEqual(len(urls), 1, f"missing evidence URLs for {fid}")
+            payload = mod.build_payload(row, urls, "editorial-desk", titles.get(fid))
+            self.assertEqual(payload["source_evidence_url"], urls[0])
+            self.assertEqual(payload["evidence_urls"], urls)
+            for u in urls:
+                self.assertIn(u, str(payload["details"]), f"details missing URL {u} for {fid}")
+            if len(urls) >= 2:
+                two_url_count += 1
+                self.assertEqual(payload["secondary_evidence_url"], urls[1])
+            else:
+                one_url_count += 1
+                self.assertIsNone(payload["secondary_evidence_url"])
+
+        self.assertEqual(two_url_count, 28)
+        self.assertEqual(one_url_count, 4)
+
+    def test_f124_unmatched_finding_id_fails_nonzero(self) -> None:
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        with redirect_stdout(buf_out), redirect_stderr(buf_err):
+            rc = mod.main([
+                "--finding-id",
+                "fnd-98d6040d5493",
+                "--finding-id",
+                "fnd-does-not-exist",
+            ])
+        self.assertEqual(rc, 1)
+        self.assertIn("fnd-does-not-exist", buf_err.getvalue())
+        self.assertEqual(buf_out.getvalue(), "")
 
     def test_destructive_guardrails_block_apply_without_opt_in(self) -> None:
         buf_err = io.StringIO()

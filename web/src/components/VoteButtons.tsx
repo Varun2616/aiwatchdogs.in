@@ -167,6 +167,11 @@ export function VoteButtons({ findingId, upvotes, downvotes, disabled = false }:
       >
         <ThumbsDown size={13} aria-hidden="true" />
       </button>
+      {error && (
+        <span className="vote-error" role="alert" aria-live="polite">
+          Vote not saved: {error}
+        </span>
+      )}
     </span>
   );
 }

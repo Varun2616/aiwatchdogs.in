@@ -10,6 +10,7 @@ const LABEL: Record<Status, string> = {
 };
 
 const RECHECK_MS = 60_000;
+const HEALTH_TIMEOUT_MS = 10_000;
 
 /**
  * Footer status line. Reads the hub's own `/health` endpoint (the same one
@@ -48,6 +49,11 @@ export function SystemStatus() {
       const controller = new AbortController();
       activeControllers.add(controller);
       const reqId = ++seq;
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, HEALTH_TIMEOUT_MS);
       try {
         const res = await fetch('/health', {
           headers: { Accept: 'application/json' },
@@ -59,12 +65,13 @@ export function SystemStatus() {
           setStatus(res.ok && body.status === 'ok' ? 'ok' : 'degraded');
         }
       } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') return;
+        if (err instanceof Error && err.name === 'AbortError' && !timedOut) return;
         if (!cancelled && reqId > appliedSeq) {
           appliedSeq = reqId;
           setStatus('unreachable');
         }
       } finally {
+        window.clearTimeout(timeoutId);
         activeControllers.delete(controller);
         if (!cancelled && reqId === seq) {
           scheduleNext();

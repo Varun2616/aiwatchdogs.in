@@ -268,7 +268,7 @@ async fn legacy_unsalted_token_authenticates_and_upgrades_on_reconnect() {
     let (st_v1_rel, v1_rel_body) = post_json(
         &app,
         &format!("/v1/desk/leases/{v1_lease_id}/release"),
-        json!({"reason": "out_of_time", "notes": "handing back for reconnect test"}),
+        json!({"reason": "interrupted", "notes": "handing back for reconnect test"}),
         &[("Authorization", &format!("Bearer {legacy_token}"))],
     )
     .await;

@@ -6,7 +6,7 @@
 
 use std::io::{Cursor, Read, Seek};
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use tar::Archive as TarArchive;
 use zip::ZipArchive;
 
@@ -204,7 +204,7 @@ pub fn decompress_gzip_bounded(
         None => max_decompressed_bytes,
     };
 
-    let decoder = GzDecoder::new(Cursor::new(raw_bytes));
+    let decoder = MultiGzDecoder::new(Cursor::new(raw_bytes));
     let mut limited = decoder.take((effective_limit as u64).saturating_add(1));
     let mut out = Vec::new();
     let mut buf = [0u8; CHUNK_SIZE];
@@ -581,5 +581,35 @@ mod tests {
         let err_bz2 =
             inspect_tar_members(b"BZh91AY&SY", 10, "bad.tar.bz2").expect_err("bz2 rejected");
         assert!(matches!(err_bz2, ConnectorError::Parse(_)));
+    }
+
+    #[test]
+    fn multimember_gzip_decompresses_all_members_and_enforces_caps_f036() {
+        let mut combined = gzip_compress(b"first_member\n");
+        combined.extend_from_slice(&gzip_compress(b"second_member_with_secret\n"));
+
+        let out = decompress_gzip_bounded(
+            &combined,
+            "multi.txt.gz",
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            DEFAULT_MAX_COMPRESSION_RATIO,
+            None,
+        )
+        .expect("must decompress all concatenated RFC 1952 members");
+        assert_eq!(out, b"first_member\nsecond_member_with_secret\n");
+
+        // Second member bomb exceeding byte limit or ratio limit must fail closed
+        let mut bomb = gzip_compress(b"clean header\n");
+        bomb.extend_from_slice(&gzip_compress(&vec![b'B'; 150_000]));
+        let err_size = decompress_gzip_bounded(&bomb, "bomb_multi.gz", 50_000, 1000.0, None)
+            .expect_err("member 2 exceeding byte cap must fail");
+        assert!(matches!(err_size, ConnectorError::SizeLimitExceeded(_)));
+
+        let err_ratio = decompress_gzip_bounded(&bomb, "bomb_ratio.gz", 1_000_000, 20.0, None)
+            .expect_err("member 2 exceeding ratio cap must fail");
+        assert!(matches!(
+            err_ratio,
+            ConnectorError::CompressionRatioExceeded(_)
+        ));
     }
 }

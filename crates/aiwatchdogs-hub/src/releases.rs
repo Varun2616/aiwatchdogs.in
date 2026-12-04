@@ -391,7 +391,9 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
     let mut current_tag = String::new();
     let mut title = String::new();
     let mut link = String::new();
-    let mut pub_date = String::new();
+    let mut rss_pub_date = String::new();
+    let mut atom_published = String::new();
+    let mut atom_updated = String::new();
     let mut items = Vec::new();
 
     loop {
@@ -402,7 +404,9 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                     in_item = true;
                     title.clear();
                     link.clear();
-                    pub_date.clear();
+                    rss_pub_date.clear();
+                    atom_published.clear();
+                    atom_updated.clear();
                 } else if in_item {
                     current_tag = name.clone();
                     if name == "link" && link.is_empty() {
@@ -429,7 +433,9 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 match current_tag.as_str() {
                     "title" => title.push_str(&txt),
                     "link" => link.push_str(&txt),
-                    "pubdate" | "published" | "updated" => pub_date.push_str(&txt),
+                    "pubdate" => rss_pub_date.push_str(&txt),
+                    "published" => atom_published.push_str(&txt),
+                    "updated" => atom_updated.push_str(&txt),
                     _ => {}
                 }
             }
@@ -446,7 +452,9 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 match current_tag.as_str() {
                     "title" => title.push_str(&txt),
                     "link" => link.push_str(&txt),
-                    "pubdate" | "published" | "updated" => pub_date.push_str(&txt),
+                    "pubdate" => rss_pub_date.push_str(&txt),
+                    "published" => atom_published.push_str(&txt),
+                    "updated" => atom_updated.push_str(&txt),
                     _ => {}
                 }
             }
@@ -455,7 +463,9 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                 match current_tag.as_str() {
                     "title" => title.push_str(&txt),
                     "link" => link.push_str(&txt),
-                    "pubdate" | "published" | "updated" => pub_date.push_str(&txt),
+                    "pubdate" => rss_pub_date.push_str(&txt),
+                    "published" => atom_published.push_str(&txt),
+                    "updated" => atom_updated.push_str(&txt),
                     _ => {}
                 }
             }
@@ -468,19 +478,22 @@ pub fn parse_rss(body: &[u8], feed: &ReleaseFeed) -> Result<Vec<ReleaseItem>, St
                         if let Some(url) = clean_link(&link, feed.url, feed) {
                             let category = classify(feed, &cleaned_title);
                             let id = ReleaseItem::compute_id(&url);
-                            let published_at = if pub_date.trim().is_empty() {
-                                None
-                            } else {
-                                chrono::DateTime::parse_from_rfc2822(pub_date.trim())
-                                    .or_else(|_| {
-                                        chrono::DateTime::parse_from_rfc3339(pub_date.trim())
-                                    })
+                            let published_at = [
+                                atom_published.trim(),
+                                rss_pub_date.trim(),
+                                atom_updated.trim(),
+                            ]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .find_map(|raw| {
+                                chrono::DateTime::parse_from_rfc2822(raw)
+                                    .or_else(|_| chrono::DateTime::parse_from_rfc3339(raw))
                                     .ok()
                                     .map(|dt| {
                                         dt.with_timezone(&chrono::Utc)
                                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                                     })
-                            };
+                            });
                             items.push(ReleaseItem {
                                 id,
                                 feed_id: feed.id.to_string(),
@@ -1352,26 +1365,47 @@ async fn send_or_retry_alerts_with_config(
         }
 
         let mut candidates: Vec<Candidate> = Vec::new();
-        let page_size: i64 = 200;
-        let max_pages: i64 = 10;
-        for page in 0..max_pages {
-            let rows = tx
-                .query_all(
+        let page_size: i64 = 500;
+        let max_pages: usize = 100;
+        let mut cursor: Option<(String, String)> = None;
+        for _ in 0..max_pages {
+            let rows = if let Some((ref seen_at, ref item_id)) = cursor {
+                tx.query_all(
                     "SELECT id, title, url, publisher, first_seen_at, \
                      discord_notified_at, telegram_notified_at, alert_delivery_json \
                      FROM release_items WHERE status = 'queued' \
                      AND ((? = 1 AND discord_notified_at IS NULL) OR (? = 1 AND telegram_notified_at IS NULL)) \
-                     ORDER BY first_seen_at ASC, id ASC LIMIT ? OFFSET ?",
+                     AND (first_seen_at > ? OR (first_seen_at = ? AND id > ?)) \
+                     ORDER BY first_seen_at ASC, id ASC LIMIT ?",
+                    &[
+                        DbValue::from(has_discord),
+                        DbValue::from(has_telegram),
+                        DbValue::from(seen_at.as_str()),
+                        DbValue::from(seen_at.as_str()),
+                        DbValue::from(item_id.as_str()),
+                        DbValue::Int(page_size),
+                    ],
+                )
+                .await?
+            } else {
+                tx.query_all(
+                    "SELECT id, title, url, publisher, first_seen_at, \
+                     discord_notified_at, telegram_notified_at, alert_delivery_json \
+                     FROM release_items WHERE status = 'queued' \
+                     AND ((? = 1 AND discord_notified_at IS NULL) OR (? = 1 AND telegram_notified_at IS NULL)) \
+                     ORDER BY first_seen_at ASC, id ASC LIMIT ?",
                     &[
                         DbValue::from(has_discord),
                         DbValue::from(has_telegram),
                         DbValue::Int(page_size),
-                        DbValue::Int(page * page_size),
                     ],
                 )
-                .await?;
+                .await?
+            };
             let fetched = rows.len() as i64;
+            let mut next_cursor: Option<(String, String)> = None;
             for r in rows {
+                next_cursor = Some((r.get_str("first_seen_at"), r.get_str("id")));
                 let delivery =
                     loads_json(r.get_opt_str("alert_delivery_json").as_deref(), json!({}))
                         .as_object()
@@ -1427,9 +1461,10 @@ async fn send_or_retry_alerts_with_config(
                     });
                 }
             }
-            if fetched < page_size {
+            if fetched < page_size || next_cursor.is_none() {
                 break;
             }
+            cursor = next_cursor;
         }
 
         // Fair per-channel prioritization: fresh items (0 attempts) first, then fewest attempts,
@@ -2427,5 +2462,153 @@ mod tests {
             check_row.1, saved_ts,
             "committed timestamp must never change"
         );
+    }
+
+    #[test]
+    fn f128_parse_rss_prefers_atom_published_over_updated_and_keeps_valid_fallback() {
+        let feed = ReleaseFeed {
+            id: "test-atom",
+            name: "Test Atom",
+            publisher: "RBI",
+            url: "https://www.rbi.org.in/rss.xml",
+            kind: "atom",
+            category: "circular",
+            hosts: &["rbi.org.in"],
+            exclude_pattern: None,
+            requires_env: None,
+            classify_titles: false,
+        };
+        let xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Reserve Bank Notification on Sovereign Gold Bonds</title>
+    <link href="https://rbi.org.in/scripts/NotificationUser.aspx?Id=101" />
+    <published>2026-08-01T10:00:00Z</published>
+    <updated>2026-10-15T12:00:00Z</updated>
+  </entry>
+  <entry>
+    <title>Reserve Bank Circular Updated Date Only</title>
+    <link href="https://rbi.org.in/scripts/NotificationUser.aspx?Id=102" />
+    <published>not-a-valid-date</published>
+    <updated>2026-09-12T08:30:00Z</updated>
+  </entry>
+</feed>"#;
+        let items = parse_rss(xml, &feed).expect("parse atom");
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].published_at.as_deref(),
+            Some("2026-08-01T10:00:00Z"),
+            "F128: must use Atom <published> over <updated>"
+        );
+        assert_eq!(
+            items[1].published_at.as_deref(),
+            Some("2026-09-12T08:30:00Z"),
+            "F128: must fall back to valid <updated> if <published> is invalid"
+        );
+    }
+
+    #[tokio::test]
+    async fn f130_alert_delivery_cursor_reaches_past_first_500_rows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let db = Database::open_in_memory().await.expect("db");
+        let base_ts = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .expect("ts")
+            .with_timezone(&Utc);
+        let dead_json = json!({
+            "discord": {
+                "dead_letter": true,
+                "attempts": MAX_ALERT_ATTEMPTS,
+                "next_retry_at": "2099-01-01T00:00:00Z"
+            }
+        })
+        .to_string();
+
+        {
+            let mut tx = db.tx().await.expect("tx");
+            for i in 0..512 {
+                let ts = (base_ts + ChronoDuration::seconds(i))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let id = format!("rel-cursor-{i:04}");
+                let url = format!("https://cag.gov.in/en/audit-report/details/{}", 9000 + i);
+                if i < 510 {
+                    tx.execute(
+                        "INSERT INTO release_items \
+                         (id, feed_id, category, title, url, publisher, first_seen_at, status, alert_delivery_json) \
+                         VALUES (?, 'cag', 'audit', ?, ?, 'CAG', ?, 'queued', ?)",
+                        &[
+                            DbValue::from(id.as_str()),
+                            DbValue::from(format!("Dead-lettered Report {i:04}")),
+                            DbValue::from(url.as_str()),
+                            DbValue::from(ts.as_str()),
+                            DbValue::from(dead_json.as_str()),
+                        ],
+                    )
+                    .await
+                    .expect("insert dead row");
+                } else {
+                    tx.execute(
+                        "INSERT INTO release_items \
+                         (id, feed_id, category, title, url, publisher, first_seen_at, status) \
+                         VALUES (?, 'cag', 'audit', ?, ?, 'CAG', ?, 'queued')",
+                        &[
+                            DbValue::from(id.as_str()),
+                            DbValue::from(format!("Tail Eligible Report {i:04}")),
+                            DbValue::from(url.as_str()),
+                            DbValue::from(ts.as_str()),
+                        ],
+                    )
+                    .await
+                    .expect("insert eligible tail row");
+                }
+            }
+            tx.commit().await.expect("commit");
+        }
+
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let delivered_srv = delivered.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let delivered_req = delivered_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    delivered_req.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let cfg = AlertDeliveryConfig {
+            discord_url: Some(format!("http://{addr}/webhook")),
+            telegram_url: None,
+            telegram_chat_id: None,
+            telegram_secret: None,
+            require_https: false,
+            allow_private: true,
+            batch_limit_per_channel: 5,
+            backoff_base_secs: 60,
+            now: base_ts + ChronoDuration::hours(1),
+        };
+        let res = send_or_retry_alerts_with_config(&db, &cfg)
+            .await
+            .expect("send alerts");
+        assert_eq!(
+            res["discord_sent"],
+            json!(2),
+            "F130: cursor pagination must scan past 500 dead-lettered rows to send tail items: {res}"
+        );
+        assert_eq!(delivered.load(Ordering::SeqCst), 2);
+        srv.abort();
     }
 }

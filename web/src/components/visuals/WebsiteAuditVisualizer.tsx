@@ -5,11 +5,13 @@ import {
   RotateCcw,
   Search,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { api } from '../../api/client';
 import { TASK_TAGS, WEBSITE_OUTCOME_TAGS, WORK_TYPE_TAGS } from '../../lib/tags';
 import type {
   MissionItem,
   ProjectVisualSummary,
+  VisualWebsiteAudit,
   VisualWebsiteCheckpoint,
   VisualWebsiteMatrixItem,
   VisualWebsiteSection,
@@ -107,8 +109,59 @@ export function WebsiteAuditVisualizer({
   const [matrixQuery, setMatrixQuery] = useState('');
   const [showAllW1, setShowAllW1] = useState(false);
   const [showAllMatrix, setShowAllMatrix] = useState(false);
+  const [fetchedMatrix, setFetchedMatrix] = useState<{
+    endpoint: string;
+    matrix_summary?: VisualWebsiteAudit['matrix_summary'];
+    sections?: VisualWebsiteSection[];
+    matrix?: VisualWebsiteMatrixItem[];
+  } | null>(null);
+  const [matrixLoading, setMatrixLoading] = useState(false);
+  const [matrixError, setMatrixError] = useState<string | null>(null);
+  const [matrixRetryTick, setMatrixRetryTick] = useState(0);
 
   const web = visualSummary?.website_audit;
+  const inlineMatrixItems = useMemo(
+    () => safeArr<VisualWebsiteMatrixItem>(web?.matrix),
+    [web?.matrix],
+  );
+  const matrixEndpoint = safeInternalPath(web?.matrix_endpoint);
+
+  useEffect(() => {
+    if (inlineMatrixItems.length > 0 || !matrixEndpoint) return;
+    const controller = new AbortController();
+    let cancelled = false;
+    setMatrixLoading(true);
+    setMatrixError(null);
+    api
+      .getWebsiteMatrix(matrixEndpoint, { signal: controller.signal })
+      .then((res) => {
+        if (cancelled || controller.signal.aborted) return;
+        setFetchedMatrix({
+          endpoint: matrixEndpoint,
+          matrix_summary: res.matrix_summary,
+          sections: res.sections,
+          matrix: res.matrix,
+        });
+      })
+      .catch((err) => {
+        if (cancelled || controller.signal.aborted) return;
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setMatrixError(err instanceof Error ? err.message : 'Unable to load conformity matrix');
+      })
+      .finally(() => {
+        if (!cancelled && !controller.signal.aborted) {
+          setMatrixLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [inlineMatrixItems.length, matrixEndpoint, matrixRetryTick]);
+
+  const activeFetchedMatrix =
+    fetchedMatrix && fetchedMatrix.endpoint === matrixEndpoint ? fetchedMatrix : null;
+
   const batchesDone = web?.batches_done ?? mission.completed_tasks ?? 0;
   const batchesTotal = web?.batches_total ?? mission.total_tasks ?? 1000;
   const hostsObserved = web?.hosts_observed ?? 0;
@@ -117,9 +170,15 @@ export function WebsiteAuditVisualizer({
   const totalDirectoryHosts = web?.total_directory_hosts ?? 0;
   const hasObservations = batchesDone > 0 && hostsTotal > 0;
 
-  const matrixSummary = web?.matrix_summary;
-  const sections = useMemo(() => safeArr<VisualWebsiteSection>(web?.sections), [web?.sections]);
-  const matrixItems = useMemo(() => safeArr<VisualWebsiteMatrixItem>(web?.matrix), [web?.matrix]);
+  const matrixSummary = web?.matrix_summary ?? activeFetchedMatrix?.matrix_summary;
+  const sections = useMemo(() => {
+    const inlineSecs = safeArr<VisualWebsiteSection>(web?.sections);
+    return inlineSecs.length > 0 ? inlineSecs : safeArr<VisualWebsiteSection>(activeFetchedMatrix?.sections);
+  }, [web?.sections, activeFetchedMatrix?.sections]);
+  const matrixItems = useMemo(
+    () => (inlineMatrixItems.length > 0 ? inlineMatrixItems : safeArr<VisualWebsiteMatrixItem>(activeFetchedMatrix?.matrix)),
+    [inlineMatrixItems, activeFetchedMatrix?.matrix],
+  );
   const hasRichMatrix = Boolean(matrixSummary && matrixItems.length > 0);
 
   const foundTag = WEBSITE_OUTCOME_TAGS.found;
@@ -776,6 +835,24 @@ export function WebsiteAuditVisualizer({
       </div>
 
       {/* PANEL C: EXHAUSTIVE SEARCHABLE & EXPANDABLE CONFORMITY MATRIX */}
+      {matrixItems.length === 0 && matrixEndpoint && matrixLoading ? (
+        <div className="state-banner" role="status" aria-live="polite" style={{ marginTop: 14 }}>
+          Loading 159-checkpoint conformity matrix…
+        </div>
+      ) : matrixItems.length === 0 && matrixEndpoint && matrixError ? (
+        <div className="state-banner" role="alert" style={{ marginTop: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+            <span>Could not load conformity matrix: {matrixError}</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              onClick={() => setMatrixRetryTick((n) => n + 1)}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      ) : null}
       {matrixItems.length > 0 ? (
         <div className="pv-chart-card pv-matrix-explorer" aria-label="Exhaustive conformity matrix explorer">
           <div className="pv-matrix-head">
@@ -969,9 +1046,9 @@ export function WebsiteAuditVisualizer({
                           <dt>Verification coverage</dt>
                           <dd>
                             <span>{covLabel}</span>
-                            {item.w1_check_keys.length > 0 ? (
+                            {safeArr<string>(item.w1_check_keys).length > 0 ? (
                               <span className="pv-matrix-keys">
-                                {item.w1_check_keys.map((k) => (
+                                {safeArr<string>(item.w1_check_keys).map((k) => (
                                   <code key={k} className="tag-mono">
                                     {k}
                                   </code>

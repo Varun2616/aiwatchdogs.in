@@ -27,6 +27,7 @@ services:
       AIWATCHDOGS_WEB_DIST: /app/web/dist
       AIWATCHDOGS_HOST: 0.0.0.0
       AIWATCHDOGS_PORT: 8000
+      AIWATCHDOGS_READ_ONLY: ${AIWATCHDOGS_READ_ONLY:-0}
       RUST_LOG: ${RUST_LOG:-info,aiwatchdogs_hub=info,sqlx=warn}
       # Leave AIWATCHDOGS_PUBLIC_URL empty by default so Hub respects Caddy's Host header
       # (e.g., https://aiwatchdogs.in) instead of hardcoding http://localhost:8000 in prod.

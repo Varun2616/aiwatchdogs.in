@@ -47,8 +47,8 @@ def validate_hub_url(hub_url: str, allow_insecure_http: bool = False) -> str:
     return hub_url.strip().rstrip("/")
 
 
-def load_manifest_evidence(manifest_path: Path) -> dict[str, str]:
-    evidence: dict[str, str] = {}
+def load_manifest_evidence(manifest_path: Path) -> dict[str, list[str]]:
+    evidence: dict[str, list[str]] = {}
     if not manifest_path.exists():
         return evidence
     with manifest_path.open("r", encoding="utf-8") as fh:
@@ -62,8 +62,61 @@ def load_manifest_evidence(manifest_path: Path) -> dict[str, str]:
                 continue
             urls = rec.get("source_urls") or {}
             if isinstance(urls, dict) and urls:
-                evidence[fid] = next(iter(urls.values()))
+                cleaned: list[str] = []
+                for raw_url in urls.values():
+                    if isinstance(raw_url, str):
+                        u = raw_url.strip()
+                        if u and u not in cleaned:
+                            cleaned.append(u)
+                if cleaned:
+                    evidence[str(fid)] = cleaned
     return evidence
+
+
+def load_manifest_v2_metrics(manifest_path: Path) -> dict[str, dict[str, object]]:
+    metrics: dict[str, dict[str, object]] = {}
+    if not manifest_path.exists():
+        return metrics
+    with manifest_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            fid = rec.get("finding_id")
+            if not fid:
+                continue
+            v2 = rec.get("v2")
+            if isinstance(v2, dict) and isinstance(v2.get("metrics"), dict):
+                metrics[str(fid)] = dict(v2["metrics"])
+    return metrics
+
+
+def _normalize_evidence_urls(
+    evidence_url: str | list[str] | tuple[str, ...] | None,
+    evidence_urls: list[str] | None = None,
+) -> list[str]:
+    urls: list[str] = []
+    candidates: list[object] = []
+    if isinstance(evidence_url, (list, tuple)):
+        candidates.extend(evidence_url)
+    elif evidence_url is not None:
+        candidates.append(evidence_url)
+    if evidence_urls:
+        candidates.extend(evidence_urls)
+    for item in candidates:
+        if isinstance(item, str):
+            u = item.strip()
+            if u and u not in urls:
+                urls.append(u)
+    return urls
+
+
+def _parse_finite_float(raw: str, field_name: str, finding_id: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite {field_name} '{raw}' for finding {finding_id}")
+    return val
 
 
 def load_published_titles(published_path: Path) -> dict[str, str]:
@@ -98,15 +151,24 @@ def compute_revised_title(original_title: str | None, fy: str, line: str, v2_pct
 
 def build_payload(
     row: dict[str, str],
-    evidence_url: str | None,
+    evidence_url: str | list[str] | tuple[str, ...] | None,
     reviewer: str,
     original_title: str | None = None,
+    *,
+    v2_metrics: dict[str, object] | None = None,
+    evidence_urls: list[str] | None = None,
 ) -> dict[str, object]:
+    fid = (row.get("finding_id") or "").strip()
     action = (row.get("action") or "").strip()
     fy = (row.get("fiscal_year") or "").strip()
     line = (row.get("line") or "").strip()
     task_id = (row.get("task_id") or "").strip()
     reason = (row.get("reason") or "").strip()
+
+    urls = _normalize_evidence_urls(evidence_url, evidence_urls)
+    primary_url = urls[0] if urls else None
+    secondary_url = urls[1] if len(urls) > 1 else None
+    evidence_suffix = f" Evidence URLs: {', '.join(urls)}." if urls else ""
 
     pub_be = row.get("published_budget_estimate_crore", "").strip()
     pub_act = row.get("published_actual_crore", "").strip()
@@ -130,8 +192,11 @@ def build_payload(
                 f"Historical re-audit for task {task_id} under UB1-2026.11-v2 (PR #58 / PR #165) "
                 f"classified this comparison as unevaluable ({why}). "
                 f"Previously published v1 figure: gap Rs {pub_gap} crore ({pub_pct}%) on BE Rs {pub_be} crore."
+                f"{evidence_suffix}"
             ),
-            "source_evidence_url": evidence_url,
+            "source_evidence_url": primary_url,
+            "secondary_evidence_url": secondary_url,
+            "evidence_urls": urls,
             "reviewed_by": reviewer,
             "rti_editorial_notice": (
                 f"Do not file: retracted under {MARKER} because this comparison is unevaluable ({why})."
@@ -139,6 +204,8 @@ def build_payload(
         }
 
     if action == "below_threshold":
+        _parse_finite_float(v2_gap, "v2_gap_crore", fid)
+        _parse_finite_float(v2_pct, "v2_gap_pct", fid)
         return {
             "correction_type": "retraction",
             "new_status": "retracted",
@@ -152,8 +219,11 @@ def build_payload(
                 f"excluding book entries) yields BE Rs {v2_be} crore, RE Rs {v2_re} crore, "
                 f"actual Rs {v2_act} crore, gap Rs {v2_gap} crore ({v2_pct}%). "
                 f"Previously published v1 gap was Rs {pub_gap} crore ({pub_pct}%)."
+                f"{evidence_suffix}"
             ),
-            "source_evidence_url": evidence_url,
+            "source_evidence_url": primary_url,
+            "secondary_evidence_url": secondary_url,
+            "evidence_urls": urls,
             "reviewed_by": reviewer,
             "rti_editorial_notice": (
                 f"Do not file: under {MARKER} gross accounting, the shortfall ({v2_pct}%) is below the 10% threshold."
@@ -164,15 +234,35 @@ def build_payload(
         # Send canonical UB1 metric keys matching crates/aiwatchdogs-engines/src/union_budget.rs
         # and crates/aiwatchdogs-core/src/plain/ub1.rs (A-U2 / D-4). Hub merges these into the
         # existing anomaly_metrics object so line_key/link/unit/thresholds are preserved.
-        updated_metrics: dict[str, object] = {}
-        try:
-            updated_metrics["budget_estimate"] = float(v2_be)
-            updated_metrics["revised_estimate"] = float(v2_re)
-            updated_metrics["actual"] = float(v2_act)
-            updated_metrics["unspent"] = float(v2_gap)
-            updated_metrics["unspent_pct"] = float(v2_pct)
-        except ValueError:
-            pass
+        be_val = _parse_finite_float(v2_be, "v2_budget_estimate_crore", fid)
+        re_val = _parse_finite_float(v2_re, "v2_revised_estimate_crore", fid)
+        act_val = _parse_finite_float(v2_act, "v2_actual_crore", fid)
+        gap_val = _parse_finite_float(v2_gap, "v2_gap_crore", fid)
+        pct_val = _parse_finite_float(v2_pct, "v2_gap_pct", fid)
+
+        updated_metrics: dict[str, object] = {
+            "budget_estimate": be_val,
+            "revised_estimate": re_val,
+            "actual": act_val,
+            "unspent": gap_val,
+            "unspent_pct": pct_val,
+            "revised_cut": round(be_val - re_val, 2),
+        }
+        if isinstance(v2_metrics, dict):
+            if v2_metrics.get("rows_added") is not None:
+                raw_rows_added = v2_metrics["rows_added"]
+                if isinstance(raw_rows_added, bool) or not isinstance(raw_rows_added, (int, float)):
+                    raise ValueError(f"Invalid rows_added {raw_rows_added!r} for finding {fid}")
+                updated_metrics["rows_added"] = int(raw_rows_added)
+            if v2_metrics.get("revised_cut") is not None:
+                raw_rc = v2_metrics["revised_cut"]
+                if isinstance(raw_rc, bool) or not isinstance(raw_rc, (int, float)):
+                    raise ValueError(f"Invalid revised_cut {raw_rc!r} for finding {fid}")
+                rc_val = float(raw_rc)
+                if not math.isfinite(rc_val):
+                    raise ValueError(f"Non-finite revised_cut {raw_rc!r} for finding {fid}")
+                updated_metrics["revised_cut"] = rc_val
+
         updated_title = compute_revised_title(original_title, fy, line, v2_pct)
         payload: dict[str, object] = {
             "correction_type": "correction",
@@ -188,6 +278,7 @@ def build_payload(
                 f"BE Rs {pub_be} crore / actual Rs {pub_act} crore / shortfall Rs {pub_gap} crore ({pub_pct}%) "
                 f"to BE Rs {v2_be} crore / RE Rs {v2_re} crore / actual Rs {v2_act} crore / "
                 f"shortfall Rs {v2_gap} crore ({v2_pct}%)."
+                f"{evidence_suffix}"
             ),
             "updated_title": updated_title,
             "updated_summary": (
@@ -195,17 +286,17 @@ def build_payload(
                 f"BE Rs {v2_be} crore, RE Rs {v2_re} crore, Actual Rs {v2_act} crore — "
                 f"shortfall Rs {v2_gap} crore ({v2_pct}% below BE)."
             ),
-            "source_evidence_url": evidence_url,
+            "source_evidence_url": primary_url,
+            "secondary_evidence_url": secondary_url,
+            "evidence_urls": urls,
             "reviewed_by": reviewer,
             "rti_editorial_notice": (
                 f"Use {MARKER} gross figures (BE Rs {v2_be} crore, actual Rs {v2_act} crore, "
                 f"shortfall Rs {v2_gap} crore / {v2_pct}%) when citing this finding."
             ),
+            "updated_anomaly_metrics": updated_metrics,
+            "updated_monetary_exposure_inr": round(gap_val * 1e7, 2),
         }
-        if updated_metrics:
-            payload["updated_anomaly_metrics"] = updated_metrics
-            if "unspent" in updated_metrics:
-                payload["updated_monetary_exposure_inr"] = round(float(v2_gap) * 1e7, 2)
         return payload
 
     raise ValueError(f"Unsupported action '{action}' for finding {row.get('finding_id')}")
@@ -244,9 +335,14 @@ def finding_matches_payload(data: dict[str, object], expected_payload: dict[str,
             return False
         for k, exp_v in exp_metrics.items():
             cur_v = cur_metrics.get(k)
-            if isinstance(exp_v, (int, float)):
-                if not isinstance(cur_v, (int, float)) or not math.isclose(
-                    float(cur_v), float(exp_v), rel_tol=1e-6, abs_tol=1e-6
+            if isinstance(exp_v, bool):
+                if cur_v is not exp_v:
+                    return False
+            elif isinstance(exp_v, (int, float)):
+                if (
+                    isinstance(cur_v, bool)
+                    or not isinstance(cur_v, (int, float))
+                    or not math.isclose(float(cur_v), float(exp_v), rel_tol=1e-6, abs_tol=1e-6)
                 ):
                     return False
             elif cur_v != exp_v:
@@ -333,14 +429,26 @@ def main(argv: list[str] | None = None) -> int:
     here = Path(__file__).resolve().parent
     csv_path = here / "financial_changes.csv"
     evidence_map = load_manifest_evidence(here / "manifest.jsonl")
+    v2_metrics_map = load_manifest_v2_metrics(here / "manifest.jsonl")
     title_map = load_published_titles(here / "published.jsonl")
 
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
 
     selected_ids = {s.strip() for s in args.finding_id if s.strip()}
+    if args.finding_id and not selected_ids:
+        print("ERROR: --finding-id cannot be empty.", file=sys.stderr)
+        return 1
     if selected_ids:
         rows = [r for r in rows if (r.get("finding_id") or "").strip() in selected_ids]
+        matched_ids = {(r.get("finding_id") or "").strip() for r in rows}
+        unmatched_ids = sorted(selected_ids - matched_ids)
+        if unmatched_ids:
+            print(
+                f"ERROR: unmatched --finding-id value(s): {', '.join(unmatched_ids)}",
+                file=sys.stderr,
+            )
+            return 1
 
     if not rows:
         print("No matching rows in financial_changes.csv.", file=sys.stderr)
@@ -359,7 +467,17 @@ def main(argv: list[str] | None = None) -> int:
         if action not in ALLOWED_ACTIONS:
             print(f"ERROR: row {idx} ({fid}) has unsupported action '{action}'.", file=sys.stderr)
             return 2
-        payload = build_payload(row, evidence_map.get(fid), args.reviewed_by, title_map.get(fid))
+        try:
+            payload = build_payload(
+                row,
+                evidence_map.get(fid),
+                args.reviewed_by,
+                title_map.get(fid),
+                v2_metrics=v2_metrics_map.get(fid),
+            )
+        except ValueError as exc:
+            print(f"ERROR: row {idx} ({fid}) failed pre-validation: {exc}", file=sys.stderr)
+            return 2
         counts[action] += 1
         prepared.append((fid, action, payload))
 

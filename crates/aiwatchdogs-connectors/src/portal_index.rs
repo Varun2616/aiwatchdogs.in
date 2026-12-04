@@ -163,7 +163,10 @@ fn validate_config_tokens(
             "Portal doc_id_query_param must be a safe identifier token (got {param:?})."
         )));
     }
-    let query_pat = format!(r"[?&]{}=([A-Za-z0-9]{{6,64}})", regex::escape(param));
+    let query_pat = format!(
+        r"[?&]{}=([A-Za-z0-9]{{6,64}})(?:[&#]|$)",
+        regex::escape(param)
+    );
     let query_re = Regex::new(&query_pat)
         .map_err(|e| ConnectorError::Parse(format!("Invalid query regex: {e}")))?;
 
@@ -433,11 +436,11 @@ fn parse_portal_documents_unchecked_base(
         let Some(doc_id) = row_doc_id else {
             continue;
         };
-        if !seen_ids.insert(doc_id.clone()) {
-            continue;
-        }
         let title = cells.first().cloned().unwrap_or_default();
         if title.is_empty() {
+            continue;
+        }
+        if !seen_ids.insert(doc_id.clone()) {
             continue;
         }
         let published_on = cells.get(1).and_then(|c| parse_portal_date(c));
@@ -781,5 +784,39 @@ mod tests {
                 .await
                 .expect_err("non-HTML index must fail");
         assert!(matches!(err_ct, ConnectorError::Parse(_)));
+    }
+
+    #[test]
+    fn query_param_regex_rejects_oversized_or_delimited_ids_and_empty_row_does_not_poison_dedup_f148_f149(
+    ) {
+        let mut cfg = sample_state_a_config();
+        cfg.onclick_fn_name = None;
+
+        // F148: over-64 char, hyphenated, and dotted query param values must NOT prefix-truncate
+        let too_long = "A".repeat(65);
+        let html_bad_ids = format!(
+            r#"<table>
+                <tr><td><a href="includeWeb/fileViewer.jsp?dId=doc12345-v2">Hyphenated ID</a></td><td>2025-01-01</td></tr>
+                <tr><td><a href="includeWeb/fileViewer.jsp?dId=doc12345.pdf">Dotted ID</a></td><td>2025-01-01</td></tr>
+                <tr><td><a href="includeWeb/fileViewer.jsp?dId={too_long}">Oversized ID</a></td><td>2025-01-01</td></tr>
+                <tr><td><a href="includeWeb/fileViewer.jsp?dId=valid123#frag">Valid Hash ID</a></td><td>2025-01-01</td></tr>
+                <tr><td><a href="includeWeb/fileViewer.jsp?dId=valid456&extra=1">Valid Amp ID</a></td><td>2025-01-01</td></tr>
+            </table>"#
+        );
+        let docs = parse_portal_documents(&html_bad_ids, &cfg, None).expect("parse ok");
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].doc_id, "valid123");
+        assert_eq!(docs[1].doc_id, "valid456");
+
+        // F149: empty-title row or direct <a> under <tr> must NOT insert into seen_ids and suppress later valid row
+        let html_empty_first = r#"<table>
+            <tr><a href="includeWeb/fileViewer.jsp?dId=abc99999">Direct anchor outside td</a></tr>
+            <tr><td></td><td><a href="includeWeb/fileViewer.jsp?dId=abc99999">Link in second cell</a></td></tr>
+            <tr><td><a href="includeWeb/fileViewer.jsp?dId=abc99999">Valid Title 2025-26</a></td><td>01-04-2025</td><td>2025-26</td></tr>
+        </table>"#;
+        let docs2 = parse_portal_documents(html_empty_first, &cfg, None).expect("parse ok");
+        assert_eq!(docs2.len(), 1);
+        assert_eq!(docs2[0].doc_id, "abc99999");
+        assert_eq!(docs2[0].title, "Valid Title 2025-26");
     }
 }

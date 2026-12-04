@@ -4,7 +4,7 @@
 > **Did India's government exams happen on time and flawlessly — or get delayed, postponed, rescheduled, or cancelled after students sat them?**
 
 ## Objective
-Audit **1,000 SHA-256-pinned Indian government examination conduct records** across the **past 3 years (`2023-11-28` to `2026-11-28`, exam years 2023–2026)** spanning the **Union Government** (`347` tasks) and **all 36 States & Union Territories** (`586` State + `67` UT tasks across all 28 States and 8 UTs), covering **716 unique examinations**, **163 conducting authorities**, and **858 unique live-verified byte-stable official documents**. Every task verifies an official scheduled examination notice against its subsequent conduct or disruption record — failing closed as `unevaluable` whenever downloaded bytes fail SHA-256 verification or lack required verbatim word-boundary documentary tokens.
+Audit **886 SHA-256-pinned Indian government examination conduct records** across the **past 3 years (`2023-11-28` to `2026-11-28`, exam years 2023–2026)** spanning the **Union Government** (`344` tasks) and **all 36 States & Union Territories** (`494` State + `48` UT tasks across all 28 States and 8 UTs), covering **602 unique examinations**, **142 conducting authorities**, and **854 unique live-verified byte-stable official documents**. Every task verifies an official scheduled examination notice against its subsequent conduct or disruption record — failing closed as `unevaluable` whenever downloaded bytes fail SHA-256 verification or lack required verbatim word-boundary documentary tokens.
 
 ## Flagship Anchor Case (Task #1: `p9-union-ugc-net-june-2024-0001`)
 - **Examination:** UGC-NET (University Grants Commission National Eligibility Test) — June 2024 Cycle (OMR Pen & Paper -> Cancelled & Re-conducted in CBT)
@@ -15,33 +15,33 @@ Audit **1,000 SHA-256-pinned Indian government examination conduct records** acr
 - **Primary Record:** https://nta.ac.in/Download/Notice/Notice_20240618221029.pdf
 - **Secondary Record:** https://nta.ac.in/Download/Notice/Notice_20240628232223.pdf
 
-## 3-Year Audit Scorecard (`1000` Exams · Nov 2023 – Nov 2026 · All 28 States + 8 UTs + Union)
-- **Did Not Happen Flawlessly:** `738` (`73.8%`)
-- **Happened Flawlessly (Cleared Benchmark):** `262` (`26.2%`)
+## 3-Year Audit Scorecard (`886` Exams · Nov 2023 – Nov 2026 · All 28 States + 8 UTs + Union)
+- **Did Not Happen Flawlessly:** `624` (`70.4%`)
+- **Happened Flawlessly (Cleared Benchmark):** `262` (`29.6%`)
 - **Disruption Breakdown:**
   - `cancelled_after_conduct` (Took Exam, Then Cancelled): `10`
   - `postponed`: `32`
-  - `rescheduled`: `120`
-  - `delayed`: `478`
-  - `cancelled_before_conduct`: `35`
+  - `rescheduled`: `85`
+  - `delayed`: `398`
+  - `cancelled_before_conduct`: `36`
   - `partial_reexam_or_glitch` (Technical Glitch / Partial Re-Exam): `63`
   - `flawless_conduct` (Conducted Flawlessly — Cleared): `262`
-- **Jurisdiction Tier Split:** Union of India: `347` · States (28/28): `586` · Union Territories (8/8): `67`
+- **Jurisdiction Tier Split:** Union of India: `344` · States (28/28): `494` · Union Territories (8/8): `48`
 - **Year-over-Year Coverage (2023–2026):**
   - `2023`: `23` audited (`14` not flawless · `9` flawless · `0` took exam then cancelled)
-  - `2024`: `385` audited (`285` not flawless · `100` flawless · `1` took exam then cancelled)
-  - `2025`: `334` audited (`251` not flawless · `83` flawless · `5` took exam then cancelled)
-  - `2026`: `258` audited (`188` not flawless · `70` flawless · `4` took exam then cancelled)
-- **Deterministic Dry-Run (`as_of_date=2026-11-28`):** `738` leads · `262` cleared · `0` unevaluable (across all `1000` tasks)
-- **Verified Byte-Stable Source Domains (858 unique pinned URLs across 28 official domains):**
+  - `2024`: `350` audited (`250` not flawless · `100` flawless · `1` took exam then cancelled)
+  - `2025`: `292` audited (`209` not flawless · `83` flawless · `5` took exam then cancelled)
+  - `2026`: `221` audited (`151` not flawless · `70` flawless · `4` took exam then cancelled)
+- **Deterministic Dry-Run (`as_of_date=2026-11-28`):** `624` leads · `262` cleared · `0` unevaluable (across all `886` tasks)
+- **Verified Byte-Stable Source Domains (854 unique pinned URLs across 28 official domains):**
   - `ssc.gov.in`: `211` unique SHA-256-pinned documents
   - `nta.ac.in`: `121` unique SHA-256-pinned documents
-  - `sansad.in`: `80` unique SHA-256-pinned documents
+  - `sansad.in`: `77` unique SHA-256-pinned documents
   - `hpsc.gov.in`: `70` unique SHA-256-pinned documents
   - `www.tnpsc.gov.in`: `64` unique SHA-256-pinned documents
   - `hssc.gov.in`: `46` unique SHA-256-pinned documents
   - `nssb.nagaland.gov.in`: `34` unique SHA-256-pinned documents
-  - `www.ibps.in`: `33` unique SHA-256-pinned documents
+  - `www.ibps.in`: `32` unique SHA-256-pinned documents
   - `apssb.nic.in`: `27` unique SHA-256-pinned documents
   - `gpsc.goa.gov.in`: `22` unique SHA-256-pinned documents
   - `gpsc.gujarat.gov.in`: `19` unique SHA-256-pinned documents

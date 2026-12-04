@@ -9,6 +9,16 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
+fn parse_flexible_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "invalid boolean value '{other}' (expected true/false/1/0/yes/no/on/off)"
+        )),
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "aiwatchdogs-hub",
@@ -45,7 +55,14 @@ struct Cli {
     public_url: Option<String>,
 
     /// Start in strict read-only preview mode (blocks writes except read-only POST /mcp).
-    #[arg(long, env = "AIWATCHDOGS_READ_ONLY", default_value_t = false)]
+    #[arg(
+        long,
+        env = "AIWATCHDOGS_READ_ONLY",
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = parse_flexible_bool
+    )]
     read_only: bool,
 
     /// Skip syncing project manifests on startup.
@@ -166,4 +183,34 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!("AI Watchdogs India Hub stopped cleanly.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn f118_cli_read_only_parses_both_flag_and_explicit_values() {
+        let cli_default = Cli::try_parse_from(["aiwatchdogs-hub"]).expect("default parse");
+        assert!(!cli_default.read_only);
+
+        let cli_flag = Cli::try_parse_from(["aiwatchdogs-hub", "--read-only"]).expect("flag only");
+        assert!(cli_flag.read_only);
+
+        let cli_true = Cli::try_parse_from(["aiwatchdogs-hub", "--read-only=true"]).expect("true");
+        assert!(cli_true.read_only);
+
+        let cli_false =
+            Cli::try_parse_from(["aiwatchdogs-hub", "--read-only=false"]).expect("false");
+        assert!(!cli_false.read_only);
+
+        let cli_zero = Cli::try_parse_from(["aiwatchdogs-hub", "--read-only=0"]).expect("0");
+        assert!(!cli_zero.read_only);
+
+        let cli_one = Cli::try_parse_from(["aiwatchdogs-hub", "--read-only=1"]).expect("1");
+        assert!(cli_one.read_only);
+
+        assert!(Cli::try_parse_from(["aiwatchdogs-hub", "--read-only=maybe"]).is_err());
+    }
 }

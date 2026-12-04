@@ -331,7 +331,10 @@ pub fn map_protocol_release_reason(reason: &str) -> &'static str {
     match reason {
         "digest_mismatch" => "source_integrity_failed",
         "source_http_forbidden" | "source_403" => "source_unavailable",
-        "network_error" | "out_of_time" | "interrupted" => "out_of_time",
+        "network_error" => "network_error",
+        "out_of_time" => "out_of_time",
+        "interrupted" => "interrupted",
+        "budget_exhausted" => "budget_exhausted",
         "unevaluable_source" | "unreadable_source" => "invalid_unit",
         "policy_blocked" | "reading_verification_failed" => "policy_blocked",
         "ruleset_mismatch"
@@ -966,6 +969,20 @@ mod tests {
         );
         assert_eq!(map_protocol_release_reason("execution_error"), "other");
         assert_eq!(map_protocol_release_reason("totally_unknown"), "other");
+    }
+
+    #[test]
+    fn docd_new_n7_n9_preserves_network_timeout_interrupted_and_budget_reasons() {
+        assert_eq!(
+            map_protocol_release_reason("network_error"),
+            "network_error"
+        );
+        assert_eq!(map_protocol_release_reason("out_of_time"), "out_of_time");
+        assert_eq!(map_protocol_release_reason("interrupted"), "interrupted");
+        assert_eq!(
+            map_protocol_release_reason("budget_exhausted"),
+            "budget_exhausted"
+        );
     }
 
     #[test]

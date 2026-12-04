@@ -357,6 +357,7 @@ struct ExtractedRow {
     all_suppliers: Vec<String>,
     normalized_suppliers: Vec<String>,
     supplier_values_inr: HashMap<String, f64>,
+    consortium_split_assumed_equal: bool,
     awards: Vec<AwardEntry>,
     award_currency: String,
     estimate_currency: String,
@@ -843,14 +844,49 @@ fn is_inactive_award_status(status: &str) -> bool {
     )
 }
 
-type ExtractedAwards = (
-    Vec<AwardEntry>,
-    Vec<String>,
-    HashMap<String, f64>,
-    Option<f64>,
-    bool,
-    bool,
-);
+struct ExtractedAwards {
+    awards: Vec<AwardEntry>,
+    supplier_names: Vec<String>,
+    supplier_values_inr: HashMap<String, f64>,
+    resolved_award_inr: Option<f64>,
+    non_inr_seen: bool,
+    awards_filtered: bool,
+    consortium_split_assumed_equal: bool,
+}
+
+fn parse_supplier_explicit_amt_and_share(s_obj: &Map<String, Value>) -> (Option<f64>, Option<f64>) {
+    let mut amt = None;
+    for k in [
+        "award_amount_inr",
+        "amount_inr",
+        "value_inr",
+        "share_inr",
+        "share_amount_inr",
+        "supplier_value_inr",
+        "value/amount",
+    ] {
+        if let Some(v) = parse_float_opt(s_obj.get(k)).filter(|&x| x >= 0.0) {
+            amt = Some(v);
+            break;
+        }
+    }
+    if amt.is_none() {
+        if let Some(Value::Object(vobj)) = s_obj.get("value") {
+            let curr = normalize_currency(vobj.get("currency").or_else(|| s_obj.get("currency")));
+            if !is_non_inr_currency(&curr) {
+                amt = parse_float_opt(vobj.get("amount")).filter(|&x| x >= 0.0);
+            }
+        }
+    }
+    let mut share = None;
+    for k in ["share_pct", "share_percent", "percentage", "share"] {
+        if let Some(v) = parse_float_opt(s_obj.get(k)).filter(|&x| x >= 0.0) {
+            share = Some(v);
+            break;
+        }
+    }
+    (amt, share)
+}
 
 fn extract_award_entries_and_suppliers(
     rec: &Record,
@@ -865,6 +901,7 @@ fn extract_award_entries_and_suppliers(
     let mut seen_norm_suppliers: HashSet<String> = HashSet::new();
     let mut supplier_values_inr: HashMap<String, f64> = HashMap::new();
     let mut non_inr_seen = is_non_inr_currency(fallback_award_currency);
+    let mut consortium_split_assumed_equal = false;
 
     let mut add_supplier = |name: &str| -> String {
         let clean = clean_str(name, 200);
@@ -949,17 +986,22 @@ fn extract_award_entries_and_suppliers(
 
             let mut awd_supplier_names: Vec<String> = Vec::new();
             let mut awd_supplier_norms: Vec<String> = Vec::new();
+            let mut awd_supplier_meta: Vec<(String, Option<f64>, Option<f64>)> = Vec::new();
             if let Some(Value::Array(sup_list)) = awd.get("suppliers") {
                 for s_item in sup_list {
-                    let s_name = match s_item {
-                        Value::Object(sobj) => val_to_str(sobj.get("name")),
-                        other => val_to_str(Some(other)),
+                    let (s_name, s_amt, s_share) = match s_item {
+                        Value::Object(sobj) => {
+                            let (a, sh) = parse_supplier_explicit_amt_and_share(sobj);
+                            (val_to_str(sobj.get("name")), a, sh)
+                        }
+                        other => (val_to_str(Some(other)), None, None),
                     };
                     let snorm = add_supplier(&s_name);
                     if !snorm.is_empty() {
                         awd_supplier_names.push(clean_str(&s_name, 200));
                         if !awd_supplier_norms.contains(&snorm) {
-                            awd_supplier_norms.push(snorm);
+                            awd_supplier_norms.push(snorm.clone());
+                            awd_supplier_meta.push((snorm, s_amt, s_share));
                         }
                     }
                 }
@@ -971,7 +1013,8 @@ fn extract_award_entries_and_suppliers(
                 let snorm = add_supplier(s_name);
                 if !snorm.is_empty() {
                     awd_supplier_names.push(clean_str(s_name, 200));
-                    awd_supplier_norms.push(snorm);
+                    awd_supplier_norms.push(snorm.clone());
+                    awd_supplier_meta.push((snorm, None, None));
                 }
             }
 
@@ -979,10 +1022,39 @@ fn extract_award_entries_and_suppliers(
                 if ai > 0.0 {
                     inr_award_sum += ai;
                     has_inr_award_val = true;
-                    if !awd_supplier_norms.is_empty() {
-                        let per_sup = ai / (awd_supplier_norms.len() as f64);
-                        for snorm in &awd_supplier_norms {
-                            *supplier_values_inr.entry(snorm.clone()).or_insert(0.0) += per_sup;
+                    if awd_supplier_meta.len() == 1 {
+                        let (ref snorm, explicit_amt, _) = awd_supplier_meta[0];
+                        *supplier_values_inr.entry(snorm.clone()).or_insert(0.0) +=
+                            explicit_amt.unwrap_or(ai);
+                    } else if awd_supplier_meta.len() > 1 {
+                        let all_amts = awd_supplier_meta.iter().all(|(_, a, _)| a.is_some());
+                        let sum_amts: f64 =
+                            awd_supplier_meta.iter().filter_map(|(_, a, _)| *a).sum();
+                        let all_shares = awd_supplier_meta.iter().all(|(_, _, sh)| sh.is_some());
+                        let sum_shares: f64 =
+                            awd_supplier_meta.iter().filter_map(|(_, _, sh)| *sh).sum();
+                        let shares_valid = all_shares
+                            && ((sum_shares - 1.0).abs() <= 0.05
+                                || (sum_shares - 100.0).abs() <= 1.0);
+                        if all_amts && sum_amts > 0.0 {
+                            for (snorm, amt_opt, _) in &awd_supplier_meta {
+                                if let Some(sa) = amt_opt {
+                                    *supplier_values_inr.entry(snorm.clone()).or_insert(0.0) += *sa;
+                                }
+                            }
+                        } else if shares_valid && sum_shares > 0.0 {
+                            for (snorm, _, sh_opt) in &awd_supplier_meta {
+                                if let Some(sh) = sh_opt {
+                                    *supplier_values_inr.entry(snorm.clone()).or_insert(0.0) +=
+                                        ai * (*sh / sum_shares);
+                                }
+                            }
+                        } else {
+                            consortium_split_assumed_equal = true;
+                            let per_sup = ai / (awd_supplier_norms.len() as f64);
+                            for snorm in &awd_supplier_norms {
+                                *supplier_values_inr.entry(snorm.clone()).or_insert(0.0) += per_sup;
+                            }
                         }
                     }
                 }
@@ -1066,6 +1138,9 @@ fn extract_award_entries_and_suppliers(
 
     if let Some(ra) = resolved_award_inr {
         if ra > 0.0 && !supplier_names.is_empty() && supplier_values_inr.is_empty() {
+            if supplier_names.len() > 1 {
+                consortium_split_assumed_equal = true;
+            }
             let per_sup = ra / (supplier_names.len() as f64);
             for s_name in &supplier_names {
                 let snorm = normalize_entity_name(s_name);
@@ -1076,14 +1151,15 @@ fn extract_award_entries_and_suppliers(
         }
     }
 
-    (
-        awards_out,
+    ExtractedAwards {
+        awards: awards_out,
         supplier_names,
         supplier_values_inr,
         resolved_award_inr,
         non_inr_seen,
         awards_filtered,
-    )
+        consortium_split_assumed_equal,
+    }
 }
 
 fn extract_row(
@@ -1193,14 +1269,15 @@ fn extract_row(
     let est_non_inr = is_non_inr_currency(&estimate_currency);
     let est_val = if est_non_inr { None } else { raw_est_val };
 
-    let (
-        awards_list,
-        all_suppliers,
+    let ExtractedAwards {
+        awards: awards_list,
+        supplier_names: all_suppliers,
         supplier_values_inr,
-        award_val,
-        award_non_inr,
+        resolved_award_inr: award_val,
+        non_inr_seen: award_non_inr,
         awards_filtered,
-    ) = extract_award_entries_and_suppliers(
+        consortium_split_assumed_equal,
+    } = extract_award_entries_and_suppliers(
         rec,
         &winner_name,
         raw_award_val,
@@ -1341,6 +1418,7 @@ fn extract_row(
         all_suppliers,
         normalized_suppliers,
         supplier_values_inr,
+        consortium_split_assumed_equal,
         awards: awards_list,
         award_currency,
         estimate_currency,
@@ -1475,6 +1553,8 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
     let mut merged_awards = primary.awards.clone();
     let mut merged_supplier_vals = primary.supplier_values_inr.clone();
     let mut merged_lot_sigs = primary.lot_signatures.clone();
+    let mut merged_split_assumed =
+        primary.consortium_split_assumed_equal || secondary.consortium_split_assumed_equal;
 
     let award_val: Option<f64> = if same_shard {
         let sec_sig = secondary.lot_signatures.iter().next().cloned();
@@ -1515,6 +1595,9 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
                 merged_supplier_vals = secondary.supplier_values_inr.clone();
             } else if let Some(pa) = primary.award_value_inr {
                 if primary.normalized_winner.is_empty() && !secondary.normalized_winner.is_empty() {
+                    if secondary.normalized_suppliers.len() > 1 {
+                        merged_split_assumed = true;
+                    }
                     let denom = secondary.normalized_suppliers.len().max(1) as f64;
                     for sn in &secondary.normalized_suppliers {
                         *merged_supplier_vals.entry(sn.clone()).or_insert(0.0) += pa / denom;
@@ -1652,6 +1735,7 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
         all_suppliers: merged_suppliers,
         normalized_suppliers: norm_suppliers,
         supplier_values_inr: merged_supplier_vals,
+        consortium_split_assumed_equal: merged_split_assumed,
         awards: merged_awards,
         award_currency: if !primary.award_currency.is_empty() {
             primary.award_currency.clone()
@@ -1756,20 +1840,17 @@ fn compute_consecutive_streak(stream_rows: &[&ExtractedRow], winner_key: &str) -
     if winner_key.is_empty() || stream_rows.is_empty() {
         return 0;
     }
-    let far_future = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap_or(NaiveDate::MAX);
-    let mut ordered = stream_rows.to_vec();
+    let mut ordered: Vec<&ExtractedRow> = stream_rows
+        .iter()
+        .copied()
+        .filter(|r| r.award_date.is_some())
+        .collect();
+    if ordered.is_empty() {
+        return 0;
+    }
     ordered.sort_by(|a, b| {
-        let da = a
-            .award_date
-            .or(a.publish_date)
-            .or(a.close_date)
-            .unwrap_or(far_future);
-        let db = b
-            .award_date
-            .or(b.publish_date)
-            .or(b.close_date)
-            .unwrap_or(far_future);
-        da.cmp(&db)
+        a.award_date
+            .cmp(&b.award_date)
             .then_with(|| a.row_index.cmp(&b.row_index))
             .then_with(|| a.dedup_key.cmp(&b.dedup_key))
     });
@@ -2927,9 +3008,17 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         String::new()
     };
 
+    let consortium_split_assumed_equal = target.consortium_split_assumed_equal
+        || winner_rows.iter().any(|r| r.consortium_split_assumed_equal);
+    let consortium_disclosure = if consortium_split_assumed_equal {
+        " Per-supplier shares were not reported on at least one multi-supplier award in scope, so award value attribution assumes equal consortium splitting (consortium_split_assumed_equal=true)."
+    } else {
+        ""
+    };
+
     let safe_proc_method = neutralize_external_text(resolved_proc_method);
     let summary = format!(
-        "Public procurement observation on {safe_portal} ({resolved_jurisdiction}, {target_fy}) for {safe_authority}: tender '{safe_title}' (ref: {target_ref}, method: {safe_proc_method}, exemption: {exemption_status}) recorded {bid_phrase} and target {} of {} awarded to {winner_phrase}.{window_clause}{cohort_clause} Governing benchmark: {governing}.",
+        "Public procurement observation on {safe_portal} ({resolved_jurisdiction}, {target_fy}) for {safe_authority}: tender '{safe_title}' (ref: {target_ref}, method: {safe_proc_method}, exemption: {exemption_status}) recorded {bid_phrase} and target {} of {} awarded to {winner_phrase}.{window_clause}{cohort_clause}{consortium_disclosure} Governing benchmark: {governing}.",
         target.amount_type,
         format_inr_brief(target.value_inr)
     );
@@ -3150,6 +3239,10 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     metrics.insert(
         "winner_cohort_total_inr".into(),
         json!(winner_cohort_total_inr),
+    );
+    metrics.insert(
+        "consortium_split_assumed_equal".into(),
+        json!(consortium_split_assumed_equal),
     );
     metrics.insert(
         "winner_share_by_count_pct".into(),
@@ -3603,6 +3696,111 @@ mod tests {
         assert_eq!(
             out_lot.leads[0].monetary_exposure_inr, 3_000_000.0,
             "cancelled lot row must not be summed with replacement lot row"
+        );
+    }
+
+    #[test]
+    fn f068_compute_consecutive_streak_excludes_rows_missing_award_date() {
+        // 4 wins by Same Vendor across undated rows -> streak must be 0 when award_date is missing!
+        let undated_records = vec![
+            rec(
+                json!({"tender_id": "U-1", "buyer_name": "Dept S", "vendor_name": "Streak Vendor", "bid_count": 1, "award_value_inr": 1_000_000.0, "publish_date": "2024-01-01"}),
+            ),
+            rec(
+                json!({"tender_id": "U-2", "buyer_name": "Dept S", "vendor_name": "Streak Vendor", "bid_count": 3, "award_value_inr": 1_000_000.0, "publish_date": "2024-01-05"}),
+            ),
+            rec(
+                json!({"tender_id": "U-3", "buyer_name": "Dept S", "vendor_name": "Streak Vendor", "bid_count": 3, "award_value_inr": 1_000_000.0}),
+            ),
+            rec(
+                json!({"tender_id": "U-4", "buyer_name": "Dept S", "vendor_name": "Other Vendor", "bid_count": 3, "award_value_inr": 1_000_000.0, "award_date": "2024-02-01"}),
+            ),
+        ];
+        let ctx = base_ctx(json!({
+            "case_key": "f068-undated",
+            "audit_mode": "both",
+            "record_selector": {"match_field": "tender_id", "match_value": "U-1"}
+        }));
+        let out = run_p7(&undated_records, &ctx).expect("p7 f068");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("consecutive_win_streak"),
+            Some(&json!(0)),
+            "undated awards must NOT form a chronological win streak"
+        );
+    }
+
+    #[test]
+    fn f069_consortium_uses_explicit_shares_or_discloses_equal_split() {
+        // Case 1: Explicit per-supplier shares / amounts -> use explicit value, consortium_split_assumed_equal = false
+        let explicit_recs = vec![rec(json!({
+            "tender_id": "C-EXP-1",
+            "buyer_name": "Metro Rail",
+            "bid_count": 1,
+            "awards": [{
+                "id": "AW-1",
+                "status": "active",
+                "value": {"amount": 10_000_000.0, "currency": "INR"},
+                "suppliers": [
+                    {"name": "Lead JV Partner", "share_pct": 80.0},
+                    {"name": "Minor JV Partner", "share_pct": 20.0}
+                ]
+            }]
+        }))];
+        let ctx_exp = base_ctx(json!({
+            "case_key": "f069-explicit",
+            "audit_mode": "single_bidder",
+            "record_selector": {"match_field": "tender_id", "match_value": "C-EXP-1"}
+        }));
+        let out_exp = run_p7(&explicit_recs, &ctx_exp).expect("p7 f069 explicit");
+        assert_eq!(out_exp.leads.len(), 1);
+        let m_exp = &out_exp.leads[0].anomaly_metrics;
+        assert_eq!(
+            m_exp.get("winner_cohort_total_inr"),
+            Some(&json!(8_000_000.0))
+        );
+        assert_eq!(
+            m_exp.get("consortium_split_assumed_equal"),
+            Some(&json!(false))
+        );
+
+        // Case 2: Multi-supplier award without shares -> split equally AND disclose consortium_split_assumed_equal = true
+        let equal_recs = vec![rec(json!({
+            "tender_id": "C-EQ-1",
+            "buyer_name": "Highway Auth",
+            "bid_count": 1,
+            "awards": [{
+                "id": "AW-EQ",
+                "status": "active",
+                "value": {"amount": 10_000_000.0, "currency": "INR"},
+                "suppliers": [
+                    {"name": "JV One"},
+                    {"name": "JV Two"}
+                ]
+            }]
+        }))];
+        let ctx_eq = base_ctx(json!({
+            "case_key": "f069-equal",
+            "audit_mode": "single_bidder",
+            "record_selector": {"match_field": "tender_id", "match_value": "C-EQ-1"}
+        }));
+        let out_eq = run_p7(&equal_recs, &ctx_eq).expect("p7 f069 equal");
+        assert_eq!(out_eq.leads.len(), 1);
+        let m_eq = &out_eq.leads[0].anomaly_metrics;
+        assert_eq!(
+            m_eq.get("winner_cohort_total_inr"),
+            Some(&json!(5_000_000.0))
+        );
+        assert_eq!(
+            m_eq.get("consortium_split_assumed_equal"),
+            Some(&json!(true))
+        );
+        assert!(
+            out_eq.leads[0]
+                .summary
+                .contains("consortium_split_assumed_equal=true"),
+            "summary must disclose equal-split assumption: {}",
+            out_eq.leads[0].summary
         );
     }
 }

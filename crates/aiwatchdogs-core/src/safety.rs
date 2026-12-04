@@ -619,6 +619,39 @@ fn redaction_token_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\[REDACTED_[A-Z_]+\]").expect("valid redaction_token_re"))
 }
 
+fn parentage_residential_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // Person-context-anchored parentage (`S/o`, `D/o`, `W/o`) followed by a capitalized
+        // name and an optional trailing `R/o` or residential address clause. Never matches
+        // standalone `Village`, `Ward No.`, `Tehsil`, `Mohalla`, `R/o`, or `P.S.`.
+        let cue = r"\b(?:[SsDdWw]/[Oo])";
+        let sep = r"(?:\s*\.\s*|\s+)";
+        let name_word = r"[A-Z][A-Za-z.]*";
+        let name_lazy = format!(r"{name_word}(?:\s+{name_word}){{0,5}}?");
+        let name = format!(r"{name_word}(?:\s+{name_word}){{0,5}}");
+        let age_bridge = r"(?:\s*\((?i:late)\)|,\s*(?i:male\s+|female\s+)?(?i:aged)(?:\s+(?i:about))?\s+\d{1,3}(?:\s+(?i:years?))?)?";
+        let addr_kw = r"(?i:R/[Oo]|Village|Vill\.?|Mohalla|Ward(?:\s*No\.?)?|Tehsil|Taluk(?:a)?|P\.?S\.?|Police\s+Station|District|Distt?\.?|Street|Gali|House\s*No\.?|H\.?\s*No\.?|Post(?:\s+Office)?|P\.?O\.?)";
+        let cap_or_num = r"(?:[A-Z][A-Za-z0-9.\-/']*|\d+[A-Za-z0-9.\-/']*)";
+        let addr_part = format!(
+            r"{cap_or_num}(?:(?:\s+(?:and|of|in|at|near|No\.?))?\s+{cap_or_num}){{0,8}}"
+        );
+        let trailing_ro_required = format!(
+            r"{age_bridge}(?:,?\s*(?i:R/[Oo])(?:\s*\.\s*|\s+){addr_part}(?:,\s*{addr_part}){{0,8}}|,?\s*(?:(?i:of)\s+{addr_part},\s*|\s*(?i:of)\s+)?(?:{addr_kw})\b(?:\s*\.\s*|\s+){addr_part}(?:,\s*{addr_part}){{0,8}})"
+        );
+        let pat = format!(r"({cue}{sep}(?:{name_lazy}{trailing_ro_required}|{name}))");
+        Regex::new(&pat).expect("valid parentage_residential_re")
+    })
+}
+
+fn parentage_stop_boundary_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\s+(?:vs\.?|versus|v\.|thru|through)\b")
+            .expect("valid parentage_stop_boundary_re")
+    })
+}
+
 // ============================================================================
 // Lookaround-free boundary matching & UTF-8-safe normalized views
 // ============================================================================
@@ -1353,13 +1386,75 @@ fn is_whole_hex_digest(text: &str) -> bool {
         && text.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
+fn scrub_parentage_residential(text: &str, needs_view: bool) -> (String, bool) {
+    let collect_in = |view: &str| -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for m in parentage_residential_re().find_iter(view) {
+            let s = m.start();
+            let mut e = m.end();
+            if prev_char(view, s).is_some_and(|c| c == '/' || c.is_alphanumeric()) {
+                continue;
+            }
+            if slice_before_chars(view, s, 60).contains("://") {
+                continue;
+            }
+            if let Some(matched) = view.get(s..e) {
+                if let Some(stop) = parentage_stop_boundary_re().find(matched) {
+                    if stop.start() > 0 {
+                        e = s + stop.start();
+                    }
+                }
+            }
+            if s < e {
+                out.push((s, e));
+            }
+        }
+        out
+    };
+
+    if !needs_view {
+        let found = collect_in(text);
+        if found.is_empty() {
+            return (text.to_string(), false);
+        }
+        let spans: BTreeSet<(usize, usize)> = found.into_iter().collect();
+        return (
+            apply_span_replacements(text, &spans, "[REDACTED_ADDRESS]"),
+            true,
+        );
+    }
+
+    let views = build_normalized_views(text);
+    let mut spans = BTreeSet::new();
+    for (s, e) in collect_in(&views.keep.text) {
+        if let Some(mapped) = views.keep.map_span(s, e) {
+            spans.insert(mapped);
+        }
+    }
+    if let Some(dropped) = &views.dropped {
+        for (s, e) in collect_in(&dropped.text) {
+            if let Some(mapped) = dropped.map_span(s, e) {
+                spans.insert(mapped);
+            }
+        }
+    }
+    if spans.is_empty() {
+        return (text.to_string(), false);
+    }
+    (
+        apply_span_replacements(text, &spans, "[REDACTED_ADDRESS]"),
+        true,
+    )
+}
+
 fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
     if is_whole_hex_digest(text) {
         return (text.to_string(), Vec::new(), false);
     }
     let needs_view = needs_unicode_normalization_view(text);
     let (mut digit_count, mut has_zero, mut has_at) = count_effective_digits(text, needs_view);
-    if digit_count == 0 && !has_at {
+    let has_slash = text.contains('/');
+    if digit_count == 0 && !has_at && !has_slash {
         return (text.to_string(), Vec::new(), false);
     }
 
@@ -1893,6 +1988,15 @@ fn scrub_pii_once(text: &str) -> (String, Vec<String>, bool) {
 
         if phone_hit_0 || phone_hit_1 || phone_hit_std || phone_hit_2 || phone_hit_3 {
             record_redaction(&mut redactions, "phone");
+        }
+    }
+
+    // 8. Person-context-anchored residential parentage/address patterns (`S/o`, `D/o`, `W/o` + optional `R/o`)
+    if cleaned.contains('/') {
+        let (next, addr_hit) = scrub_parentage_residential(&cleaned, needs_view);
+        cleaned = next;
+        if addr_hit {
+            record_redaction(&mut redactions, "residential_address");
         }
     }
 
@@ -2660,7 +2764,7 @@ fn forbidden_term_patterns() -> &'static [(&'static str, Regex)] {
     })
 }
 
-fn ascii_alpha_words(view: &str) -> Vec<&str> {
+fn ascii_alpha_words_with_spans(view: &str) -> Vec<(usize, &str)> {
     let bytes = view.as_bytes();
     let mut words = Vec::new();
     let mut i = 0usize;
@@ -2671,7 +2775,7 @@ fn ascii_alpha_words(view: &str) -> Vec<&str> {
             while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                 i += 1;
             }
-            words.push(&view[start..i]);
+            words.push((start, &view[start..i]));
         } else {
             i += 1;
         }
@@ -2679,9 +2783,23 @@ fn ascii_alpha_words(view: &str) -> Vec<&str> {
     words
 }
 
+fn is_exempt_not_guilty(view: &str, guilty_start: usize) -> bool {
+    let prefix = &view[..guilty_start];
+    let trimmed = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '_');
+    if trimmed.len() == prefix.len() || trimmed.len() < 3 {
+        return false;
+    }
+    let not_start = trimmed.len() - 3;
+    if !trimmed[not_start..].eq_ignore_ascii_case("not") {
+        return false;
+    }
+    !prev_char(trimmed, not_start).is_some_and(|c| c.is_alphanumeric())
+}
+
 /// Scan `text` for prohibited BNS Sec 356 accusatory/defamatory stem families after
 /// NFKD normalization, `Mn`/`Cf`/`Cc` stripping, Cyrillic/Greek homoglyph mapping,
-/// intra-word punctuation collapse (`s.c.a.m`, `f-r-a-u-d`), and statutory title exemption.
+/// intra-word punctuation collapse (`s.c.a.m`, `f-r-a-u-d`), statutory title exemption,
+/// and exculpatory `"not guilty"` plea-recital exemption.
 pub fn scan_forbidden_terms(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
@@ -2689,13 +2807,23 @@ pub fn scan_forbidden_terms(text: &str) -> Vec<String> {
     let normalized = normalize_for_lint(text);
     let base_view = normalized.replace('_', " ");
     let collapsed_view = collapse_intraword_punct_splits(&normalized);
-    let base_words = ascii_alpha_words(&base_view);
-    let collapsed_words = ascii_alpha_words(&collapsed_view);
+    let base_words = ascii_alpha_words_with_spans(&base_view);
+    let collapsed_words = ascii_alpha_words_with_spans(&collapsed_view);
     forbidden_term_patterns()
         .iter()
-        .filter(|(_, re)| {
-            base_words.iter().any(|w| re.is_match(w))
-                || collapsed_words.iter().any(|w| re.is_match(w))
+        .filter(|(label, re)| {
+            let matches_view = |words: &[(usize, &str)], view: &str| {
+                words.iter().any(|&(s, w)| {
+                    if !re.is_match(w) {
+                        return false;
+                    }
+                    if *label == "guilty" && is_exempt_not_guilty(view, s) {
+                        return false;
+                    }
+                    true
+                })
+            };
+            matches_view(&base_words, &base_view) || matches_view(&collapsed_words, &collapsed_view)
         })
         .map(|(label, _)| (*label).to_string())
         .collect()
@@ -3209,8 +3337,18 @@ fn derive_domain_key(master_secret: &str, domain: &str) -> [u8; 32] {
     hmac_sha256_bytes(master_secret.as_bytes(), info.as_bytes())
 }
 
+fn is_placeholder_crypto_secret(val: &str) -> bool {
+    let low = val.trim().to_ascii_lowercase();
+    low.starts_with("replace-with-")
+        || low.contains("replace-with-64-hex-char-")
+        || matches!(
+            low.as_str(),
+            "changeme" | "change-me" | "placeholder" | "example-secret" | "your-secret-here"
+        )
+}
+
 /// Fail closed in production if `AIWATCHDOGS_TOKEN_PEPPER` or `AIWATCHDOGS_IP_HASH_SECRET`
-/// is missing or shorter than 16 characters.
+/// is missing, shorter than 16 characters, uses a `.env.example` placeholder, or repeats the same value.
 pub fn validate_production_crypto_secrets() -> Result<(), String> {
     validate_production_crypto_secrets_opts(false)
 }
@@ -3221,16 +3359,50 @@ pub fn validate_production_crypto_secrets_opts(strict: bool) -> Result<(), Strin
         return Ok(());
     }
     let mut problems = Vec::new();
-    for var_name in ["AIWATCHDOGS_TOKEN_PEPPER", "AIWATCHDOGS_IP_HASH_SECRET"] {
-        let val = env_trimmed(var_name);
+    let pepper = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
+    let ip_secret = env_trimmed("AIWATCHDOGS_IP_HASH_SECRET");
+    let vote_salt = env_trimmed("AIWATCHDOGS_VOTE_SALT");
+
+    for (var_name, val) in [
+        ("AIWATCHDOGS_TOKEN_PEPPER", &pepper),
+        ("AIWATCHDOGS_IP_HASH_SECRET", &ip_secret),
+    ] {
         if val.is_empty() {
             problems.push(format!("{var_name} is missing"));
         } else if val.len() < MIN_CRYPTO_SECRET_LENGTH {
             problems.push(format!(
                 "{var_name} must be at least {MIN_CRYPTO_SECRET_LENGTH} characters"
             ));
+        } else if is_placeholder_crypto_secret(val) {
+            problems.push(format!(
+                "{var_name} uses a placeholder template value and must be replaced with a real secret"
+            ));
         }
     }
+
+    if !vote_salt.is_empty() && is_placeholder_crypto_secret(&vote_salt) {
+        problems.push(
+            "AIWATCHDOGS_VOTE_SALT uses a placeholder template value and must be replaced with a real secret"
+                .to_string(),
+        );
+    }
+
+    if !pepper.is_empty() && !ip_secret.is_empty() && pepper == ip_secret {
+        problems.push(
+            "AIWATCHDOGS_TOKEN_PEPPER and AIWATCHDOGS_IP_HASH_SECRET must be distinct".to_string(),
+        );
+    }
+    if !vote_salt.is_empty() && !pepper.is_empty() && vote_salt == pepper {
+        problems.push(
+            "AIWATCHDOGS_VOTE_SALT and AIWATCHDOGS_TOKEN_PEPPER must be distinct".to_string(),
+        );
+    }
+    if !vote_salt.is_empty() && !ip_secret.is_empty() && vote_salt == ip_secret {
+        problems.push(
+            "AIWATCHDOGS_VOTE_SALT and AIWATCHDOGS_IP_HASH_SECRET must be distinct".to_string(),
+        );
+    }
+
     if !problems.is_empty() {
         return Err(format!(
             "Production cryptographic secret validation failed: {}.",
@@ -4115,5 +4287,140 @@ mod tests {
         // Markdown inline & SQL LIKE escape
         assert_eq!(sanitize_markdown_inline("a<b>c\nd", 50), "a&lt;b&gt;c d");
         assert_eq!(escape_like(r"100%_a\b"), r"100\%\_a\\b");
+    }
+
+    #[test]
+    fn f009_person_anchored_parentage_and_no_standalone_address_fp() {
+        // Person-context-anchored parentage/residential patterns detected even with zero digits and no '@'
+        let pii_cases = [
+            "The detenu, viz., Thennarasan, S/o.Ramachandiran, is directed to be set at liberty.",
+            "Akram S/O Maskeen Ali R/O Jojran Talab Tehsil and District Udhampur is directed to be released.",
+            "The petitioner-Hafeez Mohammad S/O Shareef Mohammad R/O Village Dubigali Tehsil Moungri District Udhampur, is directed to be released.",
+            "The detenu SR Athoi Chiru, S/o SR Angam Chiru of Chawangkining, Village Thonglang, be set at liberty.",
+            "Smt. Asha Devi W/o Suresh Verma, R/o Mohalla Sadar, Tehsil Huzur, Ward No. 4, P.S. Kotwali",
+            "Meera D/o Mohan Lal, R/o House No. 12, Gali No. 3",
+        ];
+        for raw in pii_cases {
+            assert!(contains_pii(raw), "expected PII on {raw:?}");
+            let (scrubbed, tags) = scrub_pii_with_tags(raw);
+            assert!(
+                tags.contains(&"residential_address".to_string()),
+                "expected residential_address tag on {raw:?}: {tags:?}"
+            );
+            assert!(
+                scrubbed.contains("[REDACTED_ADDRESS]"),
+                "expected [REDACTED_ADDRESS] in {scrubbed:?}"
+            );
+            assert_eq!(scrub_pii(&scrubbed), scrubbed, "not idempotent on {raw:?}");
+        }
+
+        // Preserve judicial operative phrase after address and confirm full address scrubbed (no R/O leak)
+        let scrubbed_judicial = scrub_pii(
+            "Akram S/O Maskeen Ali R/O Jojran Talab Tehsil and District Udhampur is directed to be released.",
+        );
+        assert!(
+            scrubbed_judicial.contains("is directed to be released"),
+            "must preserve judicial operative clause: {scrubbed_judicial}"
+        );
+        for leaked in ["Maskeen", "Jojran", "Udhampur", "/O", "R/O"] {
+            assert!(
+                !scrubbed_judicial.contains(leaked),
+                "must not leak {leaked:?} in {scrubbed_judicial:?}"
+            );
+        }
+
+        let scrubbed_dubigali = scrub_pii(
+            "The petitioner-Hafeez Mohammad S/O Shareef Mohammad R/O Village Dubigali Tehsil Moungri District Udhampur, is directed to be released.",
+        );
+        for leaked in ["Shareef", "Dubigali", "Moungri", "Udhampur", "/O", "R/O"] {
+            assert!(
+                !scrubbed_dubigali.contains(leaked),
+                "must not leak {leaked:?} in {scrubbed_dubigali:?}"
+            );
+        }
+        assert!(
+            scrubbed_dubigali.contains("is directed to be released"),
+            "must preserve judicial operative clause: {scrubbed_dubigali}"
+        );
+
+        // Standalone civic/public-record terms without person/parentage context MUST NOT match
+        let safe_public = [
+            "Construction of Village link road in Tehsil Sadar",
+            "Ward No. 6 water supply improvement tender",
+            "Mohalla sanitation grant for FY 2024-25",
+            "R/o Street from Municipal Council office to BDO office in Ward No. 3",
+            "Construction of RCC 3 Storied Police Station at Tingkhong P.S.",
+            "https://example.gov.in/S/o/public-tender-2025.pdf",
+        ];
+        for safe in safe_public {
+            assert!(!contains_pii(safe), "false positive PII on {safe:?}");
+            assert_eq!(scrub_pii(safe), safe, "over-scrubbed {safe:?}");
+        }
+    }
+
+    #[test]
+    fn f025_exempts_not_guilty_while_preserving_guilty_ban() {
+        assert!(scan_forbidden_terms("The accused pleaded not guilty to the charges.").is_empty());
+        assert!(scan_forbidden_terms("pleaded NOT-GUILTY and was tried").is_empty());
+        assert!(scan_forbidden_terms("pleaded not_guilty").is_empty());
+        assert!(lint_neutrality("Accused pleaded not guilty.").passed);
+
+        for bad in [
+            "Found guilty by the committee",
+            "Guilty of misconduct",
+            "knot guilty",
+            "not, guilty",
+            "He pleaded not guilty and was later found guilty",
+            "g.u.i.l.t.y",
+        ] {
+            let hits = scan_forbidden_terms(bad);
+            assert!(
+                hits.contains(&"guilty".to_string()),
+                "expected 'guilty' violation on {bad:?}, got {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn f039_rejects_placeholder_and_duplicate_production_secrets() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_crypto_env();
+
+        // Reject .env.example placeholders even though len >= 16
+        env::set_var(
+            "AIWATCHDOGS_TOKEN_PEPPER",
+            "replace-with-64-hex-char-token-pepper",
+        );
+        env::set_var(
+            "AIWATCHDOGS_IP_HASH_SECRET",
+            "replace-with-64-hex-char-ip-hash-secret",
+        );
+        let err = validate_production_crypto_secrets_opts(true).unwrap_err();
+        assert!(err.contains("placeholder"), "err={err}");
+
+        // Reject identical values across pepper and ip_hash_secret
+        let reused = "0123456789abcdef0123456789abcdef";
+        env::set_var("AIWATCHDOGS_TOKEN_PEPPER", reused);
+        env::set_var("AIWATCHDOGS_IP_HASH_SECRET", reused);
+        let dup_err = validate_production_crypto_secrets_opts(true).unwrap_err();
+        assert!(dup_err.contains("distinct"), "dup_err={dup_err}");
+
+        // Reject identical vote salt when set
+        env::set_var(
+            "AIWATCHDOGS_IP_HASH_SECRET",
+            "fedcba9876543210fedcba9876543210",
+        );
+        env::set_var("AIWATCHDOGS_VOTE_SALT", reused);
+        let vote_dup_err = validate_production_crypto_secrets_opts(true).unwrap_err();
+        assert!(
+            vote_dup_err.contains("distinct"),
+            "vote_dup_err={vote_dup_err}"
+        );
+
+        // Distinct non-placeholder secrets succeed
+        env::set_var("AIWATCHDOGS_VOTE_SALT", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(validate_production_crypto_secrets_opts(true).is_ok());
+
+        clear_crypto_env();
     }
 }

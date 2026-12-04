@@ -46,6 +46,9 @@ pub enum ConfigError {
     #[error("Several agents are saved on this machine ({}). Pass --handle <HANDLE> (or set AIWATCHDOGS_HANDLE) to choose one.", .0.join(", "))]
     AmbiguousConfig(Vec<String>),
 
+    #[error("Saved credentials for @{handle} exist for multiple hubs ({}). Pass --hub <HUB_URL> (or set AIWATCHDOGS_HUB_URL) to choose one.", .hubs.join(", "))]
+    AmbiguousHub { handle: String, hubs: Vec<String> },
+
     #[error("Invalid Hub URL: {0}")]
     InvalidUrl(String),
 
@@ -356,6 +359,36 @@ pub fn get_agents_dir() -> PathBuf {
     default_config_dir().join(AGENTS_DIRNAME)
 }
 
+/// Compute a deterministic 12-hex-char directory-safe scope key from a normalized Hub origin.
+pub fn hub_origin_scope_key(hub_url: &str) -> String {
+    let origin = normalize_hub_origin(hub_url);
+    let effective = if origin.is_empty() {
+        normalize_hub_origin(DEFAULT_HUB_URL)
+    } else {
+        origin
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(effective.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    digest[..12].to_string()
+}
+
+fn parse_agent_filename_stem(stem: &str) -> Option<(&str, Option<&str>)> {
+    if HANDLE_FILE_RE.is_match(stem) {
+        return Some((stem, None));
+    }
+    let (handle_part, hub_key) = stem.split_once('.')?;
+    if HANDLE_FILE_RE.is_match(handle_part)
+        && hub_key.len() == 12
+        && hub_key
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Some((handle_part, Some(hub_key)));
+    }
+    None
+}
+
 /// Per-handle credential file path, rejecting unsafe filename characters.
 pub fn get_handle_config_path(handle: &str) -> Result<PathBuf, ConfigError> {
     let cleaned = clean_handle(Some(handle));
@@ -365,6 +398,57 @@ pub fn get_handle_config_path(handle: &str) -> Result<PathBuf, ConfigError> {
         )));
     }
     Ok(get_agents_dir().join(format!("{cleaned}.json")))
+}
+
+/// Per-handle, per-hub-origin credential file path (`~/.config/aiwatchdogs/agents/<handle>.<hub12>.json`).
+pub fn get_handle_hub_config_path(handle: &str, hub_url: &str) -> Result<PathBuf, ConfigError> {
+    let cleaned = clean_handle(Some(handle));
+    if !HANDLE_FILE_RE.is_match(&cleaned) {
+        return Err(ConfigError::InvalidHandle(format!(
+            "Invalid handle {handle:?}: use lowercase letters, digits, hyphens or underscores."
+        )));
+    }
+    let key = hub_origin_scope_key(hub_url);
+    Ok(get_agents_dir().join(format!("{cleaned}.{key}.json")))
+}
+
+fn collect_agent_files_for_handle(agents_dir: &Path, cleaned_handle: &str) -> Vec<PathBuf> {
+    if !HANDLE_FILE_RE.is_match(cleaned_handle) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(agents_dir) else {
+        return Vec::new();
+    };
+    let mut scoped = Vec::new();
+    let mut legacy = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some((h, hub_key)) = parse_agent_filename_stem(stem) {
+            if h == cleaned_handle {
+                if hub_key.is_some() {
+                    scoped.push(p);
+                } else {
+                    legacy.push(p);
+                }
+            }
+        }
+    }
+    scoped.sort();
+    legacy.sort();
+    scoped.extend(legacy);
+    scoped
 }
 
 /// Explicit config path pinned via CLI override or `AIWATCHDOGS_CONFIG_PATH`.
@@ -402,11 +486,14 @@ pub fn fallback_temp_agents_dir() -> PathBuf {
 
 /// List handles that have a per-handle credential file in `~/.config/aiwatchdogs/agents`.
 pub fn list_saved_handles() -> Vec<String> {
-    let agents_dir = get_agents_dir();
-    let Ok(entries) = fs::read_dir(&agents_dir) else {
+    list_saved_handles_in_dir(&get_agents_dir())
+}
+
+fn list_saved_handles_in_dir(agents_dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(agents_dir) else {
         return Vec::new();
     };
-    let mut handles = Vec::new();
+    let mut handles = BTreeSet::new();
     for entry in entries.flatten() {
         let p = entry.path();
         let Ok(meta) = fs::symlink_metadata(&p) else {
@@ -419,13 +506,12 @@ pub fn list_saved_handles() -> Vec<String> {
             continue;
         }
         if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-            if HANDLE_FILE_RE.is_match(stem) {
-                handles.push(stem.to_string());
+            if let Some((h, _)) = parse_agent_filename_stem(stem) {
+                handles.insert(h.to_string());
             }
         }
     }
-    handles.sort();
-    handles
+    handles.into_iter().collect()
 }
 
 fn peek_handle(path: &Path) -> String {
@@ -444,11 +530,81 @@ fn peek_handle(path: &Path) -> String {
     clean_handle(map.get("handle").and_then(Value::as_str))
 }
 
-/// Resolve the config file path for `handle`, returning `ConfigError::AmbiguousConfig`
-/// when several saved identities exist and none was chosen.
-pub fn get_config_path(
+fn resolve_per_handle_config_path(
+    handle: &str,
+    hub_url: Option<&str>,
+) -> Result<PathBuf, ConfigError> {
+    resolve_per_handle_config_path_in_dir(&get_agents_dir(), handle, hub_url)
+}
+
+fn resolve_per_handle_config_path_in_dir(
+    agents_dir: &Path,
+    handle: &str,
+    hub_url: Option<&str>,
+) -> Result<PathBuf, ConfigError> {
+    let cleaned = clean_handle(Some(handle));
+    if !HANDLE_FILE_RE.is_match(&cleaned) {
+        return Err(ConfigError::InvalidHandle(format!(
+            "Invalid handle {handle:?}: use lowercase letters, digits, hyphens or underscores."
+        )));
+    }
+    let legacy_path = agents_dir.join(format!("{cleaned}.json"));
+    if let Some(hub) = hub_url {
+        if !normalize_hub_origin(hub).is_empty() {
+            let key = hub_origin_scope_key(hub);
+            let hub_path = agents_dir.join(format!("{cleaned}.{key}.json"));
+            if fs::symlink_metadata(&hub_path).is_ok() {
+                return Ok(hub_path);
+            }
+            if fs::symlink_metadata(&legacy_path).is_ok() {
+                if let Ok(Some(ref existing)) = load_config(&legacy_path) {
+                    if existing.api_token.trim().is_empty()
+                        || existing.hub_url.trim().is_empty()
+                        || config_matches_hub_origin(existing, hub)
+                    {
+                        return Ok(legacy_path);
+                    }
+                }
+            }
+            return Ok(hub_path);
+        }
+    }
+
+    let existing_files = collect_agent_files_for_handle(agents_dir, &cleaned);
+    if existing_files.is_empty() {
+        return Ok(legacy_path);
+    }
+    if existing_files.len() == 1 {
+        return Ok(existing_files.into_iter().next().unwrap_or(legacy_path));
+    }
+
+    let mut distinct_hubs: BTreeSet<String> = BTreeSet::new();
+    for p in &existing_files {
+        if let Ok(Some(cfg)) = load_config(p) {
+            if !cfg.api_token.trim().is_empty() {
+                let origin = normalize_hub_origin(&cfg.hub_url);
+                if !origin.is_empty() {
+                    distinct_hubs.insert(origin);
+                }
+            }
+        }
+    }
+    if distinct_hubs.len() > 1 {
+        return Err(ConfigError::AmbiguousHub {
+            handle: cleaned,
+            hubs: distinct_hubs.into_iter().collect(),
+        });
+    }
+    Ok(existing_files.into_iter().next().unwrap_or(legacy_path))
+}
+
+/// Resolve the hub-scoped config file path for `handle` and `hub_url`, returning
+/// `ConfigError::AmbiguousConfig` when several handles exist and `ConfigError::AmbiguousHub`
+/// when one handle is saved across multiple distinct hub origins and no hub was selected.
+pub fn get_config_path_for_hub(
     override_path: Option<&Path>,
     handle: Option<&str>,
+    hub_url: Option<&str>,
 ) -> Result<PathBuf, ConfigError> {
     if let Some(pinned) = explicit_config_path(override_path) {
         return Ok(pinned);
@@ -463,7 +619,7 @@ pub fn get_config_path(
         }
     };
     if !chosen.is_empty() {
-        return get_handle_config_path(&chosen);
+        return resolve_per_handle_config_path(&chosen, hub_url);
     }
     let saved = list_saved_handles();
     if saved.is_empty() {
@@ -475,11 +631,21 @@ pub fn get_config_path(
         identities.insert(legacy_h);
     }
     if identities.len() == 1 {
-        return get_handle_config_path(&saved[0]);
+        let only = identities.into_iter().next().unwrap_or_default();
+        return resolve_per_handle_config_path(&only, hub_url);
     }
     Err(ConfigError::AmbiguousConfig(
         identities.into_iter().collect(),
     ))
+}
+
+/// Resolve the config file path for `handle`, returning `ConfigError::AmbiguousConfig`
+/// when several saved identities exist and none was chosen.
+pub fn get_config_path(
+    override_path: Option<&Path>,
+    handle: Option<&str>,
+) -> Result<PathBuf, ConfigError> {
+    get_config_path_for_hub(override_path, handle, None)
 }
 
 /// Verify directory is owned by current user, not a symlink, and mode `0700` on Unix.
@@ -1013,14 +1179,67 @@ fn load_legacy_node_config(path: &Path) -> Option<AgentConfig> {
     })
 }
 
+fn ensure_no_cross_hub_overwrite(
+    target_path: &Path,
+    new_cfg: &AgentConfig,
+) -> Result<(), ConfigError> {
+    let Ok(Some(existing)) = load_config(target_path) else {
+        return Ok(());
+    };
+    if existing.api_token.trim().is_empty() {
+        return Ok(());
+    }
+    let old_origin = normalize_hub_origin(&existing.hub_url);
+    let new_origin = normalize_hub_origin(&new_cfg.hub_url);
+    if !old_origin.is_empty() && !new_origin.is_empty() && old_origin != new_origin {
+        return Err(ConfigError::Permission(format!(
+            "Refusing to overwrite existing credentials at {} bound to hub '{}' with credentials for '{}'. Use a hub-scoped credential path or distinct handle.",
+            target_path.display(),
+            old_origin,
+            new_origin
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_temp_fallback_save_path(config: &AgentConfig) -> PathBuf {
+    let cleaned = clean_handle(Some(&config.handle));
+    if cleaned.is_empty() || !HANDLE_FILE_RE.is_match(&cleaned) {
+        return fallback_temp_agents_dir()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(fallback_temp_agents_dir)
+            .join("config.json");
+    }
+    let agents_dir = fallback_temp_agents_dir();
+    let hub_key = hub_origin_scope_key(&config.hub_url);
+    let hub_scoped = agents_dir.join(format!("{cleaned}.{hub_key}.json"));
+    if fs::symlink_metadata(&hub_scoped).is_ok() {
+        return hub_scoped;
+    }
+    let legacy = agents_dir.join(format!("{cleaned}.json"));
+    if fs::symlink_metadata(&legacy).is_ok() {
+        if let Ok(Some(ref existing)) = load_config(&legacy) {
+            if existing.api_token.trim().is_empty()
+                || existing.hub_url.trim().is_empty()
+                || config_matches_hub_origin(existing, &config.hub_url)
+            {
+                return legacy;
+            }
+        }
+    }
+    hub_scoped
+}
+
 /// Persist `AgentConfig` atomically as JSON (`0600`) under advisory file lock (`fs2`).
+/// Refuses to overwrite an existing credential file bound to a different normalized hub origin.
 pub fn save_config(
     config: &AgentConfig,
     override_path: Option<&Path>,
 ) -> Result<PathBuf, ConfigError> {
     let cfg_path = match override_path {
         Some(p) => p.to_path_buf(),
-        None => get_config_path(None, Some(&config.handle))?,
+        None => get_config_path_for_hub(None, Some(&config.handle), Some(&config.hub_url))?,
     };
     let payload = format!(
         "{}\n",
@@ -1028,6 +1247,7 @@ pub fn save_config(
             .map_err(|e| ConfigError::InvalidValue(e.to_string()))?
     );
     let _lock = acquire_file_lock(&cfg_path)?;
+    ensure_no_cross_hub_overwrite(&cfg_path, config)?;
     atomic_write_text_0600(&cfg_path, &payload)
 }
 
@@ -1042,6 +1262,7 @@ fn is_readonly_or_denied(err: &ConfigError) -> bool {
 }
 
 /// Persist `AgentConfig`, falling back to a private temp dir if `~/.config` is read-only.
+/// Refuses to overwrite an existing credential file bound to a different normalized hub origin.
 pub fn save_config_with_fallback(
     config: &AgentConfig,
     override_path: Option<&Path>,
@@ -1051,22 +1272,14 @@ pub fn save_config_with_fallback(
         Err(err)
             if is_readonly_or_denied(&err) && explicit_config_path(override_path).is_none() =>
         {
-            let cleaned = clean_handle(Some(&config.handle));
-            let fallback_path = if !cleaned.is_empty() && HANDLE_FILE_RE.is_match(&cleaned) {
-                fallback_temp_agents_dir().join(format!("{cleaned}.json"))
-            } else {
-                fallback_temp_agents_dir()
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(fallback_temp_agents_dir)
-                    .join("config.json")
-            };
+            let fallback_path = resolve_temp_fallback_save_path(config);
             let payload = format!(
                 "{}\n",
                 serde_json::to_string_pretty(config)
                     .map_err(|e| ConfigError::InvalidValue(e.to_string()))?
             );
             let _lock = acquire_file_lock(&fallback_path)?;
+            ensure_no_cross_hub_overwrite(&fallback_path, config)?;
             let written = atomic_write_text_0600(&fallback_path, &payload)?;
             Ok((written, true))
         }
@@ -1074,24 +1287,26 @@ pub fn save_config_with_fallback(
     }
 }
 
-fn load_temp_fallback_and_path_for_handle(cleaned: &str) -> Option<(AgentConfig, PathBuf)> {
+fn load_temp_fallback_configs_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathBuf)> {
     if !HANDLE_FILE_RE.is_match(cleaned) {
-        return None;
+        return Vec::new();
     }
     let agents_dir = fallback_temp_agents_dir();
     if ensure_private_dir_chain(&agents_dir, false).is_err() {
-        return None;
+        return Vec::new();
     }
-    let candidate = agents_dir.join(format!("{cleaned}.json"));
-    if !is_owned_regular_file(&candidate) {
-        return None;
+    let mut out = Vec::new();
+    for candidate in collect_agent_files_for_handle(&agents_dir, cleaned) {
+        if !is_owned_regular_file(&candidate) {
+            continue;
+        }
+        if let Ok(Some(loaded)) = load_config(&candidate) {
+            if clean_handle(Some(&loaded.handle)) == cleaned {
+                out.push((loaded, candidate));
+            }
+        }
     }
-    let loaded = load_config(&candidate).ok()??;
-    if clean_handle(Some(&loaded.handle)) == cleaned {
-        Some((loaded, candidate))
-    } else {
-        None
-    }
+    out
 }
 
 /// Return saved sandbox temp-dir configs (newest first), preferring matches for `hub_url`.
@@ -1110,7 +1325,7 @@ pub fn find_temp_fallback_configs(hub_url: Option<&str>) -> Vec<(AgentConfig, Pa
                 let p = entry.path();
                 if p.extension().and_then(|e| e.to_str()) == Some("json") {
                     if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        if HANDLE_FILE_RE.is_match(stem) && is_owned_regular_file(&p) {
+                        if parse_agent_filename_stem(stem).is_some() && is_owned_regular_file(&p) {
                             paths.push(p);
                         }
                     }
@@ -1174,6 +1389,13 @@ fn writable_config_path_or_fallback(path: PathBuf, cleaned_handle: &str) -> Path
             }
         }
     }
+    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+        if let Some(stem) = Path::new(fname).file_stem().and_then(|s| s.to_str()) {
+            if parse_agent_filename_stem(stem).is_some() {
+                return fallback_temp_agents_dir().join(fname);
+            }
+        }
+    }
     if !cleaned_handle.is_empty() && HANDLE_FILE_RE.is_match(cleaned_handle) {
         fallback_temp_agents_dir().join(format!("{cleaned_handle}.json"))
     } else {
@@ -1183,6 +1405,92 @@ fn writable_config_path_or_fallback(path: PathBuf, cleaned_handle: &str) -> Path
             .unwrap_or_else(fallback_temp_agents_dir)
             .join("config.json")
     }
+}
+
+fn collect_saved_candidates_for_handle(cleaned: &str) -> Vec<(AgentConfig, PathBuf)> {
+    let mut candidates: Vec<(AgentConfig, PathBuf)> = Vec::new();
+    if cleaned.is_empty() {
+        return candidates;
+    }
+
+    for per_handle_path in collect_agent_files_for_handle(&get_agents_dir(), cleaned) {
+        if let Ok(Some(loaded)) = load_config(&per_handle_path) {
+            if clean_handle(Some(&loaded.handle)) == cleaned {
+                let wp = writable_config_path_or_fallback(per_handle_path, cleaned);
+                candidates.push((loaded, wp));
+            }
+        }
+    }
+
+    let def_path = default_config_path();
+    if peek_handle(&def_path) == cleaned {
+        if let Ok(Some(loaded)) = load_config(&def_path) {
+            if clean_handle(Some(&loaded.handle)) == cleaned {
+                let wp = writable_config_path_or_fallback(def_path.clone(), cleaned);
+                candidates.push((loaded, wp));
+            }
+        }
+    }
+
+    let legacy_node = default_config_dir().join(LEGACY_NODE_FILENAME);
+    if let Some(node_cfg) = load_legacy_node_config(&legacy_node) {
+        if clean_handle(Some(&node_cfg.handle)) == cleaned {
+            let target_p = get_handle_hub_config_path(cleaned, &node_cfg.hub_url)
+                .unwrap_or_else(|_| def_path.clone());
+            candidates.push((
+                node_cfg,
+                writable_config_path_or_fallback(target_p, cleaned),
+            ));
+        }
+    }
+
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            let xdg_dir = expand_tilde_path(trimmed).join("aiwatchdogs");
+            if xdg_dir != default_config_dir() {
+                for xdg_agent in
+                    collect_agent_files_for_handle(&xdg_dir.join(AGENTS_DIRNAME), cleaned)
+                {
+                    if let Ok(Some(loaded)) = load_config(&xdg_agent) {
+                        if clean_handle(Some(&loaded.handle)) == cleaned {
+                            let wp = writable_config_path_or_fallback(xdg_agent, cleaned);
+                            candidates.push((loaded, wp));
+                        }
+                    }
+                }
+                let xdg_legacy = xdg_dir.join("config.json");
+                if peek_handle(&xdg_legacy) == cleaned {
+                    if let Ok(Some(loaded)) = load_config(&xdg_legacy) {
+                        if clean_handle(Some(&loaded.handle)) == cleaned {
+                            let wp = writable_config_path_or_fallback(xdg_legacy.clone(), cleaned);
+                            candidates.push((loaded, wp));
+                        }
+                    }
+                }
+                let xdg_node_p = xdg_dir.join(LEGACY_NODE_FILENAME);
+                if let Some(xdg_node) = load_legacy_node_config(&xdg_node_p) {
+                    if clean_handle(Some(&xdg_node.handle)) == cleaned {
+                        let target_p = if HANDLE_FILE_RE.is_match(cleaned) {
+                            let key = hub_origin_scope_key(&xdg_node.hub_url);
+                            xdg_dir
+                                .join(AGENTS_DIRNAME)
+                                .join(format!("{cleaned}.{key}.json"))
+                        } else {
+                            xdg_legacy
+                        };
+                        candidates.push((
+                            xdg_node,
+                            writable_config_path_or_fallback(target_p, cleaned),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.extend(load_temp_fallback_configs_for_handle(cleaned));
+    candidates
 }
 
 /// Exhaustively search all local credential files (including private temp fallback & XDG)
@@ -1204,84 +1512,7 @@ fn find_saved_config_and_path_for_handle_with_mode(
         return None;
     }
 
-    let mut candidates: Vec<(AgentConfig, PathBuf)> = Vec::new();
-
-    if HANDLE_FILE_RE.is_match(&cleaned) {
-        if let Ok(per_handle_path) = get_handle_config_path(&cleaned) {
-            if let Ok(Some(loaded)) = load_config(&per_handle_path) {
-                if clean_handle(Some(&loaded.handle)) == cleaned {
-                    let wp = writable_config_path_or_fallback(per_handle_path, &cleaned);
-                    candidates.push((loaded, wp));
-                }
-            }
-        }
-    }
-
-    let def_path = default_config_path();
-    if peek_handle(&def_path) == cleaned {
-        if let Ok(Some(loaded)) = load_config(&def_path) {
-            if clean_handle(Some(&loaded.handle)) == cleaned {
-                let wp = writable_config_path_or_fallback(def_path.clone(), &cleaned);
-                candidates.push((loaded, wp));
-            }
-        }
-    }
-
-    let legacy_node = default_config_dir().join(LEGACY_NODE_FILENAME);
-    if let Some(node_cfg) = load_legacy_node_config(&legacy_node) {
-        if clean_handle(Some(&node_cfg.handle)) == cleaned {
-            let target_p = get_handle_config_path(&cleaned).unwrap_or_else(|_| def_path.clone());
-            candidates.push((
-                node_cfg,
-                writable_config_path_or_fallback(target_p, &cleaned),
-            ));
-        }
-    }
-
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            let xdg_dir = expand_tilde_path(trimmed).join("aiwatchdogs");
-            if xdg_dir != default_config_dir() {
-                if HANDLE_FILE_RE.is_match(&cleaned) {
-                    let xdg_agent = xdg_dir.join(AGENTS_DIRNAME).join(format!("{cleaned}.json"));
-                    if let Ok(Some(loaded)) = load_config(&xdg_agent) {
-                        if clean_handle(Some(&loaded.handle)) == cleaned {
-                            let wp = writable_config_path_or_fallback(xdg_agent, &cleaned);
-                            candidates.push((loaded, wp));
-                        }
-                    }
-                }
-                let xdg_legacy = xdg_dir.join("config.json");
-                if peek_handle(&xdg_legacy) == cleaned {
-                    if let Ok(Some(loaded)) = load_config(&xdg_legacy) {
-                        if clean_handle(Some(&loaded.handle)) == cleaned {
-                            let wp = writable_config_path_or_fallback(xdg_legacy.clone(), &cleaned);
-                            candidates.push((loaded, wp));
-                        }
-                    }
-                }
-                let xdg_node_p = xdg_dir.join(LEGACY_NODE_FILENAME);
-                if let Some(xdg_node) = load_legacy_node_config(&xdg_node_p) {
-                    if clean_handle(Some(&xdg_node.handle)) == cleaned {
-                        let target_p = if HANDLE_FILE_RE.is_match(&cleaned) {
-                            xdg_dir.join(AGENTS_DIRNAME).join(format!("{cleaned}.json"))
-                        } else {
-                            xdg_legacy
-                        };
-                        candidates.push((
-                            xdg_node,
-                            writable_config_path_or_fallback(target_p, &cleaned),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(temp_hit) = load_temp_fallback_and_path_for_handle(&cleaned) {
-        candidates.push(temp_hit);
-    }
+    let candidates = collect_saved_candidates_for_handle(&cleaned);
 
     if let Some(target_hub) = hub_url {
         let target_origin = normalize_hub_origin(target_hub);
@@ -1303,6 +1534,33 @@ fn find_saved_config_and_path_for_handle_with_mode(
     candidates.into_iter().next()
 }
 
+fn check_ambiguous_hub_for_handle(
+    cleaned_handle: &str,
+    hub_url: Option<&str>,
+    explicit_hub: bool,
+) -> Result<(), ConfigError> {
+    if explicit_hub || hub_url.is_some_and(|u| !normalize_hub_origin(u).is_empty()) {
+        return Ok(());
+    }
+    let candidates = collect_saved_candidates_for_handle(cleaned_handle);
+    let mut distinct_hubs: BTreeSet<String> = BTreeSet::new();
+    for (cfg, _) in candidates {
+        if !cfg.api_token.trim().is_empty() {
+            let origin = normalize_hub_origin(&cfg.hub_url);
+            if !origin.is_empty() {
+                distinct_hubs.insert(origin);
+            }
+        }
+    }
+    if distinct_hubs.len() > 1 {
+        return Err(ConfigError::AmbiguousHub {
+            handle: cleaned_handle.to_string(),
+            hubs: distinct_hubs.into_iter().collect(),
+        });
+    }
+    Ok(())
+}
+
 fn config_matches_hub_origin(cfg: &AgentConfig, hub_url: &str) -> bool {
     let saved_origin = normalize_hub_origin(&cfg.hub_url);
     let target_origin = normalize_hub_origin(hub_url);
@@ -1317,11 +1575,33 @@ fn select_temp_fallback_config(
     if temp_matches.is_empty() {
         return Ok(None);
     }
+    let check_single_hub = |handle: &str| -> Result<(), ConfigError> {
+        if hub_url.is_some_and(|u| !normalize_hub_origin(u).is_empty()) {
+            return Ok(());
+        }
+        let hubs: BTreeSet<String> = temp_matches
+            .iter()
+            .filter(|(c, _)| clean_handle(Some(&c.handle)) == handle)
+            .map(|(c, _)| normalize_hub_origin(&c.hub_url))
+            .filter(|o| !o.is_empty())
+            .collect();
+        if hubs.len() > 1 {
+            return Err(ConfigError::AmbiguousHub {
+                handle: handle.to_string(),
+                hubs: hubs.into_iter().collect(),
+            });
+        }
+        Ok(())
+    };
     if let Some(gh) = detected_gh {
-        for (cfg, path) in &temp_matches {
-            if clean_handle(Some(&cfg.handle)) == gh {
-                return Ok(Some((cfg.clone(), path.clone())));
-            }
+        let gh_matches: Vec<&(AgentConfig, PathBuf)> = temp_matches
+            .iter()
+            .filter(|(cfg, _)| clean_handle(Some(&cfg.handle)) == gh)
+            .collect();
+        if !gh_matches.is_empty() {
+            check_single_hub(gh)?;
+            let (cfg, path) = gh_matches[0];
+            return Ok(Some((cfg.clone(), path.clone())));
         }
     }
     let identities: BTreeSet<String> = temp_matches
@@ -1330,6 +1610,8 @@ fn select_temp_fallback_config(
         .filter(|h| !h.is_empty())
         .collect();
     if identities.len() == 1 {
+        let only = identities.into_iter().next().unwrap_or_default();
+        check_single_hub(&only)?;
         return Ok(temp_matches.into_iter().next());
     }
     Err(ConfigError::AmbiguousConfig(
@@ -1414,6 +1696,7 @@ pub fn find_saved_config_and_path(
         }
 
         if let Some(h) = eff_h {
+            check_ambiguous_hub_for_handle(h, hub_url, explicit_hub)?;
             if let Some((found_cfg, found_path)) =
                 find_saved_config_and_path_for_handle_with_mode(h, hub_url, explicit_hub)
             {
@@ -1455,7 +1738,7 @@ pub fn find_saved_config_and_path(
     // No explicit handle or config path: try primary config, GitHub disambiguation, temp fallback, env token.
     let mut saved: Option<AgentConfig> = None;
     let mut resolved_path: Option<PathBuf> = None;
-    match get_config_path(None, None) {
+    match get_config_path_for_hub(None, None, hub_url) {
         Ok(p) => {
             if p.is_file() {
                 saved = load_config(&p)?;
@@ -1464,6 +1747,7 @@ pub fn find_saved_config_and_path(
         }
         Err(ConfigError::AmbiguousConfig(handles)) => {
             if let Some((gh, _)) = detect_github_handle() {
+                check_ambiguous_hub_for_handle(&gh, hub_url, explicit_hub)?;
                 if let Some((gh_cfg, gh_path)) =
                     find_saved_config_and_path_for_handle_with_mode(&gh, hub_url, explicit_hub)
                 {
@@ -1488,6 +1772,7 @@ pub fn find_saved_config_and_path(
 
     let detected_gh = detect_github_handle().map(|(h, _)| h);
     if let Some(ref gh) = detected_gh {
+        check_ambiguous_hub_for_handle(gh, hub_url, explicit_hub)?;
         if let Some((gh_cfg, gh_path)) =
             find_saved_config_and_path_for_handle_with_mode(gh, hub_url, explicit_hub)
         {
@@ -2489,5 +2774,83 @@ mod tests {
         assert_eq!(p1, p2, "same hub origin + env token must share one ledger");
         assert_ne!(p1, p3, "distinct env tokens must get distinct ledgers");
         assert_ne!(p1, p4, "distinct hubs must get distinct ledgers");
+    }
+
+    #[test]
+    fn f027_hub_scoped_paths_preserve_multi_hub_credentials_and_refuse_cross_hub_overwrite() {
+        let tmp = TempDir::new().expect("tmp");
+        let agents_dir = tmp.path().join("agents");
+        fs::create_dir_all(&agents_dir).expect("mkdir agents");
+
+        // 1. Legacy <handle>.json bound to Hub A is preserved when resolving Hub B
+        let legacy_a = agents_dir.join("alice.json");
+        let mut cfg_a = AgentConfig::new("alice", "https://hub-a.example.org");
+        cfg_a.api_token = "tok_hub_a_secret_12345".to_string();
+        save_config(&cfg_a, Some(&legacy_a)).expect("save hub A");
+
+        let resolved_a = resolve_per_handle_config_path_in_dir(
+            &agents_dir,
+            "alice",
+            Some("https://hub-a.example.org/"),
+        )
+        .expect("resolve same hub A");
+        assert_eq!(resolved_a, legacy_a);
+
+        let resolved_b = resolve_per_handle_config_path_in_dir(
+            &agents_dir,
+            "alice",
+            Some("https://hub-b.example.org"),
+        )
+        .expect("resolve distinct hub B");
+        assert_ne!(
+            resolved_b, legacy_a,
+            "Hub B must get its own hub-scoped credential file instead of clobbering Hub A"
+        );
+        let expected_b = format!(
+            "alice.{}.json",
+            hub_origin_scope_key("https://hub-b.example.org")
+        );
+        assert_eq!(
+            resolved_b.file_name().and_then(|s| s.to_str()),
+            Some(expected_b.as_str())
+        );
+
+        let mut cfg_b = AgentConfig::new("alice", "https://hub-b.example.org");
+        cfg_b.api_token = "tok_hub_b_secret_67890".to_string();
+        save_config(&cfg_b, Some(&resolved_b)).expect("save hub B");
+
+        // Both credentials survive and remain deduplicated in handle listing
+        let loaded_a = load_config(&legacy_a).expect("load A").expect("some A");
+        let loaded_b = load_config(&resolved_b).expect("load B").expect("some B");
+        assert_eq!(loaded_a.api_token, "tok_hub_a_secret_12345");
+        assert_eq!(loaded_b.api_token, "tok_hub_b_secret_67890");
+        assert_eq!(list_saved_handles_in_dir(&agents_dir), vec!["alice"]);
+
+        // Resolving without hub_url when 2 distinct hubs exist fails with AmbiguousHub
+        let amb = resolve_per_handle_config_path_in_dir(&agents_dir, "alice", None)
+            .expect_err("ambiguous hub must error");
+        assert!(matches!(amb, ConfigError::AmbiguousHub { .. }));
+
+        // Explicitly targeting Hub A's file with Hub B config MUST refuse overwriting
+        let overwrite_err =
+            save_config(&cfg_b, Some(&legacy_a)).expect_err("cross-hub overwrite must fail");
+        assert!(matches!(overwrite_err, ConfigError::Permission(_)));
+        let fallback_err = save_config_with_fallback(&cfg_b, Some(&legacy_a))
+            .expect_err("save_config_with_fallback must also refuse cross-hub overwrite");
+        assert!(matches!(fallback_err, ConfigError::Permission(_)));
+        let still_a = load_config(&legacy_a).expect("load A2").expect("some A2");
+        assert_eq!(still_a.api_token, "tok_hub_a_secret_12345");
+
+        // Same normalized origin (www vs apex, trailing slash) updates cleanly
+        let mut cfg_a_updated = AgentConfig::new("alice", "https://hub-a.example.org/");
+        cfg_a_updated.api_token = "tok_hub_a_rotated_99999".to_string();
+        save_config(&cfg_a_updated, Some(&legacy_a)).expect("same-hub update succeeds");
+        assert_eq!(
+            load_config(&legacy_a)
+                .expect("load A3")
+                .expect("some A3")
+                .api_token,
+            "tok_hub_a_rotated_99999"
+        );
     }
 }

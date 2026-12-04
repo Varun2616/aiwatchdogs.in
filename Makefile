@@ -13,7 +13,7 @@ help:
 	@echo "  make build-web       Build production frontend bundle into web/dist"
 	@echo "  make fmt             Format all Rust workspace crates with rustfmt"
 	@echo "  make fmt-check       Check Rust formatting without modifying files (matches CI)"
-	@echo "  make test            Run rustfmt check, Clippy (-D warnings), debug Rust tests (matching CI), web tests, tsc, and Vite build"
+	@echo "  make test            Run rustfmt check, Clippy (-D warnings), debug Rust tests (matching CI), editorial correction tests, web tests, tsc, and Vite build"
 	@echo "  make test-release    Run Rust workspace tests in --release profile"
 	@echo "  make coverage        Run Web Node test coverage and (when installed) Rust cargo-llvm-cov summary"
 	@echo "  make test-workflows  Validate workflow/Compose YAML, Dockerfile policy checks, and announce-live-prs.yml tests"
@@ -65,6 +65,7 @@ test:
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace
+	python3 -m unittest audits/2026-12-02-ub1-p1/test_apply_corrections.py
 	cd web && npm test && npx tsc --noEmit && npm run build
 
 test-release:
@@ -103,6 +104,7 @@ try:
             "ep = args[1]\n"
             "if '/statuses' in ep: raw = os.environ['MOCK_STATUSES']\n"
             "elif '/compare/' in ep: raw = os.environ['MOCK_COMPARE']\n"
+            "elif '/actions/workflows/' in ep: raw = os.environ['MOCK_RUNS']\n"
             "elif '/pulls' in ep: raw = os.environ['MOCK_PULLS']\n"
             "else: raise SystemExit(f'unexpected endpoint {ep}')\n"
             "if '--jq' in args:\n"
@@ -137,11 +139,13 @@ try:
             "STATUS_SHA": sha,
             "INPUT_SHA": "",
             "HEAD_SHA": sha,
+            "GITHUB_RUN_ID": "101",
             "MOCK_CURL_OUT": out_f,
             "MOCK_STATUSES": json.dumps([
                 {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}}
             ]),
             "MOCK_COMPARE": json.dumps({"status": "identical", "behind_by": 0}),
+            "MOCK_RUNS": json.dumps({"workflow_runs": []}),
             "MOCK_PULLS": json.dumps([
                 {"number": 42, "title": "feat: add audit check", "html_url": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/42", "merged_at": "2026-12-03T09:59:00Z", "base": {"ref": "main"}, "user": {"login": "civicdev"}}
             ]),
@@ -159,17 +163,31 @@ try:
         {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}},
         {"context": "Vercel", "state": "failure", "created_at": "2026-12-03T10:05:00Z", "id": 2, "creator": {"login": "vercel[bot]"}},
     ])}, 0, False)
-    run_case("duplicate_success", {"MOCK_STATUSES": json.dumps([
-        {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}},
-        {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:05:00Z", "id": 2, "creator": {"login": "vercel[bot]"}},
-    ])}, 0, False)
+    run_case("redeploy_after_prior_failed_run", {
+        "MOCK_STATUSES": json.dumps([
+            {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}},
+            {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:05:00Z", "id": 2, "creator": {"login": "vercel[bot]"}},
+        ]),
+        "MOCK_RUNS": json.dumps({"workflow_runs": [{"id": 100, "conclusion": "failure"}]}),
+    }, 0, True)
+    run_case("duplicate_after_prior_succeeded_run", {
+        "MOCK_STATUSES": json.dumps([
+            {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:00:00Z", "id": 1, "creator": {"login": "vercel[bot]"}},
+            {"context": "Vercel", "state": "success", "created_at": "2026-12-03T10:05:00Z", "id": 2, "creator": {"login": "vercel[bot]"}},
+        ]),
+        "MOCK_RUNS": json.dumps({"workflow_runs": [{"id": 100, "conclusion": "success"}]}),
+    }, 0, False)
+    run_case("current_run_id_ignored_in_dedupe", {
+        "GITHUB_RUN_ID": "101",
+        "MOCK_RUNS": json.dumps({"workflow_runs": [{"id": 101, "conclusion": "success"}]}),
+    }, 0, True)
     run_case("too_far_behind", {"MOCK_COMPARE": json.dumps({"status": "behind", "behind_by": 11})}, 0, False)
     run_case("changelog_bot_skip", {"MOCK_PULLS": json.dumps([
         {"number": 43, "title": "chore(changelog): sync", "html_url": "https://example/43", "merged_at": "2026-12-03T09:59:00Z", "base": {"ref": "main"}, "user": {"login": "github-actions[bot]"}},
     ])}, 0, False)
     payload = run_case("valid_announce", {}, 0, True)
     assert payload["allowed_mentions"] == {"parse": []} and "#42 feat: add audit check" in payload["content"], payload
-    print("announce-live-prs.yml tests OK (7/7 cases passed)")
+    print("announce-live-prs.yml tests OK (9/9 cases passed)")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 endef

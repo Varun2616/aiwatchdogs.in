@@ -232,7 +232,7 @@ static OR1_YEAR_RE: LazyLock<Regex> =
 static OR1_KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[a-z0-9][a-z0-9-]{0,39}\z").expect("valid OR1_KEY_RE"));
 static P5_YEAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\A20\d{2}-\d{2}\z").expect("valid P5_YEAR_RE"));
+    LazyLock::new(|| Regex::new(r"\A(20\d{2})-(\d{2})\z").expect("valid P5_YEAR_RE"));
 static P5_KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[a-z0-9][a-z0-9-]{0,48}\z").expect("valid P5_KEY_RE"));
 static CASE_KEY_59_RE: LazyLock<Regex> =
@@ -241,6 +241,50 @@ static SLUG_KEY_80_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[a-z0-9][a-z0-9-]{0,79}\z").expect("valid SLUG_KEY_80_RE"));
 static ISO_DATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A\d{4}-\d{2}-\d{2}\z").expect("valid ISO_DATE_RE"));
+
+// F043: Explicit notice date extraction helpers for P9 outcome_document_ref validation.
+static P9_NOTICE_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:notice|advt\.?|notification)\s+no\.?\s*[:.]?\s*[A-Za-z0-9/_-]+")
+        .expect("valid P9_NOTICE_CODE_RE")
+});
+static P9_REF_ISO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b").expect("valid P9_REF_ISO_RE")
+});
+static P9_REF_DMY_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(0?[1-9]|[12]\d|3[01])[./-](0?[1-9]|1[0-2])[./-](20\d{2})\b")
+        .expect("valid P9_REF_DMY_NUM_RE")
+});
+static P9_REF_D_MON_Y_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?,?\s+(20\d{2})\b")
+        .expect("valid P9_REF_D_MON_Y_RE")
+});
+static P9_REF_MON_D_Y_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?,?\s+(20\d{2})\b")
+        .expect("valid P9_REF_MON_D_Y_RE")
+});
+
+// F009: Person-context-anchored residential / parentage PII patterns (exempting public-work R/o titles).
+static PII_PARENTAGE_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:S/o|D/o|W/o)\b\.?\s*[A-Za-z]").expect("valid PII_PARENTAGE_CODE_RE")
+});
+static PII_PARENTAGE_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?i:son|daughter|wife)\s+(?i:of)\s+(?:(?i:Sh\.?|Shri|Smt\.?|Thiru\.?|Late)\s+)?[A-Z]",
+    )
+    .expect("valid PII_PARENTAGE_WORD_RE")
+});
+static PII_RESIDENTIAL_RO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bR/[Oo]\.?\s+([A-Za-z][A-Za-z0-9\s.,/-]{0,60})")
+        .expect("valid PII_RESIDENTIAL_RO_RE")
+});
+static PII_RO_PUBLIC_WORK_ALLOW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\A(?:street\s+from|road\b|culvert|drain|bridge|school|building|pipe|water|central\s+jail|district\s+jail|sub[\s-]*jail|prison)")
+        .expect("valid PII_RO_PUBLIC_WORK_ALLOW_RE")
+});
+static PII_PERSON_ADDR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:aged\s+(?:about\s+)?\d+\s+years|detenue?|petitioner)\b[^\n]{0,120}\b(?:mohalla|leikai|ward\s+no\.?|tehsil)\b")
+        .expect("valid PII_PERSON_ADDR_RE")
+});
 
 /// Canonical internal mission ID for a community project slug.
 pub fn project_mission_id(slug: &str) -> String {
@@ -742,11 +786,108 @@ fn parse_iso_date(raw: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
 }
 
+fn is_valid_year_span(label: &str, rx: &Regex) -> bool {
+    let Some(caps) = rx.captures(label.trim()) else {
+        return false;
+    };
+    let Some(start) = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok()) else {
+        return false;
+    };
+    let Some(suffix) = caps.get(2).and_then(|m| m.as_str().parse::<i32>().ok()) else {
+        return false;
+    };
+    (start + 1).rem_euclid(100) == suffix
+}
+
 fn ub_shift_year(label: &str, by: i32) -> Option<String> {
-    let caps = UB_YEAR_RE.captures(label)?;
+    if !is_valid_year_span(label, &UB_YEAR_RE) {
+        return None;
+    }
+    let caps = UB_YEAR_RE.captures(label.trim())?;
     let start: i32 = caps.get(1)?.as_str().parse().ok()?;
     let shifted = start + by;
     Some(format!("{shifted}-{:02}", (shifted + 1).rem_euclid(100)))
+}
+
+fn month_name_num(raw: &str) -> Option<u32> {
+    let low = raw.trim_end_matches('.').to_ascii_lowercase();
+    if low.starts_with("jan") {
+        Some(1)
+    } else if low.starts_with("feb") {
+        Some(2)
+    } else if low.starts_with("mar") {
+        Some(3)
+    } else if low.starts_with("apr") {
+        Some(4)
+    } else if low == "may" {
+        Some(5)
+    } else if low.starts_with("jun") {
+        Some(6)
+    } else if low.starts_with("jul") {
+        Some(7)
+    } else if low.starts_with("aug") {
+        Some(8)
+    } else if low.starts_with("sep") {
+        Some(9)
+    } else if low.starts_with("oct") {
+        Some(10)
+    } else if low.starts_with("nov") {
+        Some(11)
+    } else if low.starts_with("dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+fn extract_p9_ref_dates(raw_ref: &str) -> Vec<NaiveDate> {
+    let cleaned = P9_NOTICE_CODE_RE.replace_all(raw_ref, " ");
+    let mut dates = Vec::new();
+    for caps in P9_REF_ISO_RE.captures_iter(&cleaned) {
+        if let (Some(y), Some(m), Some(d)) = (
+            caps.get(1).and_then(|v| v.as_str().parse::<i32>().ok()),
+            caps.get(2).and_then(|v| v.as_str().parse::<u32>().ok()),
+            caps.get(3).and_then(|v| v.as_str().parse::<u32>().ok()),
+        ) {
+            if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d) {
+                dates.push(dt);
+            }
+        }
+    }
+    for caps in P9_REF_DMY_NUM_RE.captures_iter(&cleaned) {
+        if let (Some(d), Some(m), Some(y)) = (
+            caps.get(1).and_then(|v| v.as_str().parse::<u32>().ok()),
+            caps.get(2).and_then(|v| v.as_str().parse::<u32>().ok()),
+            caps.get(3).and_then(|v| v.as_str().parse::<i32>().ok()),
+        ) {
+            if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d) {
+                dates.push(dt);
+            }
+        }
+    }
+    for caps in P9_REF_D_MON_Y_RE.captures_iter(&cleaned) {
+        if let (Some(d), Some(m), Some(y)) = (
+            caps.get(1).and_then(|v| v.as_str().parse::<u32>().ok()),
+            caps.get(2).and_then(|v| month_name_num(v.as_str())),
+            caps.get(3).and_then(|v| v.as_str().parse::<i32>().ok()),
+        ) {
+            if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d) {
+                dates.push(dt);
+            }
+        }
+    }
+    for caps in P9_REF_MON_D_Y_RE.captures_iter(&cleaned) {
+        if let (Some(m), Some(d), Some(y)) = (
+            caps.get(1).and_then(|v| month_name_num(v.as_str())),
+            caps.get(2).and_then(|v| v.as_str().parse::<u32>().ok()),
+            caps.get(3).and_then(|v| v.as_str().parse::<i32>().ok()),
+        ) {
+            if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d) {
+                dates.push(dt);
+            }
+        }
+    }
+    dates
 }
 
 // ============================================================================
@@ -859,16 +1000,42 @@ fn has_personal_data(data: &Map<String, Value>) -> (bool, Vec<String>) {
     }
 
     let mut dedup_items = Vec::with_capacity(pairs.len() + bare.len());
+    let mut anchored_tags: Vec<String> = Vec::new();
+    let mut check_person_anchored = |s: &str| {
+        if PII_PARENTAGE_CODE_RE.is_match(s) || PII_PARENTAGE_WORD_RE.is_match(s) {
+            anchored_tags.push("parentage_name".to_string());
+        }
+        for caps in PII_RESIDENTIAL_RO_RE.captures_iter(s) {
+            if let Some(rest) = caps.get(1).map(|m| m.as_str().trim()) {
+                if !PII_RO_PUBLIC_WORK_ALLOW_RE.is_match(rest) {
+                    anchored_tags.push("residential_address".to_string());
+                    break;
+                }
+            }
+        }
+        if PII_PERSON_ADDR_RE.is_match(s) {
+            anchored_tags.push("residential_address".to_string());
+        }
+    };
     for (k, v) in pairs {
+        if let ScalarKey::Str(ref s) = v {
+            check_person_anchored(s);
+        }
         let mut obj = Map::with_capacity(1);
         obj.insert(k, v.to_value());
         dedup_items.push(Value::Object(obj));
     }
     for v in bare {
+        if let ScalarKey::Str(ref s) = v {
+            check_person_anchored(s);
+        }
         dedup_items.push(v.to_value());
     }
 
-    let (_, tags) = scrub_pii_in_value_with_tags(&Value::Array(dedup_items));
+    let (_, mut tags) = scrub_pii_in_value_with_tags(&Value::Array(dedup_items));
+    tags.extend(anchored_tags);
+    tags.sort();
+    tags.dedup();
     (!tags.is_empty(), tags)
 }
 
@@ -1358,7 +1525,7 @@ fn validate_ub1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: 
     };
     let base = format!("{where_}.payload.context.union_budget");
     let year = spec.get("financial_year").and_then(Value::as_str);
-    let valid_year = year.is_some_and(|y| UB_YEAR_RE.is_match(y));
+    let valid_year = year.is_some_and(|y| is_valid_year_span(y, &UB_YEAR_RE));
     if !valid_year {
         errors.push(format!("{base}.financial_year must look like '2019-20'."));
     }
@@ -1376,7 +1543,7 @@ fn validate_ub1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: 
         let budget_ok = doc
             .get("budget")
             .and_then(Value::as_str)
-            .is_some_and(|b| UB_YEAR_RE.is_match(b));
+            .is_some_and(|b| is_valid_year_span(b, &UB_YEAR_RE));
         if !budget_ok {
             errors.push(format!("{base}.{doc_key}.budget must look like '2020-21'."));
         }
@@ -1639,7 +1806,7 @@ fn validate_p5_context<'a>(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if !P5_YEAR_RE.is_match(yr) {
+    if !is_valid_year_span(yr, &P5_YEAR_RE) {
         errors.push(format!(
             "{base}.academic_year must be YYYY-YY (e.g. '2025-26')."
         ));
@@ -2785,6 +2952,28 @@ fn validate_p9_context<'a>(
             _ => errors.push(format!(
                 "{prefix}.{tok_field} must list 2 to 10 verbatim documentary tokens (each 3..120 chars)."
             )),
+        }
+    }
+
+    let notice_dt_val = spec.get("notice_date");
+    if !is_null_or_empty_str(notice_dt_val) {
+        match notice_dt_val
+            .and_then(Value::as_str)
+            .and_then(parse_iso_date)
+        {
+            None => errors.push(format!(
+                "{prefix}.notice_date must be null or a valid YYYY-MM-DD date."
+            )),
+            Some(nd) => {
+                if let Some(ref_str) = spec.get("outcome_document_ref").and_then(Value::as_str) {
+                    let ref_dates = extract_p9_ref_dates(ref_str);
+                    if !ref_dates.is_empty() && !ref_dates.contains(&nd) {
+                        errors.push(format!(
+                            "{prefix}.notice_date ({nd}) disagrees with explicit date(s) in outcome_document_ref."
+                        ));
+                    }
+                }
+            }
         }
     }
 
