@@ -8,11 +8,13 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tokio_stream::Stream;
+
+use crowdsourcecompute::sse::GapTracker;
+pub use crowdsourcecompute::sse::{sanitize_json_value, SseLimitError};
 
 pub const DEFAULT_MAX_SUBSCRIBERS: usize = 100;
 pub const DEFAULT_MAX_PER_CLIENT: usize = 2;
@@ -24,7 +26,6 @@ pub const MAX_PUBLIC_LIMIT: usize = 500;
 const MAX_FETCH_LIMIT: usize = MAX_PUBLIC_LIMIT + 1; // 501 internal lookahead
 const MAX_REDACT_OVERFETCH_PAGES: usize = 25;
 const MAX_SEEN_IDS: usize = 2000;
-const MAX_PENDING_GAPS: usize = 500;
 const DEFAULT_GAP_TTL_SECONDS: f64 = 360.0;
 const MAX_CONNECT_TRACKER_KEYS: usize = 4096;
 
@@ -43,185 +44,10 @@ pub fn sanitize_event_type(event_type: &str) -> String {
     }
 }
 
-/// Recursively sanitize JSON values so no NaN/Infinity floats ever serialize into SSE or REST JSON.
-pub fn sanitize_json_value(value: Value) -> Value {
-    match value {
-        Value::Number(n) => {
-            if let Some(f) = n.as_f64() {
-                if !f.is_finite() {
-                    return Value::Null;
-                }
-            }
-            Value::Number(n)
-        }
-        Value::Array(arr) => Value::Array(arr.into_iter().map(sanitize_json_value).collect()),
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k, sanitize_json_value(v));
-            }
-            Value::Object(out)
-        }
-        other => other,
-    }
-}
-
 /// Collapse IPv6 client addresses to their `/64` prefix so an IPv6 `/64` holder cannot bypass
 /// per-client SSE connection limits by rotating interface identifiers.
 pub fn collapse_client_ip_for_sse(raw_ip: &str) -> String {
-    let trimmed = raw_ip.trim();
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(v4) => v4.to_string(),
-            IpAddr::V6(v6) => {
-                if let Some(v4_mapped) = v6.to_ipv4_mapped() {
-                    return v4_mapped.to_string();
-                }
-                let segs = v6.segments();
-                format!(
-                    "{:x}:{:x}:{:x}:{:x}::/64",
-                    segs[0], segs[1], segs[2], segs[3]
-                )
-            }
-        }
-    } else {
-        trimmed.chars().take(64).collect()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct SseLimitError {
-    pub status_code: u16,
-    pub message: String,
-    pub retry_after_secs: u64,
-}
-
-#[derive(Debug, Clone)]
-struct GapInterval {
-    lo: i64,
-    hi: i64,
-    ts: Instant,
-}
-
-/// Per-subscriber monotonic contiguous gap tracker (strictly subscriber-local; never shared).
-struct GapTracker {
-    contiguous_id: i64,
-    high_water: i64,
-    gap_ttl: Duration,
-    intervals: Vec<GapInterval>,
-}
-
-impl GapTracker {
-    fn new(initial_id: i64, gap_ttl: Duration) -> Self {
-        let floor = initial_id.max(0);
-        Self {
-            contiguous_id: floor,
-            high_water: floor,
-            gap_ttl,
-            intervals: Vec::new(),
-        }
-    }
-
-    fn recompute_contiguous(&mut self) {
-        if self.intervals.is_empty() {
-            if self.high_water > self.contiguous_id {
-                self.contiguous_id = self.high_water;
-            }
-        } else if let Some(first) = self.intervals.first() {
-            let candidate = first.lo.saturating_sub(1);
-            if candidate > self.contiguous_id {
-                self.contiguous_id = candidate;
-            }
-        }
-    }
-
-    fn remove_id(&mut self, ev_id: i64) {
-        if self.intervals.is_empty() {
-            return;
-        }
-        let mut updated = Vec::with_capacity(self.intervals.len() + 1);
-        for iv in self.intervals.drain(..) {
-            if ev_id < iv.lo || ev_id > iv.hi {
-                updated.push(iv);
-            } else if iv.lo == iv.hi {
-                continue;
-            } else if ev_id == iv.lo {
-                updated.push(GapInterval {
-                    lo: iv.lo + 1,
-                    hi: iv.hi,
-                    ts: iv.ts,
-                });
-            } else if ev_id == iv.hi {
-                updated.push(GapInterval {
-                    lo: iv.lo,
-                    hi: iv.hi - 1,
-                    ts: iv.ts,
-                });
-            } else {
-                updated.push(GapInterval {
-                    lo: iv.lo,
-                    hi: ev_id - 1,
-                    ts: iv.ts,
-                });
-                updated.push(GapInterval {
-                    lo: ev_id + 1,
-                    hi: iv.hi,
-                    ts: iv.ts,
-                });
-            }
-        }
-        if updated.len() > MAX_PENDING_GAPS {
-            let drop_n = updated.len() - MAX_PENDING_GAPS;
-            updated.drain(0..drop_n);
-        }
-        self.intervals = updated;
-    }
-
-    fn expire(&mut self, now: Instant, suppressed: &HashSet<i64>) {
-        if !self.intervals.is_empty() {
-            self.intervals
-                .retain(|iv| now.saturating_duration_since(iv.ts) <= self.gap_ttl);
-            if !self.intervals.is_empty() && !suppressed.is_empty() {
-                for &sid in suppressed {
-                    self.remove_id(sid);
-                    if self.intervals.is_empty() {
-                        break;
-                    }
-                }
-            }
-        }
-        self.recompute_contiguous();
-    }
-
-    fn observe(&mut self, ev_id: i64, now: Instant, suppressed: &HashSet<i64>) {
-        self.expire(now, suppressed);
-        if ev_id > self.high_water {
-            let added_gap = ev_id > self.high_water + 1;
-            if added_gap {
-                self.intervals.push(GapInterval {
-                    lo: self.high_water + 1,
-                    hi: ev_id - 1,
-                    ts: now,
-                });
-                if self.intervals.len() > MAX_PENDING_GAPS {
-                    let drop_n = self.intervals.len() - MAX_PENDING_GAPS;
-                    self.intervals.drain(0..drop_n);
-                }
-            }
-            self.high_water = ev_id;
-            if added_gap && !self.intervals.is_empty() && !suppressed.is_empty() {
-                for &sid in suppressed {
-                    self.remove_id(sid);
-                    if self.intervals.is_empty() {
-                        break;
-                    }
-                }
-            }
-        } else if !self.intervals.is_empty() {
-            self.remove_id(ev_id);
-        }
-        self.recompute_contiguous();
-    }
+    crowdsourcecompute::net::collapse_client_ip_for_sse(raw_ip)
 }
 
 struct BrokerState {
@@ -1096,8 +922,7 @@ impl SSEBroker {
                         if tick.saturating_duration_since(last_db_poll) >= poll_interval {
                             last_db_poll = tick;
                             let db_head = broker.latest_event_id_debounced().await;
-                            if (db_head > sub.tracker.contiguous_id
-                                || !sub.tracker.intervals.is_empty())
+                            if (db_head > sub.tracker.contiguous_id || sub.tracker.has_gaps())
                                 && !sub.catch_up_from_db(&broker, &out_tx, max_events, 10).await
                             {
                                 return;

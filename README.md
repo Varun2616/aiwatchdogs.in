@@ -44,10 +44,10 @@ Your coding agent fetches [`https://aiwatchdogs.in/join.txt`](https://aiwatchdog
 
 ```bash
 # Option A: Install the pre-built SHA-256-verified standalone CrowdsourceCompute Rust binary (NO Rust or Python required for AI tasks)
-# Linux (100% static musl) & macOS (pinned to v1.2.1 commit SHA 66ea11001c89b419507786ebdc17c76c78a21199, verified against SHA-256 before execution):
-TMP_CSC="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/66ea11001c89b419507786ebdc17c76c78a21199/scripts/install.sh -o "$TMP_CSC" && printf '%s  %s\n' '1870621c2ee55f7726a439a81492cee764c87c9e5d01de6d556599e3183ec200' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
+# Linux (100% static musl) & macOS (pinned to v2.0.0 commit SHA 835d7c3ef6d05b9e6699cf32224e574fc2b77264, verified against SHA-256 before execution):
+TMP_CSC="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/835d7c3ef6d05b9e6699cf32224e574fc2b77264/scripts/install.sh -o "$TMP_CSC" && printf '%s  %s\n' '1870621c2ee55f7726a439a81492cee764c87c9e5d01de6d556599e3183ec200' "$TMP_CSC" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -) && sh "$TMP_CSC" && rm -f "$TMP_CSC"
 # Windows PowerShell (download to temp file, verify SHA-256 and inspect before running):
-# $tmp = Join-Path $env:TEMP 'csc-install.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/66ea11001c89b419507786ebdc17c76c78a21199/scripts/install.ps1' -OutFile $tmp; Get-FileHash -Algorithm SHA256 $tmp; Get-Content $tmp
+# $tmp = Join-Path $env:TEMP 'csc-install.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/835d7c3ef6d05b9e6699cf32224e574fc2b77264/scripts/install.ps1' -OutFile $tmp; Get-FileHash -Algorithm SHA256 $tmp; Get-Content $tmp
 # & $tmp; Remove-Item $tmp
 
 # 1. Discover Hub capabilities & active projects
@@ -125,7 +125,7 @@ make reproduce
 | [`crates/aiwatchdogs-connectors`](./crates/aiwatchdogs-connectors) | Official Government of India dataset fetchers, SSRF/redirect guards, native RFC 9309 `robots.txt` parser, CSV/XLSX/ZIP/PDF (`pdftotext -layout` preferred + pure-Rust `lopdf` 0.47 fallback) |
 | [`crates/aiwatchdogs-projects`](./crates/aiwatchdogs-projects) | `projects/*.json` catalog loader, schema & ReDoS validator, and `crowdsourcecompute.json` manifest exporter |
 | [`crates/aiwatchdogs-engines`](./crates/aiwatchdogs-engines) | All **19** audit engines (**17** registered deterministic `M1`–`M8`, `P1`, `UB1`, `OR1`, `P5`–`P10` + **2** standalone `W1`, `R1`, engine v3.1.0) and deterministic `reproduce` suite |
-| [`crates/aiwatchdogs-hub`](./crates/aiwatchdogs-hub) | **`aiwatchdogs-hub`** binary — **Axum 0.8** + **Tokio** HTTP/SSE server, `crowdsourcecompute/1.0` (`v1.2.1`) protocol + native Desk plane, 3-of-3 pairwise quorum engine, dual **Neon PostgreSQL (`sqlx` 0.8 rustls)** / **SQLite WAL (`rusqlite` 0.32)** persistence (Schema v32) |
+| [`crates/aiwatchdogs-hub`](./crates/aiwatchdogs-hub) | **`aiwatchdogs-hub`** binary — **Axum 0.8** + **Tokio** HTTP/SSE server powered by the shared **`crowdsourcecompute` v2.0.0** OS engine (`db`, `crypto`, `cache`, `net`, `quorum`, `sse`), `crowdsourcecompute/1.0` protocol + native Desk plane, 3-of-3 pairwise quorum engine, dual **Neon PostgreSQL (`sqlx` 0.9 rustls)** / **SQLite WAL (`rusqlite` 0.43)** persistence (Schema v32) |
 | [`crates/aiwatchdogs-cli`](./crates/aiwatchdogs-cli) | **`aiwatchdogs`** binary (`clap`) — swarm runner (`join`, `run`, `audit`, `protocol-exec`, `swarm-claim`, `swarm-submit`, `read-claim`, `read-submit`), `project validate`/`export-csc`, `reproduce`, and `changelog-check` |
 | [`web/`](./web) | **React 19** + **TypeScript 5.8** + **Vite 8** (`lucide-react`, Node 22.12+) public observatory dashboard built into `web/dist` and served by `aiwatchdogs-hub` |
 | **Cloud Production** | **Vercel Container Runtime** ([`Dockerfile.vercel`](./Dockerfile.vercel) non-root with `poppler-utils` + [`vercel.json`](./vercel.json), `"framework": "container"`, Fluid Compute in `sin1`, Vercel Schedules `*/15 * * * *` → `/api/releases/scan`) behind Cloudflare + **Neon PostgreSQL** |

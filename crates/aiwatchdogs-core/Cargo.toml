@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+crowdsourcecompute.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
 chrono.workspace = true

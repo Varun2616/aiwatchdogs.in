@@ -3,34 +3,24 @@
 //! sanitization, and fail-closed production cryptography (HMAC-SHA256, HKDF, AES-256-GCM).
 
 use std::collections::BTreeSet;
-use std::env;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::OnceLock;
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
-use base64::engine::general_purpose::URL_SAFE;
-use base64::Engine as _;
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
-use ipnet::{Ipv4Net, Ipv6Net};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use crowdsourcecompute::crypto::CryptoPolicy;
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use unicode_normalization::UnicodeNormalization;
-use url::Url;
 
 use crate::models::NeutralityResult;
 
-type HmacSha256 = Hmac<Sha256>;
-
 /// Minimum length in characters for production cryptographic secrets.
-pub const MIN_CRYPTO_SECRET_LENGTH: usize = 16;
+pub const MIN_CRYPTO_SECRET_LENGTH: usize = crowdsourcecompute::crypto::MIN_CRYPTO_SECRET_LENGTH;
 
-const VOTE_SALT_FALLBACK: &str = "aiwatchdogs-finding-votes-v1";
+/// AI Watchdogs India cryptographic policy wired onto the shared `crowdsourcecompute::crypto` OS engine.
+/// Preserves 100% byte-for-byte compatibility with existing production Neon token/IP/seal digests.
+pub const AWD_CRYPTO: CryptoPolicy =
+    CryptoPolicy::custom("AIWATCHDOGS", "awd", "aiwatchdogs-finding-votes-v1")
+        .with_kdf_domain_prefix("aiwatchdogs");
 
 // ============================================================================
 // Verhoeff (Aadhaar) and Luhn (Payment Card) checksums
@@ -641,11 +631,6 @@ fn police_budget_total_row_re() -> &'static Regex {
 fn number_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\b\d+\b").expect("valid number_token_re"))
-}
-
-fn redaction_token_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\[REDACTED_[A-Z_]+\]").expect("valid redaction_token_re"))
 }
 
 fn parentage_residential_re() -> &'static Regex {
@@ -3477,121 +3462,21 @@ pub fn lint_lead_neutrality(
 }
 
 // ============================================================================
-// SSRF & Safe Public HTTP(S) URL Validation
+// SSRF & Safe Public HTTP(S) URL Validation (delegated to crowdsourcecompute::crypto)
 // ============================================================================
-
-const BLOCKED_HOSTNAMES: &[&str] = &[
-    "localhost",
-    "localhost.localdomain",
-    "metadata.google.internal",
-    "metadata",
-    "169.254.169.254",
-    "100.100.100.200",
-    "0.0.0.0",
-];
-
-fn dns_label_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z").expect("valid dns_label_re")
-    })
-}
-
-fn non_canonical_ipv4_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\A(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}\z")
-            .expect("valid non_canonical_ipv4_re")
-    })
-}
-
-fn non_public_v4_nets() -> &'static [Ipv4Net] {
-    static NETS: OnceLock<Vec<Ipv4Net>> = OnceLock::new();
-    NETS.get_or_init(|| {
-        [
-            "0.0.0.0/8",       // This network / unspecified
-            "10.0.0.0/8",      // RFC 1918 private
-            "100.64.0.0/10",   // RFC 6598 CGNAT
-            "127.0.0.0/8",     // Loopback
-            "169.254.0.0/16",  // Link-local & cloud metadata
-            "172.16.0.0/12",   // RFC 1918 private
-            "192.0.0.0/24",    // IETF protocol assignments
-            "192.0.2.0/24",    // TEST-NET-1
-            "192.88.99.0/24",  // 6to4 Relay Anycast (RFC 7526)
-            "192.168.0.0/16",  // RFC 1918 private
-            "198.18.0.0/15",   // Benchmarking
-            "198.51.100.0/24", // TEST-NET-2
-            "203.0.113.0/24",  // TEST-NET-3
-            "224.0.0.0/4",     // Multicast
-            "240.0.0.0/4",     // Reserved & broadcast
-        ]
-        .into_iter()
-        .map(|s| s.parse().expect("valid static Ipv4Net"))
-        .collect()
-    })
-}
-
-fn nat64_well_known_net() -> &'static Ipv6Net {
-    static NET: OnceLock<Ipv6Net> = OnceLock::new();
-    NET.get_or_init(|| "64:ff9b::/96".parse().expect("valid NAT64 Ipv6Net"))
-}
-
-fn non_public_v6_nets() -> &'static [Ipv6Net] {
-    static NETS: OnceLock<Vec<Ipv6Net>> = OnceLock::new();
-    NETS.get_or_init(|| {
-        [
-            "::/128",         // Unspecified
-            "::1/128",        // Loopback
-            "64:ff9b:1::/48", // Local-use NAT64
-            "100::/64",       // Discard-only
-            "2001::/23", // IETF Protocol Assignments (incl. Teredo 2001::/32, Benchmarking, ORCHID)
-            "2001:db8::/32", // Documentation (RFC 3849)
-            "2002::/16", // 6to4 IPv4-embedded tunneling (RFC 3056)
-            "3fff::/20", // Documentation (RFC 9637)
-            "fc00::/7",  // Unique local (ULA)
-            "fe80::/10", // Link-local
-            "fec0::/10", // Deprecated site-local
-            "ff00::/8",  // Multicast
-        ]
-        .into_iter()
-        .map(|s| s.parse().expect("valid static Ipv6Net"))
-        .collect()
-    })
-}
-
-fn global_unicast_v6_net() -> &'static Ipv6Net {
-    static NET: OnceLock<Ipv6Net> = OnceLock::new();
-    NET.get_or_init(|| "2000::/3".parse().expect("valid global unicast Ipv6Net"))
-}
 
 /// Return `true` only when `ip` is strictly globally routable (rejecting private,
 /// loopback, link-local, multicast, unspecified, CGNAT, metadata, documentation,
 /// and embedded non-public IPv4-mapped / NAT64 addresses).
 pub fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => !non_public_v4_nets().iter().any(|net| net.contains(&v4)),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(mapped));
-            }
-            if nat64_well_known_net().contains(&v6) {
-                let segs = v6.octets();
-                let embedded = Ipv4Addr::new(segs[12], segs[13], segs[14], segs[15]);
-                return is_public_ip(IpAddr::V4(embedded));
-            }
-            if !global_unicast_v6_net().contains(&v6) {
-                return false;
-            }
-            !non_public_v6_nets().iter().any(|net| net.contains(&v6))
-        }
-    }
+    crowdsourcecompute::crypto::is_public_ip(ip)
 }
 
 /// Validate and return a clean HTTP(S) URL rejecting dangerous schemes, userinfo (`@`),
 /// IPv6 zone IDs (`%`), non-canonical numeric hosts, and private/internal/metadata targets
 /// unless `allow_private` is `true`.
 pub fn validate_safe_http_url(url: &str, allow_private: bool) -> Result<String, String> {
-    validate_safe_http_url_opts(url, false, allow_private, 2048)
+    crowdsourcecompute::crypto::validate_safe_http_url(url, allow_private)
 }
 
 /// Validate an HTTP(S) URL with explicit HTTPS enforcement and max-length options.
@@ -3601,159 +3486,12 @@ pub fn validate_safe_http_url_opts(
     allow_private: bool,
     max_length: usize,
 ) -> Result<String, String> {
-    let cleaned = url.trim();
-    if cleaned.is_empty() {
-        return Err("URL must not be empty.".to_string());
-    }
-    if cleaned.len() > max_length {
-        return Err(format!(
-            "URL exceeds maximum length of {max_length} characters."
-        ));
-    }
-    if cleaned
-        .chars()
-        .any(|ch| ch.is_whitespace() || (ch as u32) < 32 || (ch as u32) == 127)
-    {
-        return Err("URL must not contain whitespace or control characters.".to_string());
-    }
-    if cleaned.contains('\\') {
-        return Err("URL must not contain backslash characters.".to_string());
-    }
-
-    // Inspect raw scheme & authority BEFORE `url::Url` normalizes empty userinfo (`https://@host`)
-    // or converts non-canonical IPv4 literals (`0x7f000001`, `2130706433`).
-    let Some((raw_scheme, after_scheme)) = cleaned.split_once("://") else {
-        return Err("URL must include a valid http:// or https:// scheme.".to_string());
-    };
-    let scheme = raw_scheme.to_ascii_lowercase();
-    let scheme_ok = if require_https {
-        scheme == "https"
-    } else {
-        scheme == "https" || scheme == "http"
-    };
-    if !scheme_ok {
-        let expected = if require_https {
-            "https://"
-        } else {
-            "http:// or https://"
-        };
-        return Err(format!("URL must use {expected} (got '{scheme}')."));
-    }
-
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let raw_authority = &after_scheme[..authority_end];
-    if raw_authority.contains('@') {
-        return Err("URL must not embed username/password credentials.".to_string());
-    }
-    if raw_authority.contains('%') {
-        return Err(
-            "URL must not contain an IPv6 zone identifier or percent-encoded host.".to_string(),
-        );
-    }
-
-    // Extract raw host string before Url::parse to reject non-canonical IPv4 forms (e.g. 0x08080808, 127.1).
-    let raw_host_part = if raw_authority.starts_with('[') {
-        let Some(close) = raw_authority.find(']') else {
-            return Err("URL has an unclosed IPv6 bracket.".to_string());
-        };
-        &raw_authority[1..close]
-    } else {
-        raw_authority.split(':').next().unwrap_or("")
-    };
-    let raw_host_lower = raw_host_part.trim().to_ascii_lowercase();
-    if raw_host_lower.contains("..") {
-        return Err(format!(
-            "Invalid hostname with consecutive dots: '{raw_host_lower}'"
-        ));
-    }
-    let raw_host_trimmed = raw_host_lower.strip_suffix('.').unwrap_or(&raw_host_lower);
-    if raw_host_trimmed.is_empty() {
-        return Err("URL must include a valid hostname.".to_string());
-    }
-    if raw_host_lower.ends_with('.') && raw_host_trimmed.parse::<IpAddr>().is_ok() {
-        return Err(format!(
-            "Trailing dot on IP literal rejected: '{raw_host_lower}'"
-        ));
-    }
-
-    if !allow_private
-        && raw_host_trimmed.parse::<IpAddr>().is_err()
-        && non_canonical_ipv4_re().is_match(raw_host_trimmed)
-    {
-        return Err(format!(
-            "Non-canonical numeric host rejected: '{raw_host_trimmed}'"
-        ));
-    }
-
-    let parsed = Url::parse(cleaned).map_err(|e| format!("Invalid URL: {e}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("URL must not embed username/password credentials.".to_string());
-    }
-    let host_str = parsed
-        .host_str()
-        .ok_or_else(|| "URL must include a valid hostname.".to_string())?;
-    let host_clean = host_str
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim()
-        .to_ascii_lowercase();
-    if host_clean.contains("..") {
-        return Err(format!(
-            "Invalid hostname with consecutive dots: '{host_clean}'"
-        ));
-    }
-    let host = host_clean.strip_suffix('.').unwrap_or(&host_clean);
-    if host.is_empty() {
-        return Err("URL must include a valid hostname.".to_string());
-    }
-    if host.contains('%') {
-        return Err("URL must not contain an IPv6 zone identifier.".to_string());
-    }
-    if host_clean.ends_with('.') && host.parse::<IpAddr>().is_ok() {
-        return Err(format!(
-            "Trailing dot on IP literal rejected: '{host_clean}'"
-        ));
-    }
-
-    if !allow_private {
-        if BLOCKED_HOSTNAMES.contains(&host)
-            || host.ends_with(".localhost")
-            || host.ends_with(".local")
-            || host.ends_with(".internal")
-            || host.ends_with(".arpa")
-        {
-            return Err(format!("Blocked internal/private hostname: '{host}'"));
-        }
-        if let Ok(ip_addr) = host.parse::<IpAddr>() {
-            if !is_public_ip(ip_addr) {
-                return Err(format!("Blocked non-public IP address: '{host}'"));
-            }
-        } else {
-            if non_canonical_ipv4_re().is_match(host) {
-                return Err(format!("Non-canonical numeric host rejected: '{host}'"));
-            }
-            let labels: Vec<&str> = host.split('.').collect();
-            if labels.len() < 2 || !labels.iter().all(|lbl| dns_label_re().is_match(lbl)) {
-                return Err(format!("Invalid public hostname: '{host}'"));
-            }
-            if labels
-                .last()
-                .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
-            {
-                return Err(format!("Numeric TLD hostname rejected: '{host}'"));
-            }
-        }
-    }
-
-    let canonical = parsed.as_str();
-    if canonical.len() > max_length {
-        return Err(format!(
-            "Canonical URL exceeds maximum length of {max_length} characters."
-        ));
-    }
-    Ok(canonical.to_string())
+    crowdsourcecompute::crypto::validate_safe_http_url_opts(
+        url,
+        require_https,
+        allow_private,
+        max_length,
+    )
 }
 
 // ============================================================================
@@ -3762,29 +3500,7 @@ pub fn validate_safe_http_url_opts(
 
 /// Truncate `text` to at most `max_len` Unicode characters without bisecting any `[REDACTED_...]` token.
 pub fn truncate_preserving_redaction_tokens(text: &str, max_len: usize) -> String {
-    let cleaned = text.trim();
-    if max_len == 0 {
-        return String::new();
-    }
-    let char_count = cleaned.chars().count();
-    if char_count <= max_len {
-        return cleaned.to_string();
-    }
-
-    // Find byte offset of the `max_len`-th char.
-    let mut cut_byte = cleaned
-        .char_indices()
-        .nth(max_len)
-        .map(|(idx, _)| idx)
-        .unwrap_or(cleaned.len());
-
-    for m in redaction_token_re().find_iter(cleaned) {
-        if m.start() < cut_byte && cut_byte < m.end() {
-            cut_byte = m.start();
-            break;
-        }
-    }
-    cleaned[..cut_byte].trim_end().to_string()
+    crowdsourcecompute::crypto::truncate_preserving_redaction_tokens(text, max_len)
 }
 
 /// Sanitize a single-line public text field: strips newlines, control and invisible
@@ -3836,138 +3552,39 @@ pub fn validate_strict_single_line_text(
 
 /// Neutralize Excel/CSV formula injection triggers (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`).
 pub fn sanitize_csv_cell(cell: &str) -> String {
-    let text = cell.replace("\r\n", " ").replace(['\r', '\n'], " ");
-    let stripped = text.trim_start_matches([' ', '\t', '\r', '\n', '\0', '\x0b', '\x0c']);
-    if let Some(first) = stripped.chars().next() {
-        if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r' | '\n') {
-            return format!("'{text}");
-        }
-    }
-    if text.starts_with(['\t', '\r', '\n']) {
-        return format!("'{text}");
-    }
-    text
+    crowdsourcecompute::crypto::sanitize_csv_cell(cell)
 }
 
 /// Defense-in-depth inline Markdown sanitizer for untrusted/legacy DB strings.
 pub fn sanitize_markdown_inline(value: &str, max_len: usize) -> String {
-    if max_len == 0 {
-        return String::new();
-    }
-    let mut cleaned = String::with_capacity(value.len());
-    for ch in value.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') {
-            cleaned.push(' ');
-        } else if !is_cc_or_cf(ch) {
-            cleaned.push(ch);
-        }
-    }
-    let text = cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    if text.chars().count() <= max_len {
-        return text;
-    }
-    if max_len == 1 {
-        return "…".to_string();
-    }
-    let limit = max_len - 1;
-    let mut safe = truncate_preserving_redaction_tokens(&text, limit);
-    // Avoid splitting an `&lt;` or `&gt;` entity across the truncation boundary.
-    while safe.ends_with('&')
-        || safe.ends_with("&l")
-        || safe.ends_with("&lt")
-        || safe.ends_with("&g")
-        || safe.ends_with("&gt")
-    {
-        if let Some(pos) = safe.rfind('&') {
-            safe.truncate(pos);
-        } else {
-            break;
-        }
-    }
-    let trimmed = safe.trim_end();
-    format!("{trimmed}…")
+    crowdsourcecompute::crypto::sanitize_markdown_inline(value, max_len)
 }
 
 /// Escape SQL LIKE wildcard characters (`\`, `%`, `_`) for use with `ESCAPE '\\'`.
 pub fn escape_like(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
+    crowdsourcecompute::crypto::escape_like(value)
 }
 
 // ============================================================================
-// Production Cryptography & Secrets (Fail-Closed)
+// Production Cryptography & Secrets (Fail-Closed — delegated to crowdsourcecompute::crypto)
 // ============================================================================
-
-fn env_trimmed(name: &str) -> String {
-    env::var(name).unwrap_or_default().trim().to_string()
-}
-
-fn env_flag_truthy(name: &str) -> bool {
-    let val = env_trimmed(name).to_ascii_lowercase();
-    !val.is_empty() && !matches!(val.as_str(), "0" | "false" | "no" | "off")
-}
 
 /// Return `true` when running in a hosted/production environment (Vercel or `AIWATCHDOGS_ENV=production`).
 pub fn is_production_env() -> bool {
-    let env_name = env_trimmed("AIWATCHDOGS_ENV").to_ascii_lowercase();
-    let vercel_env = env_trimmed("VERCEL_ENV").to_ascii_lowercase();
-    env_flag_truthy("VERCEL")
-        || matches!(env_name.as_str(), "prod" | "production")
-        || vercel_env == "production"
+    AWD_CRYPTO.is_production_env()
 }
 
 /// Return `true` when runtime cryptographic calls must fail closed on missing or short secrets.
 /// Aligned with `is_production_env()` so any `VERCEL=1` or production deployment enforces strong secrets.
 pub fn is_strict_production_env() -> bool {
-    is_production_env()
-        || env_flag_truthy("AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS")
-        || env_flag_truthy("AIWATCHDOGS_ENFORCE_PROD_SECRETS")
+    AWD_CRYPTO.is_strict_production_env()
 }
 
 /// Return `true` when legacy unsalted SHA-256 token digests must be rejected.
 /// Defaults to `true` in strict production unless explicitly opted into migration mode
 /// via `AIWATCHDOGS_REJECT_UNSALTED_TOKENS=0` or `AIWATCHDOGS_ALLOW_UNSALTED_TOKENS=1`.
 pub fn should_reject_unsalted_tokens() -> bool {
-    let raw = env_trimmed("AIWATCHDOGS_REJECT_UNSALTED_TOKENS").to_ascii_lowercase();
-    if !raw.is_empty() {
-        return !matches!(raw.as_str(), "0" | "false" | "no" | "off");
-    }
-    if env_flag_truthy("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS") {
-        return false;
-    }
-    is_strict_production_env()
-}
-
-fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut mac =
-        <HmacSha256 as hmac::KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(msg);
-    let result = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
-    out
-}
-
-fn derive_domain_key(master_secret: &str, domain: &str) -> [u8; 32] {
-    let info = format!("aiwatchdogs-kdf-v1:{domain}\x01");
-    hmac_sha256_bytes(master_secret.as_bytes(), info.as_bytes())
-}
-
-fn is_placeholder_crypto_secret(val: &str) -> bool {
-    let low = val.trim().to_ascii_lowercase();
-    low.starts_with("replace-with-")
-        || low.contains("replace-with-64-hex-char-")
-        || matches!(
-            low.as_str(),
-            "changeme" | "change-me" | "placeholder" | "example-secret" | "your-secret-here"
-        )
+    AWD_CRYPTO.should_reject_unsalted_tokens()
 }
 
 /// Fail closed in production if `AIWATCHDOGS_TOKEN_PEPPER` or `AIWATCHDOGS_IP_HASH_SECRET`
@@ -3978,364 +3595,54 @@ pub fn validate_production_crypto_secrets() -> Result<(), String> {
 
 /// Validate production secrets; when `strict` is `true`, enforces regardless of environment flags.
 pub fn validate_production_crypto_secrets_opts(strict: bool) -> Result<(), String> {
-    if !strict && !is_production_env() && !is_strict_production_env() {
-        return Ok(());
-    }
-    let mut problems = Vec::new();
-    let pepper = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    let ip_secret = env_trimmed("AIWATCHDOGS_IP_HASH_SECRET");
-    let vote_salt = env_trimmed("AIWATCHDOGS_VOTE_SALT");
-
-    for (var_name, val) in [
-        ("AIWATCHDOGS_TOKEN_PEPPER", &pepper),
-        ("AIWATCHDOGS_IP_HASH_SECRET", &ip_secret),
-    ] {
-        if val.is_empty() {
-            problems.push(format!("{var_name} is missing"));
-        } else if val.len() < MIN_CRYPTO_SECRET_LENGTH {
-            problems.push(format!(
-                "{var_name} must be at least {MIN_CRYPTO_SECRET_LENGTH} characters"
-            ));
-        } else if is_placeholder_crypto_secret(val) {
-            problems.push(format!(
-                "{var_name} uses a placeholder template value and must be replaced with a real secret"
-            ));
-        }
-    }
-
-    if !vote_salt.is_empty() {
-        if vote_salt.len() < MIN_CRYPTO_SECRET_LENGTH {
-            problems.push(format!(
-                "AIWATCHDOGS_VOTE_SALT must be at least {MIN_CRYPTO_SECRET_LENGTH} characters"
-            ));
-        } else if is_placeholder_crypto_secret(&vote_salt) {
-            problems.push(
-                "AIWATCHDOGS_VOTE_SALT uses a placeholder template value and must be replaced with a real secret"
-                    .to_string(),
-            );
-        }
-    }
-
-    if !pepper.is_empty() && !ip_secret.is_empty() && pepper == ip_secret {
-        problems.push(
-            "AIWATCHDOGS_TOKEN_PEPPER and AIWATCHDOGS_IP_HASH_SECRET must be distinct".to_string(),
-        );
-    }
-    if !vote_salt.is_empty() && !pepper.is_empty() && vote_salt == pepper {
-        problems.push(
-            "AIWATCHDOGS_VOTE_SALT and AIWATCHDOGS_TOKEN_PEPPER must be distinct".to_string(),
-        );
-    }
-    if !vote_salt.is_empty() && !ip_secret.is_empty() && vote_salt == ip_secret {
-        problems.push(
-            "AIWATCHDOGS_VOTE_SALT and AIWATCHDOGS_IP_HASH_SECRET must be distinct".to_string(),
-        );
-    }
-
-    let prev_peppers_raw = env_trimmed("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS");
-    if !prev_peppers_raw.is_empty()
-        && prev_peppers_raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .any(is_placeholder_crypto_secret)
-    {
-        problems.push(
-            "AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS contains a placeholder template value and must be cleaned or replaced"
-                .to_string(),
-        );
-    }
-
-    if !problems.is_empty() {
-        return Err(format!(
-            "Production cryptographic secret validation failed: {}.",
-            problems.join("; ")
-        ));
-    }
-    Ok(())
+    AWD_CRYPTO.validate_production_crypto_secrets_opts(strict, true)
 }
 
 /// Compute a lowercase hexadecimal SHA-256 digest.
 pub fn compute_sha256(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}
-
-fn hmac_token_digest(pepper: &str, token: &str) -> String {
-    let mac = hmac_sha256_bytes(pepper.as_bytes(), token.as_bytes());
-    format!("hmac:{}", hex::encode(mac))
-}
-
-fn previous_token_peppers(current_pepper: &str) -> Vec<String> {
-    let raw = env_trimmed("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS");
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let strict_prod = is_strict_production_env();
-    let mut out = Vec::new();
-    for entry in raw.split(',') {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() || trimmed == current_pepper {
-            continue;
-        }
-        if strict_prod && is_placeholder_crypto_secret(trimmed) {
-            continue;
-        }
-        if !out.iter().any(|existing: &String| existing == trimmed) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
+    crowdsourcecompute::crypto::compute_sha256(data)
 }
 
 /// Compute a keyed HMAC-SHA256 digest (`hmac:<hex>`) using `AIWATCHDOGS_TOKEN_PEPPER`,
 /// failing closed in strict production if the pepper is missing or shorter than 16 chars.
 pub fn compute_token_digest(token: &str) -> Result<String, String> {
-    let secret = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    if is_strict_production_env()
-        && (secret.len() < MIN_CRYPTO_SECRET_LENGTH || is_placeholder_crypto_secret(&secret))
-    {
-        return Err(format!(
-            "AIWATCHDOGS_TOKEN_PEPPER must be a non-placeholder secret (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production."
-        ));
-    }
-    if !secret.is_empty() {
-        Ok(hmac_token_digest(&secret, token))
-    } else {
-        Ok(compute_sha256(token.as_bytes()))
-    }
+    AWD_CRYPTO.compute_token_digest(token)
 }
 
 /// Compute candidate `hmac:<hex>` digests for `token` under each rotated pepper listed in the
 /// optional comma-separated `AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS` env var.
-///
-/// Used by storage lookups (e.g., `SELECT ... WHERE api_token_hash = ?`) so pre-rotation tokens
-/// can be located, verified via [`verify_token_digest`], and transparently re-hashed under the
-/// current `AIWATCHDOGS_TOKEN_PEPPER`. Fails closed (empty vec) if `token` is empty or if strict
-/// production lacks a valid current `AIWATCHDOGS_TOKEN_PEPPER`.
 pub fn compute_previous_token_digests(token: &str) -> Vec<String> {
-    if token.is_empty() {
-        return Vec::new();
-    }
-    let current = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    if current.is_empty()
-        || (is_strict_production_env()
-            && (current.len() < MIN_CRYPTO_SECRET_LENGTH || is_placeholder_crypto_secret(&current)))
-    {
-        return Vec::new();
-    }
-    previous_token_peppers(&current)
-        .into_iter()
-        .map(|prev| hmac_token_digest(&prev, token))
-        .collect()
+    AWD_CRYPTO.compute_previous_token_digests(token)
 }
 
-/// Compute all candidate lookup digests for `token` in priority order:
-/// `[current_digest, ...previous_pepper_hmac_digests, (legacy_unsalted_sha256 if current is hmac:)]`,
-/// deduplicated.
-///
-/// Fails closed with `Err(...)` whenever [`compute_token_digest`] fails in strict production.
-/// Callers MUST still verify the fetched row via [`verify_token_digest`] so strict-production
-/// unsalted-token rejection rules remain enforced.
+/// Compute all candidate lookup digests for `token` in priority order.
 pub fn candidate_token_digests(token: &str) -> Result<Vec<String>, String> {
-    let current = compute_token_digest(token)?;
-    let mut out = vec![current.clone()];
-    if current.starts_with("hmac:") {
-        for prev_digest in compute_previous_token_digests(token) {
-            if !out.contains(&prev_digest) {
-                out.push(prev_digest);
-            }
-        }
-        let legacy = compute_sha256(token.as_bytes());
-        if !out.contains(&legacy) {
-            out.push(legacy);
-        }
-    }
-    Ok(out)
+    AWD_CRYPTO.candidate_token_digests(token)
 }
 
 /// Constant-time token digest verification supporting current `AIWATCHDOGS_TOKEN_PEPPER`,
 /// rotated fallback peppers in comma-separated `AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS`, and
 /// optional legacy unsalted SHA-256 digests.
-/// Legacy unsalted SHA-256 digests are rejected by default in strict production unless explicitly allowed.
 pub fn verify_token_digest(token: &str, stored_digest: &str) -> bool {
-    if token.is_empty() || stored_digest.is_empty() {
-        return false;
-    }
-    let secret = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    if stored_digest.starts_with("hmac:") {
-        if secret.is_empty()
-            || (is_strict_production_env()
-                && (secret.len() < MIN_CRYPTO_SECRET_LENGTH
-                    || is_placeholder_crypto_secret(&secret)))
-        {
-            return false;
-        }
-        let expected = hmac_token_digest(&secret, token);
-        let mut matched: bool = expected.as_bytes().ct_eq(stored_digest.as_bytes()).into();
-        for prev in previous_token_peppers(&secret) {
-            let prev_expected = hmac_token_digest(&prev, token);
-            matched |= bool::from(prev_expected.as_bytes().ct_eq(stored_digest.as_bytes()));
-        }
-        return matched;
-    }
-    if should_reject_unsalted_tokens() {
-        return false;
-    }
-    let expected = compute_sha256(token.as_bytes());
-    expected.as_bytes().ct_eq(stored_digest.as_bytes()).into()
+    AWD_CRYPTO.verify_token_digest(token, stored_digest)
 }
 
 /// Return `true` when a valid current `AIWATCHDOGS_TOKEN_PEPPER` is configured AND
 /// `stored_digest` is NOT the `hmac:<hex>` digest of `token` under the *current* pepper.
-///
-/// Call this after [`verify_token_digest`] succeeds so both legacy unsalted SHA-256 rows and
-/// previous-pepper `hmac:<hex>` rows transparently upgrade in-place under the current pepper.
 pub fn token_digest_needs_rehash(stored_digest: &str, token: &str) -> bool {
-    if token.is_empty() || stored_digest.is_empty() {
-        return false;
-    }
-    let secret = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    if secret.is_empty()
-        || (is_strict_production_env()
-            && (secret.len() < MIN_CRYPTO_SECRET_LENGTH || is_placeholder_crypto_secret(&secret)))
-    {
-        return false;
-    }
-    let expected = hmac_token_digest(&secret, token);
-    !bool::from(expected.as_bytes().ct_eq(stored_digest.as_bytes()))
+    AWD_CRYPTO.token_digest_needs_rehash(stored_digest, token)
 }
-
-const NON_SYBIL_CLIENT_IPS: &[&str] =
-    &["", "unknown", "testclient", "localhost", "127.0.0.1", "::1"];
 
 /// Compute a privacy-preserving 32-hex-char salted hash for a real routable client IP
 /// (or empty string for local/loopback/test clients).
-///
-/// Normalizes IPv4-mapped IPv6 to IPv4 and collapses IPv6 addresses to their `/64` prefix.
-/// Uses domain-separated HMAC subkeys and fails closed in strict production without a
-/// `>= 16`-char `AIWATCHDOGS_IP_HASH_SECRET`.
 pub fn compute_client_ip_hash(ip: &str) -> Result<String, String> {
-    let mut raw = ip.trim().to_ascii_lowercase();
-    if NON_SYBIL_CLIENT_IPS.contains(&raw.as_str()) {
-        return Ok(String::new());
-    }
-    if raw.starts_with('[') {
-        if let Some(close) = raw.find(']') {
-            raw = raw[1..close].to_string();
-        }
-    } else if raw.matches(':').count() == 1 && raw.contains('.') {
-        if let Some((host, _)) = raw.split_once(':') {
-            raw = host.to_string();
-        }
-    }
-
-    let canonical = match raw.parse::<IpAddr>() {
-        Ok(addr) => {
-            let normalized = match addr {
-                IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                    Some(v4) => IpAddr::V4(v4),
-                    None => IpAddr::V6(v6),
-                },
-                IpAddr::V4(v4) => IpAddr::V4(v4),
-            };
-            if normalized.is_loopback() || normalized.is_unspecified() {
-                return Ok(String::new());
-            }
-            match normalized {
-                IpAddr::V4(v4) => v4.to_string(),
-                IpAddr::V6(v6) => {
-                    let net = Ipv6Net::new(v6, 64)
-                        .map(|n| n.trunc().network())
-                        .unwrap_or(Ipv6Addr::UNSPECIFIED);
-                    format!("{net}/64")
-                }
-            }
-        }
-        Err(_) => raw.chars().take(64).collect(),
-    };
-
-    let ip_secret = env_trimmed("AIWATCHDOGS_IP_HASH_SECRET");
-    let token_pepper = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    if is_strict_production_env()
-        && (ip_secret.len() < MIN_CRYPTO_SECRET_LENGTH || is_placeholder_crypto_secret(&ip_secret))
-    {
-        return Err(format!(
-            "AIWATCHDOGS_IP_HASH_SECRET must be a non-placeholder secret (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production."
-        ));
-    }
-
-    let msg = format!("awd-ip-v1:{canonical}");
-    let full_hex = if !ip_secret.is_empty() {
-        let key = derive_domain_key(&ip_secret, "client-ip-hash");
-        hex::encode(hmac_sha256_bytes(&key, msg.as_bytes()))
-    } else if !token_pepper.is_empty() {
-        let key = derive_domain_key(&token_pepper, "client-ip-hash-from-token-pepper");
-        hex::encode(hmac_sha256_bytes(&key, msg.as_bytes()))
-    } else {
-        compute_sha256(msg.as_bytes())
-    };
-    Ok(full_hex[..32].to_string())
-}
-
-fn derive_vote_key() -> Result<Vec<u8>, String> {
-    let is_prod = is_strict_production_env();
-    let vote_salt = env_trimmed("AIWATCHDOGS_VOTE_SALT");
-    let token_pepper = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    let ip_secret = env_trimmed("AIWATCHDOGS_IP_HASH_SECRET");
-
-    if !vote_salt.is_empty() {
-        if is_prod
-            && (vote_salt.len() < MIN_CRYPTO_SECRET_LENGTH
-                || is_placeholder_crypto_secret(&vote_salt))
-        {
-            return Err(format!(
-                "AIWATCHDOGS_VOTE_SALT must be a non-placeholder secret (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production."
-            ));
-        }
-        return Ok(vote_salt.into_bytes());
-    }
-    if !token_pepper.is_empty() {
-        if is_prod
-            && (token_pepper.len() < MIN_CRYPTO_SECRET_LENGTH
-                || is_placeholder_crypto_secret(&token_pepper))
-        {
-            return Err(format!(
-                "AIWATCHDOGS_VOTE_SALT (or non-placeholder >= {MIN_CRYPTO_SECRET_LENGTH}-char AIWATCHDOGS_TOKEN_PEPPER) must be configured in production."
-            ));
-        }
-        return Ok(hmac_sha256_bytes(token_pepper.as_bytes(), b"awd-vote-salt-v1").to_vec());
-    }
-    if !ip_secret.is_empty() {
-        if is_prod
-            && (ip_secret.len() < MIN_CRYPTO_SECRET_LENGTH
-                || is_placeholder_crypto_secret(&ip_secret))
-        {
-            return Err(format!(
-                "AIWATCHDOGS_VOTE_SALT (or non-placeholder >= {MIN_CRYPTO_SECRET_LENGTH}-char AIWATCHDOGS_IP_HASH_SECRET) must be configured in production."
-            ));
-        }
-        return Ok(hmac_sha256_bytes(ip_secret.as_bytes(), b"awd-vote-salt-v1").to_vec());
-    }
-    if is_prod {
-        return Err(format!(
-            "AIWATCHDOGS_VOTE_SALT (>= {MIN_CRYPTO_SECRET_LENGTH} characters) must be configured in production; refusing to fall back to public vote salt."
-        ));
-    }
-    Ok(VOTE_SALT_FALLBACK.as_bytes().to_vec())
+    AWD_CRYPTO.compute_client_ip_hash(ip)
 }
 
 /// Compute a salted HMAC-SHA256 voter key scoped to `(finding_id, ip_hash)`.
 /// Fails closed in strict production without a configured `>= 16`-char secret.
 pub fn finding_voter_key(finding_id: &str, ip_hash: &str) -> Result<String, String> {
-    let key = derive_vote_key()?;
-    let msg = if finding_id.is_empty() {
-        ip_hash.to_string()
-    } else {
-        format!("{finding_id}:{ip_hash}")
-    };
-    Ok(hex::encode(hmac_sha256_bytes(&key, msg.as_bytes())))
+    AWD_CRYPTO.scoped_action_key(finding_id, ip_hash)
 }
 
 /// Single-argument voter key helper matching `desk.py`'s `finding_voter_key(voter_id)`.
@@ -4343,82 +3650,14 @@ pub fn finding_voter_key_single(voter_id: &str) -> Result<String, String> {
     finding_voter_key("", voter_id)
 }
 
-fn require_reg_seal_pepper() -> Result<String, String> {
-    let pepper = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
-    if is_strict_production_env()
-        && (pepper.len() < MIN_CRYPTO_SECRET_LENGTH || is_placeholder_crypto_secret(&pepper))
-    {
-        return Err(format!(
-            "AIWATCHDOGS_TOKEN_PEPPER must be a non-placeholder secret (>= {MIN_CRYPTO_SECRET_LENGTH} characters) in production to seal registration recovery tokens."
-        ));
-    }
-    Ok(pepper)
-}
-
-fn reg_seal_v2_prk(pepper: &str, registration_key: &str) -> [u8; 32] {
-    let salt: &[u8] = if pepper.is_empty() {
-        &[0u8; 32]
-    } else {
-        pepper.as_bytes()
-    };
-    let mut msg = Vec::with_capacity(16 + registration_key.len());
-    msg.extend_from_slice(b"awd-reg-hkdf-v2:");
-    msg.extend_from_slice(registration_key.as_bytes());
-    hmac_sha256_bytes(salt, &msg)
-}
-
-fn reg_seal_keystream(enc_key: &[u8; 32], nonce: &[u8], length: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(length + 32);
-    let mut counter: u32 = 0;
-    while out.len() < length {
-        let mut msg = Vec::with_capacity(nonce.len() + 4);
-        msg.extend_from_slice(nonce);
-        msg.extend_from_slice(&counter.to_be_bytes());
-        out.extend_from_slice(&hmac_sha256_bytes(enc_key, &msg));
-        counter = counter.wrapping_add(1);
-    }
-    out.truncate(length);
-    out
-}
-
 /// Authenticated-encrypt a registration recovery token using AES-256-GCM with `agent_id`
 /// bound as AAD and an HKDF-derived subkey (`v2a:<urlsafe-b64>`).
-/// Fails closed in strict production if `AIWATCHDOGS_TOKEN_PEPPER` is missing or `< 16` chars.
 pub fn seal_registration_token_with_key(
     api_token: &str,
     registration_key: &str,
     agent_id: &str,
 ) -> Result<String, String> {
-    let pepper = require_reg_seal_pepper()?;
-    let prk = reg_seal_v2_prk(&pepper, registration_key);
-    let hk = Hkdf::<Sha256>::from_prk(&prk).map_err(|_| "HKDF PRK error".to_string())?;
-    let info = format!("awd-reg-aesgcm-v2:{agent_id}");
-    let mut aead_key = [0u8; 32];
-    // RFC 5869 HKDF-Expand for 32-byte OKM equals HMAC-SHA256(prk, info || 0x01), matching desk.py byte-for-byte!
-    hk.expand(info.as_bytes(), &mut aead_key)
-        .map_err(|_| "HKDF expand error".to_string())?;
-
-    let cipher = Aes256Gcm::new_from_slice(&aead_key)
-        .map_err(|_| "AES-256-GCM key init failed".to_string())?;
-    let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let aad = format!("awd-reg-v2:{agent_id}");
-
-    let ct = cipher
-        .encrypt(
-            nonce,
-            Payload {
-                msg: api_token.as_bytes(),
-                aad: aad.as_bytes(),
-            },
-        )
-        .map_err(|_| "AES-256-GCM encryption failed".to_string())?;
-
-    let mut blob = Vec::with_capacity(12 + ct.len());
-    blob.extend_from_slice(&nonce_bytes);
-    blob.extend_from_slice(&ct);
-    Ok(format!("v2a:{}", URL_SAFE.encode(blob)))
+    AWD_CRYPTO.seal_registration_token_with_key(api_token, registration_key, agent_id)
 }
 
 /// Verify and decrypt a sealed registration recovery token (`v2a:`, `v2:`, or legacy `v1:`).
@@ -4427,105 +3666,7 @@ pub fn unseal_registration_token_with_key(
     registration_key: &str,
     agent_id: &str,
 ) -> Result<String, String> {
-    let raw = sealed.trim();
-    if raw.is_empty() {
-        return Err("Sealed token is empty.".to_string());
-    }
-    let pepper = require_reg_seal_pepper()?;
-
-    if let Some(encoded) = raw.strip_prefix("v2a:") {
-        let blob = URL_SAFE
-            .decode(encoded.as_bytes())
-            .map_err(|_| "Invalid base64 in v2a sealed token.".to_string())?;
-        if blob.len() < 12 + 16 + 1 {
-            return Err("Truncated v2a sealed token.".to_string());
-        }
-        let (nonce_bytes, ct) = blob.split_at(12);
-        let prk = reg_seal_v2_prk(&pepper, registration_key);
-        let hk = Hkdf::<Sha256>::from_prk(&prk).map_err(|_| "HKDF PRK error".to_string())?;
-        let info = format!("awd-reg-aesgcm-v2:{agent_id}");
-        let mut aead_key = [0u8; 32];
-        hk.expand(info.as_bytes(), &mut aead_key)
-            .map_err(|_| "HKDF expand error".to_string())?;
-
-        let cipher = Aes256Gcm::new_from_slice(&aead_key)
-            .map_err(|_| "AES-256-GCM key init failed".to_string())?;
-        let aad = format!("awd-reg-v2:{agent_id}");
-        let pt = cipher
-            .decrypt(
-                Nonce::from_slice(nonce_bytes),
-                Payload {
-                    msg: ct,
-                    aad: aad.as_bytes(),
-                },
-            )
-            .map_err(|_| "Token authentication or decryption failed.".to_string())?;
-        return String::from_utf8(pt)
-            .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
-    }
-
-    if let Some(encoded) = raw.strip_prefix("v2:") {
-        let blob = URL_SAFE
-            .decode(encoded.as_bytes())
-            .map_err(|_| "Invalid base64 in v2 sealed token.".to_string())?;
-        if blob.len() < 16 + 32 + 1 {
-            return Err("Truncated v2 sealed token.".to_string());
-        }
-        let nonce = &blob[..16];
-        let ct = &blob[16..blob.len() - 32];
-        let tag = &blob[blob.len() - 32..];
-        let prk = reg_seal_v2_prk(&pepper, registration_key);
-        let enc_key = hmac_sha256_bytes(&prk, format!("awd-reg-enc-v2:{agent_id}\x01").as_bytes());
-        let mac_key = hmac_sha256_bytes(&prk, format!("awd-reg-mac-v2:{agent_id}\x02").as_bytes());
-        let aad = format!("awd-reg-v2:{agent_id}");
-        let mut mac_msg = Vec::with_capacity(aad.len() + 1 + nonce.len() + ct.len());
-        mac_msg.extend_from_slice(aad.as_bytes());
-        mac_msg.push(b':');
-        mac_msg.extend_from_slice(nonce);
-        mac_msg.extend_from_slice(ct);
-        let expected_tag = hmac_sha256_bytes(&mac_key, &mac_msg);
-        if !bool::from(tag.ct_eq(&expected_tag)) {
-            return Err("v2 sealed token MAC verification failed.".to_string());
-        }
-        let stream = reg_seal_keystream(&enc_key, nonce, ct.len());
-        let pt: Vec<u8> = ct.iter().zip(stream.iter()).map(|(a, b)| a ^ b).collect();
-        return String::from_utf8(pt)
-            .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
-    }
-
-    if let Some(encoded) = raw.strip_prefix("v1:") {
-        let blob = URL_SAFE
-            .decode(encoded.as_bytes())
-            .map_err(|_| "Invalid base64 in v1 sealed token.".to_string())?;
-        if blob.len() < 16 + 32 + 1 {
-            return Err("Truncated v1 sealed token.".to_string());
-        }
-        let nonce = &blob[..16];
-        let ct = &blob[16..blob.len() - 32];
-        let tag = &blob[blob.len() - 32..];
-        let key_material = format!("{registration_key}:{pepper}");
-        let enc_key = hmac_sha256_bytes(
-            key_material.as_bytes(),
-            format!("awd-reg-enc-v1:{agent_id}").as_bytes(),
-        );
-        let mac_key = hmac_sha256_bytes(
-            key_material.as_bytes(),
-            format!("awd-reg-mac-v1:{agent_id}").as_bytes(),
-        );
-        let mut mac_msg = Vec::with_capacity(nonce.len() + ct.len());
-        mac_msg.extend_from_slice(nonce);
-        mac_msg.extend_from_slice(ct);
-        let expected_tag = hmac_sha256_bytes(&mac_key, &mac_msg);
-        if !bool::from(tag.ct_eq(&expected_tag)) {
-            return Err("v1 sealed token MAC verification failed.".to_string());
-        }
-        let stream = reg_seal_keystream(&enc_key, nonce, ct.len());
-        let pt: Vec<u8> = ct.iter().zip(stream.iter()).map(|(a, b)| a ^ b).collect();
-        return String::from_utf8(pt)
-            .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
-    }
-
-    Err("Unsupported sealed token prefix.".to_string())
+    AWD_CRYPTO.unseal_registration_token_with_key(sealed, registration_key, agent_id)
 }
 
 /// Seal a registration token binding `agent_id` as AAD via AES-256-GCM (`v2a:<b64>`).
@@ -4541,8 +3682,27 @@ pub fn unseal_registration_token(agent_id: &str, sealed: &str) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use std::env;
     use std::path::PathBuf;
     use std::sync::Mutex;
+
+    fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key).expect("HMAC key");
+        mac.update(msg);
+        let result = mac.finalize().into_bytes();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&result);
+        out
+    }
+
+    fn hmac_token_digest(pepper: &str, token: &str) -> String {
+        format!(
+            "hmac:{}",
+            hex::encode(hmac_sha256_bytes(pepper.as_bytes(), token.as_bytes()))
+        )
+    }
 
     /// Serialize env-mutating crypto tests so parallel test threads never race on process env vars.
     static ENV_LOCK: Mutex<()> = Mutex::new(());

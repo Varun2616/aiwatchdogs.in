@@ -62,55 +62,8 @@ pub fn norm_attr(val: &str) -> String {
     val.trim().to_lowercase()
 }
 
-fn fold_confusable_char(ch: char) -> char {
-    match ch {
-        // Common Cyrillic/Greek/Latin-lookalike confusables (HC-20)
-        '\u{0430}' | '\u{0410}' | '\u{03B1}' | '\u{0391}' => 'a',
-        '\u{0432}' | '\u{0412}' | '\u{0392}' => 'b',
-        '\u{0441}' | '\u{0421}' | '\u{03F2}' => 'c',
-        '\u{0501}' => 'd',
-        '\u{0435}' | '\u{0415}' | '\u{03B5}' | '\u{0395}' => 'e',
-        '\u{04BB}' | '\u{041D}' | '\u{0397}' => 'h',
-        '\u{0456}' | '\u{0406}' | '\u{03B9}' | '\u{0399}' => 'i',
-        '\u{0458}' | '\u{0408}' => 'j',
-        '\u{043A}' | '\u{041A}' | '\u{03BA}' | '\u{039A}' => 'k',
-        '\u{043C}' | '\u{041C}' | '\u{039C}' => 'm',
-        '\u{043E}' | '\u{041E}' | '\u{03BF}' | '\u{039F}' => 'o',
-        '\u{0440}' | '\u{0420}' | '\u{03C1}' | '\u{03A1}' => 'p',
-        '\u{0455}' | '\u{0405}' => 's',
-        '\u{0442}' | '\u{0422}' | '\u{03C4}' | '\u{03A4}' => 't',
-        '\u{0443}' | '\u{0423}' | '\u{03C5}' | '\u{03A5}' => 'y',
-        '\u{0445}' | '\u{0425}' | '\u{03C7}' | '\u{03A7}' => 'x',
-        '\u{03BD}' => 'v',
-        '\u{039D}' => 'n',
-        '\u{0396}' => 'z',
-        // Fullwidth ASCII letters and digits (U+FF10..=U+FF19, U+FF21..=U+FF3A, U+FF41..=U+FF5A)
-        '\u{FF10}'..='\u{FF19}' => char::from_u32(ch as u32 - 0xFF10 + '0' as u32).unwrap_or(ch),
-        '\u{FF21}'..='\u{FF3A}' => char::from_u32(ch as u32 - 0xFF21 + 'a' as u32).unwrap_or(ch),
-        '\u{FF41}'..='\u{FF5A}' => char::from_u32(ch as u32 - 0xFF41 + 'a' as u32).unwrap_or(ch),
-        other => other.to_ascii_lowercase(),
-    }
-}
-
 fn canonical_independence_key(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_sep = false;
-    for ch in raw.trim().chars() {
-        let lower = fold_confusable_char(ch);
-        if lower.is_ascii_alphanumeric() {
-            out.push(lower);
-            prev_sep = false;
-        } else if !out.is_empty() && !prev_sep {
-            // Treat punctuation (`+`, `(`, `)`, `/`, `.`, `_`, `-`, whitespace, etc.) uniformly
-            // as separators so trivial decorative suffixes/wrappers cannot bypass independence checks.
-            out.push('-');
-            prev_sep = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
+    crowdsourcecompute::quorum::canonical_independence_key(raw)
 }
 
 pub fn norm_harness(val: &str) -> String {

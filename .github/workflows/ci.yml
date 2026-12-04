@@ -484,7 +484,7 @@ jobs:
           rusqlite_ver = m_rusqlite.group(1)
 
           in_audit_toml = "RUSTSEC-2026-0459" in audit_toml
-          in_ci_ignore = bool(re.search(r"ignore:\s*[^\n]*RUSTSEC-2026-0459", ci_yml))
+          in_ci_ignore = bool(re.search(r"(?m)^\s*ignore:\s*[^\n]*RUSTSEC-2026-0459", ci_yml))
           if in_audit_toml != in_ci_ignore:
               print("ERROR: RUSTSEC-2026-0459 ignore out of sync between .cargo/audit.toml and ci.yml", file=sys.stderr)
               sys.exit(1)
@@ -504,13 +504,11 @@ jobs:
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # RUSTSEC-2023-0071: uncompiled optional sqlx-mysql -> rsa 0.9 feature in sqlx 0.8 (only postgres compiled)
-          # RUSTSEC-2026-0459: local SQLite WAL page-size advisory in libsqlite3-sys 0.30.1 (pulled directly by
-          #   aiwatchdogs-hub AND transitively by crowdsourcecompute 1.2.1 -> rusqlite 0.32; links="sqlite3"
-          #   blocks upgrading until crowdsourcecompute bumps rusqlite >= 0.41; prod uses Neon PG, local SQLite is 0700/0600)
           # RUSTSEC-2026-0543: informational unmaintained advisory for chrono 0.4 (direct + sqlx/crowdsourcecompute/lopdf)
+          # Note: RUSTSEC-2026-0459 (libsqlite3-sys) and RUSTSEC-2023-0071 (rsa) were resolved by upgrading
+          # crowdsourcecompute v2.0.0 + workspace to rusqlite 0.43 (libsqlite3-sys 0.40) and sqlx 0.9.
           # Note: RUSTSEC-2026-0192 (ttf-parser) was resolved by upgrading lopdf to 0.47.
-          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0459,RUSTSEC-2026-0543
+          ignore: RUSTSEC-2026-0543
 
       - name: Setup Node 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4

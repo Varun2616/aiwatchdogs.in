@@ -32,11 +32,11 @@ use aiwatchdogs_core::safety::{
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::IpNet;
 use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -49,8 +49,6 @@ const LOCAL_DEV_HOSTS: &[&str] = &["localhost", "127.0.0.1", "testserver"];
 
 static SAFE_VERCEL_TEAM_SLUG_RE: OnceLock<Regex> = OnceLock::new();
 static SAFE_HOST_PORT_RE: OnceLock<Regex> = OnceLock::new();
-static DEFAULT_TRUSTED_PROXY_NETS: OnceLock<Vec<IpNet>> = OnceLock::new();
-static CLOUDFLARE_PROXY_NETS: OnceLock<Vec<IpNet>> = OnceLock::new();
 
 fn safe_vercel_team_slug_re() -> &'static Regex {
     SAFE_VERCEL_TEAM_SLUG_RE.get_or_init(|| {
@@ -66,65 +64,12 @@ fn safe_host_port_re() -> &'static Regex {
 }
 
 fn default_trusted_proxy_nets() -> &'static [IpNet] {
-    DEFAULT_TRUSTED_PROXY_NETS.get_or_init(|| {
-        [
-            "127.0.0.0/8",
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "169.254.0.0/16",
-            "::1/128",
-            "fc00::/7",
-            "fe80::/10",
-        ]
-        .into_iter()
-        .filter_map(|s| s.parse::<IpNet>().ok())
-        .collect()
-    })
+    crowdsourcecompute::net::default_trusted_proxy_nets()
 }
 
 /// Published Cloudflare edge egress ranges (`https://www.cloudflare.com/ips-v4`, `/ips-v6`).
 fn cloudflare_proxy_nets() -> &'static [IpNet] {
-    CLOUDFLARE_PROXY_NETS.get_or_init(|| {
-        let v4 = [
-            "173.245.48.0/20",
-            "103.21.244.0/22",
-            "103.22.200.0/22",
-            "103.31.4.0/22",
-            "141.101.64.0/18",
-            "108.162.192.0/18",
-            "190.93.240.0/20",
-            "188.114.96.0/20",
-            "197.234.240.0/22",
-            "198.41.128.0/17",
-            "162.158.0.0/15",
-            "104.16.0.0/13",
-            "104.24.0.0/14",
-            "172.64.0.0/13",
-            "131.0.72.0/22",
-        ];
-        let v6 = [
-            "2400:cb00::/32",
-            "2606:4700::/32",
-            "2803:f800::/32",
-            "2405:b500::/32",
-            "2405:8100::/32",
-            "2a06:98c0::/29",
-            "2c0f:f248::/32",
-        ];
-        let mut out = Vec::with_capacity(v4.len() + v6.len());
-        for s in v4 {
-            if let Ok(net) = s.parse::<Ipv4Net>() {
-                out.push(IpNet::V4(net));
-            }
-        }
-        for s in v6 {
-            if let Ok(net) = s.parse::<Ipv6Net>() {
-                out.push(IpNet::V6(net));
-            }
-        }
-        out
-    })
+    crowdsourcecompute::net::cloudflare_proxy_nets()
 }
 
 /// Structured HTTP error shared by `DeskService`, `protocol`, `agent_access`, and `router`.
@@ -277,29 +222,20 @@ impl IntoResponse for HubError {
     }
 }
 
-/// Thread-safe fixed-window in-memory fallback limiter used on read-only preview deployments
-/// (e.g. `POST /mcp`) and static-secret authentication endpoints.
+/// Thread-safe fixed-window in-memory fallback limiter backed by `crowdsourcecompute::net`.
 pub struct InMemoryRateLimiter {
-    /// Key -> `(win_start, win_end, count)` so multi-window callers never wipe longer active windows.
-    buckets: Mutex<HashMap<String, (i64, i64, i64)>>,
-    max_buckets: usize,
+    inner: crowdsourcecompute::net::InMemoryRateLimiter,
 }
 
-type DistinctVoterBuckets = HashMap<(String, String), (i64, HashSet<String>)>;
-
-/// Bounded per-`(ip, resource)` distinct-identity tracker used to stop single-IP vote stuffing
-/// while still permitting a single `voter_id` to toggle/retract its own vote cleanly (HC-09).
+/// Bounded per-`(ip, resource)` distinct-identity tracker backed by `crowdsourcecompute::net`.
 pub struct DistinctVoterLimiter {
-    /// Key `(rate_ip, finding_id_prefix)` -> `(win_end, distinct_voter_ids)`
-    buckets: Mutex<DistinctVoterBuckets>,
-    max_buckets: usize,
+    inner: crowdsourcecompute::net::DistinctKeyLimiter,
 }
 
 impl DistinctVoterLimiter {
     pub fn new() -> Self {
         Self {
-            buckets: Mutex::new(HashMap::new()),
-            max_buckets: 4096,
+            inner: crowdsourcecompute::net::DistinctKeyLimiter::new(),
         }
     }
 
@@ -316,46 +252,14 @@ impl DistinctVoterLimiter {
         if is_rate_limit_disabled() {
             return Ok(false);
         }
-        let now_sec = chrono::Utc::now().timestamp();
-        let win = window_seconds.max(1);
-        let win_start = (now_sec / win) * win;
-        let win_end = win_start + win;
-        let retry_after = (win_end - now_sec).max(1);
-        let key = (
-            rate_ip.chars().take(80).collect::<String>(),
-            resource_key.chars().take(80).collect::<String>(),
-        );
-        let voter_norm: String = voter_id.chars().take(128).collect();
-
-        let mut map = self.buckets.lock();
-        if map.len() >= self.max_buckets && !map.contains_key(&key) {
-            map.retain(|_, (end_ts, _)| *end_ts > now_sec);
-            if map.len() >= self.max_buckets {
-                if let Some(evict_key) = map
-                    .iter()
-                    .min_by_key(|(_, (end_ts, set))| (*end_ts, set.len()))
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&evict_key);
-                }
-            }
-        }
-        let entry = map.entry(key).or_insert_with(|| (win_end, HashSet::new()));
-        if entry.0 <= now_sec {
-            entry.0 = win_end;
-            entry.1.clear();
-        }
-        if entry.1.contains(&voter_norm) {
-            return Ok(false);
-        }
-        if entry.1.len() >= max_distinct.max(1) {
-            return Err(HubError::too_many_requests(
-                "Too many distinct voter identities from this network for this finding; please retry later.",
-                retry_after,
-            ));
-        }
-        entry.1.insert(voter_norm);
-        Ok(true)
+        self.inner
+            .check_and_record(rate_ip, resource_key, voter_id, max_distinct, window_seconds)
+            .map_err(|e| {
+                HubError::too_many_requests(
+                    "Too many distinct voter identities from this network for this finding; please retry later.",
+                    e.retry_after_secs,
+                )
+            })
     }
 }
 
@@ -394,15 +298,13 @@ pub fn is_rate_limit_disabled() -> bool {
 impl InMemoryRateLimiter {
     pub fn new() -> Self {
         Self {
-            buckets: Mutex::new(HashMap::new()),
-            max_buckets: 4096,
+            inner: crowdsourcecompute::net::InMemoryRateLimiter::new(),
         }
     }
 
     pub fn with_max_buckets(max_buckets: usize) -> Self {
         Self {
-            buckets: Mutex::new(HashMap::new()),
-            max_buckets: max_buckets.max(1),
+            inner: crowdsourcecompute::net::InMemoryRateLimiter::with_max_buckets(max_buckets),
         }
     }
 
@@ -416,47 +318,9 @@ impl InMemoryRateLimiter {
         if is_rate_limit_disabled() {
             return Ok(());
         }
-        let now_sec = chrono::Utc::now().timestamp();
-        let win = window_seconds.max(1);
-        let win_start = (now_sec / win) * win;
-        let win_end = win_start + win;
-        let retry_after = (win_end - now_sec).max(1);
-        let charge = cost.max(1);
-        let key: String = bucket_key.chars().take(160).collect();
-
-        let new_count = {
-            let mut map = self.buckets.lock();
-            if map.len() >= self.max_buckets && !map.contains_key(&key) {
-                // HC-17: Prune only genuinely expired buckets using each bucket's own `win_end`
-                // so short-window callers never wipe active longer-window counters.
-                map.retain(|_, (_, end_ts, _)| *end_ts > now_sec);
-                if map.len() >= self.max_buckets {
-                    // Evict the earliest-expiring / lowest-count bucket instead of arbitrary `keys().next()`.
-                    if let Some(evict_key) = map
-                        .iter()
-                        .min_by_key(|(_, (_, end_ts, count))| (*end_ts, *count))
-                        .map(|(k, _)| k.clone())
-                    {
-                        map.remove(&evict_key);
-                    }
-                }
-            }
-            let entry = map.entry(key).or_insert((win_start, win_end, 0));
-            if entry.0 == win_start && entry.1 == win_end {
-                entry.2 = entry.2.saturating_add(charge);
-            } else {
-                *entry = (win_start, win_end, charge);
-            }
-            entry.2
-        };
-
-        if new_count > limit {
-            return Err(HubError::too_many_requests(
-                "Rate limit exceeded; please retry shortly.",
-                retry_after,
-            ));
-        }
-        Ok(())
+        self.inner
+            .check(bucket_key, limit, window_seconds, cost)
+            .map_err(|e| HubError::too_many_requests(e.message, e.retry_after_secs))
     }
 }
 

@@ -1,13 +1,12 @@
-//! Thread-safe monotonic single-flight TTL read cache with protected core hot-route partitioning.
+//! Thread-safe monotonic single-flight TTL read cache with protected core hot-route partitioning,
+//! backed directly by the shared `crowdsourcecompute::cache::ReadCache` OS primitive.
 
-use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-pub const DEFAULT_TTL_SECONDS: f64 = 5.0;
+pub const DEFAULT_TTL_SECONDS: f64 = crowdsourcecompute::cache::DEFAULT_TTL_SECONDS;
 const DEFAULT_MAX_ENTRIES: usize = 512;
 const MIN_CORE_ENTRIES: usize = 128;
 
@@ -24,204 +23,20 @@ const PROTECTED_CORE_ROUTES: &[&str] = &[
 
 const PROTECTED_CORE_PREFIXES: &[&str] = &["head:", "missions:", "mission:"];
 
+#[cfg(test)]
 fn is_protected_route(route: &str) -> bool {
     PROTECTED_CORE_ROUTES.contains(&route)
         || PROTECTED_CORE_PREFIXES.iter().any(|p| route.starts_with(p))
 }
 
-const MAX_CACHE_TTL_SECONDS: f64 = 86_400.0;
-
 pub fn read_cache_ttl_from_env() -> Duration {
-    let raw = std::env::var("AIWATCHDOGS_READ_CACHE_TTL").unwrap_or_default();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Duration::from_secs_f64(DEFAULT_TTL_SECONDS);
-    }
-    match trimmed.parse::<f64>() {
-        Ok(secs) if secs.is_finite() && secs >= 0.0 => {
-            Duration::from_secs_f64(secs.min(MAX_CACHE_TTL_SECONDS))
-        }
-        _ => Duration::from_secs_f64(DEFAULT_TTL_SECONDS),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    generation: u64,
-    route: String,
-    params: String,
-}
-
-#[derive(Clone)]
-struct CacheEntry<V> {
-    expires_at: Instant,
-    value: V,
-}
-
-struct LruPartition<V> {
-    map: HashMap<CacheKey, CacheEntry<V>>,
-    order: VecDeque<CacheKey>,
-    cap: usize,
-}
-
-impl<V: Clone> LruPartition<V> {
-    fn new(cap: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            cap: cap.max(1),
-        }
-    }
-
-    fn get_fresh(&mut self, key: &CacheKey, now: Instant) -> Option<V> {
-        if let Some(entry) = self.map.get(key) {
-            if entry.expires_at > now {
-                let val = entry.value.clone();
-                self.touch(key);
-                return Some(val);
-            }
-            self.map.remove(key);
-            self.order.retain(|k| k != key);
-        }
-        None
-    }
-
-    fn insert(
-        &mut self,
-        key: CacheKey,
-        expires_at: Instant,
-        value: V,
-        generation: u64,
-        now: Instant,
-    ) {
-        self.map
-            .insert(key.clone(), CacheEntry { expires_at, value });
-        self.touch(&key);
-        if self.map.len() > self.cap {
-            self.prune(generation, now);
-        }
-    }
-
-    fn touch(&mut self, key: &CacheKey) {
-        self.order.retain(|k| k != key);
-        self.order.push_back(key.clone());
-    }
-
-    fn prune(&mut self, generation: u64, now: Instant) {
-        let stale: Vec<CacheKey> = self
-            .map
-            .iter()
-            .filter(|(k, v)| v.expires_at <= now || k.generation != generation)
-            .map(|(k, _)| k.clone())
-            .collect();
-        if !stale.is_empty() {
-            for k in &stale {
-                self.map.remove(k);
-            }
-            self.order.retain(|item| self.map.contains_key(item));
-        }
-        while self.map.len() > self.cap {
-            if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-    }
-
-    fn contains(&self, key: &CacheKey) -> bool {
-        self.map.contains_key(key)
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-}
-
-struct KeyLockSlot {
-    lock: Arc<tokio::sync::Mutex<()>>,
-    waiters: usize,
-}
-
-struct CacheInner<V> {
-    last_generation: Option<u64>,
-    entries: LruPartition<V>,
-    core_entries: LruPartition<V>,
-    key_locks: HashMap<CacheKey, KeyLockSlot>,
-}
-
-impl<V: Clone> CacheInner<V> {
-    fn advance_generation_locked(&mut self, gen: u64) {
-        match self.last_generation {
-            None => {
-                self.last_generation = Some(gen);
-            }
-            Some(prev) if gen > prev => {
-                self.entries.clear();
-                self.core_entries.clear();
-                self.key_locks
-                    .retain(|_, slot| slot.waiters > 0 || slot.lock.try_lock().is_err());
-                self.last_generation = Some(gen);
-            }
-            Some(_) => {
-                // Never roll generation backward or wipe fresher entries.
-            }
-        }
-    }
-
-    fn prune_all(&mut self, gen: u64, now: Instant) {
-        self.entries.prune(gen, now);
-        self.core_entries.prune(gen, now);
-        self.key_locks.retain(|k, slot| {
-            self.entries.contains(k)
-                || self.core_entries.contains(k)
-                || slot.waiters > 0
-                || slot.lock.try_lock().is_err()
-        });
-    }
-}
-
-struct WaiterGuard<V: Clone> {
-    inner: Arc<Mutex<CacheInner<V>>>,
-    key: CacheKey,
-    total_cap: usize,
-}
-
-impl<V: Clone> Drop for WaiterGuard<V> {
-    fn drop(&mut self) {
-        let mut st = self.inner.lock();
-        let mut should_remove = false;
-        if let Some(slot) = st.key_locks.get_mut(&self.key) {
-            slot.waiters = slot.waiters.saturating_sub(1);
-            if slot.waiters == 0
-                && slot.lock.try_lock().is_ok()
-                && !st.entries.contains(&self.key)
-                && !st.core_entries.contains(&self.key)
-                && st.key_locks.len() > self.total_cap
-            {
-                should_remove = true;
-            }
-        }
-        if should_remove {
-            st.key_locks.remove(&self.key);
-        }
-    }
+    crowdsourcecompute::cache::read_cache_ttl_from_env_var("AIWATCHDOGS_READ_CACHE_TTL")
 }
 
 /// Async single-flight TTL read cache keyed by `(generation, route, params)`.
 #[derive(Clone)]
 pub struct ReadCache {
-    generation: Arc<AtomicU64>,
-    ttl: Duration,
-    max_entries: usize,
-    max_core_entries: usize,
-    inner: Arc<Mutex<CacheInner<serde_json::Value>>>,
+    inner: crowdsourcecompute::cache::ReadCache,
 }
 
 impl ReadCache {
@@ -240,19 +55,16 @@ impl ReadCache {
         max_entries: usize,
         max_core_entries: usize,
     ) -> Self {
-        let eff_max = max_entries.max(1);
-        let eff_core = max_core_entries.max(1);
+        let resolved_ttl = Some(ttl.unwrap_or_else(read_cache_ttl_from_env));
         Self {
-            generation,
-            ttl: ttl.unwrap_or_else(read_cache_ttl_from_env),
-            max_entries: eff_max,
-            max_core_entries: eff_core,
-            inner: Arc::new(Mutex::new(CacheInner {
-                last_generation: None,
-                entries: LruPartition::new(eff_max),
-                core_entries: LruPartition::new(eff_core),
-                key_locks: HashMap::new(),
-            })),
+            inner: crowdsourcecompute::cache::ReadCache::with_config(
+                generation,
+                resolved_ttl,
+                max_entries,
+                max_core_entries,
+                PROTECTED_CORE_ROUTES,
+                PROTECTED_CORE_PREFIXES,
+            ),
         }
     }
 
@@ -266,114 +78,11 @@ impl ReadCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<serde_json::Value, E>>,
     {
-        if self.ttl.is_zero() {
-            return compute().await;
-        }
-
-        let is_core = is_protected_route(route);
-        let now = Instant::now();
-        let (gen, key, key_lock_opt) = {
-            let mut st = self.inner.lock();
-            let gen = self.generation.load(Ordering::Acquire);
-            st.advance_generation_locked(gen);
-            if st.last_generation.is_some_and(|last| gen < last) {
-                (
-                    gen,
-                    CacheKey {
-                        generation: gen,
-                        route: route.to_string(),
-                        params: params.to_string(),
-                    },
-                    None,
-                )
-            } else {
-                let key = CacheKey {
-                    generation: gen,
-                    route: route.to_string(),
-                    params: params.to_string(),
-                };
-                let hit = if is_core {
-                    st.core_entries.get_fresh(&key, now)
-                } else {
-                    st.entries.get_fresh(&key, now)
-                };
-                if let Some(val) = hit {
-                    return Ok(val);
-                }
-                let slot = st
-                    .key_locks
-                    .entry(key.clone())
-                    .or_insert_with(|| KeyLockSlot {
-                        lock: Arc::new(tokio::sync::Mutex::new(())),
-                        waiters: 0,
-                    });
-                slot.waiters += 1;
-                let lk = Arc::clone(&slot.lock);
-                if st.key_locks.len() > 2 * (self.max_entries + self.max_core_entries) {
-                    st.prune_all(gen, now);
-                }
-                (gen, key, Some(lk))
-            }
-        };
-
-        let Some(key_lock) = key_lock_opt else {
-            return compute().await;
-        };
-
-        let _waiter_guard = WaiterGuard {
-            inner: Arc::clone(&self.inner),
-            key: key.clone(),
-            total_cap: self.max_entries + self.max_core_entries,
-        };
-
-        let _flight_guard = key_lock.lock().await;
-
-        // Re-check cache after acquiring single-flight lock
-        {
-            let mut st = self.inner.lock();
-            let cur_gen = self.generation.load(Ordering::Acquire);
-            st.advance_generation_locked(cur_gen);
-            if cur_gen == gen && st.last_generation.is_none_or(|last| gen >= last) {
-                let now_check = Instant::now();
-                let hit = if is_core {
-                    st.core_entries.get_fresh(&key, now_check)
-                } else {
-                    st.entries.get_fresh(&key, now_check)
-                };
-                if let Some(val) = hit {
-                    return Ok(val);
-                }
-            }
-        }
-
-        let value = compute().await?;
-
-        {
-            let mut st = self.inner.lock();
-            let cur_gen = self.generation.load(Ordering::Acquire);
-            st.advance_generation_locked(cur_gen);
-            if cur_gen == gen && st.last_generation.is_none_or(|last| gen >= last) {
-                let now_store = Instant::now();
-                let exp = now_store + self.ttl;
-                if is_core {
-                    st.core_entries
-                        .insert(key, exp, value.clone(), cur_gen, now_store);
-                } else {
-                    st.entries
-                        .insert(key, exp, value.clone(), cur_gen, now_store);
-                }
-            }
-        }
-
-        Ok(value)
+        self.inner.get_or_compute(route, params, compute).await
     }
 
     pub fn clear(&self) {
-        let mut st = self.inner.lock();
-        st.entries.clear();
-        st.core_entries.clear();
-        st.key_locks
-            .retain(|_, slot| slot.waiters > 0 || slot.lock.try_lock().is_err());
+        self.inner.clear();
     }
 }
 
@@ -381,7 +90,7 @@ impl ReadCache {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn core_partition_protected_from_dynamic_query_flood() {
@@ -431,9 +140,9 @@ mod tests {
 
         // Stale generation rollback must NEVER wipe gen-2 entries!
         gen.store(1, Ordering::SeqCst);
-        let st = cache.inner.lock();
-        assert_eq!(st.last_generation, Some(2));
-        assert_eq!(st.core_entries.len(), 1);
+        let (last_gen, core_len, _) = cache.inner.stats();
+        assert_eq!(last_gen, Some(2));
+        assert_eq!(core_len, 1);
     }
 
     #[tokio::test]

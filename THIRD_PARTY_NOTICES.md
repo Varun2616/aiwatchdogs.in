@@ -249,7 +249,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `crossbeam-epoch` | `0.9.21` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-queue` | `0.3.14` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | `0.8.23` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
-| `crowdsourcecompute` | `1.2.1` | `MIT` | https://github.com/aiwatchdogsindia/crowdsourcecompute |
+| `crowdsourcecompute` | `2.0.0` | `MIT` | https://github.com/aiwatchdogsindia/crowdsourcecompute |
 | `crypto-common` | `0.1.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `crypto-common` | `0.2.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `cssparser` | `0.38.0` | `MPL-2.0` | https://github.com/servo/rust-cssparser |

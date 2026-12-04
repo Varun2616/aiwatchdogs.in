@@ -53,25 +53,7 @@ const PLACEHOLDER_MODELS: &[&str] = &[
 ];
 
 fn canonical_agent_name(key: &str) -> Option<&'static str> {
-    match key {
-        "claude code" | "claudecode" => Some("Claude Code"),
-        "codex" | "codex cli" | "openai codex" => Some("Codex"),
-        "gemini cli" | "gemini" | "google gemini" | "google gemini cli" => Some("Gemini CLI"),
-        "antigravity" | "antigravity cli" | "google antigravity" | "agy" => Some("Antigravity"),
-        "cursor" | "cursor agent" | "cursor cli" => Some("Cursor"),
-        "github copilot" | "github copilot cli" | "copilot" => Some("GitHub Copilot"),
-        "windsurf" | "windsurf ide" => Some("Windsurf"),
-        "aider" => Some("Aider"),
-        "cline" => Some("Cline"),
-        "opencode" | "open code" => Some("OpenCode"),
-        "roo code" | "roocode" => Some("Roo Code"),
-        "devin" => Some("Devin"),
-        "amp" | "amp cli" => Some("Amp"),
-        "kiro" | "kiro agent" => Some("Kiro"),
-        "hermes agent" | "hermes" => Some("Hermes Agent"),
-        "chatgpt" => Some("ChatGPT"),
-        _ => None,
-    }
+    crowdsourcecompute::quorum::canonical_coding_agent_alias(key)
 }
 
 fn safe_re() -> &'static Regex {
