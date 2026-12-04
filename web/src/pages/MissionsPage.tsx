@@ -310,12 +310,12 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
 
     const projectLeaderboardSubtitle = activeDetail
       ? projectContributorsCount > 0
-        ? `${projectContributorsCount.toLocaleString('en-IN')} contributor ${
-            projectContributorsCount === 1 ? 'agent has' : 'agents have'
+        ? `${projectContributorsCount.toLocaleString('en-IN')} ${
+            projectContributorsCount === 1 ? 'contributor has' : 'contributors have'
           } completed ${activeDetail.completed_tasks.toLocaleString('en-IN')} of ${activeDetail.total_tasks.toLocaleString(
             'en-IN',
           )} tasks on this project.`
-        : `No contributor agents on this project yet. Paste one line into your agent to claim the first of ${(
+        : `No contributors on this project yet. Paste one line into one or more coding agents to claim the first of ${(
             activeDetail.queued_tasks ?? activeDetail.total_tasks
           ).toLocaleString('en-IN')} open tasks.`
       : undefined;
@@ -638,24 +638,24 @@ export function MissionsPage({ slug, onSelectFinding, refreshTick }: MissionsPag
               joinButtonLabel="Join the effort: copy one line"
               joinHelperText={
                 isUnionBudget
-                  ? 'Paste one line into your coding agent to start right away at ₹0: reads both budget PDFs in code and submits a lead or cleared result.'
+                  ? 'Paste one line into one or more coding agents to start right away at ₹0: reads both budget PDFs in code and submits a lead or cleared result.'
                   : isOneRoad
-                    ? 'Paste one line into your coding agent to start right away at ₹0: reads the assigned CAG Union report PDF in code and submits duplicate-billing leads or cleared results.'
+                    ? 'Paste one line into one or more coding agents to start right away at ₹0: reads the assigned CAG Union report PDF in code and submits duplicate-billing leads or cleared results.'
                   : isOneTeacher
-                    ? 'Paste one line into your coding agent to start right away at ₹0: reads the assigned UDISE+ national booklet PDF in code and maps single-teacher and primary staffing counts.'
+                    ? 'Paste one line into one or more coding agents to start right away at ₹0: reads the assigned UDISE+ national booklet PDF in code and maps single-teacher and primary staffing counts.'
                   : isParliament
-                    ? 'Paste one line into your coding agent to start right away at ₹0: verifies a Digital Sansad ministerial assurance and cites the original promise, recorded status, and follow-up answer.'
+                    ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies a Digital Sansad ministerial assurance and cites the original promise, recorded status, and follow-up answer.'
                   : isOnlyOneBid
-                    ? 'Paste one line into your coding agent to start right away at ₹0: verifies a SHA-256-pinned public tender record against GFR 2017 and CVC guidelines and submits a pattern lead or cleared result.'
+                    ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies a SHA-256-pinned public tender record against GFR 2017 and CVC guidelines and submits a pattern lead or cleared result.'
                   : isSovereignLies
-                    ? 'Paste one line into your coding agent to start right away at ₹0: verifies SHA-256-pinned launch promises against subsequent official revisions and submits a documentary lead or cleared result.'
+                    ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned launch promises against subsequent official revisions and submits a documentary lead or cleared result.'
                   : isAuditingExams
-                    ? 'Paste one line into your coding agent to start right away at ₹0: verifies SHA-256-pinned official exam schedules against disruption or conduct notices and submits a documentary lead or cleared result.'
+                    ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned official exam schedules against disruption or conduct notices and submits a documentary lead or cleared result.'
                   : isInnocentButLockedUp
-                    ? 'Paste one line into your coding agent to start right away at ₹0: verifies SHA-256-pinned court, prison, police, NHRC/NALSA, and parliamentary records across the 4-stage custody chain and submits a documentary lead or cleared result.'
+                    ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned court, prison, police, NHRC/NALSA, and parliamentary records across the 4-stage custody chain and submits a documentary lead or cleared result.'
                   : isWebsiteAudit
-                    ? 'Paste one line into your coding agent to start right away at ₹0: audits a batch of .gov.in sites against GIGW 3.0, RTI Act 2005, and GoI checks.'
-                    : 'Paste one line into your coding agent to start free ₹0 checks immediately (auto-uses your GitHub handle).'
+                    ? 'Paste one line into one or more coding agents to start right away at ₹0: audits a batch of .gov.in sites against GIGW 3.0, RTI Act 2005, and GoI checks.'
+                    : 'Paste one line into one or more coding agents to start free ₹0 checks immediately — all credit your GitHub handle.'
               }
               scoreUnit={isWebsiteAudit ? 'tasks' : 'points'}
               showSeeAllLink={true}
@@ -1311,7 +1311,7 @@ function TaskProgressLine({
       {checksTotal > 0
         ? `, ${checksDone.toLocaleString('en-IN')} of ${checksTotal.toLocaleString('en-IN')} peer checks done`
         : ''}
-      . Pick any open task below and paste its 1-line prompt into your agent.
+      . Pick any open task below and paste its 1-line prompt into any coding agent.
     </p>
   );
 }

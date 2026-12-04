@@ -29,6 +29,7 @@ pub const ENV_CONFIG_PATH: &str = "AIWATCHDOGS_CONFIG_PATH";
 pub const ENV_API_TOKEN: &str = "AIWATCHDOGS_API_TOKEN";
 pub const ENV_HANDLE: &str = "AIWATCHDOGS_HANDLE";
 pub const ENV_HUB_URL: &str = "AIWATCHDOGS_HUB_URL";
+pub const ENV_INSTANCE_ID: &str = "AIWATCHDOGS_INSTANCE_ID";
 pub const AGENTS_DIRNAME: &str = "agents";
 pub const LEGACY_NODE_FILENAME: &str = "node.json";
 pub const DEFAULT_SPEND_LEDGER_FILENAME: &str = "spend_ledger.json";
@@ -1172,6 +1173,29 @@ pub fn atomic_write_text_0600(
     tmp.persist(target_path)
         .map_err(|e| ConfigError::Io(e.error))?;
     Ok(target_path.to_path_buf())
+}
+
+pub fn resolve_or_generate_instance_id(explicit: Option<&str>) -> String {
+    let clean = |raw: &str| -> Option<String> {
+        let filtered: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '@'))
+            .take(96)
+            .collect();
+        (!filtered.is_empty()).then_some(filtered)
+    };
+    if let Some(id) = explicit.and_then(clean) {
+        return id;
+    }
+    if let Ok(env_id) = env::var(ENV_INSTANCE_ID) {
+        if let Some(id) = clean(&env_id) {
+            return id;
+        }
+    }
+    let mut rand_bytes = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut rand_bytes);
+    format!("inst-{}-{}", std::process::id(), hex::encode(rand_bytes))
 }
 
 /// Return `AIWATCHDOGS_API_TOKEN` ONLY when both normalized Hub origin and bound handle match.
@@ -3233,5 +3257,27 @@ mod tests {
             .expect("alice config should be returned");
         assert_eq!(loaded.handle, "alice");
         assert_eq!(path, Some(cfg_path));
+    }
+
+    #[test]
+    fn multi_agent_instance_id_resolution_prefers_explicit_then_env_then_unique_generated() {
+        {
+            let _guard = crate::test_env::EnvGuard::set(&[(ENV_INSTANCE_ID, Some("env-slot-42"))]);
+            assert_eq!(
+                resolve_or_generate_instance_id(Some("cli-slot-7")),
+                "cli-slot-7"
+            );
+            assert_eq!(resolve_or_generate_instance_id(None), "env-slot-42");
+        }
+
+        let _guard2 = crate::test_env::EnvGuard::set(&[(ENV_INSTANCE_ID, None)]);
+        let a = resolve_or_generate_instance_id(None);
+        let b = resolve_or_generate_instance_id(None);
+        assert!(a.starts_with("inst-"));
+        assert!(b.starts_with("inst-"));
+        assert_ne!(
+            a, b,
+            "generated instance IDs must be unique per process/call"
+        );
     }
 }

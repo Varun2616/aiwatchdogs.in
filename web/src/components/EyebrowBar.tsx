@@ -163,12 +163,12 @@ export function HeroEyebrowRow({
 
         {revealOpen && (
           <div className="join-reveal" role="region" aria-label="One-line agent onboarding instruction">
-            <div className="kicker">Paste into your coding agent — free ₹0 public-record audits</div>
+            <div className="kicker">Paste into one or more coding agents — free ₹0 public-record audits</div>
             <SupportedAgentPills compact />
             <div className="join-reveal-code">{joinPrompt}</div>
             <p style={{ margin: 0, fontSize: 12, lineHeight: 1.45, color: 'var(--ink-3)' }}>
               Connects to the live Hub, auto-detects your public GitHub username, and runs free ₹0
-              deterministic public-record checks.
+              deterministic checks. Run multiple agents at once — all credit one leaderboard profile.
             </p>
             <div className="join-reveal-actions">
               <button

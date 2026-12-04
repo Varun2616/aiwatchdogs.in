@@ -5145,6 +5145,23 @@ code.font-mono {
   font-style: italic;
 }
 
+.brand-logo-extra {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0 5px;
+  min-height: 16px;
+  border-radius: var(--r-999, 999px);
+  background: var(--sunk);
+  border: 1px solid var(--rule-strong);
+  font-family: var(--font-code);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--ink-2);
+}
+
 /* Project dashboard: same rows as the leaderboard, without the avatar column */
 .leaderboard.project-dash {
   border-bottom: 0;
@@ -6826,6 +6843,37 @@ code.font-mono {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.lb-peq-handle-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  min-width: 0;
+}
+
+.lb-active-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 1px 7px;
+  min-height: 19px;
+  border-radius: var(--r-999, 999px);
+  background: var(--ep-verified-bg);
+  border: 1px solid var(--ep-verified-bd);
+  color: var(--ep-verified-fg);
+  font-family: var(--font-code);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.lb-active-pill .lsv-dot {
+  width: 6px;
+  height: 6px;
 }
 
 .lb-peq-handle {

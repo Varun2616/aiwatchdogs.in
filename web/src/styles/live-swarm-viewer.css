@@ -1236,6 +1236,35 @@
   min-width: 0;
 }
 
+.lsv-instance-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0 5px;
+  min-height: 17px;
+  border-radius: var(--r-999, 999px);
+  background: var(--sunk);
+  border: 1px solid var(--rule-strong);
+  font-family: var(--font-code);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--ink-2);
+}
+
+.lsv-root .lsv-stage.is-density-compact .lsv-instance-badge {
+  font-size: 9.5px;
+  min-height: 15px;
+  padding: 0 4px;
+}
+
+.lsv-root .lsv-stage.is-density-dense .lsv-instance-badge {
+  font-size: 9px;
+  min-height: 14px;
+  padding: 0 3.5px;
+}
+
 .lsv-card-sub {
   display: flex;
   align-items: center;
@@ -1499,6 +1528,19 @@
   font-weight: 600;
   color: var(--ink);
   overflow-wrap: anywhere;
+}
+
+.lsv-inspector-slot {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--r-999, 999px);
+  background: var(--sunk);
+  border: 1px solid var(--rule-strong);
+  font-family: var(--font-code);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-2);
 }
 
 .lsv-status-badge {

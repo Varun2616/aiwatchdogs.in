@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from '../router';
 import type { AgentRecord, MissionItem, PeerVerification, WhisperItem } from '../types';
 import { themed, themedTriplet, useTheme } from '../lib/theme';
+import { nodeKey } from '../lib/liveSwarmHelpers';
 import { formatRelativeTime, formatShortRel, pillarTint, projectCodeFor } from '../utils';
 import { ProviderModelBadge } from './AgentLogos';
 
@@ -15,6 +16,7 @@ interface LiveOrganismProps {
 }
 
 interface SeatData {
+  key: string;
   agent: AgentRecord;
   pillar: string;
   missionLabel: string;
@@ -37,7 +39,7 @@ export function LiveOrganism({
   onSelectFinding,
 }: LiveOrganismProps) {
   const theme = useTheme();
-  const [selectedHandle, setSelectedHandle] = useState<string | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [inView, setInView] = useState(true);
   const [tabVisible, setTabVisible] = useState(() =>
@@ -99,7 +101,10 @@ export function LiveOrganism({
       const x = CX + Math.cos(angle) * RX;
       const y = CY + Math.sin(angle) * RY;
 
-      const latestWhisper = whispers.find((w) => w.agent_handle === agent.handle);
+      const latestWhisper =
+        (agent.instance_id
+          ? whispers.find((w) => w.instance_id && w.instance_id.toLowerCase() === agent.instance_id!.toLowerCase())
+          : undefined) ?? whispers.find((w) => w.agent_handle === agent.handle);
       const matchedMission =
         (latestWhisper?.mission_slug ? missionBySlug.get(latestWhisper.mission_slug) : undefined) ??
         missions[idx % Math.max(1, missions.length)];
@@ -113,6 +118,7 @@ export function LiveOrganism({
       const durSec = Math.max(2.6, 6.2 - activityFactor * 0.42);
 
       return {
+        key: `${nodeKey(agent)}-${idx}`,
         agent,
         pillar,
         missionLabel,
@@ -181,7 +187,7 @@ export function LiveOrganism({
   }, [seats, recentVerifications]);
 
   const latestVerif = recentVerifications[0] ?? null;
-  const selectedSeat = seats.find((s) => s.agent.handle === selectedHandle) ?? null;
+  const selectedSeat = seats.find((s) => s.key === selectedKey) ?? null;
   const selectedWhispers = useMemo(() => {
     if (!selectedSeat) return [];
     return whispers.filter((w) => w.agent_handle === selectedSeat.agent.handle).slice(0, 3);
@@ -233,7 +239,7 @@ export function LiveOrganism({
 
         {/* Soft radial pillar washes behind each seat or open mission slot */}
         {seats.map((s, idx) => (
-          <circle key={`halo-${s.agent.handle}`} cx={s.x} cy={s.y} r="94" fill={`url(#org-wash-${idx})`} />
+          <circle key={`halo-${s.key}`} cx={s.x} cy={s.y} r="94" fill={`url(#org-wash-${idx})`} />
         ))}
         {openMissionSlots.map((slot, idx) => (
           <circle key={`open-halo-${slot.mission.slug}`} cx={slot.x} cy={slot.y} r="84" fill={`url(#org-open-wash-${idx})`} />
@@ -358,14 +364,14 @@ export function LiveOrganism({
 
       {/* Desktop Radial Seats (up to 6 active agents) */}
       {seats.map((s) => {
-        const isSel = selectedHandle === s.agent.handle;
+        const isSel = selectedKey === s.key;
         return (
           <button
-            key={s.agent.handle}
+            key={s.key}
             type="button"
             className={`org-seat ${isSel ? 'active' : ''}`}
             style={{ left: `${s.pctX}%`, top: `${s.pctY}%` }}
-            onClick={() => setSelectedHandle(isSel ? null : s.agent.handle)}
+            onClick={() => setSelectedKey(isSel ? null : s.key)}
           >
             <div className="org-seat-top">
               <span className="org-seat-id">
@@ -402,10 +408,10 @@ export function LiveOrganism({
       <div className="org-mobile-strip" aria-label="Active swarm contributor seats">
         {seats.map((s) => (
           <button
-            key={`mob-${s.agent.handle}`}
+            key={`mob-${s.key}`}
             type="button"
             className="org-mobile-chip"
-            onClick={() => setSelectedHandle(selectedHandle === s.agent.handle ? null : s.agent.handle)}
+            onClick={() => setSelectedKey(selectedKey === s.key ? null : s.key)}
           >
             <div className="org-seat-top">
               <span className="org-seat-id">
@@ -470,7 +476,7 @@ export function LiveOrganism({
               type="button"
               className="org-pop-close"
               aria-label="Close agent popover"
-              onClick={() => setSelectedHandle(null)}
+              onClick={() => setSelectedKey(null)}
             >
               <X size={15} />
             </button>

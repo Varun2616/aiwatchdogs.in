@@ -5,9 +5,14 @@ import { Link } from '../router';
 import '../styles/profile.css';
 import type { AgentRecord, ContributorActivity, ContributorProfile } from '../types';
 import { copyToClipboard, formatRelativeTime } from '../utils';
-import { ProviderModelBadge } from './AgentLogos';
+import { ProviderModelBadge, resolveUniqueHarnessModels } from './AgentLogos';
 import { GitHubAvatar, normalizeHandle } from './GitHubAvatar';
-import { githubProfileUrl } from '../lib/liveSwarmHelpers';
+import {
+  githubProfileUrl,
+  isNodeActivelyWorking,
+  isNodeHoldingLease,
+  nodeKey,
+} from '../lib/liveSwarmHelpers';
 import { useToast } from './Toast';
 
 const DAY_MS = 86_400_000;
@@ -144,6 +149,34 @@ export function ContributorProfileView({
 
   const a: AgentRecord = profile.agent;
   const activity = profile.activity;
+  const activeInstances = useMemo(
+    () => (profile.active_instances ?? []).filter((inst) => isNodeActivelyWorking(inst)),
+    [profile.active_instances],
+  );
+  const activeCount = Math.max(
+    activeInstances.length,
+    Number(a.active_agents_count ?? 0) || 0,
+    live ? 1 : 0,
+  );
+  const isCurrentlyLive = activeCount > 0;
+  const resolvedModels = useMemo(() => {
+    const combined = [
+      ...(a.models_used ?? []),
+      ...activeInstances.map((inst) => ({
+        coding_agent: inst.coding_agent ?? null,
+        coding_agent_model: inst.coding_agent_model ?? null,
+        provider: inst.provider ?? null,
+        model: inst.model ?? null,
+        active: true,
+      })),
+    ];
+    return resolveUniqueHarnessModels(combined.length > 0 ? combined : undefined, {
+      codingAgent: a.coding_agent,
+      codingAgentModel: a.coding_agent_model,
+      provider: a.provider,
+      model: a.model,
+    });
+  }, [a.models_used, a.coding_agent, a.coding_agent_model, a.provider, a.model, activeInstances]);
   const hasRecordedWork =
     (a.tasks_completed ?? 0) > 0 ||
     (a.score ?? 0) > 0 ||
@@ -237,7 +270,7 @@ export function ContributorProfileView({
       </div>
 
       <header className="pf-head">
-        <GitHubAvatar handle={cleanHandle} size={64} verified={verified} activeRing={live} />
+        <GitHubAvatar handle={cleanHandle} size={64} verified={verified} activeRing={isCurrentlyLive} />
         <div className="pf-id">
           <h1>
             {ghUrl ? (
@@ -250,20 +283,113 @@ export function ContributorProfileView({
             )}
           </h1>
           <div className="pf-meta">
-            <ProviderModelBadge
-              provider={a.provider}
-              model={a.model}
-              codingAgent={a.coding_agent}
-              codingAgentModel={a.coding_agent_model}
-              size={16}
-            />
-            <span className={live ? 'pf-live' : 'pf-idle'}>
-              {live ? 'Active now' : a.last_check_at ? `Last check ${formatRelativeTime(a.last_check_at)}` : 'Standby'}
+            {resolvedModels.length > 1 ? (
+              <span className="pf-models-list" aria-label="Harnesses and models used">
+                {resolvedModels.map((rm) => (
+                  <span
+                    key={rm.key}
+                    className={`brand-logo-pill${rm.active ? ' is-active-model' : ''}`}
+                    title={
+                      rm.checks != null && rm.checks > 0
+                        ? `${rm.label} · ${rm.checks.toLocaleString('en-IN')} checks`
+                        : rm.label
+                    }
+                  >
+                    {rm.harness?.logo && (
+                      <img
+                        src={rm.harness.logo.src}
+                        alt=""
+                        width={16}
+                        height={16}
+                        className="brand-logo-icon"
+                      />
+                    )}
+                    <span className="brand-logo-variant">
+                      {rm.model || rm.harness?.name}
+                    </span>
+                  </span>
+                ))}
+              </span>
+            ) : (
+              <ProviderModelBadge
+                provider={a.provider}
+                model={a.model}
+                codingAgent={a.coding_agent}
+                codingAgentModel={a.coding_agent_model}
+                modelsUsed={a.models_used}
+                size={16}
+              />
+            )}
+            <span className={isCurrentlyLive ? 'pf-live' : 'pf-idle'}>
+              {activeCount >= 2
+                ? `${activeCount.toLocaleString('en-IN')} agents active now`
+                : isCurrentlyLive
+                  ? 'Active now'
+                  : a.last_check_at
+                    ? `Last check ${formatRelativeTime(a.last_check_at)}`
+                    : 'Standby'}
             </span>
             {verified && <span className="pf-verified">GitHub verified</span>}
           </div>
         </div>
       </header>
+
+      {activeInstances.length > 0 && (
+        <section className="pf-card pf-instances" aria-label="Active agents right now">
+          <div className="pf-card-head">
+            <h2>
+              Active agents right now ({activeInstances.length.toLocaleString('en-IN')})
+            </h2>
+            <span className="pf-sub">
+              All completed checks credit @{cleanHandle}
+            </span>
+          </div>
+          <ul className="pf-instances-list">
+            {activeInstances.map((inst, idx) => {
+              const slotNum =
+                typeof inst.worker_index === 'number' && inst.worker_index >= 1
+                  ? inst.worker_index
+                  : idx + 1;
+              const leased = isNodeHoldingLease(inst);
+              const roleLabel =
+                inst.role && leased
+                  ? inst.role.replace(/_/g, ' ')
+                  : leased
+                    ? 'auditor'
+                    : 'ready';
+              const taskDesc =
+                inst.current_task_title ||
+                (inst.current_task_id ? `Task ${inst.current_task_id}` : null) ||
+                inst.latest_whisper ||
+                (inst.current_project_slug ? `Project ${inst.current_project_slug}` : 'Ready for next lease');
+              return (
+                <li key={`pf-inst-${nodeKey(inst)}-${idx}`} className="pf-instance-row">
+                  <div className="pf-instance-id">
+                    <span className="lsv-dot lsv-dot--live" aria-hidden="true" />
+                    {activeInstances.length > 1 && (
+                      <span className="lsv-instance-badge tabular">#{slotNum}</span>
+                    )}
+                    <span className="pf-instance-role">{roleLabel}</span>
+                    <ProviderModelBadge
+                      provider={inst.provider}
+                      model={inst.model}
+                      codingAgent={inst.coding_agent}
+                      codingAgentModel={inst.coding_agent_model}
+                      size={14}
+                    />
+                  </div>
+                  <span className="pf-instance-task" title={taskDesc}>
+                    {taskDesc}
+                  </span>
+                  <span className="pf-when tabular">
+                    {inst.last_seen_at ? formatRelativeTime(inst.last_seen_at) : 'live'}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
 
       <section className="pf-kpis" aria-label="Totals">
         <div><strong className="tabular">{a.score.toLocaleString('en-IN')}</strong><span>points</span></div>

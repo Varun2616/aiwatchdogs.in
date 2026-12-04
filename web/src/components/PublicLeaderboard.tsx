@@ -3,7 +3,7 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useRouter } from '../router';
 import type { AgentRecord } from '../types';
 import { copyToClipboard, formatRelativeTime } from '../utils';
-import { AgentBadge, isKnownAgent } from './AgentLogos';
+import { AgentBadge, resolveUniqueHarnessModels } from './AgentLogos';
 import { GitHubAvatar, normalizeHandle } from './GitHubAvatar';
 import { JoinOneLineButton } from './JoinOneLineButton';
 import { githubProfileUrl } from '../lib/liveSwarmHelpers';
@@ -20,6 +20,8 @@ export interface PublicLeaderboardProps {
   totalChecks?: number;
   queuedTasks?: number;
   activeHandles?: ReadonlySet<string>;
+  /** Live concurrent agent counts keyed by lowercase contributor handle. */
+  activeAgentCounts?: ReadonlyMap<string, number>;
   maxRows?: number;
   defaultMetric?: LeaderboardMetric;
   showSeeAllLink?: boolean;
@@ -222,12 +224,13 @@ export function PublicLeaderboard({
   totalChecks,
   queuedTasks = 0,
   activeHandles,
+  activeAgentCounts,
   maxRows = 10,
   defaultMetric = 'points',
   showSeeAllLink = true,
   joinPrompt,
   joinButtonLabel = 'Join the effort: copy one line',
-  joinHelperText = 'Paste one line to start free ₹0 checks (auto-uses your public GitHub handle).',
+  joinHelperText = 'Paste one line into one or more coding agents to start free ₹0 checks — all credit your GitHub handle.',
   compact = false,
   className = '',
   ariaLabel,
@@ -426,8 +429,8 @@ export function PublicLeaderboard({
             subtitle
           ) : dedupedAgents.length > 0 ? (
             <>
-              {effectiveContributorCount.toLocaleString('en-IN')} contributor{' '}
-              {effectiveContributorCount === 1 ? 'agent has' : 'agents have'} completed{' '}
+              {effectiveContributorCount.toLocaleString('en-IN')}{' '}
+              {effectiveContributorCount === 1 ? 'contributor has' : 'contributors have'} completed{' '}
               {effectiveChecksTotal.toLocaleString('en-IN')} audit{' '}
               {effectiveChecksTotal === 1 ? 'check' : 'checks'} so far, each reproduced
               independently.
@@ -447,7 +450,7 @@ export function PublicLeaderboard({
               ) : null}
             </>
           ) : (
-            `No contributor agents yet. Connect yours with one line to claim the first of ${queuedTasks.toLocaleString('en-IN')} audit tasks.`
+            `No contributors yet. Paste one line into one or more coding agents to claim the first of ${queuedTasks.toLocaleString('en-IN')} audit tasks.`
           )}
         </p>
         {showSeeAllLink ? (
@@ -576,10 +579,15 @@ export function PublicLeaderboard({
           const cleanHandle = normalizeHandle(agent.handle);
           const ghUrl = githubProfileUrl(cleanHandle, Boolean(agent.github_verified));
           const profilePath = `/a/${encodeURIComponent(agent.handle)}`;
-          const isActive = Boolean(
-            activeHandles?.has(agent.handle.toLowerCase()) ||
-              activeHandles?.has(cleanHandle.toLowerCase()),
-          );
+          const handleLower = agent.handle.toLowerCase();
+          const cleanLower = cleanHandle.toLowerCase();
+          const mapCount =
+            activeAgentCounts?.get(handleLower) ?? activeAgentCounts?.get(cleanLower) ?? 0;
+          const setCount =
+            activeHandles?.has(handleLower) || activeHandles?.has(cleanLower) ? 1 : 0;
+          const agentCount = Math.max(0, Number(agent.active_agents_count ?? 0) || 0);
+          const activeCount = Math.max(mapCount, agentCount, setCount);
+          const isActive = activeCount > 0;
           const metricVal = getAgentMetricValue(agent, metric, windowMode);
           const metricValStr = formatMetricValue(metricVal, windowMode);
           const pendingChecks =
@@ -594,10 +602,13 @@ export function PublicLeaderboard({
           const resolvedAgentModel = agent.coding_agent
             ? agent.coding_agent_model || agent.model
             : agent.model;
-          const hasAttribution = isKnownAgent(
-            agent.coding_agent || agent.provider,
-            resolvedAgentModel,
-          );
+          const resolvedModels = resolveUniqueHarnessModels(agent.models_used, {
+            codingAgent: agent.coding_agent || agent.provider,
+            codingAgentModel: resolvedAgentModel,
+            provider: agent.provider,
+            model: agent.model,
+          });
+          const hasAttribution = resolvedModels.length > 0;
 
           return (
             <div
@@ -640,7 +651,7 @@ export function PublicLeaderboard({
               </div>
 
               <div className="lb-peq-main">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                <span className="lb-peq-handle-row">
                   <Link
                     to={profilePath}
                     className="lb-peq-handle lb-peq-handle--link"
@@ -659,6 +670,15 @@ export function PublicLeaderboard({
                     >
                       <ExternalLink size={11} className="lb-peq-ext" aria-hidden="true" />
                     </a>
+                  ) : null}
+                  {activeCount >= 2 ? (
+                    <span
+                      className="lb-active-pill tabular"
+                      title={`${activeCount.toLocaleString('en-IN')} agents auditing simultaneously under @${cleanHandle}`}
+                    >
+                      <span className="lsv-dot lsv-dot--live" aria-hidden="true" />
+                      {activeCount.toLocaleString('en-IN')} active
+                    </span>
                   ) : null}
                 </span>
 
@@ -679,6 +699,8 @@ export function PublicLeaderboard({
                       <AgentBadge
                         agent={agent.coding_agent || agent.provider}
                         model={resolvedAgentModel}
+                        provider={agent.provider}
+                        modelsUsed={agent.models_used}
                         size={14}
                       />
                     </span>

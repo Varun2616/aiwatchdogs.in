@@ -44,8 +44,9 @@ use aiwatchdogs_engines::registry::{
 };
 
 use crate::config::{
-    atomic_write_text_0600, current_process_uid, ensure_private_dir, get_env_spend_ledger_path,
-    get_spend_ledger_path, mask_token, normalize_hub_origin, open_file_read_nofollow,
+    atomic_write_text_0600, current_process_uid, ensure_private_dir, find_saved_config_and_path,
+    get_env_spend_ledger_path, get_spend_ledger_path, load_config, mask_token,
+    normalize_hub_origin, open_file_read_nofollow, resolve_or_generate_instance_id,
     save_config_with_fallback, validate_hub_url_opts, AgentConfig, DEFAULT_PAID_MAX_TASKS,
 };
 use crate::providers::{
@@ -2790,6 +2791,7 @@ pub struct AgentRunnerOptions {
     pub enable_swarm_tasks: bool,
     pub record_lease_note: bool,
     pub allow_legacy_ruleset: bool,
+    pub instance_id: Option<String>,
     pub custom_dataset_loader: Option<CustomDatasetLoader>,
     pub protocol_capture: Option<Arc<Mutex<Option<ProtocolCapture>>>>,
 }
@@ -2810,6 +2812,7 @@ impl Default for AgentRunnerOptions {
             enable_swarm_tasks: false,
             record_lease_note: true,
             allow_legacy_ruleset: false,
+            instance_id: None,
             custom_dataset_loader: None,
             protocol_capture: None,
         }
@@ -2822,6 +2825,7 @@ pub struct AgentRunner {
     pub hub: HubClient,
     pub budget_tracker: Arc<BudgetTracker>,
     pub config_path: Option<PathBuf>,
+    pub instance_id: String,
     pub allow_local_files: bool,
     pub enable_document_reading: bool,
     pub enable_swarm_tasks: bool,
@@ -2890,12 +2894,15 @@ impl AgentRunner {
             ),
         };
 
+        let instance_id = resolve_or_generate_instance_id(opts.instance_id.as_deref());
+
         Ok(Self {
             config,
             provider_cfg,
             hub,
             budget_tracker,
             config_path: opts.config_path,
+            instance_id,
             allow_local_files: opts.allow_local_files,
             enable_document_reading: opts.enable_document_reading,
             enable_swarm_tasks: opts.enable_swarm_tasks,
@@ -3378,13 +3385,14 @@ impl AgentRunner {
             "supported_methodologies": supported_methodology_codes(true, can_read, false),
             "coding_agent": self.config.coding_agent,
             "coding_agent_model": self.config.coding_agent_model,
+            "instance_id": self.instance_id,
         });
 
         let has_token = !self.config.api_token.trim().is_empty();
         let reg_key_owned: String;
-        let extra_headers: Vec<(&str, &str)> = if has_token {
-            Vec::new()
-        } else {
+        let mut extra_headers: Vec<(&str, &str)> =
+            vec![("X-Agent-Instance-Id", self.instance_id.as_str())];
+        if !has_token {
             let mut rng_bytes = [0u8; 24];
             rand::thread_rng().fill(&mut rng_bytes);
             reg_key_owned = format!("reg-{}", hex::encode(rng_bytes));
@@ -3394,8 +3402,8 @@ impl AgentRunner {
                     Value::String(reg_key_owned.clone()),
                 );
             }
-            vec![("Idempotency-Key", reg_key_owned.as_str())]
-        };
+            extra_headers.push(("Idempotency-Key", reg_key_owned.as_str()));
+        }
 
         let resp = self
             .hub
@@ -3467,25 +3475,66 @@ impl AgentRunner {
         };
 
         if save {
-            match save_config_with_fallback(&self.config, self.config_path.as_deref()) {
-                Ok((saved_path, used_fallback)) => {
-                    self.config_path = Some(saved_path.clone());
-                    // CL-14: Rebind spend ledger to the actual writable saved config directory
-                    // (e.g. private temp fallback dir when `~/.config` is read-only).
-                    if self.protocol_capture.is_none() {
-                        if let Some(bt) = Arc::get_mut(&mut self.budget_tracker) {
-                            bt.set_ledger_path(Some(get_spend_ledger_path(Some(&saved_path))));
-                        }
+            // Preserve shared credential file's existing attribution when reconnecting a concurrent
+            // mixed-model agent on the same host with the same already-saved token (whether
+            // `config_path` is explicit via `AIWATCHDOGS_CONFIG_PATH` or auto-discovered).
+            let existing_same_token = if has_token {
+                let candidate = if let Some(ref pinned) = self.config_path {
+                    load_config(pinned)
+                        .ok()
+                        .flatten()
+                        .map(|cfg| (cfg, Some(pinned.clone())))
+                } else {
+                    find_saved_config_and_path(
+                        Some(&self.config.handle),
+                        Some(&self.config.hub_url),
+                        true,
+                    )
+                    .ok()
+                    .flatten()
+                };
+                candidate.and_then(|(saved_cfg, saved_path_opt)| {
+                    let same_tok = !saved_cfg.api_token.trim().is_empty()
+                        && saved_cfg.api_token.trim() == self.config.api_token.trim();
+                    let has_saved_attr = !saved_cfg.coding_agent.trim().is_empty();
+                    if same_tok && has_saved_attr {
+                        saved_path_opt
+                    } else {
+                        None
                     }
-                    if used_fallback {
-                        self.emit(
-                            "config_fallback",
-                            &json!({"path": saved_path.to_string_lossy()}),
-                        );
+                })
+            } else {
+                None
+            };
+
+            if let Some(existing_path) = existing_same_token {
+                self.config_path = Some(existing_path.clone());
+                if self.protocol_capture.is_none() {
+                    if let Some(bt) = Arc::get_mut(&mut self.budget_tracker) {
+                        bt.set_ledger_path(Some(get_spend_ledger_path(Some(&existing_path))));
                     }
                 }
-                Err(e) => {
-                    return Err(HubError::Config(format!("Failed saving agent config: {e}")));
+            } else {
+                match save_config_with_fallback(&self.config, self.config_path.as_deref()) {
+                    Ok((saved_path, used_fallback)) => {
+                        self.config_path = Some(saved_path.clone());
+                        // CL-14: Rebind spend ledger to the actual writable saved config directory
+                        // (e.g. private temp fallback dir when `~/.config` is read-only).
+                        if self.protocol_capture.is_none() {
+                            if let Some(bt) = Arc::get_mut(&mut self.budget_tracker) {
+                                bt.set_ledger_path(Some(get_spend_ledger_path(Some(&saved_path))));
+                            }
+                        }
+                        if used_fallback {
+                            self.emit(
+                                "config_fallback",
+                                &json!({"path": saved_path.to_string_lossy()}),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        return Err(HubError::Config(format!("Failed saving agent config: {e}")));
+                    }
                 }
             }
         } else if self.config_path.is_none()
@@ -3559,6 +3608,16 @@ impl AgentRunner {
         body.insert("handle".to_string(), json!(self.config.handle));
         body.insert("mode".to_string(), json!(self.config.mode));
         body.insert("request_id".to_string(), json!(claim_request_id));
+        body.insert("instance_id".to_string(), json!(self.instance_id));
+        if !self.config.coding_agent.trim().is_empty() {
+            body.insert("coding_agent".to_string(), json!(self.config.coding_agent));
+        }
+        if !self.config.coding_agent_model.trim().is_empty() {
+            body.insert(
+                "coding_agent_model".to_string(),
+                json!(self.config.coding_agent_model),
+            );
+        }
         body.insert("supported_methodologies".to_string(), json!(eff_methods));
         if self.allow_legacy_ruleset {
             body.insert("allow_legacy_ruleset".to_string(), json!(true));
@@ -3584,7 +3643,10 @@ impl AgentRunner {
                 Method::POST,
                 "/api/desk/next",
                 true,
-                &[("Idempotency-Key", claim_request_id.as_str())],
+                &[
+                    ("Idempotency-Key", claim_request_id.as_str()),
+                    ("X-Agent-Instance-Id", self.instance_id.as_str()),
+                ],
                 Some(&Value::Object(body)),
                 HubSendOptions {
                     what: "claim",
@@ -3655,6 +3717,7 @@ impl AgentRunner {
 
         let mut body = Map::new();
         body.insert("lease_id".to_string(), json!(lease_id));
+        body.insert("instance_id".to_string(), json!(self.instance_id));
         if let Some(w) = whisper {
             let safe = sanitize_whisper(
                 Some(w),
@@ -3676,7 +3739,7 @@ impl AgentRunner {
                 Method::POST,
                 "/api/desk/beat",
                 true,
-                &[],
+                &[("X-Agent-Instance-Id", self.instance_id.as_str())],
                 Some(&Value::Object(body)),
                 HubSendOptions {
                     what: "heartbeat",
@@ -8518,5 +8581,151 @@ mod tests {
             "CP-09: fallback attempts must be capped at {} (plus 1 initial), got {total_hits} HTTP hits",
             MAX_FALLBACK_FETCH_ATTEMPTS
         );
+    }
+
+    #[tokio::test]
+    async fn multi_agent_reconnect_preserves_saved_attribution_and_sends_instance_headers() {
+        use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+        use tempfile::TempDir;
+        use tokio::net::TcpListener;
+
+        #[derive(Default)]
+        struct Captured {
+            reg_hdr: Option<String>,
+            reg_body: Value,
+            next_hdr: Option<String>,
+            next_body: Value,
+            beat_hdr: Option<String>,
+            beat_body: Value,
+        }
+
+        let state = Arc::new(Mutex::new(Captured::default()));
+        let app = Router::new()
+            .route(
+                "/api/agents/register",
+                post(
+                    |State(st): State<Arc<Mutex<Captured>>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let mut g = st.lock();
+                        g.reg_hdr = headers
+                            .get("x-agent-instance-id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        g.reg_body = body;
+                        Json(json!({
+                            "agent_id": "agt-1",
+                            "instance_id": "slot-codex-2",
+                            "handle": "alice",
+                            "api_token": "awd_shared_token_12345678",
+                            "status": "reconnected"
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/api/desk/next",
+                post(
+                    |State(st): State<Arc<Mutex<Captured>>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let mut g = st.lock();
+                        g.next_hdr = headers
+                            .get("x-agent-instance-id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        g.next_body = body;
+                        Json(json!({
+                            "lease_id": "lse-multi-1",
+                            "lease_expires_at": "2099-01-01T00:00:00Z",
+                            "instance_id": "slot-codex-2",
+                            "task": {"id": "tsk-1", "task_type": "anomaly_scan", "methodology_code": "M1"}
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/api/desk/beat",
+                post(
+                    |State(st): State<Arc<Mutex<Captured>>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let mut g = st.lock();
+                        g.beat_hdr = headers
+                            .get("x-agent-instance-id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        g.beat_body = body;
+                        Json(json!({
+                            "lease_id": "lse-multi-1",
+                            "status": "active",
+                            "lease_expires_at": "2099-01-01T00:00:00Z",
+                            "instance_id": "slot-codex-2"
+                        }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = TempDir::new().expect("tmpdir");
+        let cfg_path = tmp.path().join("alice.json");
+        let mut initial = AgentConfig::new("alice", format!("http://{addr}"));
+        initial.api_token = "awd_shared_token_12345678".to_string();
+        initial.coding_agent = "Claude Code".to_string();
+        initial.coding_agent_model = "claude-opus-4-6".to_string();
+        save_config_with_fallback(&initial, Some(&cfg_path)).expect("save initial config");
+
+        // Second concurrent mixed-model agent connects with same token & pinned config_path
+        let mut sibling_cfg = initial.clone();
+        sibling_cfg.coding_agent = "Codex".to_string();
+        sibling_cfg.coding_agent_model = "gpt-5-codex".to_string();
+        let mut runner = AgentRunner::new(
+            sibling_cfg,
+            AgentRunnerOptions {
+                allow_insecure_http: true,
+                config_path: Some(cfg_path.clone()),
+                record_lease_note: false,
+                instance_id: Some("slot-codex-2".to_string()),
+                ..AgentRunnerOptions::default()
+            },
+        )
+        .expect("runner");
+
+        runner.register(None, "IN", true).await.expect("register");
+        let _ = runner
+            .claim_next(None, None, None, None, None)
+            .await
+            .expect("claim");
+        let _ = runner
+            .heartbeat("lse-multi-1", Some("checking"), Some(40), None)
+            .await
+            .expect("beat");
+        srv.abort();
+
+        // Disk config MUST retain original Claude Code attribution (no clobbering!).
+        let on_disk = load_config(&cfg_path)
+            .expect("load config")
+            .expect("exists");
+        assert_eq!(on_disk.coding_agent, "Claude Code");
+        assert_eq!(on_disk.coding_agent_model, "claude-opus-4-6");
+
+        // Wire payloads & headers MUST carry the sibling's per-process instance_id and Codex attribution!
+        let cap = state.lock();
+        assert_eq!(cap.reg_hdr.as_deref(), Some("slot-codex-2"));
+        assert_eq!(cap.reg_body["instance_id"], json!("slot-codex-2"));
+        assert_eq!(cap.reg_body["coding_agent"], json!("Codex"));
+        assert_eq!(cap.reg_body["coding_agent_model"], json!("gpt-5-codex"));
+        assert_eq!(cap.next_hdr.as_deref(), Some("slot-codex-2"));
+        assert_eq!(cap.next_body["instance_id"], json!("slot-codex-2"));
+        assert_eq!(cap.next_body["coding_agent"], json!("Codex"));
+        assert_eq!(cap.next_body["coding_agent_model"], json!("gpt-5-codex"));
+        assert_eq!(cap.beat_hdr.as_deref(), Some("slot-codex-2"));
+        assert_eq!(cap.beat_body["instance_id"], json!("slot-codex-2"));
     }
 }

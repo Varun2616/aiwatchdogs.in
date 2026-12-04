@@ -547,6 +547,7 @@ fn build_cors_layer() -> CorsLayer {
         header::ACCEPT,
         header::AUTHORIZATION,
         HeaderName::from_static("x-agent-token"),
+        HeaderName::from_static("x-agent-instance-id"),
         HeaderName::from_static("x-crowdsourcecompute-version"),
         HeaderName::from_static("idempotency-key"),
         HeaderName::from_static("last-event-id"),
@@ -2432,13 +2433,25 @@ async fn api_agents_register(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<Response, HubError> {
     require_current_cli(&headers)?;
     let client_ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&client_ip);
     let x_agent_token = extract_agent_token(&headers);
     let idem_hdr = header_str(&headers, "idempotency-key");
+    if let Some(hdr_iid) = header_str(&headers, "x-agent-instance-id") {
+        if let Some(obj) = body.as_object_mut() {
+            let has_body_iid = obj
+                .get("instance_id")
+                .or_else(|| obj.get("agent").and_then(|a| a.get("instance_id")))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_body_iid {
+                obj.insert("instance_id".into(), json!(hdr_iid));
+            }
+        }
+    }
 
     let burst_limit = desk_rate_limit_int("AIWATCHDOGS_REGISTER_RATE_LIMIT", 5);
     let hourly_limit =
@@ -2448,7 +2461,7 @@ async fn api_agents_register(
         .desk
         .check_rate_limit(
             &format!("agent_register_probe:{rate_ip}"),
-            60_i64.max(burst_limit).max(hourly_limit),
+            120_i64.max(burst_limit).max(hourly_limit),
             60,
         )
         .await?;
@@ -2497,7 +2510,7 @@ async fn api_agents_register(
     if is_reconnect || is_idem_retry {
         state
             .desk
-            .check_rate_limit(&format!("agent_reconnect:{rate_ip}"), 30, 60)
+            .check_rate_limit(&format!("agent_reconnect:{rate_ip}"), 90, 60)
             .await?;
     } else {
         state
@@ -2762,6 +2775,12 @@ struct DeskNextRequest {
     request_id: Option<String>,
     supported_methodologies: Option<Vec<String>>,
     methodology_rulesets: Option<HashMap<String, String>>,
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default, alias = "harness")]
+    coding_agent: Option<String>,
+    #[serde(default)]
+    coding_agent_model: Option<String>,
 }
 
 async fn api_desk_next(
@@ -2801,6 +2820,10 @@ async fn api_desk_next(
             })
             .collect()
     });
+    let eff_instance_id = body
+        .instance_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| header_str(&headers, "x-agent-instance-id").map(ToString::to_string));
     let claim_params = ClaimParams {
         token: tok.map(ToString::to_string),
         handle: body.handle,
@@ -2818,6 +2841,9 @@ async fn api_desk_next(
         allowed_task_types: None,
         review_type_filter: None,
         difficulties: None,
+        instance_id: eff_instance_id,
+        coding_agent: body.coding_agent,
+        coding_agent_model: body.coding_agent_model,
     };
 
     let claimed = state.desk.claim_next_task(claim_params.clone()).await?;
@@ -2847,6 +2873,8 @@ struct DeskBeatRequest {
     lease_id: String,
     whisper: Option<String>,
     progress_pct: Option<i64>,
+    #[serde(default)]
+    instance_id: Option<String>,
 }
 
 async fn api_desk_beat(
@@ -2866,13 +2894,20 @@ async fn api_desk_beat(
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     enforce_desk_write_rate_limit(&state.desk, &rate_ip, "beat", tok, 300, 600).await?;
+    let eff_instance_id = body
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| header_str(&headers, "x-agent-instance-id"));
     let res = state
         .desk
-        .heartbeat(
+        .heartbeat_with_instance(
             &body.lease_id,
             tok,
             body.whisper.as_deref(),
             body.progress_pct,
+            eff_instance_id,
         )
         .await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
@@ -2961,7 +2996,7 @@ async fn api_desk_submit(
     let tok = extract_agent_token(&headers);
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
-    enforce_desk_write_rate_limit(&state.desk, &rate_ip, "submit", tok, 120, 300).await?;
+    enforce_desk_write_rate_limit(&state.desk, &rate_ip, "submit", tok, 240, 600).await?;
     let idem = header_str(&headers, "idempotency-key")
         .or_else(|| body.get("idempotency_key").and_then(Value::as_str));
     let res = state.desk.submit_task(&body, tok, idem).await?;

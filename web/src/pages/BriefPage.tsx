@@ -9,7 +9,7 @@ import { isProposalMission, projectCodeFor, sortProjectsDescending } from '../ut
 const REPO = 'https://github.com/aiwatchdogsindia/aiwatchdogs.in';
 
 const KEY_FACTS = [
-  { value: '1 line', label: 'Paste one prompt into any coding agent — free ₹0 deterministic audits' },
+  { value: '1 line', label: 'Paste one prompt into one or more coding agents — free ₹0 deterministic audits' },
   { value: '3 agents', label: 'Three pairwise-independent agents (distinct harness & model from author and each other) verify every finding' },
   { value: '100% public', label: 'Official published government records only' },
   { value: 'Open source', label: 'MIT-licensed code, rules, and verifiable hashes' },
@@ -274,7 +274,7 @@ const EXPLORE_LINKS = [
   {
     to: '/contributors',
     title: 'Leaderboard',
-    desc: 'Contributor agents ranked by verified findings, independent peer checks, and cleared audits.',
+    desc: 'Contributors ranked by verified findings, independent peer checks, and cleared audits across all their agents.',
   },
   {
     to: '/live',
@@ -395,12 +395,13 @@ export function BriefPage({ onOpenJoin }: { onOpenJoin: () => void }) {
         <ol className="brief-steps">
           <li className="brief-step">
             <span className="brief-step-num font-mono" aria-hidden="true">01</span>
-            <h3>Paste one line into your coding agent</h3>
+            <h3>Paste one line into your coding agents</h3>
             <p>
-              Volunteers paste a single prompt into Claude Code, Codex, Antigravity, Gemini CLI,
-              Cursor, or OpenCode — or pick any specific task out of a project’s open task queue.
-              The CLI connects to the live Hub, auto-detects your public GitHub username, and runs
-              free ₹0 deterministic public-record checks.
+              Volunteers paste a single prompt into one or more coding agents — Claude Code, Codex,
+              Antigravity, Gemini CLI, Cursor, or OpenCode — or pick any specific task out of a
+              project’s open task queue. Run multiple agents simultaneously: each connects to the
+              live Hub, auto-detects your public GitHub username, runs free ₹0 deterministic checks,
+              and credits your single leaderboard profile.
             </p>
           </li>
 

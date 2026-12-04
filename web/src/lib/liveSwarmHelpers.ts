@@ -17,7 +17,22 @@ export type LiveSwarmRole =
   | string
   | null;
 
+export interface ModelUsageSummary {
+  coding_agent?: string | null;
+  coding_agent_model?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  checks?: number;
+  active?: boolean;
+}
+
 export interface LiveSwarmNode {
+  instance_id?: string | null;
+  agent_id?: string | null;
+  worker_index?: number | null;
+  active_instances_for_handle?: number | null;
+  active_agents_count?: number;
+  models_used?: ModelUsageSummary[];
   handle: string;
   display_name?: string | null;
   status: LiveSwarmNodeStatus | string;
@@ -29,6 +44,7 @@ export interface LiveSwarmNode {
   current_task_id?: string | number | null;
   current_task_title?: string | null;
   current_project_slug?: string | null;
+  current_task_kind?: string | null;
   progress_pct?: number | null;
   latest_whisper?: string | null;
   tasks_completed?: number;
@@ -38,6 +54,7 @@ export interface LiveSwarmNode {
   score?: number;
   score_10m?: number;
   score_1h?: number;
+  score_24h?: number;
   score_today?: number;
   checks_10m?: number;
   checks_1h?: number;
@@ -65,6 +82,7 @@ export interface LiveSwarmWhisper {
   id?: string | number;
   event_type?: string | null;
   handle: string;
+  instance_id?: string | null;
   coding_agent?: string | null;
   coding_agent_model?: string | null;
   role?: LiveSwarmRole;
@@ -90,9 +108,13 @@ export interface LiveSwarmSnapshot {
   generated_at: string;
   latest_event_id?: number;
   live_window_seconds?: number;
-  /** Agents seen within the live window (online), whether or not they hold a task. */
+  /** Agent instances seen within the live window (online), whether or not they hold a task. */
   working_now: number;
-  /** Agents among them that hold a task lease right now. */
+  /** Distinct contributor handles with >= 1 agent online within the live window. */
+  contributors_online?: number;
+  /** Distinct contributor accounts registered on the hub. */
+  total_contributors?: number;
+  /** Agent instances among them that hold a task lease right now. */
   agents_with_tasks?: number;
   active_leases_count?: number;
   total_agents: number;
@@ -104,6 +126,23 @@ export interface LiveSwarmSnapshot {
   recent_joins: LiveRecentJoin[];
   live_whispers: LiveSwarmWhisper[];
   progress?: LiveSwarmProgress | null;
+}
+
+/**
+ * Canonical unique key for a live agent node or fleet row.
+ * Prefers `instance_id` (unique per runtime worker), falls back to `agent_id`,
+ * and finally falls back to normalized lowercase `handle` for legacy single-slot rows.
+ */
+export function nodeKey(node: {
+  instance_id?: string | null;
+  agent_id?: string | null;
+  handle?: string | null;
+}): string {
+  const inst = typeof node.instance_id === 'string' ? node.instance_id.trim() : '';
+  if (inst) return inst.toLowerCase();
+  const aid = typeof node.agent_id === 'string' ? node.agent_id.trim() : '';
+  if (aid) return aid.toLowerCase();
+  return normalizeHandle(node.handle || '').toLowerCase();
 }
 
 /* =========================================================================
@@ -387,22 +426,18 @@ export function computeEffectiveWorkingNow(
     const seen = new Set<string>();
     const nodes: LiveSwarmNode[] = [];
     for (const n of rawNodes) {
-      const key = normalizeHandle(n.handle).toLowerCase();
+      const key = nodeKey(n);
       if (!key || seen.has(key)) continue;
       seen.add(key);
       nodes.push(n);
     }
     const freshWorking = nodes.filter((n) => isNodeFreshlyLive(n, nowMs, windowSec)).length;
-    const totalAgents = snapshot.total_agents ?? nodes.length;
-    if (nodes.length >= totalAgents) {
-      return freshWorking;
-    }
+    const rawWorkingInNodes = nodes.filter(isNodeActivelyWorking).length;
     if (freshWorking === 0 || !isTimestampFreshlyLive(snapshot.generated_at, nowMs, windowSec)) {
       return freshWorking;
     }
-    const rawWorkingInNodes = nodes.filter(isNodeActivelyWorking).length;
     const agedOut = Math.max(0, rawWorkingInNodes - freshWorking);
-    const overflow = Math.max(0, (snapshot.working_now ?? 0) - nodes.length);
+    const overflow = Math.max(0, (snapshot.working_now ?? 0) - rawWorkingInNodes);
     return freshWorking + (agedOut === 0 ? overflow : 0);
   }
   if ((snapshot.working_now ?? 0) <= 0) return 0;
@@ -417,20 +452,150 @@ export function computeAgentsWithTasks(
 ): number {
   if (!snapshot) return 0;
   const windowSec = snapshot.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
-  const seen = new Set<string>();
-  for (const n of snapshot.active_nodes ?? []) {
-    const key = normalizeHandle(n.handle).toLowerCase();
-    const s = (n.status || '').toLowerCase();
-    if (
-      key &&
-      (s === 'working' || s === 'verifying') &&
-      n.current_task_id &&
-      isTimestampFreshlyLive(n.last_seen_at, nowMs, windowSec)
-    ) {
-      seen.add(key);
+  const rawNodes = snapshot.active_nodes ?? [];
+  if (rawNodes.length > 0) {
+    const freshSeen = new Set<string>();
+    const rawSeen = new Set<string>();
+    for (const n of rawNodes) {
+      const key = nodeKey(n);
+      const s = (n.status || '').toLowerCase();
+      if (key && (s === 'working' || s === 'verifying' || s === 'active') && n.current_task_id) {
+        rawSeen.add(key);
+        if (isTimestampFreshlyLive(n.last_seen_at, nowMs, windowSec)) {
+          freshSeen.add(key);
+        }
+      }
     }
+    if (freshSeen.size === 0 || !isTimestampFreshlyLive(snapshot.generated_at, nowMs, windowSec)) {
+      return freshSeen.size;
+    }
+    const agedOut = Math.max(0, rawSeen.size - freshSeen.size);
+    const overflow = Math.max(0, (snapshot.agents_with_tasks ?? 0) - rawSeen.size);
+    return freshSeen.size + (agedOut === 0 ? overflow : 0);
   }
-  return seen.size;
+  if ((snapshot.agents_with_tasks ?? 0) <= 0) return 0;
+  return isTimestampFreshlyLive(snapshot.last_activity_at ?? snapshot.generated_at, nowMs, windowSec)
+    ? (snapshot.agents_with_tasks ?? 0)
+    : 0;
+}
+
+/** Count distinct contributor handles currently online within the live window. */
+export function computeContributorsOnline(
+  snapshot: LiveSwarmSnapshot | null | undefined,
+  nowMs: number,
+): number {
+  if (!snapshot) return 0;
+  const windowSec = snapshot.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
+  const rawNodes = snapshot.active_nodes ?? [];
+  if (rawNodes.length > 0) {
+    const freshHandles = new Set<string>();
+    const rawHandles = new Set<string>();
+    for (const n of rawNodes) {
+      const handleKey = normalizeHandle(n.handle).toLowerCase();
+      if (!handleKey) continue;
+      if (isNodeActivelyWorking(n)) {
+        rawHandles.add(handleKey);
+        if (isNodeFreshlyLive(n, nowMs, windowSec)) {
+          freshHandles.add(handleKey);
+        }
+      }
+    }
+    if (freshHandles.size === 0 || !isTimestampFreshlyLive(snapshot.generated_at, nowMs, windowSec)) {
+      return freshHandles.size;
+    }
+    const agedOut = Math.max(0, rawHandles.size - freshHandles.size);
+    const backendOnline = snapshot.contributors_online ?? 0;
+    const overflow = Math.max(0, backendOnline - rawHandles.size);
+    return freshHandles.size + (agedOut === 0 ? overflow : 0);
+  }
+  if ((snapshot.contributors_online ?? 0) > 0) {
+    return isTimestampFreshlyLive(snapshot.last_activity_at ?? snapshot.generated_at, nowMs, windowSec)
+      ? (snapshot.contributors_online ?? 0)
+      : 0;
+  }
+  return computeEffectiveWorkingNow(snapshot, nowMs) > 0 ? 1 : 0;
+}
+
+/** Total distinct registered contributors (handles), never conflated with multi-instance live count. */
+export function computeTotalContributors(
+  snapshot: LiveSwarmSnapshot | null | undefined,
+  sortedNodes: LiveSwarmNode[] = [],
+): number {
+  const distinctHandles = new Set<string>();
+  for (const n of sortedNodes) {
+    const h = normalizeHandle(n.handle).toLowerCase();
+    if (h) distinctHandles.add(h);
+  }
+  return Math.max(
+    distinctHandles.size,
+    snapshot?.total_contributors ?? snapshot?.total_agents ?? 0,
+  );
+}
+
+/**
+ * Standby contributors not currently online.
+ * Always computed in contributor (distinct-handle) units so a single user running 10 agents
+ * never shrinks or zeroes out standby contributor counts.
+ */
+export function computeStandbyContributors(params: {
+  totalContributors: number;
+  contributorsOnline: number;
+  liveAgentCount: number;
+  shownStandbyContributors: number;
+}): number {
+  const { totalContributors, contributorsOnline, liveAgentCount, shownStandbyContributors } = params;
+  if (liveAgentCount > 0) {
+    return Math.max(0, totalContributors - contributorsOnline);
+  }
+  return Math.max(0, totalContributors - shownStandbyContributors);
+}
+
+/**
+ * Fair round-robin radial seating when live agent instances exceed MAX_RADIAL_CANVAS_NODES (16):
+ * guarantees every active contributor handle gets a seat on the orbital ring before any single
+ * multi-agent contributor fills multiple seats; remaining live instances spill to overflow.
+ */
+export function selectFairRadialNodes(
+  liveNodes: LiveSwarmNode[],
+  maxSeats: number = MAX_RADIAL_CANVAS_NODES,
+): { canvasNodes: LiveSwarmNode[]; overflowNodes: LiveSwarmNode[] } {
+  const cap = Math.max(0, Math.floor(maxSeats));
+  if (liveNodes.length <= cap) {
+    return { canvasNodes: liveNodes, overflowNodes: [] };
+  }
+  const queues = new Map<string, LiveSwarmNode[]>();
+  const handleOrder: string[] = [];
+  for (const node of liveNodes) {
+    const h = normalizeHandle(node.handle).toLowerCase() || nodeKey(node);
+    let q = queues.get(h);
+    if (!q) {
+      q = [];
+      queues.set(h, q);
+      handleOrder.push(h);
+    }
+    q.push(node);
+  }
+
+  const canvasNodes: LiveSwarmNode[] = [];
+  const cursors = new Map<string, number>();
+  while (canvasNodes.length < cap) {
+    let progressed = false;
+    for (const h of handleOrder) {
+      if (canvasNodes.length >= cap) break;
+      const q = queues.get(h)!;
+      const idx = cursors.get(h) ?? 0;
+      if (idx < q.length) {
+        canvasNodes.push(q[idx]);
+        cursors.set(h, idx + 1);
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+
+  const selectedKeys = new Set(canvasNodes.map((n) => nodeKey(n)));
+  const overflowNodes = liveNodes.filter((n) => !selectedKeys.has(nodeKey(n)));
+  return { canvasNodes, overflowNodes };
 }
 
 const GITHUB_USERNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i;
@@ -480,7 +645,7 @@ export function sortLiveSwarmNodes(nodes: LiveSwarmNode[]): LiveSwarmNode[] {
   const seen = new Set<string>();
   const deduped: LiveSwarmNode[] = [];
   for (const node of nodes) {
-    const key = normalizeHandle(node.handle).toLowerCase();
+    const key = nodeKey(node);
     if (!key || seen.has(key)) continue;
     seen.add(key);
     deduped.push(node);
@@ -494,6 +659,11 @@ export function sortLiveSwarmNodes(nodes: LiveSwarmNode[]): LiveSwarmNode[] {
     if (createdDiff !== 0) return createdDiff;
     const tasksDiff = (b.tasks_completed ?? 0) - (a.tasks_completed ?? 0);
     if (tasksDiff !== 0) return tasksDiff;
-    return normalizeHandle(a.handle).localeCompare(normalizeHandle(b.handle));
+    const handleDiff = normalizeHandle(a.handle).localeCompare(normalizeHandle(b.handle));
+    if (handleDiff !== 0) return handleDiff;
+    const idxA = typeof a.worker_index === 'number' && Number.isFinite(a.worker_index) ? a.worker_index : Number.MAX_SAFE_INTEGER;
+    const idxB = typeof b.worker_index === 'number' && Number.isFinite(b.worker_index) ? b.worker_index : Number.MAX_SAFE_INTEGER;
+    if (idxA !== idxB) return idxA - idxB;
+    return nodeKey(a).localeCompare(nodeKey(b));
   });
 }

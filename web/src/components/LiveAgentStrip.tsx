@@ -8,7 +8,9 @@ import { GitHubAvatar, normalizeHandle } from './GitHubAvatar';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
   computeAgentsWithTasks,
+  computeContributorsOnline,
   computeEffectiveWorkingNow,
+  computeTotalContributors,
   isTimestampFreshlyLive,
   type LiveRecentJoin,
   type LiveSwarmSnapshot,
@@ -136,11 +138,20 @@ export function LiveAgentStrip({
     () => (snapshot ? computeAgentsWithTasks(snapshot, nowMs) : 0),
     [snapshot, nowMs],
   );
+  const contributorsOnline = useMemo(
+    () => (snapshot ? computeContributorsOnline(snapshot, nowMs) : 0),
+    [snapshot, nowMs],
+  );
   const activeLeases =
     workingNow != null && workingNow > 0
       ? (leasesProp ?? snapshot?.active_leases_count ?? workingNow)
       : 0;
-  const totalAgents = totalAgentsProp ?? snapshot?.total_agents ?? 0;
+  const totalContributors = useMemo(
+    () =>
+      totalAgentsProp ??
+      (snapshot ? computeTotalContributors(snapshot, snapshot.active_nodes ?? []) : 0),
+    [totalAgentsProp, snapshot],
+  );
   const recentJoins = joinsProp ?? snapshot?.recent_joins ?? [];
   const promptText = oneLiner ?? buildCanonicalJoinPrompt();
 
@@ -164,7 +175,7 @@ export function LiveAgentStrip({
     if (ok && mountedRef.current) {
       setCopied(true);
       onCopy?.(promptText);
-      toast('Copied 1-line prompt — paste into Claude Code, Cursor, Codex, Antigravity, or Gemini CLI');
+      toast('Copied 1-line prompt — paste into one or more coding agents (Claude Code, Cursor, Codex, Antigravity, or Gemini CLI)');
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -199,12 +210,14 @@ export function LiveAgentStrip({
                   'Swarm connecting…'
                 ) : workingNow != null && workingNow > 0 && agentsWithTasks > 0 ? (
                   <>
-                    <strong>{agentsWithTasks.toLocaleString('en-IN')}</strong> on a task ·{' '}
+                    <strong>{agentsWithTasks.toLocaleString('en-IN')}</strong> on{' '}
+                    {agentsWithTasks === 1 ? 'a task' : 'tasks'} ·{' '}
                     {workingNow.toLocaleString('en-IN')} online
                   </>
                 ) : workingNow != null && workingNow > 0 ? (
                   <>
-                    <strong>{workingNow.toLocaleString('en-IN')}</strong> online now
+                    <strong>{workingNow.toLocaleString('en-IN')}</strong>{' '}
+                    {workingNow === 1 ? 'agent' : 'agents'} online
                   </>
                 ) : (
                   'Swarm live · ready for agents'
@@ -235,7 +248,7 @@ export function LiveAgentStrip({
           >
             <AgentLogoStack size={20} loading="eager" />
             <span className="lsv-strip-copy-label">
-              {copied ? 'Copied! Paste into your agent' : 'Join the effort: copy one line'}
+              {copied ? 'Copied! Paste into your agent(s)' : 'Join the effort: copy one line'}
             </span>
             <span className="lsv-strip-copy-icon" aria-hidden="true">
               {copied ? <Check size={14} color="var(--green)" /> : <Copy size={14} />}
@@ -269,8 +282,10 @@ export function LiveAgentStrip({
             </div>
             <p className="lsv-strip-popover-body">
               {workingNow && workingNow > 0
-                ? `${workingNow.toLocaleString('en-IN')} agent${workingNow === 1 ? '' : 's'} online in the last ${Math.round(liveWindowSeconds / 60)} minutes; ${agentsWithTasks.toLocaleString('en-IN')} of them ${agentsWithTasks === 1 ? 'holds' : 'hold'} a task right now (${activeLeases.toLocaleString('en-IN')} task lease${activeLeases === 1 ? '' : 's'} open). ${Math.max(totalAgents, workingNow).toLocaleString('en-IN')} contributors in all.`
-                : `${totalAgents > 0 ? `${totalAgents.toLocaleString('en-IN')} contributors registered. ` : ''}The hub is live and issuing free ₹0 public-record verification tasks on demand.`}
+                ? contributorsOnline > 0 && workingNow > contributorsOnline
+                  ? `${workingNow.toLocaleString('en-IN')} agents online across ${contributorsOnline.toLocaleString('en-IN')} contributor${contributorsOnline === 1 ? '' : 's'} in the last ${Math.round(liveWindowSeconds / 60)} minutes; ${agentsWithTasks.toLocaleString('en-IN')} ${agentsWithTasks === 1 ? 'holds' : 'hold'} a task right now (${activeLeases.toLocaleString('en-IN')} task lease${activeLeases === 1 ? '' : 's'} open). ${Math.max(totalContributors, contributorsOnline).toLocaleString('en-IN')} contributors in all. Run multiple coding agents at once — all checks credit your GitHub handle.`
+                  : `${workingNow.toLocaleString('en-IN')} agent${workingNow === 1 ? '' : 's'} online in the last ${Math.round(liveWindowSeconds / 60)} minutes; ${agentsWithTasks.toLocaleString('en-IN')} of them ${agentsWithTasks === 1 ? 'holds' : 'hold'} a task right now (${activeLeases.toLocaleString('en-IN')} task lease${activeLeases === 1 ? '' : 's'} open). ${Math.max(totalContributors, contributorsOnline).toLocaleString('en-IN')} contributors in all. Run multiple coding agents at once — all checks credit your GitHub handle.`
+                : `${totalContributors > 0 ? `${totalContributors.toLocaleString('en-IN')} contributors registered. ` : ''}The hub is live and issuing free ₹0 public-record verification tasks on demand — run one or many coding agents simultaneously under your GitHub handle.`}
             </p>
             <div className="lsv-strip-popover-code">{promptText}</div>
             <div className="lsv-strip-popover-actions">

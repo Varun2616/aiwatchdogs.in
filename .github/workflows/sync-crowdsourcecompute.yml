@@ -1,0 +1,441 @@
+name: Sync crowdsourcecompute Dependency
+
+# Automatically propagates new commits from public aiwatchdogsindia/crowdsourcecompute
+# into aiwatchdogs.in (Cargo.toml, Cargo.lock, templates.rs installer pins, README.md),
+# verifies formatting, full workspace compilation, and template/pin unit tests before
+# pushing to main, which triggers Vercel Container Runtime auto-deployment to aiwatchdogs.in.
+on:
+  repository_dispatch:
+    types: [crowdsourcecompute-updated]
+  schedule:
+    # Zero-secret fallback poller so upstream crowdsourcecompute commits apply automatically
+    # within 15 minutes even when cross-repo dispatch secrets are not configured.
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      target_rev:
+        description: "Optional 40-char crowdsourcecompute commit SHA (blank = upstream main HEAD)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-crowdsourcecompute
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Pinned crowdsourcecompute Rev & Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 20
+          persist-credentials: false
+
+      - name: Resolve upstream crowdsourcecompute commit and check for drift
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET_REV: ${{ inputs.target_rev || '' }}
+          PAYLOAD_SHA: ${{ github.event.client_payload.sha || '' }}
+          PAYLOAD_RELEASE_TAG: ${{ github.event.client_payload.release_tag || '' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.request
+
+          UPSTREAM_REPO = "aiwatchdogsindia/crowdsourcecompute"
+          SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+          TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]*$")
+
+          def gh_api(endpoint: str):
+              out = subprocess.check_output(["gh", "api", endpoint], text=True)
+              return json.loads(out)
+
+          def write_output(values: dict) -> None:
+              out_path = os.environ.get("GITHUB_OUTPUT")
+              if not out_path:
+                  return
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  for k, v in values.items():
+                      val = str(v)
+                      if "\n" in val or "\r" in val:
+                          raise ValueError(f"Output value for {k} contains newline")
+                      fh.write(f"{k}={val}\n")
+
+          def write_summary(lines: list) -> None:
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              text = "\n".join(lines) + "\n"
+              print(text)
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(text)
+
+          cargo_toml = open("Cargo.toml", encoding="utf-8").read()
+          m_cargo = re.search(
+              r'crowdsourcecompute\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]{40})"',
+              cargo_toml,
+          )
+          if not m_cargo:
+              print("ERROR: could not locate 40-char crowdsourcecompute rev in Cargo.toml", file=sys.stderr)
+              sys.exit(1)
+          cargo_rev = m_cargo.group(1)
+
+          templates_rs = open("crates/aiwatchdogs-hub/src/templates.rs", encoding="utf-8").read()
+          m_tpl_commit = re.search(r'pub const CSC_INSTALL_COMMIT:\s*&str\s*=\s*"([0-9a-f]{40})";', templates_rs)
+          m_tpl_url = re.search(
+              r'pub const CSC_INSTALL_SH_URL:\s*&str\s*=\s*"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/([0-9a-f]{40})/scripts/install\.sh";',
+              templates_rs,
+          )
+          m_tpl_sha256 = re.search(
+              r'pub const CSC_INSTALL_SH_SHA256:\s*&str\s*=\s*"([0-9a-f]{64})";',
+              templates_rs,
+          )
+          if not (m_tpl_commit and m_tpl_url and m_tpl_sha256):
+              print("ERROR: could not locate CSC_INSTALL_* constants in templates.rs", file=sys.stderr)
+              sys.exit(1)
+
+          tpl_rev = m_tpl_commit.group(1)
+          tpl_url_rev = m_tpl_url.group(1)
+          tpl_sha256 = m_tpl_sha256.group(1)
+
+          event_name = os.environ.get("EVENT_NAME", "").strip()
+          input_rev = os.environ.get("INPUT_TARGET_REV", "").strip().lower()
+          payload_sha = os.environ.get("PAYLOAD_SHA", "").strip().lower()
+          payload_tag = os.environ.get("PAYLOAD_RELEASE_TAG", "").strip()
+
+          explicit_pin = False
+          if event_name == "workflow_dispatch" and input_rev:
+              if not SHA40_RE.match(input_rev):
+                  print(f"ERROR: invalid target_rev '{input_rev}'; expected 40-char lowercase hex SHA", file=sys.stderr)
+                  sys.exit(1)
+              commit_info = gh_api(f"repos/{UPSTREAM_REPO}/commits/{input_rev}")
+              target_rev = commit_info["sha"]
+              explicit_pin = True
+          else:
+              main_head = gh_api(f"repos/{UPSTREAM_REPO}/commits/main")["sha"]
+              if not SHA40_RE.match(main_head):
+                  print(f"ERROR: unexpected upstream main SHA '{main_head}'", file=sys.stderr)
+                  sys.exit(1)
+              target_rev = main_head
+              if SHA40_RE.match(payload_sha) and payload_sha != main_head:
+                  try:
+                      cmp_payload = gh_api(f"repos/{UPSTREAM_REPO}/compare/{main_head}...{payload_sha}")
+                      if cmp_payload.get("status") == "ahead":
+                          target_rev = payload_sha
+                  except subprocess.CalledProcessError:
+                      pass
+
+          if not explicit_pin and cargo_rev != target_rev:
+              try:
+                  cmp_local = gh_api(f"repos/{UPSTREAM_REPO}/compare/{target_rev}...{cargo_rev}")
+                  if cmp_local.get("status") == "ahead":
+                      write_output({"needs_sync": "false"})
+                      write_summary([
+                          "### crowdsourcecompute Auto-Sync",
+                          "",
+                          f"- Local `Cargo.toml` rev `{cargo_rev[:12]}` is already ahead of target `{target_rev[:12]}`; skipping downgrade.",
+                      ])
+                      sys.exit(0)
+              except subprocess.CalledProcessError:
+                  pass
+
+          install_url = f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{target_rev}/scripts/install.sh"
+          req = urllib.request.Request(
+              install_url,
+              headers={"User-Agent": "aiwatchdogs-sync-workflow/1.0"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              if resp.status != 200:
+                  print(f"ERROR: unexpected HTTP {resp.status} fetching {install_url}", file=sys.stderr)
+                  sys.exit(1)
+              install_bytes = resp.read()
+
+          if not (100 <= len(install_bytes) <= 1_000_000) or not install_bytes.startswith(b"#!/bin/sh"):
+              print(f"ERROR: fetched scripts/install.sh at {target_rev} failed sanity validation", file=sys.stderr)
+              sys.exit(1)
+          install_sh_sha256 = hashlib.sha256(install_bytes).hexdigest()
+
+          release_tag = payload_tag if TAG_RE.match(payload_tag) else ""
+          if not release_tag:
+              try:
+                  rel = gh_api(f"repos/{UPSTREAM_REPO}/releases/latest")
+                  cand_tag = str(rel.get("tag_name") or "").strip()
+                  if TAG_RE.match(cand_tag):
+                      release_tag = cand_tag
+              except subprocess.CalledProcessError:
+                  pass
+
+          readme_ok = True
+          if os.path.exists("README.md"):
+              readme = open("README.md", encoding="utf-8").read()
+              sh_urls = re.findall(
+                  r"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/([0-9a-f]{40})/scripts/install\.sh",
+                  readme,
+              )
+              ps1_urls = re.findall(
+                  r"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/([0-9a-f]{40})/scripts/install\.ps1",
+                  readme,
+              )
+              sh_hashes = re.findall(
+                  r"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/[0-9a-f]{40}/scripts/install\.sh -o \"\$TMP_CSC\" && printf '%s  %s\\n' '([0-9a-f]{64})'",
+                  readme,
+              )
+              if any(u != target_rev for u in sh_urls + ps1_urls) or any(h != install_sh_sha256 for h in sh_hashes):
+                  readme_ok = False
+
+          already_synced = (
+              cargo_rev == target_rev
+              and tpl_rev == target_rev
+              and tpl_url_rev == target_rev
+              and tpl_sha256 == install_sh_sha256
+              and readme_ok
+          )
+
+          if already_synced:
+              write_output({"needs_sync": "false"})
+              write_summary([
+                  "### crowdsourcecompute Auto-Sync",
+                  "",
+                  f"- Already synced at `{target_rev[:12]}` (`install.sh` SHA-256 `{install_sh_sha256[:16]}...`). No changes required.",
+              ])
+              sys.exit(0)
+
+          write_output({
+              "needs_sync": "true",
+              "target_rev": target_rev,
+              "short_rev": target_rev[:12],
+              "prev_rev": cargo_rev,
+              "install_sh_sha256": install_sh_sha256,
+              "release_tag": release_tag,
+          })
+          print(
+              f"Sync required: Cargo.toml {cargo_rev[:12]} -> {target_rev[:12]}, "
+              f"templates.rs {tpl_rev[:12]} -> {target_rev[:12]}, "
+              f"install.sh sha256 {tpl_sha256[:12]} -> {install_sh_sha256[:12]}"
+          )
+          PY
+
+      - name: Install Rust 1.100.1 toolchain (rustfmt)
+        if: steps.check.outputs.needs_sync == 'true'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.100.1
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt
+
+      - name: Cache Cargo registry and target directory
+        if: steps.check.outputs.needs_sync == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Update pinned crowdsourcecompute rev, installer SHA-256, and Cargo.lock
+        if: steps.check.outputs.needs_sync == 'true'
+        shell: bash
+        env:
+          TARGET_REV: ${{ steps.check.outputs.target_rev }}
+          INSTALL_SH_SHA256: ${{ steps.check.outputs.install_sh_sha256 }}
+          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          target_rev = os.environ["TARGET_REV"]
+          install_sha256 = os.environ["INSTALL_SH_SHA256"]
+          release_tag = os.environ.get("RELEASE_TAG", "").strip()
+
+          def sub_exact(path: str, pattern: str, repl: str, expected_count: int = 1) -> None:
+              text = open(path, encoding="utf-8").read()
+              new_text, count = re.subn(pattern, repl, text)
+              if count != expected_count:
+                  print(
+                      f"ERROR: expected {expected_count} match(es) for {pattern!r} in {path}, got {count}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              with open(path, "w", encoding="utf-8") as fh:
+                  fh.write(new_text)
+
+          # 1. Cargo.toml pinned rev
+          sub_exact(
+              "Cargo.toml",
+              r'(crowdsourcecompute\s*=\s*\{[^}]*rev\s*=\s*")[0-9a-f]{40}(")',
+              rf'\g<1>{target_rev}\g<2>',
+              1,
+          )
+
+          # 2. crates/aiwatchdogs-hub/src/templates.rs pinned installer commit, URL, and SHA-256
+          tpl_path = "crates/aiwatchdogs-hub/src/templates.rs"
+          sub_exact(
+              tpl_path,
+              r'(pub const CSC_INSTALL_COMMIT:\s*&str\s*=\s*")[0-9a-f]{40}(";)',
+              rf'\g<1>{target_rev}\g<2>',
+              1,
+          )
+          sub_exact(
+              tpl_path,
+              r'(pub const CSC_INSTALL_SH_URL:\s*&str\s*=\s*"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/)[0-9a-f]{40}(/scripts/install\.sh";)',
+              rf'\g<1>{target_rev}\g<2>',
+              1,
+          )
+          sub_exact(
+              tpl_path,
+              r'(pub const CSC_INSTALL_SH_SHA256:\s*&str\s*=\s*")[0-9a-f]{64}(";)',
+              rf'\g<1>{install_sha256}\g<2>',
+              1,
+          )
+
+          # 3. README.md pinned install snippet (best-effort if snippet is present)
+          if os.path.exists("README.md"):
+              readme = open("README.md", encoding="utf-8").read()
+              updated = re.sub(
+                  r"(https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/)[0-9a-f]{40}(/scripts/install\.(?:sh|ps1))",
+                  rf"\g<1>{target_rev}\g<2>",
+                  readme,
+              )
+              updated = re.sub(
+                  r"(https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/[0-9a-f]{40}/scripts/install\.sh -o \"\$TMP_CSC\" && printf '%s  %s\\n' ')[0-9a-f]{64}(')",
+                  rf"\g<1>{install_sha256}\g<2>",
+                  updated,
+              )
+              if release_tag:
+                  updated = re.sub(
+                      r"(pinned to )v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]*( commit SHA )[0-9a-f]{40}",
+                      rf"\g<1>{release_tag}\g<2>{target_rev}",
+                      updated,
+                  )
+              else:
+                  updated = re.sub(
+                      r"(pinned to v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]* commit SHA )[0-9a-f]{40}",
+                      rf"\g<1>{target_rev}",
+                      updated,
+                  )
+              if updated != readme:
+                  with open("README.md", "w", encoding="utf-8") as fh:
+                      fh.write(updated)
+          PY
+
+          cargo update -p crowdsourcecompute
+
+          python3 - <<'PY'
+          import os
+          import sys
+
+          target_rev = os.environ["TARGET_REV"]
+          lock = open("Cargo.lock", encoding="utf-8").read()
+          expected = f"git+https://github.com/aiwatchdogsindia/crowdsourcecompute.git?rev={target_rev}#{target_rev}"
+          if expected not in lock:
+              print(f"ERROR: Cargo.lock does not contain expected source {expected}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified Cargo.lock locked to {expected}")
+          PY
+
+      - name: Verify formatting, workspace build, and hub template/pin unit tests
+        if: steps.check.outputs.needs_sync == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo check --locked --workspace --all-targets
+          cargo test --locked -p aiwatchdogs-hub --lib templates::tests
+
+      - name: Commit and push verified sync commit to main
+        id: push
+        if: steps.check.outputs.needs_sync == 'true'
+        shell: bash
+        env:
+          PUSH_TOKEN: ${{ secrets.AIWATCHDOGS_SYNC_TOKEN || github.token }}
+          TARGET_REV: ${{ steps.check.outputs.target_rev }}
+          SHORT_REV: ${{ steps.check.outputs.short_rev }}
+          PREV_REV: ${{ steps.check.outputs.prev_rev }}
+          INSTALL_SH_SHA256: ${{ steps.check.outputs.install_sh_sha256 }}
+          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          git add Cargo.toml Cargo.lock crates/aiwatchdogs-hub/src/templates.rs README.md
+          if git diff --cached --quiet; then
+            echo "pushed=false" >> "${GITHUB_OUTPUT}"
+            echo "No staged changes after sync; skipping commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit \
+            -m "chore(deps): sync crowdsourcecompute to ${SHORT_REV}" \
+            -m "Synced pinned crowdsourcecompute rev from ${PREV_REV:0:12} to ${TARGET_REV}." \
+            -m "Verified install.sh SHA-256: ${INSTALL_SH_SHA256}${RELEASE_TAG:+ (latest release: ${RELEASE_TAG})}."
+
+          pushed="false"
+          for attempt in 1 2 3; do
+            if GH_TOKEN="${PUSH_TOKEN}" git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:main; then
+              pushed="true"
+              break
+            fi
+            echo "Push attempt ${attempt} failed (likely non-fast-forward); rebasing onto origin/main..."
+            GH_TOKEN="${PUSH_TOKEN}" git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin main
+            if ! git rebase origin/main; then
+              git rebase --abort || true
+              echo "::error::Rebase conflict while syncing crowdsourcecompute to ${SHORT_REV}; will retry on next scheduled run." >&2
+              exit 1
+            fi
+            if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
+              echo "pushed=false" >> "${GITHUB_OUTPUT}"
+              echo "origin/main already contains this crowdsourcecompute sync; nothing to push."
+              exit 0
+            fi
+            env -u PUSH_TOKEN -u GH_TOKEN -u GITHUB_TOKEN cargo check --locked --workspace --all-targets
+            env -u PUSH_TOKEN -u GH_TOKEN -u GITHUB_TOKEN cargo test --locked -p aiwatchdogs-hub --lib templates::tests
+          done
+
+          if [ "${pushed}" != "true" ]; then
+            echo "::error::Failed to push crowdsourcecompute sync commit after 3 attempts." >&2
+            exit 1
+          fi
+
+          echo "pushed=true" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### crowdsourcecompute Auto-Sync Deployed"
+            echo ""
+            echo "- Updated \`crowdsourcecompute\` pin: \`${PREV_REV:0:12}\` -> \`${TARGET_REV}\`"
+            echo "- Verified \`scripts/install.sh\` SHA-256: \`${INSTALL_SH_SHA256}\`"
+            if [ -n "${RELEASE_TAG}" ]; then
+              echo "- Latest upstream release tag: \`${RELEASE_TAG}\`"
+            fi
+            echo "- Pushed verified commit to \`main\`; Vercel Container Runtime (\`Dockerfile.vercel\`) will deploy automatically to \`https://aiwatchdogs.in\`."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Trigger optional Vercel Deploy Hook (belt-and-suspenders)
+        if: steps.push.outputs.pushed == 'true'
+        shell: bash
+        env:
+          VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VERCEL_DEPLOY_HOOK_URL}" ]; then
+            echo "::notice::VERCEL_DEPLOY_HOOK_URL secret is not set; relying on vercel[bot] GitHub App auto-deploy on main push."
+            exit 0
+          fi
+          if ! [[ "${VERCEL_DEPLOY_HOOK_URL}" =~ ^https://api\.vercel\.com/v1/integrations/deploy/ ]]; then
+            echo "::error::VERCEL_DEPLOY_HOOK_URL does not match expected https://api.vercel.com/v1/integrations/deploy/ prefix." >&2
+            exit 1
+          fi
+          curl -fsS --max-time 30 -X POST "${VERCEL_DEPLOY_HOOK_URL}" >/dev/null
+          echo "Triggered optional Vercel Deploy Hook for production deployment."

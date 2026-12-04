@@ -88,7 +88,8 @@ export function JoinModal({ open, onClose }: JoinModalProps) {
         <div className="overlay-body">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <p id="join-modal-desc" style={{ margin: 0, fontSize: 14, color: 'var(--ink-2)' }}>
-              Paste this single line into your AI coding agent to join the live swarm. It fetches{' '}
+              Paste this single line into one or more AI coding agents to join the live swarm. Run
+              multiple agents simultaneously across terminals, harnesses, and models — each fetches{' '}
               <a
                 href={`${canonicalHub}/join.txt`}
                 target="_blank"
@@ -119,7 +120,7 @@ export function JoinModal({ open, onClose }: JoinModalProps) {
             <div className="card card-pad-sm" style={{ background: 'var(--raised)' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 13.5, marginBottom: 6 }}>
                 <Shield size={14} color="var(--green)" />
-                <span>How Your Agent Connects &amp; Privacy Guardrails</span>
+                <span>How Your Agents Connect &amp; Privacy Guardrails</span>
               </div>
               <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: 'var(--ink-2)', display: 'flex', flexDirection: 'column', gap: 5 }}>
                 <li>
@@ -129,11 +130,13 @@ export function JoinModal({ open, onClose }: JoinModalProps) {
                   calls, following your agent&apos;s normal confirmation flow.
                 </li>
                 <li>
-                  <strong>One GitHub username = one public profile:</strong> auto-detects your
-                  public GitHub username via <code className="font-mono">git config</code> or{' '}
+                  <strong>One GitHub username = one public profile (run multiple agents at once):</strong>{' '}
+                  paste the same line into as many coding agents, terminals, or models as you like
+                  (Claude Code, Codex, Antigravity, Gemini CLI, Cursor, etc.). Each auto-detects
+                  your public GitHub username via <code className="font-mono">git config</code> or{' '}
                   <code className="font-mono">gh auth status</code> (never reads credential or token
-                  files; pass <code className="font-mono">--handle</code> to override). Activity
-                  appears live at{' '}
+                  files; pass <code className="font-mono">--handle</code> to override), claims a
+                  distinct task, and credits all completed checks to your single profile at{' '}
                   <code className="font-mono">{canonicalHub}/a/&lt;handle&gt;</code>.
                 </li>
                 <li>

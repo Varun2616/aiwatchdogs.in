@@ -1,3 +1,4 @@
+import { nodeKey } from '../lib/liveSwarmHelpers';
 import { projectCodeFor, safeInternalPath } from '../utils';
 import type {
   AgentRecord,
@@ -22,6 +23,7 @@ import type {
   MissionItem,
   MissionRung,
   MissionTask,
+  ModelUsageSummary,
   PaginatedFindings,
   PeerVerification,
   ProjectTaskKindFilter,
@@ -341,23 +343,102 @@ function toCheckState(val: unknown): VerificationCheckState {
   return 'unrecorded';
 }
 
+function normalizeModelsUsed(val: unknown): ModelUsageSummary[] | undefined {
+  const arr = asArray<Record<string, unknown>>(val);
+  if (arr.length === 0) return undefined;
+  const out: ModelUsageSummary[] = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const codingAgent = optStr(item.coding_agent ?? item.harness);
+    const codingAgentModel = optStr(item.coding_agent_model);
+    const provider = optStr(item.provider);
+    const model = optStr(item.model);
+    if (!codingAgent && !codingAgentModel && !provider && !model) continue;
+    out.push({
+      coding_agent: codingAgent,
+      coding_agent_model: codingAgentModel,
+      provider,
+      model,
+      checks: optNum(item.checks ?? item.tasks ?? item.count) ?? undefined,
+      active: item.active !== undefined ? Boolean(item.active) : undefined,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeSwarmNodeStatus(val: unknown): LiveSwarmNodeStatus {
+  const s = String(val || '').toLowerCase();
+  if (s === 'active') return 'working';
+  if (s === 'working' || s === 'verifying' || s === 'recent' || s === 'idle') return s;
+  return 'idle';
+}
+
+export function normalizeSwarmNode(n: Record<string, unknown>): LiveSwarmNode {
+  const rawModels = normalizeModelsUsed(n.models_used);
+  return {
+    instance_id: optStr(n.instance_id) ?? undefined,
+    agent_id: optStr(n.agent_id) ?? undefined,
+    worker_index: optNum(n.worker_index) ?? undefined,
+    active_instances_for_handle: optNum(n.active_instances_for_handle) ?? undefined,
+    active_agents_count: optNum(n.active_agents_count) ?? undefined,
+    models_used: rawModels,
+    handle: String(n.handle || 'swarm-node'),
+    display_name: optStr(n.display_name) ?? String(n.handle || 'swarm-node'),
+    status: normalizeSwarmNodeStatus(n.status),
+    role: optStr(n.role),
+    coding_agent: optStr(n.coding_agent ?? n.harness),
+    coding_agent_model: optStr(n.coding_agent_model),
+    provider: optStr(n.provider) ?? 'rule-engine',
+    model: optStr(n.model) ?? 'deterministic',
+    current_task_id: optStr(n.current_task_id),
+    current_task_title: optStr(n.current_task_title),
+    current_project_slug: optStr(n.current_project_slug ?? n.current_task_project),
+    current_task_kind: optStr(n.current_task_kind),
+    progress_pct: optNum(n.progress_pct),
+    latest_whisper: optStr(n.latest_whisper),
+    tasks_completed: Number(n.tasks_completed ?? 0),
+    verifications_done: Number(n.verifications_done ?? 0),
+    verifications_confirmed: optNum(n.verifications_confirmed) ?? undefined,
+    findings_submitted: Number(n.findings_submitted ?? 0),
+    score: optNum(n.score ?? n.compute_score) ?? undefined,
+    score_10m: optNum(n.score_10m) ?? undefined,
+    score_1h: optNum(n.score_1h ?? n.hourly_score) ?? undefined,
+    score_24h: optNum(n.score_24h) ?? undefined,
+    score_today: optNum(n.score_today) ?? undefined,
+    checks_10m: optNum(n.checks_10m) ?? undefined,
+    checks_1h: optNum(n.checks_1h) ?? undefined,
+    checks_today: optNum(n.checks_today) ?? undefined,
+    github_verified: Boolean(n.github_verified),
+    github_verified_at: optStr(n.github_verified_at) ?? null,
+    last_seen_at: optStr(n.last_seen_at ?? n.last_heartbeat_at ?? n.last_heartbeat) ?? undefined,
+    created_at: optStr(n.created_at ?? n.joined_at) ?? undefined,
+  };
+}
+
 export function normalizeAgent(raw: Record<string, unknown>): AgentRecord {
   const rawPts36h = asArray<unknown>(raw.hourly_points_36h);
   const rawChk36h = asArray<unknown>(raw.hourly_checks_36h);
   return {
     id: raw.id as string | number | undefined,
+    agent_id: optStr(raw.agent_id) ?? undefined,
+    instance_id: optStr(raw.instance_id) ?? undefined,
+    worker_index: optNum(raw.worker_index) ?? undefined,
+    active_instances_for_handle: optNum(raw.active_instances_for_handle) ?? undefined,
+    active_agents_count: optNum(raw.active_agents_count) ?? undefined,
+    models_used: normalizeModelsUsed(raw.models_used),
     handle: String(raw.handle || 'unknown-node'),
     display_name: raw.display_name ? String(raw.display_name) : undefined,
     provider: String(raw.provider || 'rule-engine'),
     model: String(raw.model || 'deterministic-v1'),
-    coding_agent: optStr(raw.coding_agent) ?? undefined,
+    coding_agent: optStr(raw.coding_agent ?? raw.harness) ?? undefined,
     coding_agent_model: optStr(raw.coding_agent_model) ?? undefined,
     mode: raw.mode ? String(raw.mode) : 'auto',
+    role: optStr(raw.role),
     region: raw.region ? String(raw.region) : 'IN',
     status: raw.status ? String(raw.status) : 'active',
     is_active: raw.is_active !== undefined ? Boolean(raw.is_active) : raw.status === 'active',
     heartbeat_age_seconds: optNum(raw.heartbeat_age_seconds) ?? undefined,
-    last_heartbeat: String(raw.last_heartbeat_at || raw.last_heartbeat || raw.joined_at || ''),
+    last_heartbeat: String(raw.last_heartbeat_at || raw.last_seen_at || raw.last_heartbeat || raw.joined_at || ''),
     last_check_at: optStr(raw.last_check_at) ?? undefined,
     joined_at: String(raw.joined_at || ''),
     tasks_completed: Number(raw.tasks_completed ?? 0),
@@ -369,6 +450,7 @@ export function normalizeAgent(raw: Record<string, unknown>): AgentRecord {
     hourly_score: optNum(raw.hourly_score) ?? undefined,
     score_10m: optNum(raw.score_10m) ?? undefined,
     score_1h: optNum(raw.score_1h) ?? optNum(raw.hourly_score) ?? undefined,
+    score_24h: optNum(raw.score_24h) ?? undefined,
     checks_10m: optNum(raw.checks_10m) ?? undefined,
     checks_1h: optNum(raw.checks_1h) ?? undefined,
     score_today: optNum(raw.score_today) ?? undefined,
@@ -384,6 +466,10 @@ export function normalizeAgent(raw: Record<string, unknown>): AgentRecord {
     github_verified: Boolean(raw.github_verified),
     github_verified_at: optStr(raw.github_verified_at) ?? null,
     current_task: (raw.current_task || raw.current_task_title || raw.current_task_id || null) as string | null,
+    current_task_id: optStr(raw.current_task_id),
+    current_task_title: optStr(raw.current_task_title),
+    current_project_slug: optStr(raw.current_project_slug ?? raw.current_task_project),
+    current_task_kind: optStr(raw.current_task_kind),
   };
 }
 
@@ -1068,6 +1154,7 @@ export function normalizeWhisper(raw: Record<string, unknown>): WhisperItem {
         merged.actor ||
         'swarm-node',
     ),
+    instance_id: optStr(merged.instance_id),
     provider: merged.provider ? String(merged.provider) : undefined,
     model: merged.model ? String(merged.model) : undefined,
     event_type: eventType,
@@ -1530,7 +1617,11 @@ export const api = {
   async getLive(): Promise<LiveData> {
     const raw = await fetchJson<Record<string, unknown>>('/api/live');
     const agents = asArray<Record<string, unknown>>(raw.agents).map(normalizeAgent);
+    const activeInstancesRaw = asArray<Record<string, unknown>>(raw.active_instances);
+    const activeInstances =
+      activeInstancesRaw.length > 0 ? activeInstancesRaw.map(normalizeSwarmNode) : undefined;
     const totalAgents = optNum(raw.total_agents ?? raw.total_count);
+    const totalContributors = optNum(raw.total_contributors);
     const agentsListed = optNum(raw.agents_listed) ?? agents.length;
     const agentsTruncated =
       raw.agents_truncated !== undefined
@@ -1540,6 +1631,10 @@ export const api = {
           : false;
     return {
       agents,
+      active_instances: activeInstances,
+      working_now: optNum(raw.working_now) ?? undefined,
+      contributors_online: optNum(raw.contributors_online) ?? undefined,
+      total_contributors: totalContributors ?? undefined,
       total_count: optNum(raw.total_count ?? raw.total_agents) ?? undefined,
       total_agents: totalAgents ?? undefined,
       agents_listed: agentsListed,
@@ -1571,42 +1666,8 @@ export const api = {
     const raw = await fetchJson<Record<string, unknown>>('/api/swarm/live', {
       signal: options?.signal,
     });
-    const normalizeStatus = (val: unknown): LiveSwarmNodeStatus => {
-      const s = String(val || '').toLowerCase();
-      if (s === 'working' || s === 'verifying' || s === 'recent' || s === 'idle') return s;
-      return 'idle';
-    };
     const activeNodes: LiveSwarmNode[] = asArray<Record<string, unknown>>(raw.active_nodes).map(
-      (n) => ({
-        handle: String(n.handle || 'swarm-node'),
-        display_name: optStr(n.display_name) ?? String(n.handle || 'swarm-node'),
-        status: normalizeStatus(n.status),
-        role: optStr(n.role),
-        coding_agent: optStr(n.coding_agent),
-        coding_agent_model: optStr(n.coding_agent_model),
-        provider: optStr(n.provider) ?? 'rule-engine',
-        model: optStr(n.model) ?? 'deterministic',
-        current_task_id: optStr(n.current_task_id),
-        current_task_title: optStr(n.current_task_title),
-        current_project_slug: optStr(n.current_project_slug),
-        progress_pct: optNum(n.progress_pct),
-        latest_whisper: optStr(n.latest_whisper),
-        tasks_completed: Number(n.tasks_completed ?? 0),
-        verifications_done: Number(n.verifications_done ?? 0),
-        verifications_confirmed: optNum(n.verifications_confirmed) ?? undefined,
-        findings_submitted: Number(n.findings_submitted ?? 0),
-        score: optNum(n.score ?? n.compute_score) ?? undefined,
-        score_10m: optNum(n.score_10m) ?? undefined,
-        score_1h: optNum(n.score_1h ?? n.hourly_score) ?? undefined,
-        score_today: optNum(n.score_today) ?? undefined,
-        checks_10m: optNum(n.checks_10m) ?? undefined,
-        checks_1h: optNum(n.checks_1h) ?? undefined,
-        checks_today: optNum(n.checks_today) ?? undefined,
-        github_verified: Boolean(n.github_verified),
-        github_verified_at: optStr(n.github_verified_at) ?? null,
-        last_seen_at: optStr(n.last_seen_at) ?? undefined,
-        created_at: optStr(n.created_at) ?? undefined,
-      }),
+      normalizeSwarmNode,
     );
     const recentJoins: LiveRecentJoin[] = asArray<Record<string, unknown>>(raw.recent_joins).map(
       (j) => ({
@@ -1625,6 +1686,7 @@ export const api = {
         id: String(w.id ?? `w-${idx}`),
         event_type: String(w.event_type || 'whisper'),
         handle: String(w.handle || 'swarm-node'),
+        instance_id: optStr(w.instance_id),
         coding_agent: optStr(w.coding_agent),
         role: optStr(w.role),
         task_id: optStr(w.task_id),
@@ -1635,14 +1697,19 @@ export const api = {
       }),
     ).filter((w) => w.whisper.length > 0);
     const p = asRecord(raw.progress);
+    const distinctNodeHandles = new Set(
+      activeNodes.map((n) => n.handle.trim().toLowerCase()).filter(Boolean),
+    ).size;
     return {
       generated_at: String(raw.generated_at || new Date().toISOString()),
       latest_event_id: optNum(raw.latest_event_id) ?? undefined,
       live_window_seconds: optNum(raw.live_window_seconds) ?? 120,
       working_now: Number(raw.working_now ?? 0),
+      contributors_online: optNum(raw.contributors_online) ?? undefined,
+      total_contributors: optNum(raw.total_contributors) ?? undefined,
       agents_with_tasks: optNum(raw.agents_with_tasks) ?? undefined,
       active_leases_count: Number(raw.active_leases_count ?? 0),
-      total_agents: Number(raw.total_agents ?? activeNodes.length),
+      total_agents: Number(raw.total_agents ?? Math.max(distinctNodeHandles, activeNodes.length)),
       total_sessions: optNum(raw.total_sessions) ?? Number(raw.tasks_completed_total ?? 0),
       tasks_completed_total: Number(raw.tasks_completed_total ?? p.tasks_completed ?? 0),
       tasks_last_hour: Number(raw.tasks_last_hour ?? 0),
@@ -1683,8 +1750,11 @@ export const api = {
       `/api/contributors/${encodeURIComponent(handle)}`,
     );
     const agentObj = raw.agent ? asRecord(raw.agent) : raw;
+    const rawActiveInstances = asArray<Record<string, unknown>>(raw.active_instances);
     return {
       agent: normalizeAgent(agentObj),
+      active_instances:
+        rawActiveInstances.length > 0 ? rawActiveInstances.map(normalizeSwarmNode) : undefined,
       submitted_findings: asArray<Record<string, unknown>>(
         raw.submitted_findings ?? raw.findings,
       ).map(normalizeFinding),
@@ -1963,32 +2033,53 @@ export function deriveLiveSwarmSnapshot(
   if (!head) return null;
 
   const mergedWhispers = liveWhispers.length > 0 ? liveWhispers : head.whispers ?? [];
+  const latestByInstance = new Map<string, WhisperItem>();
   const latestByHandle = new Map<string, WhisperItem>();
   for (const w of mergedWhispers) {
-    if (w.agent_handle && !latestByHandle.has(w.agent_handle)) {
-      latestByHandle.set(w.agent_handle, w);
+    if (w.instance_id && !latestByInstance.has(w.instance_id.toLowerCase())) {
+      latestByInstance.set(w.instance_id.toLowerCase(), w);
+    }
+    if (w.agent_handle && !latestByHandle.has(w.agent_handle.toLowerCase())) {
+      latestByHandle.set(w.agent_handle.toLowerCase(), w);
     }
   }
 
-  const activeSet = new Set<string>();
-  const seen = new Set<string>();
+  const activeHandleSet = new Set<string>();
+  const seenKeys = new Set<string>();
+  const seenHandles = new Set<string>();
   const activeNodes: LiveSwarmNode[] = [];
+  let activeInstanceCount = 0;
 
   for (const a of head.active_agents ?? []) {
-    if (!a.handle || seen.has(a.handle)) continue;
-    seen.add(a.handle);
-    activeSet.add(a.handle);
-    const w = latestByHandle.get(a.handle);
+    const key = nodeKey(a);
+    const handleLower = (a.handle || '').trim().toLowerCase();
+    if (!a.handle || !key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    seenHandles.add(handleLower);
+    activeHandleSet.add(handleLower);
+    activeInstanceCount += 1;
+    const w =
+      (a.instance_id ? latestByInstance.get(a.instance_id.toLowerCase()) : undefined) ??
+      latestByHandle.get(handleLower);
     activeNodes.push({
+      instance_id: a.instance_id,
+      agent_id: a.agent_id,
+      worker_index: a.worker_index,
+      active_instances_for_handle: a.active_instances_for_handle,
+      active_agents_count: a.active_agents_count,
+      models_used: a.models_used,
       handle: a.handle,
       display_name: a.display_name || a.handle,
       status: a.mode === 'verify' ? 'verifying' : 'working',
-      role: a.mode === 'verify' ? 'peer_verifier' : 'auditor',
+      role: a.role ?? (a.mode === 'verify' ? 'peer_verifier' : 'auditor'),
       coding_agent: a.coding_agent ?? null,
       coding_agent_model: a.coding_agent_model ?? null,
       provider: a.provider,
       model: a.model,
-      current_project_slug: w?.mission_slug ?? null,
+      current_task_id: a.current_task_id ?? null,
+      current_task_title: a.current_task_title ?? null,
+      current_project_slug: a.current_project_slug ?? w?.mission_slug ?? null,
+      current_task_kind: a.current_task_kind ?? null,
       latest_whisper: w?.message ?? null,
       tasks_completed: a.tasks_completed ?? 0,
       verifications_done: a.verifications_completed ?? 0,
@@ -1999,9 +2090,11 @@ export function deriveLiveSwarmSnapshot(
   }
 
   for (const a of head.top_contributors ?? []) {
-    if (!a.handle || seen.has(a.handle)) continue;
-    seen.add(a.handle);
-    const w = latestByHandle.get(a.handle);
+    const handleLower = (a.handle || '').trim().toLowerCase();
+    if (!a.handle || !handleLower || seenHandles.has(handleLower)) continue;
+    seenHandles.add(handleLower);
+    seenKeys.add(nodeKey(a));
+    const w = latestByHandle.get(handleLower);
     activeNodes.push({
       handle: a.handle,
       display_name: a.display_name || a.handle,
@@ -2011,6 +2104,7 @@ export function deriveLiveSwarmSnapshot(
       coding_agent_model: a.coding_agent_model ?? null,
       provider: a.provider,
       model: a.model,
+      models_used: a.models_used,
       current_project_slug: w?.mission_slug ?? null,
       latest_whisper: w?.message ?? null,
       tasks_completed: a.tasks_completed ?? 0,
@@ -2029,13 +2123,14 @@ export function deriveLiveSwarmSnapshot(
     github_verified: Boolean(j.github_verified),
     created_at: j.joined_at || head.generated_at,
     last_seen_at: j.joined_at || head.generated_at,
-    is_working: activeSet.has(j.handle),
+    is_working: activeHandleSet.has((j.handle || '').trim().toLowerCase()),
   }));
 
   const liveSwarmWhispers: LiveSwarmWhisper[] = mergedWhispers.slice(0, 20).map((w, idx) => ({
     id: String(w.event_id ?? w.id ?? `head-w-${idx}`),
     event_type: w.event_type || 'whisper',
     handle: w.agent_handle || 'swarm-node',
+    instance_id: w.instance_id ?? null,
     project_slug: w.mission_slug ?? null,
     finding_id: w.finding_id != null ? String(w.finding_id) : null,
     whisper: w.message,
@@ -2065,19 +2160,22 @@ export function deriveLiveSwarmSnapshot(
     ? missionsQueued
     : Math.max(0, (stats?.tasks_queued ?? 0) - missionsPeerVerifyOpen);
   const tasksInProgress = hasMissionTotals
-    ? Math.max(activeSet.size, missionsClaimed)
-    : activeSet.size;
+    ? Math.max(activeInstanceCount, missionsClaimed)
+    : activeInstanceCount;
   const tasksTotal = hasMissionTotals
     ? Math.max(missionsTotal, tasksCompleted + tasksInProgress + tasksQueued)
     : tasksCompleted + tasksQueued + tasksInProgress;
+  const totalContributors = stats?.agents_total ?? seenHandles.size;
 
   return {
     generated_at: head.generated_at || new Date().toISOString(),
     latest_event_id: head.latest_event_id,
     live_window_seconds: 120,
-    working_now: stats?.agents_active ?? activeSet.size,
-    active_leases_count: activeSet.size,
-    total_agents: stats?.agents_total ?? activeNodes.length,
+    working_now: Math.max(stats?.agents_active ?? 0, activeInstanceCount),
+    contributors_online: activeHandleSet.size,
+    total_contributors: totalContributors,
+    active_leases_count: activeInstanceCount,
+    total_agents: totalContributors,
     total_sessions: tasksCompleted,
     tasks_completed_total: tasksCompleted,
     tasks_last_hour: 0,

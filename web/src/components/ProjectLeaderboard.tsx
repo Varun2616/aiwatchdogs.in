@@ -28,7 +28,7 @@ export function ProjectLeaderboard({
   totalContributors,
   joinPrompt,
   joinButtonLabel = 'Join the effort: copy one line',
-  joinHelperText = 'Paste one line to start free ₹0 checks (auto-uses your public GitHub handle).',
+  joinHelperText = 'Paste one line into one or more coding agents to start free ₹0 checks — all credit your GitHub handle.',
   scoreUnit = 'points',
   showSeeAllLink = true,
   compact = false,
@@ -58,8 +58,18 @@ export function ProjectLeaderboard({
       const hr = hourByHandle.get(key);
       const td = todayByHandle.get(key);
       const m10 = tenMinByHandle.get(key);
+      const activeCountCandidates = [
+        base.active_agents_count,
+        hr?.active_agents_count,
+        td?.active_agents_count,
+        m10?.active_agents_count,
+      ].filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
       out.push({
         ...base,
+        active_agents_count:
+          activeCountCandidates.length > 0 ? Math.max(...activeCountCandidates) : undefined,
+        models_used:
+          base.models_used ?? hr?.models_used ?? td?.models_used ?? m10?.models_used,
         score_10m: base.score_10m ?? m10?.score_10m ?? m10?.window_score ?? m10?.score ?? hr?.score_10m,
         score_1h:
           base.score_1h ??

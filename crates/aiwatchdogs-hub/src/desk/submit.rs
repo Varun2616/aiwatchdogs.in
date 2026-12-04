@@ -316,7 +316,7 @@ impl DeskService {
     ) -> Result<(), DbError> {
         let open_rows = tx
             .query_all(
-                "SELECT id, lease_id, claimed_by_agent_id FROM tasks \
+                "SELECT id, lease_id, claimed_by_agent_id, instance_id FROM tasks \
                  WHERE target_finding_id = ? AND task_type = 'peer_verify' AND id != ? \
                  AND status IN ('queued', 'claimed')",
                 &[DbValue::from(finding_id), DbValue::from(except_task_id)],
@@ -326,9 +326,10 @@ impl DeskService {
             let tid = r.get_str("id");
             let lid = r.get_opt_str("lease_id");
             let aid = r.get_opt_str("claimed_by_agent_id");
+            let iid = r.get_opt_str("instance_id");
             tx.execute(
                 "UPDATE tasks SET status = 'retired', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
-                 lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?",
+                 lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, instance_id = NULL, updated_at = ? WHERE id = ?",
                 &[DbValue::from(now), DbValue::from(tid.as_str())],
             )
             .await?;
@@ -339,6 +340,16 @@ impl DeskService {
                 )
                 .await?;
             }
+            repoint_agent_instance_on_tx(
+                tx,
+                aid.as_deref(),
+                lid.as_deref(),
+                &tid,
+                iid.as_deref(),
+                now,
+                false,
+            )
+            .await?;
             if let Some(ref a) = aid {
                 Self::repoint_agent_current_task(tx, a, &tid).await?;
             }
@@ -2599,6 +2610,17 @@ impl DeskService {
         tx.execute(
             "DELETE FROM lease_attributions WHERE lease_id = ?",
             &[DbValue::from(lease_id)],
+        )
+        .await?;
+        let task_iid = task.get_opt_str("instance_id");
+        repoint_agent_instance_on_tx(
+            &mut tx,
+            Some(aid.as_str()),
+            Some(lease_id),
+            &tid,
+            task_iid.as_deref(),
+            &now,
+            true,
         )
         .await?;
         Self::repoint_agent_current_task(&mut tx, &aid, &tid).await?;

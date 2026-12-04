@@ -27,15 +27,20 @@ import {
   DEFAULT_LIVE_WINDOW_SECONDS,
   MAX_RADIAL_CANVAS_NODES,
   computeAgentsWithTasks,
+  computeContributorsOnline,
   computeEffectiveWorkingNow,
   computeRadialLayout,
+  computeStandbyContributors,
+  computeTotalContributors,
   githubProfileUrl,
   isNodeActivelyWorking,
   isNodeFreshlyLive,
   isNodeHoldingLease,
   isTimestampFreshlyLive,
+  nodeKey,
   normalizeNodeLiveState,
   resolveLiveWindowMs,
+  selectFairRadialNodes,
   sortLiveSwarmNodes,
   type LiveRecentJoin,
   type LiveSwarmNode,
@@ -44,6 +49,7 @@ import {
   type LiveSwarmRole,
   type LiveSwarmSnapshot,
   type LiveSwarmWhisper,
+  type ModelUsageSummary,
   type OrbitSlotCoords,
   type RadialLayoutDensity,
   type RadialLayoutPlan,
@@ -55,15 +61,20 @@ export {
   DEFAULT_LIVE_WINDOW_SECONDS,
   MAX_RADIAL_CANVAS_NODES,
   computeAgentsWithTasks,
+  computeContributorsOnline,
   computeEffectiveWorkingNow,
   computeRadialLayout,
+  computeStandbyContributors,
+  computeTotalContributors,
   githubProfileUrl,
   isNodeActivelyWorking,
   isNodeFreshlyLive,
   isNodeHoldingLease,
   isTimestampFreshlyLive,
+  nodeKey,
   normalizeNodeLiveState,
   resolveLiveWindowMs,
+  selectFairRadialNodes,
   sortLiveSwarmNodes,
 };
 export type {
@@ -74,6 +85,7 @@ export type {
   LiveSwarmRole,
   LiveSwarmSnapshot,
   LiveSwarmWhisper,
+  ModelUsageSummary,
   OrbitSlotCoords,
   RadialLayoutDensity,
   RadialLayoutPlan,
@@ -439,7 +451,7 @@ export function LiveSwarmViewer({
   const stageRef = useRef<HTMLDivElement | null>(null);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [selectedHandle, setSelectedHandle] = useState<string | null>(null);
+  const [selectedNodeKey, setSelectedNodeKey] = useState<string | null>(null);
   const [rosterOpen, setRosterOpen] = useState(false);
   const [rosterFilter, setRosterFilter] = useState<'all' | 'working' | 'verifier' | 'recent'>('all');
   const [copiedInvite, setCopiedInvite] = useState(false);
@@ -502,13 +514,13 @@ export function LiveSwarmViewer({
   }, []);
 
   useEffect(() => {
-    if (!selectedHandle) return;
+    if (!selectedNodeKey) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelectedHandle(null);
+      if (e.key === 'Escape') setSelectedNodeKey(null);
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [selectedHandle]);
+  }, [selectedNodeKey]);
 
   const animateActive = inView && tabVisible && !reducedMotion;
   const joinCommand = oneLiner ?? buildCanonicalJoinPrompt();
@@ -539,14 +551,60 @@ export function LiveSwarmViewer({
     return { liveNodes: live, offlineNodes: offline };
   }, [sortedNodes, nowMs, liveWindowSeconds]);
 
-  const canvasLiveNodes = useMemo(
-    () => liveNodes.slice(0, MAX_RADIAL_CANVAS_NODES),
+  const { canvasNodes: canvasLiveNodes, overflowNodes: extraLiveNodes } = useMemo(
+    () => selectFairRadialNodes(liveNodes, MAX_RADIAL_CANVAS_NODES),
     [liveNodes],
   );
-  const extraLiveNodes = useMemo(
-    () => liveNodes.slice(MAX_RADIAL_CANVAS_NODES),
-    [liveNodes],
-  );
+
+  // Per-handle live instance counts and 1-based slot indices (only displayed when a handle has >1 live agent).
+  const instanceMetaByKey = useMemo(() => {
+    const byHandle = new Map<string, LiveSwarmNode[]>();
+    for (const node of liveNodes) {
+      const h = normalizeHandle(node.handle).toLowerCase();
+      if (!h) continue;
+      let list = byHandle.get(h);
+      if (!list) {
+        list = [];
+        byHandle.set(h, list);
+      }
+      list.push(node);
+    }
+    const meta = new Map<string, { slotIndex: number | null; totalForHandle: number }>();
+    for (const nodesForHandle of byHandle.values()) {
+      const backendMax = nodesForHandle.reduce(
+        (mx, n) => Math.max(mx, Number(n.active_instances_for_handle ?? 0) || 0),
+        0,
+      );
+      const totalForHandle = Math.max(nodesForHandle.length, backendMax);
+      const usedSlots = new Set<number>();
+      let nextFallback = 1;
+      for (const n of nodesForHandle) {
+        const key = nodeKey(n);
+        if (totalForHandle <= 1) {
+          meta.set(key, { slotIndex: null, totalForHandle: 1 });
+          continue;
+        }
+        const explicit =
+          typeof n.worker_index === 'number' && Number.isInteger(n.worker_index) && n.worker_index >= 1
+            ? n.worker_index
+            : null;
+        let slot: number;
+        if (explicit != null && !usedSlots.has(explicit)) {
+          slot = explicit;
+        } else {
+          while (usedSlots.has(nextFallback)) nextFallback += 1;
+          slot = nextFallback;
+          nextFallback += 1;
+        }
+        usedSlots.add(slot);
+        meta.set(key, { slotIndex: slot, totalForHandle });
+      }
+    }
+    return meta;
+  }, [liveNodes]);
+
+  const getInstanceMeta = (node: LiveSwarmNode): { slotIndex: number | null; totalForHandle: number } =>
+    instanceMetaByKey.get(nodeKey(node)) ?? { slotIndex: null, totalForHandle: 1 };
 
   const { layout, orbitItems } = useMemo(() => {
     type SeatSeed = Omit<OrbitSeatItem, 'slotIndex' | 'coords'>;
@@ -618,7 +676,7 @@ export function LiveSwarmViewer({
       for (const node of standbySlice) {
         items.push({
           kind: 'node',
-          key: `mob-${normalizeHandle(node.handle)}`,
+          key: `mob-${nodeKey(node)}`,
           node,
           visual: resolveRoleVisual(node),
         });
@@ -630,7 +688,7 @@ export function LiveSwarmViewer({
       for (const node of liveNodes) {
         items.push({
           kind: 'node',
-          key: `mob-${normalizeHandle(node.handle)}`,
+          key: `mob-${nodeKey(node)}`,
           node,
           visual: resolveRoleVisual(node),
         });
@@ -642,7 +700,8 @@ export function LiveSwarmViewer({
     return items;
   }, [liveNodes, offlineNodes]);
 
-  // Subtle curved dotted collaboration arcs between adjacent active peers on the same orbital ring
+  // Subtle curved dotted collaboration arcs between adjacent active peers on the same orbital ring.
+  // Never connect two slots belonging to the same contributor handle (same-handle agents cannot peer-verify each other).
   const peerArcs = useMemo(() => {
     const realSeats = orbitItems.filter((item) => item.kind === 'node' && item.node);
     if (realSeats.length < 2) return [];
@@ -660,6 +719,9 @@ export function LiveSwarmViewer({
         const a = ringSeats[i];
         const b = ringSeats[(i + 1) % ringSeats.length];
         if (!a.node || !b.node) continue;
+        const handleA = normalizeHandle(a.node.handle).toLowerCase();
+        const handleB = normalizeHandle(b.node.handle).toLowerCase();
+        if (!handleA || handleA === handleB) continue;
         const sameProject =
           a.node.current_project_slug &&
           a.node.current_project_slug === b.node.current_project_slug;
@@ -685,13 +747,30 @@ export function LiveSwarmViewer({
     () => computeEffectiveWorkingNow(snapshot, nowMs),
     [snapshot, nowMs],
   );
-  const totalKnownNodes = Math.max(sortedNodes.length, snapshot?.total_agents ?? 0);
+  const contributorsOnline = useMemo(
+    () => computeContributorsOnline(snapshot, nowMs),
+    [snapshot, nowMs],
+  );
+  const totalContributors = useMemo(
+    () => computeTotalContributors(snapshot, sortedNodes),
+    [snapshot, sortedNodes],
+  );
   const effectiveLiveTotal = Math.max(liveNodes.length, workingNow);
   const extraLiveOverflow = Math.max(0, effectiveLiveTotal - canvasLiveNodes.length);
-  const standbyOverflow =
-    liveNodes.length > 0
-      ? Math.max(0, totalKnownNodes - effectiveLiveTotal)
-      : Math.max(0, totalKnownNodes - Math.min(offlineNodes.length, 6));
+  const shownStandbyContributors = useMemo(() => {
+    const handles = new Set<string>();
+    for (const n of offlineNodes.slice(0, 6)) {
+      const h = normalizeHandle(n.handle).toLowerCase();
+      if (h) handles.add(h);
+    }
+    return handles.size;
+  }, [offlineNodes]);
+  const standbyOverflow = computeStandbyContributors({
+    totalContributors,
+    contributorsOnline,
+    liveAgentCount: effectiveLiveTotal,
+    shownStandbyContributors,
+  });
   const overflowCount = extraLiveOverflow + standbyOverflow;
   const overflowPillLabel = useMemo(() => {
     if (extraLiveOverflow > 0 && standbyOverflow > 0) {
@@ -720,13 +799,9 @@ export function LiveSwarmViewer({
   );
 
   const selectedNode = useMemo(() => {
-    if (!selectedHandle) return null;
-    return (
-      sortedNodes.find(
-        (n) => normalizeHandle(n.handle).toLowerCase() === selectedHandle.toLowerCase(),
-      ) ?? null
-    );
-  }, [selectedHandle, sortedNodes]);
+    if (!selectedNodeKey) return null;
+    return sortedNodes.find((n) => nodeKey(n) === selectedNodeKey) ?? null;
+  }, [selectedNodeKey, sortedNodes]);
 
   const filteredRosterNodes = useMemo(() => {
     if (rosterFilter === 'all') return sortedNodes;
@@ -745,7 +820,7 @@ export function LiveSwarmViewer({
     const ok = await copyToClipboard(joinCommand);
     if (ok && mountedRef.current) {
       setCopiedInvite(true);
-      toast('Copied 1-line swarm join prompt — paste into your coding agent to join live');
+      toast('Copied 1-line swarm join prompt — paste into one or more coding agents to join live');
       if (inviteCopyTimerRef.current !== null) {
         window.clearTimeout(inviteCopyTimerRef.current);
       }
@@ -757,8 +832,8 @@ export function LiveSwarmViewer({
   };
 
   const handleSelectNode = (node: LiveSwarmNode) => {
-    const clean = normalizeHandle(node.handle);
-    setSelectedHandle((prev) => (prev?.toLowerCase() === clean.toLowerCase() ? null : clean));
+    const key = nodeKey(node);
+    setSelectedNodeKey((prev) => (prev === key ? null : key));
     onSelectAgent?.(node);
   };
 
@@ -893,9 +968,7 @@ export function LiveSwarmViewer({
               const leased = isNode && isNodeHoldingLease(item.node!);
               const isOuter = item.coords.ringIndex === 1;
               const selected =
-                isNode &&
-                selectedHandle != null &&
-                normalizeHandle(item.node!.handle).toLowerCase() === selectedHandle.toLowerCase();
+                isNode && selectedNodeKey != null && nodeKey(item.node!) === selectedNodeKey;
               const strokeColor = isNode
                 ? themed(item.visual?.color ?? '#9E978B', theme)
                 : themed('#C9C2B6', theme);
@@ -1038,13 +1111,13 @@ export function LiveSwarmViewer({
                       <span className="lsv-card-handle">Your agent here</span>
                     </div>
                     <div className="lsv-card-sub">
-                      <span>Any coding agent · ₹0 compute</span>
+                      <span>Run 1 or many agents · ₹0 compute</span>
                     </div>
                     <div className="lsv-card-activity lsv-card-activity--cta">
                       {copiedInvite ? (
                         <>
                           <Check size={12} color="var(--green)" />
-                          <span>Copied! Paste into your agent</span>
+                          <span>Copied! Paste into your agent(s)</span>
                         </>
                       ) : (
                         <>
@@ -1054,7 +1127,7 @@ export function LiveSwarmViewer({
                       )}
                     </div>
                     <div className="lsv-card-stats">
-                      <span>Auto-uses your public GitHub handle</span>
+                      <span>All checks credit your GitHub handle</span>
                     </div>
                   </button>
                 );
@@ -1090,13 +1163,13 @@ export function LiveSwarmViewer({
 
               const node = item.node!;
               const visual = item.visual!;
+              const key = nodeKey(node);
               const cleanHandle = normalizeHandle(node.handle);
               const live = isNodeActivelyWorking(node);
               const leased = isNodeHoldingLease(node);
               const betweenLeases = live && !leased;
-              const selected =
-                selectedHandle != null &&
-                cleanHandle.toLowerCase() === selectedHandle.toLowerCase();
+              const selected = selectedNodeKey != null && key === selectedNodeKey;
+              const { slotIndex, totalForHandle } = getInstanceMeta(node);
               const sub = formatRoleSubtitle(node, visual);
               const actionLine = formatLiveActionLine(node);
               const metricLine = formatNodeMetricLine(node);
@@ -1107,13 +1180,14 @@ export function LiveSwarmViewer({
 
               return (
                 <button
-                  key={`node-${cleanHandle}`}
+                  key={`node-${key}`}
                   type="button"
                   className={`lsv-card${live ? ' is-working' : ' is-idle'}${
                     betweenLeases ? ' is-live-ready' : ''
                   }${selected ? ' is-selected' : ''}`}
                   data-ring={item.coords.ringIndex}
                   data-node-status={(node.status || '').toLowerCase()}
+                  data-node-key={key}
                   style={{
                     left: `${item.coords.pctX}%`,
                     top: `${item.coords.pctY}%`,
@@ -1121,7 +1195,7 @@ export function LiveSwarmViewer({
                     ['--lsv-role-rgb' as string]: themedTriplet(visual.rgb, theme),
                   }}
                   aria-pressed={selected}
-                  aria-label={`@${cleanHandle}, ${sub.roleText}${sub.agentText ? ` via ${sub.agentText}` : ''}, ${actionLine}`}
+                  aria-label={`@${cleanHandle}${slotIndex != null ? ` agent #${slotIndex}` : ''}, ${sub.roleText}${sub.agentText ? ` via ${sub.agentText}` : ''}, ${actionLine}`}
                   onClick={() => handleSelectNode(node)}
                 >
                   <div className="lsv-card-head">
@@ -1138,6 +1212,14 @@ export function LiveSwarmViewer({
                     <span className="lsv-card-handle" title={`@${cleanHandle}`}>
                       @{cleanHandle}
                     </span>
+                    {slotIndex != null && (
+                      <span
+                        className="lsv-instance-badge tabular"
+                        title={`Agent #${slotIndex} of ${totalForHandle} active for @${cleanHandle}`}
+                      >
+                        #{slotIndex}
+                      </span>
+                    )}
                   </div>
 
                   <div
@@ -1204,8 +1286,8 @@ export function LiveSwarmViewer({
                   </div>
                   <div className="lsv-card-sub">
                     {copiedInvite
-                      ? 'Copied! Paste into your coding agent'
-                      : 'Tap to copy one line & join live'}
+                      ? 'Copied! Paste into one or more coding agents'
+                      : 'Tap to copy one line · run 1 or many agents'}
                   </div>
                 </button>
               );
@@ -1213,11 +1295,11 @@ export function LiveSwarmViewer({
 
             const node = item.node;
             const visual = item.visual;
+            const key = nodeKey(node);
             const cleanHandle = normalizeHandle(node.handle);
             const live = isNodeActivelyWorking(node);
-            const selected =
-              selectedHandle != null &&
-              cleanHandle.toLowerCase() === selectedHandle.toLowerCase();
+            const selected = selectedNodeKey != null && key === selectedNodeKey;
+            const { slotIndex, totalForHandle } = getInstanceMeta(node);
             const sub = formatRoleSubtitle(node, visual);
             const actionLine = formatLiveActionLine(node);
             const metricLine = formatNodeMetricLine(node);
@@ -1246,6 +1328,14 @@ export function LiveSwarmViewer({
                     verified={Boolean(node.github_verified)}
                   />
                   <span className="lsv-card-handle">@{cleanHandle}</span>
+                  {slotIndex != null && (
+                    <span
+                      className="lsv-instance-badge tabular"
+                      title={`Agent #${slotIndex} of ${totalForHandle} active for @${cleanHandle}`}
+                    >
+                      #{slotIndex}
+                    </span>
+                  )}
                 </div>
                 <div className="lsv-card-sub">
                   {sub.logoSrc && (
@@ -1347,12 +1437,12 @@ export function LiveSwarmViewer({
           </div>
           <div className="lsv-live-overflow-grid">
             {extraLiveNodes.map((node) => {
+              const key = nodeKey(node);
               const cleanHandle = normalizeHandle(node.handle);
               const visual = resolveRoleVisual(node);
               const leased = isNodeHoldingLease(node);
-              const selected =
-                selectedHandle != null &&
-                cleanHandle.toLowerCase() === selectedHandle.toLowerCase();
+              const selected = selectedNodeKey != null && key === selectedNodeKey;
+              const { slotIndex, totalForHandle } = getInstanceMeta(node);
               const sub = formatRoleSubtitle(node, visual);
               const actionLine = formatLiveActionLine(node);
               const metricLine = formatNodeMetricLine(node);
@@ -1363,7 +1453,7 @@ export function LiveSwarmViewer({
 
               return (
                 <button
-                  key={`extra-live-${cleanHandle}`}
+                  key={`extra-live-${key}`}
                   type="button"
                   className={`lsv-live-overflow-card${!leased ? ' is-live-ready' : ''}${
                     selected ? ' is-selected' : ''
@@ -1373,7 +1463,7 @@ export function LiveSwarmViewer({
                     ['--lsv-role-rgb' as string]: themedTriplet(visual.rgb, theme),
                   }}
                   aria-pressed={selected}
-                  aria-label={`@${cleanHandle}, ${sub.roleText}${sub.agentText ? ` via ${sub.agentText}` : ''}, ${actionLine}`}
+                  aria-label={`@${cleanHandle}${slotIndex != null ? ` agent #${slotIndex}` : ''}, ${sub.roleText}${sub.agentText ? ` via ${sub.agentText}` : ''}, ${actionLine}`}
                   onClick={() => handleSelectNode(node)}
                 >
                   <div className="lsv-card-head">
@@ -1390,6 +1480,14 @@ export function LiveSwarmViewer({
                     <span className="lsv-card-handle" title={`@${cleanHandle}`}>
                       @{cleanHandle}
                     </span>
+                    {slotIndex != null && (
+                      <span
+                        className="lsv-instance-badge tabular"
+                        title={`Agent #${slotIndex} of ${totalForHandle} active for @${cleanHandle}`}
+                      >
+                        #{slotIndex}
+                      </span>
+                    )}
                   </div>
                   <div className="lsv-card-sub">
                     {sub.logoSrc && (
@@ -1457,21 +1555,31 @@ export function LiveSwarmViewer({
                 {(() => {
                   const selClean = normalizeHandle(selectedNode.handle);
                   const selGhUrl = githubProfileUrl(selClean, Boolean(selectedNode.github_verified));
-                  return selGhUrl ? (
-                    <a
-                      href={selGhUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="lsv-inspector-handle inline-link"
-                      title={`Open @${selClean} on GitHub`}
-                      aria-label={`Open @${selClean} on GitHub`}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'inherit' }}
-                    >
-                      <strong>@{selClean}</strong>
-                      <ExternalLink size={13} style={{ opacity: 0.65, flexShrink: 0 }} aria-hidden="true" />
-                    </a>
-                  ) : (
-                    <strong className="lsv-inspector-handle">@{selClean}</strong>
+                  const selMeta = getInstanceMeta(selectedNode);
+                  return (
+                    <>
+                      {selGhUrl ? (
+                        <a
+                          href={selGhUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="lsv-inspector-handle inline-link"
+                          title={`Open @${selClean} on GitHub`}
+                          aria-label={`Open @${selClean} on GitHub`}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'inherit' }}
+                        >
+                          <strong>@{selClean}</strong>
+                          <ExternalLink size={13} style={{ opacity: 0.65, flexShrink: 0 }} aria-hidden="true" />
+                        </a>
+                      ) : (
+                        <strong className="lsv-inspector-handle">@{selClean}</strong>
+                      )}
+                      {selMeta.slotIndex != null && selMeta.totalForHandle > 1 && (
+                        <span className="lsv-inspector-slot tabular">
+                          Agent #{selMeta.slotIndex} of {selMeta.totalForHandle} active for @{selClean}
+                        </span>
+                      )}
+                    </>
                   );
                 })()}
                 <span
@@ -1544,14 +1652,14 @@ export function LiveSwarmViewer({
               to={`/a/${encodeURIComponent(normalizeHandle(selectedNode.handle))}`}
               className="lsv-inspector-profile-link"
             >
-              <span>Agent profile</span>
+              <span>Contributor profile</span>
               <ArrowRight size={13} />
             </Link>
             <button
               type="button"
               className="lsv-inspector-close"
               aria-label="Close agent inspector"
-              onClick={() => setSelectedHandle(null)}
+              onClick={() => setSelectedNodeKey(null)}
             >
               <X size={15} />
             </button>
@@ -1566,9 +1674,9 @@ export function LiveSwarmViewer({
             <div className="lsv-roster-title-row">
               <Users size={15} />
               <h3>
-                All swarm agents ({sortedNodes.length.toLocaleString('en-IN')}
-                {totalKnownNodes > sortedNodes.length
-                  ? ` shown of ${totalKnownNodes.toLocaleString('en-IN')}`
+                All swarm agents ({sortedNodes.length.toLocaleString('en-IN')} shown
+                {totalContributors > 0
+                  ? ` · ${totalContributors.toLocaleString('en-IN')} contributor${totalContributors === 1 ? '' : 's'} total`
                   : ''}
                 )
               </h3>
@@ -1624,13 +1732,15 @@ export function LiveSwarmViewer({
             className="lsv-roster-grid"
           >
             {filteredRosterNodes.map((node) => {
+              const key = nodeKey(node);
               const cleanHandle = normalizeHandle(node.handle);
               const visual = resolveRoleVisual(node);
               const active = isNodeActivelyWorking(node);
+              const { slotIndex, totalForHandle } = getInstanceMeta(node);
               const sub = formatRoleSubtitle(node, visual);
               return (
                 <Link
-                  key={`roster-${cleanHandle}`}
+                  key={`roster-${key}`}
                   to={`/a/${encodeURIComponent(cleanHandle)}`}
                   className="lsv-roster-card"
                 >
@@ -1646,6 +1756,14 @@ export function LiveSwarmViewer({
                         verified={Boolean(node.github_verified)}
                       />
                       <span className="lsv-card-handle">@{cleanHandle}</span>
+                      {slotIndex != null && (
+                        <span
+                          className="lsv-instance-badge tabular"
+                          title={`Agent #${slotIndex} of ${totalForHandle} active for @${cleanHandle}`}
+                        >
+                          #{slotIndex}
+                        </span>
+                      )}
                     </div>
                     <span className="lsv-roster-seen tabular">
                       {node.last_seen_at ? formatTickingAge(node.last_seen_at, nowMs) : 'active'}

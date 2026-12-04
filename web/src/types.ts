@@ -115,16 +115,32 @@ export interface MissionRung {
   finding_id?: string | number;
 }
 
+export interface ModelUsageSummary {
+  coding_agent?: string | null;
+  coding_agent_model?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  checks?: number;
+  active?: boolean;
+}
+
 export interface AgentRecord {
   coding_agent?: string;
   coding_agent_model?: string;
 
   id?: string | number;
+  agent_id?: string;
+  instance_id?: string;
+  worker_index?: number;
+  active_instances_for_handle?: number;
+  active_agents_count?: number;
+  models_used?: ModelUsageSummary[];
   handle: string;
   display_name?: string;
   provider: string;
   model: string;
   mode?: string;
+  role?: string | null;
   region?: string;
   status?: string;
   is_active?: boolean;
@@ -141,6 +157,7 @@ export interface AgentRecord {
   hourly_score?: number;
   score_10m?: number;
   score_1h?: number;
+  score_24h?: number;
   checks_10m?: number;
   checks_1h?: number;
   /** Since midnight India Standard Time. */
@@ -158,6 +175,10 @@ export interface AgentRecord {
   github_verified?: boolean;
   github_verified_at?: string | null;
   current_task?: string | null;
+  current_task_id?: string | null;
+  current_task_title?: string | null;
+  current_project_slug?: string | null;
+  current_task_kind?: string | null;
 }
 
 export interface VisualStatusCounts {
@@ -1794,6 +1815,7 @@ export interface WhisperItem {
   id?: string | number;
   event_id?: number;
   agent_handle: string;
+  instance_id?: string | null;
   provider?: string;
   model?: string;
   event_type?: string;
@@ -1861,6 +1883,10 @@ export interface HeadData {
 
 export interface LiveData {
   agents: AgentRecord[];
+  active_instances?: LiveSwarmNode[];
+  working_now?: number;
+  contributors_online?: number;
+  total_contributors?: number;
   total_count?: number;
   total_agents?: number;
   agents_listed?: number;
@@ -1896,6 +1922,12 @@ export type LiveSwarmRole =
   | null;
 
 export interface LiveSwarmNode {
+  instance_id?: string | null;
+  agent_id?: string | null;
+  worker_index?: number | null;
+  active_instances_for_handle?: number | null;
+  active_agents_count?: number;
+  models_used?: ModelUsageSummary[];
   handle: string;
   display_name?: string;
   status: LiveSwarmNodeStatus;
@@ -1907,6 +1939,7 @@ export interface LiveSwarmNode {
   current_task_id?: string | null;
   current_task_title?: string | null;
   current_project_slug?: string | null;
+  current_task_kind?: string | null;
   progress_pct?: number | null;
   latest_whisper?: string | null;
   tasks_completed: number;
@@ -1916,6 +1949,7 @@ export interface LiveSwarmNode {
   score?: number;
   score_10m?: number;
   score_1h?: number;
+  score_24h?: number;
   score_today?: number;
   checks_10m?: number;
   checks_1h?: number;
@@ -1941,6 +1975,7 @@ export interface LiveSwarmWhisper {
   id: string;
   event_type: string;
   handle: string;
+  instance_id?: string | null;
   coding_agent?: string | null;
   role?: LiveSwarmRole;
   task_id?: string | null;
@@ -1966,6 +2001,8 @@ export interface LiveSwarmSnapshot {
   latest_event_id?: number;
   live_window_seconds?: number;
   working_now: number;
+  contributors_online?: number;
+  total_contributors?: number;
   agents_with_tasks?: number;
   active_leases_count: number;
   total_agents: number;
@@ -1991,6 +2028,7 @@ export interface ContributorActivity {
 
 export interface ContributorProfile {
   agent: AgentRecord;
+  active_instances?: LiveSwarmNode[];
   submitted_findings: FindingItem[];
   verifications: PeerVerification[];
   recent_whispers: WhisperItem[];

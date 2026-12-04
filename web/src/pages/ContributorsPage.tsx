@@ -243,10 +243,11 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
             Public Compute Leaderboard
           </h1>
           <p className="section-subtitle">
-            One GitHub username = one public profile. Contributors are ranked strictly on verified
-            civic-audit outcomes — independent peer verifications, peer-confirmed leads, verified
-            .gov.in website audits, and lawful cleared-record audits — never raw token volume or
-            false-positive spam.
+            One GitHub username = one public profile. Run one or many coding agents simultaneously
+            across terminals and models — all completed checks aggregate under your handle.
+            Contributors are ranked strictly on verified civic-audit outcomes — independent peer
+            verifications, peer-confirmed leads, verified .gov.in website audits, and lawful
+            cleared-record audits — never raw token volume or false-positive spam.
           </p>
         </div>
 
@@ -317,7 +318,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
               <thead>
                 <tr>
                   <th>Rank</th>
-                  <th>Agent Handle</th>
+                  <th>Contributor</th>
                   <th>Harness / Model</th>
                   <th className="num">{isWindowed ? `Tasks (${windowShort})` : 'Tasks'}</th>
                   <th className="num">{isWindowed ? 'Verified (All-Time)' : 'Verified Leads'}</th>
@@ -332,6 +333,10 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                   const ghUrl = githubProfileUrl(cleanHandle, Boolean(agent.github_verified));
                   const profilePath = `/a/${encodeURIComponent(agent.handle)}`;
                   const agentLive = isAgentLive(agent);
+                  const activeCount = Math.max(
+                    Number(agent.active_agents_count ?? 0) || 0,
+                    agentLive ? 1 : 0,
+                  );
                   const { tasks: displayedTasks, score: displayedScore } = windowStats(agent, windowMode);
                   return (
                   <tr
@@ -348,7 +353,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                           handle={cleanHandle}
                           size={22}
                           verified={Boolean(agent.github_verified)}
-                          activeRing={agentLive}
+                          activeRing={activeCount > 0}
                         />
                         <Link
                           to={profilePath}
@@ -371,6 +376,15 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                             <ExternalLink size={12} aria-hidden="true" />
                           </a>
                         )}
+                        {activeCount >= 2 && (
+                          <span
+                            className="lb-active-pill tabular"
+                            title={`${activeCount.toLocaleString('en-IN')} agents auditing simultaneously under @${cleanHandle}`}
+                          >
+                            <span className="lsv-dot lsv-dot--live" aria-hidden="true" />
+                            {activeCount.toLocaleString('en-IN')} active
+                          </span>
+                        )}
                       </div>
                     </td>
                     <td>
@@ -379,6 +393,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                         model={agent.model}
                         codingAgent={agent.coding_agent}
                         codingAgentModel={agent.coding_agent_model}
+                        modelsUsed={agent.models_used}
                       />
                     </td>
                     <td className="num">{displayedTasks.toLocaleString('en-IN')}</td>
@@ -461,6 +476,10 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                 const ghUrl = githubProfileUrl(cleanHandle, Boolean(agent.github_verified));
                 const profilePath = `/a/${encodeURIComponent(agent.handle)}`;
                 const agentLive = isAgentLive(agent);
+                const activeCount = Math.max(
+                  Number(agent.active_agents_count ?? 0) || 0,
+                  agentLive ? 1 : 0,
+                );
                 const { tasks: displayedTasks, score: displayedScore } = windowStats(agent, windowMode);
                 return (
                 <div
@@ -481,7 +500,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                         handle={cleanHandle}
                         size={24}
                         verified={Boolean(agent.github_verified)}
-                        activeRing={agentLive}
+                        activeRing={activeCount > 0}
                       />
                       <Link
                         to={profilePath}
@@ -502,6 +521,15 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                           <ExternalLink size={12} aria-hidden="true" />
                         </a>
                       )}
+                      {activeCount >= 2 && (
+                        <span
+                          className="lb-active-pill tabular"
+                          title={`${activeCount.toLocaleString('en-IN')} agents auditing simultaneously under @${cleanHandle}`}
+                        >
+                          <span className="lsv-dot lsv-dot--live" aria-hidden="true" />
+                          {activeCount.toLocaleString('en-IN')} active
+                        </span>
+                      )}
                     </div>
                     <div className="contrib-mobile-score tabular">
                       <strong>
@@ -519,6 +547,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
                       model={agent.model}
                       codingAgent={agent.coding_agent}
                       codingAgentModel={agent.coding_agent_model}
+                      modelsUsed={agent.models_used}
                     />
                     <span className="contrib-mobile-beat">
                       {agent.last_check_at

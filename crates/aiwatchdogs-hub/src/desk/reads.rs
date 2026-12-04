@@ -27,6 +27,108 @@ fn derive_swarm_agent_role(task_type: &str, method: &str, payload: &Value) -> Va
     }
 }
 
+#[derive(Debug, Clone)]
+struct ModelUsageAcc {
+    coding_agent: String,
+    coding_agent_model: String,
+    provider: String,
+    model: String,
+    checks: i64,
+    active: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HandleWindowMetrics {
+    score_10m: i64,
+    score_1h: i64,
+    score_today: i64,
+    score_24h: i64,
+    checks_10m: i64,
+    checks_1h: i64,
+    checks_today: i64,
+    verifications_confirmed: i64,
+}
+
+#[derive(Debug, Clone)]
+struct LiveWorkerSlot {
+    instance_id: String,
+    agent_id: String,
+    handle: String,
+    display_name: String,
+    coding_agent: String,
+    coding_agent_model: String,
+    provider: String,
+    model: String,
+    mode: String,
+    region: String,
+    current_task_id: Option<String>,
+    current_task_title: Option<String>,
+    current_project_slug: Option<String>,
+    current_task_kind: Option<String>,
+    task_method: String,
+    task_payload: Value,
+    progress_pct: Option<i64>,
+    tasks_completed: i64,
+    findings_submitted: i64,
+    findings_verified: i64,
+    verifications_done: i64,
+    cleared_submitted: i64,
+    compute_score: i64,
+    hourly_score: i64,
+    github_verified: bool,
+    github_verified_at: Option<String>,
+    joined_at: String,
+    started_at: String,
+    last_heartbeat_at: String,
+    worker_index: u32,
+    active_instances_for_handle: u32,
+}
+
+fn model_usage_key(ca: &str, cam: &str, provider: &str, model: &str) -> (String, String) {
+    let nh = norm_harness(ca);
+    let nm = norm_model(cam);
+    if !nh.is_empty() || !nm.is_empty() {
+        (nh, nm)
+    } else {
+        (
+            provider.trim().to_ascii_lowercase(),
+            model.trim().to_ascii_lowercase(),
+        )
+    }
+}
+
+fn format_models_used_list(acc_map: HashMap<(String, String), ModelUsageAcc>) -> Vec<Value> {
+    let mut items: Vec<ModelUsageAcc> = acc_map.into_values().collect();
+    items.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.checks.cmp(&a.checks))
+            .then_with(|| {
+                a.coding_agent
+                    .to_ascii_lowercase()
+                    .cmp(&b.coding_agent.to_ascii_lowercase())
+            })
+            .then_with(|| {
+                a.coding_agent_model
+                    .to_ascii_lowercase()
+                    .cmp(&b.coding_agent_model.to_ascii_lowercase())
+            })
+    });
+    items
+        .into_iter()
+        .map(|m| {
+            json!({
+                "coding_agent": m.coding_agent,
+                "coding_agent_model": m.coding_agent_model,
+                "provider": m.provider,
+                "model": m.model,
+                "checks": m.checks,
+                "active": m.active,
+            })
+        })
+        .collect()
+}
+
 impl DeskService {
     // -----------------------------------------------------------------------
     // Serializers & Public Read Plane
@@ -188,6 +290,722 @@ impl DeskService {
             "github_verified_at": row.get_opt_str("github_verified_at"),
             "joined_at": row.get_str("joined_at"),
             "last_heartbeat_at": row.get_str("last_heartbeat_at"),
+        })
+    }
+
+    async fn load_live_worker_slots(
+        read: &crate::db::DbRead<'_>,
+        active_cutoff: &str,
+        now_iso: &str,
+        filter_handle: Option<&str>,
+    ) -> Result<Vec<LiveWorkerSlot>, DbError> {
+        let norm_filter = filter_handle
+            .map(|h| h.trim().trim_start_matches('@').to_ascii_lowercase())
+            .filter(|h| !h.is_empty());
+
+        let mut slots: Vec<LiveWorkerSlot> = Vec::new();
+        let mut covered_lease_ids: HashSet<String> = HashSet::new();
+        let mut seen_instance_ids: HashSet<String> = HashSet::new();
+        let mut covered_handles: HashSet<String> = HashSet::new();
+
+        // 1. Live explicit/synthesized `agent_instances` rows
+        let mut inst_params = vec![DbValue::from(now_iso), DbValue::from(active_cutoff)];
+        let inst_handle_filter = if let Some(ref fh) = norm_filter {
+            inst_params.push(DbValue::from(fh.as_str()));
+            " AND LOWER(a.handle) = ?"
+        } else {
+            ""
+        };
+        let inst_sql = format!(
+            "SELECT ai.instance_id, ai.agent_id, ai.handle AS inst_handle, \
+             ai.coding_agent AS inst_ca, ai.coding_agent_model AS inst_cam, \
+             ai.provider AS inst_prov, ai.model AS inst_mod, \
+             ai.current_lease_id, ai.started_at, ai.last_heartbeat_at AS inst_hb, \
+             a.handle, a.display_name, a.coding_agent AS ag_ca, a.coding_agent_model AS ag_cam, \
+             a.provider AS ag_prov, a.model AS ag_mod, a.mode, a.region, \
+             a.tasks_completed, a.findings_submitted, a.findings_verified, \
+             a.verifications_done, a.cleared_submitted, a.compute_score, a.hourly_score, \
+             a.github_verified, a.github_verified_at, a.joined_at, \
+             t.id AS live_task_id, t.lease_id AS live_lease_id, t.title AS task_title, \
+             t.mission_slug AS task_slug, t.progress_pct AS task_pct, \
+             t.task_type AS task_type, t.methodology_code AS task_method, t.payload_json AS task_payload, \
+             la.coding_agent AS la_ca, la.coding_agent_model AS la_cam \
+             FROM agent_instances ai \
+             JOIN agents a ON a.id = ai.agent_id \
+             LEFT JOIN tasks t ON t.id = ai.current_task_id AND t.status = 'claimed' \
+               AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
+             LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
+             WHERE a.status != 'revoked' AND ai.status != 'revoked' AND ai.last_heartbeat_at >= ?{inst_handle_filter} \
+             ORDER BY ai.last_heartbeat_at DESC, ai.instance_id ASC"
+        );
+        let inst_rows = read.query_all(&inst_sql, &inst_params).await?;
+        for r in inst_rows {
+            let iid = r.get_str("instance_id");
+            if iid.trim().is_empty() || !seen_instance_ids.insert(iid.clone()) {
+                continue;
+            }
+            let handle = r.get_str("handle");
+            let h_low = handle.trim().to_ascii_lowercase();
+            covered_handles.insert(h_low);
+            let live_tid = r.get_opt_str("live_task_id");
+            if let Some(lid) = r
+                .get_opt_str("live_lease_id")
+                .filter(|s| !s.trim().is_empty())
+            {
+                covered_lease_ids.insert(lid);
+            }
+            let ca = [r.get_str("la_ca"), r.get_str("inst_ca"), r.get_str("ag_ca")]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or_default();
+            let cam = [
+                r.get_str("la_cam"),
+                r.get_str("inst_cam"),
+                r.get_str("ag_cam"),
+            ]
+            .into_iter()
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or_default();
+            let prov = {
+                let ip = r.get_str("inst_prov");
+                if ip.trim().is_empty() {
+                    r.get_str("ag_prov")
+                } else {
+                    ip
+                }
+            };
+            let pmod = {
+                let im = r.get_str("inst_mod");
+                if im.trim().is_empty() {
+                    r.get_str("ag_mod")
+                } else {
+                    im
+                }
+            };
+            let task_payload = if live_tid.is_some() {
+                loads_json(r.get_opt_str("task_payload").as_deref(), json!({}))
+            } else {
+                json!({})
+            };
+            slots.push(LiveWorkerSlot {
+                instance_id: iid,
+                agent_id: r.get_str("agent_id"),
+                handle,
+                display_name: r.get_str("display_name"),
+                coding_agent: ca,
+                coding_agent_model: cam,
+                provider: prov,
+                model: pmod,
+                mode: r.get_str("mode"),
+                region: r.get_str("region"),
+                current_task_id: live_tid.clone(),
+                current_task_title: if live_tid.is_some() {
+                    r.get_opt_str("task_title")
+                } else {
+                    None
+                },
+                current_project_slug: if live_tid.is_some() {
+                    r.get_opt_str("task_slug")
+                } else {
+                    None
+                },
+                current_task_kind: if live_tid.is_some() {
+                    r.get_opt_str("task_type")
+                } else {
+                    None
+                },
+                task_method: if live_tid.is_some() {
+                    r.get_str("task_method")
+                } else {
+                    String::new()
+                },
+                task_payload,
+                progress_pct: if live_tid.is_some() {
+                    r.get_opt_i64("task_pct")
+                } else {
+                    None
+                },
+                tasks_completed: r.get_i64("tasks_completed"),
+                findings_submitted: r.get_i64("findings_submitted"),
+                findings_verified: r.get_i64("findings_verified"),
+                verifications_done: r.get_i64("verifications_done"),
+                cleared_submitted: r.get_i64("cleared_submitted"),
+                compute_score: r.get_i64("compute_score"),
+                hourly_score: r.get_i64("hourly_score"),
+                github_verified: r.get_bool("github_verified"),
+                github_verified_at: r.get_opt_str("github_verified_at"),
+                joined_at: r.get_str("joined_at"),
+                started_at: r.get_str("started_at"),
+                last_heartbeat_at: r.get_str("inst_hb"),
+                worker_index: 1,
+                active_instances_for_handle: 1,
+            });
+        }
+
+        // 2. Unexpired active claimed leases not already bound to a live `agent_instances` row
+        //    (e.g. legacy clients holding multiple concurrent leases without sending `instance_id`)
+        let mut lease_params = vec![DbValue::from(now_iso)];
+        let lease_handle_filter = if let Some(ref fh) = norm_filter {
+            lease_params.push(DbValue::from(fh.as_str()));
+            " AND LOWER(a.handle) = ?"
+        } else {
+            ""
+        };
+        let lease_sql = format!(
+            "SELECT t.id AS task_id, t.lease_id, t.instance_id AS task_inst_id, \
+             t.title AS task_title, t.mission_slug AS task_slug, t.progress_pct AS task_pct, \
+             t.task_type AS task_type, t.methodology_code AS task_method, t.payload_json AS task_payload, \
+             t.lease_started_at, t.updated_at AS task_updated_at, \
+             la.coding_agent AS la_ca, la.coding_agent_model AS la_cam, \
+             a.id AS agent_id, a.handle, a.display_name, a.coding_agent AS ag_ca, a.coding_agent_model AS ag_cam, \
+             a.provider, a.model, a.mode, a.region, \
+             a.tasks_completed, a.findings_submitted, a.findings_verified, \
+             a.verifications_done, a.cleared_submitted, a.compute_score, a.hourly_score, \
+             a.github_verified, a.github_verified_at, a.joined_at, a.last_heartbeat_at \
+             FROM tasks t \
+             JOIN agents a ON a.id = t.claimed_by_agent_id \
+             LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
+             WHERE t.status = 'claimed' AND a.status != 'revoked' \
+               AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?){lease_handle_filter} \
+             ORDER BY COALESCE(t.lease_started_at, t.updated_at) ASC, t.id ASC"
+        );
+        let lease_rows = read.query_all(&lease_sql, &lease_params).await?;
+        for r in lease_rows {
+            let lid = r.get_str("lease_id");
+            if !lid.trim().is_empty() && covered_lease_ids.contains(&lid) {
+                continue;
+            }
+            let tid = r.get_str("task_id");
+            let candidate_iid = r
+                .get_opt_str("task_inst_id")
+                .filter(|s| !s.trim().is_empty() && !seen_instance_ids.contains(s))
+                .unwrap_or_else(|| {
+                    if !lid.trim().is_empty() {
+                        format!("lease-{lid}")
+                    } else {
+                        format!("task-{tid}")
+                    }
+                });
+            if !seen_instance_ids.insert(candidate_iid.clone()) {
+                continue;
+            }
+            if !lid.trim().is_empty() {
+                covered_lease_ids.insert(lid);
+            }
+            let handle = r.get_str("handle");
+            covered_handles.insert(handle.trim().to_ascii_lowercase());
+            let ca = {
+                let l = r.get_str("la_ca");
+                if l.trim().is_empty() {
+                    r.get_str("ag_ca")
+                } else {
+                    l
+                }
+            };
+            let cam = {
+                let l = r.get_str("la_cam");
+                if l.trim().is_empty() {
+                    r.get_str("ag_cam")
+                } else {
+                    l
+                }
+            };
+            let t_upd = r.get_str("task_updated_at");
+            let a_hb = r.get_str("last_heartbeat_at");
+            let eff_hb = if t_upd > a_hb { t_upd } else { a_hb };
+            let started = r
+                .get_opt_str("lease_started_at")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| eff_hb.clone());
+            slots.push(LiveWorkerSlot {
+                instance_id: candidate_iid,
+                agent_id: r.get_str("agent_id"),
+                handle,
+                display_name: r.get_str("display_name"),
+                coding_agent: ca,
+                coding_agent_model: cam,
+                provider: r.get_str("provider"),
+                model: r.get_str("model"),
+                mode: r.get_str("mode"),
+                region: r.get_str("region"),
+                current_task_id: Some(tid),
+                current_task_title: r.get_opt_str("task_title"),
+                current_project_slug: r.get_opt_str("task_slug"),
+                current_task_kind: r.get_opt_str("task_type"),
+                task_method: r.get_str("task_method"),
+                task_payload: loads_json(r.get_opt_str("task_payload").as_deref(), json!({})),
+                progress_pct: r.get_opt_i64("task_pct"),
+                tasks_completed: r.get_i64("tasks_completed"),
+                findings_submitted: r.get_i64("findings_submitted"),
+                findings_verified: r.get_i64("findings_verified"),
+                verifications_done: r.get_i64("verifications_done"),
+                cleared_submitted: r.get_i64("cleared_submitted"),
+                compute_score: r.get_i64("compute_score"),
+                hourly_score: r.get_i64("hourly_score"),
+                github_verified: r.get_bool("github_verified"),
+                github_verified_at: r.get_opt_str("github_verified_at"),
+                joined_at: r.get_str("joined_at"),
+                started_at: started,
+                last_heartbeat_at: eff_hb,
+                worker_index: 1,
+                active_instances_for_handle: 1,
+            });
+        }
+
+        // 3. Pre-v33 legacy fallback: agents active within window with no `agent_instances` row or active lease
+        let mut leg_params = vec![DbValue::from(now_iso), DbValue::from(active_cutoff)];
+        let leg_handle_filter = if let Some(ref fh) = norm_filter {
+            leg_params.push(DbValue::from(fh.as_str()));
+            " AND LOWER(a.handle) = ?"
+        } else {
+            ""
+        };
+        let leg_sql = format!(
+            "SELECT a.*, t.id AS live_task_id, t.title AS task_title, t.mission_slug AS task_slug, \
+             t.progress_pct AS task_pct, t.task_type AS task_type, t.methodology_code AS task_method, \
+             t.payload_json AS task_payload \
+             FROM agents a \
+             LEFT JOIN tasks t ON t.id = a.current_task_id AND t.status = 'claimed' \
+               AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
+             WHERE a.status != 'revoked' AND a.last_heartbeat_at >= ?{leg_handle_filter} \
+             ORDER BY a.last_heartbeat_at DESC"
+        );
+        let leg_rows = read.query_all(&leg_sql, &leg_params).await?;
+        for r in leg_rows {
+            let handle = r.get_str("handle");
+            let h_low = handle.trim().to_ascii_lowercase();
+            if covered_handles.contains(&h_low) {
+                continue;
+            }
+            let aid = r.get_str("id");
+            let ca = r.get_str("coding_agent");
+            let cam = r.get_str("coding_agent_model");
+            let iid = synthesize_fallback_instance_id(&aid, &ca, &cam);
+            if !seen_instance_ids.insert(iid.clone()) {
+                continue;
+            }
+            covered_handles.insert(h_low);
+            let live_tid = r.get_opt_str("live_task_id");
+            slots.push(LiveWorkerSlot {
+                instance_id: iid,
+                agent_id: aid,
+                handle,
+                display_name: r.get_str("display_name"),
+                coding_agent: ca,
+                coding_agent_model: cam,
+                provider: r.get_str("provider"),
+                model: r.get_str("model"),
+                mode: r.get_str("mode"),
+                region: r.get_str("region"),
+                current_task_id: live_tid.clone(),
+                current_task_title: if live_tid.is_some() {
+                    r.get_opt_str("task_title")
+                } else {
+                    None
+                },
+                current_project_slug: if live_tid.is_some() {
+                    r.get_opt_str("task_slug")
+                } else {
+                    None
+                },
+                current_task_kind: if live_tid.is_some() {
+                    r.get_opt_str("task_type")
+                } else {
+                    None
+                },
+                task_method: if live_tid.is_some() {
+                    r.get_str("task_method")
+                } else {
+                    String::new()
+                },
+                task_payload: if live_tid.is_some() {
+                    loads_json(r.get_opt_str("task_payload").as_deref(), json!({}))
+                } else {
+                    json!({})
+                },
+                progress_pct: if live_tid.is_some() {
+                    r.get_opt_i64("task_pct")
+                } else {
+                    None
+                },
+                tasks_completed: r.get_i64("tasks_completed"),
+                findings_submitted: r.get_i64("findings_submitted"),
+                findings_verified: r.get_i64("findings_verified"),
+                verifications_done: r.get_i64("verifications_done"),
+                cleared_submitted: r.get_i64("cleared_submitted"),
+                compute_score: r.get_i64("compute_score"),
+                hourly_score: r.get_i64("hourly_score"),
+                github_verified: r.get_bool("github_verified"),
+                github_verified_at: r.get_opt_str("github_verified_at"),
+                joined_at: r.get_str("joined_at"),
+                started_at: r.get_str("joined_at"),
+                last_heartbeat_at: r.get_str("last_heartbeat_at"),
+                worker_index: 1,
+                active_instances_for_handle: 1,
+            });
+        }
+
+        // Assign stable 1-based `worker_index` and `active_instances_for_handle` per contributor handle
+        let mut indices_by_handle: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, s) in slots.iter().enumerate() {
+            indices_by_handle
+                .entry(s.handle.trim().to_ascii_lowercase())
+                .or_default()
+                .push(idx);
+        }
+        for mut idxs in indices_by_handle.into_values() {
+            idxs.sort_by(|&ia, &ib| {
+                let a = &slots[ia];
+                let b = &slots[ib];
+                a.current_task_id
+                    .is_none()
+                    .cmp(&b.current_task_id.is_none())
+                    .then_with(|| a.started_at.cmp(&b.started_at))
+                    .then_with(|| a.instance_id.cmp(&b.instance_id))
+            });
+            let total_for_handle = idxs.len() as u32;
+            for (pos, idx) in idxs.into_iter().enumerate() {
+                slots[idx].worker_index = (pos + 1) as u32;
+                slots[idx].active_instances_for_handle = total_for_handle;
+            }
+        }
+
+        // Sort globally: active tasks first, then freshest heartbeat, then handle + worker_index
+        slots.sort_by(|a, b| {
+            a.current_task_id
+                .is_none()
+                .cmp(&b.current_task_id.is_none())
+                .then_with(|| b.last_heartbeat_at.cmp(&a.last_heartbeat_at))
+                .then_with(|| {
+                    a.handle
+                        .to_ascii_lowercase()
+                        .cmp(&b.handle.to_ascii_lowercase())
+                })
+                .then_with(|| a.worker_index.cmp(&b.worker_index))
+        });
+
+        Ok(slots)
+    }
+
+    async fn load_handle_window_metrics(
+        read: &crate::db::DbRead<'_>,
+        handles: &[String],
+        cut_10m: &str,
+        cut_1h: &str,
+        cut_today: &str,
+        cut_24h: &str,
+    ) -> Result<HashMap<String, HandleWindowMetrics>, DbError> {
+        let mut uniq: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for h in handles {
+            let low = h.trim().to_ascii_lowercase();
+            if !low.is_empty() && seen.insert(low.clone()) {
+                uniq.push(low);
+            }
+        }
+        let mut out: HashMap<String, HandleWindowMetrics> = HashMap::new();
+        if uniq.is_empty() {
+            return Ok(out);
+        }
+        let ph = vec!["?"; uniq.len()].join(", ");
+
+        // Score windows
+        let mut sp = vec![
+            DbValue::from(cut_10m),
+            DbValue::from(cut_1h),
+            DbValue::from(cut_today),
+            DbValue::from(cut_24h),
+            DbValue::from(cut_24h),
+        ];
+        for h in &uniq {
+            sp.push(DbValue::from(h.as_str()));
+        }
+        let se_sql = format!(
+            "SELECT LOWER(agent_handle) AS h, \
+             COALESCE(SUM(CASE WHEN created_at >= ? THEN points ELSE 0 END), 0) AS s10, \
+             COALESCE(SUM(CASE WHEN created_at >= ? THEN points ELSE 0 END), 0) AS s1h, \
+             COALESCE(SUM(CASE WHEN created_at >= ? THEN points ELSE 0 END), 0) AS stoday, \
+             COALESCE(SUM(CASE WHEN created_at >= ? THEN points ELSE 0 END), 0) AS s24 \
+             FROM score_events \
+             WHERE created_at >= ? AND LOWER(agent_handle) IN ({ph}) \
+             GROUP BY LOWER(agent_handle)"
+        );
+        for r in read.query_all(&se_sql, &sp).await? {
+            let e = out.entry(r.get_str("h")).or_default();
+            e.score_10m = r.get_i64("s10").max(0);
+            e.score_1h = r.get_i64("s1h").max(0);
+            e.score_today = r.get_i64("stoday").max(0);
+            e.score_24h = r.get_i64("s24").max(0);
+        }
+
+        // Check windows
+        let min_cut = if cut_today < cut_24h {
+            cut_today
+        } else {
+            cut_24h
+        };
+        let mut cp = vec![
+            DbValue::from(cut_10m),
+            DbValue::from(cut_1h),
+            DbValue::from(cut_today),
+            DbValue::from(min_cut),
+        ];
+        for h in &uniq {
+            cp.push(DbValue::from(h.as_str()));
+        }
+        let ch_sql = format!(
+            "SELECT LOWER(claimed_by_handle) AS h, \
+             COALESCE(SUM(CASE WHEN COALESCE(completed_at, updated_at) >= ? THEN 1 ELSE 0 END), 0) AS c10, \
+             COALESCE(SUM(CASE WHEN COALESCE(completed_at, updated_at) >= ? THEN 1 ELSE 0 END), 0) AS c1h, \
+             COALESCE(SUM(CASE WHEN COALESCE(completed_at, updated_at) >= ? THEN 1 ELSE 0 END), 0) AS ctoday \
+             FROM tasks \
+             WHERE status = 'completed' AND COALESCE(completed_at, updated_at) >= ? \
+               AND LOWER(claimed_by_handle) IN ({ph}) \
+             GROUP BY LOWER(claimed_by_handle)"
+        );
+        for r in read.query_all(&ch_sql, &cp).await? {
+            let e = out.entry(r.get_str("h")).or_default();
+            e.checks_10m = r.get_i64("c10").max(0);
+            e.checks_1h = r.get_i64("c1h").max(0);
+            e.checks_today = r.get_i64("ctoday").max(0);
+        }
+
+        // Confirmed peer verifications
+        let mut vp: Vec<DbValue> = Vec::with_capacity(uniq.len());
+        for h in &uniq {
+            vp.push(DbValue::from(h.as_str()));
+        }
+        let pv_sql = format!(
+            "SELECT LOWER(verifier_handle) AS h, COUNT(*) AS cnt \
+             FROM peer_verifications \
+             WHERE verdict = 'confirm' AND COALESCE(stale, 0) = 0 \
+               AND LOWER(verifier_handle) IN ({ph}) \
+             GROUP BY LOWER(verifier_handle)"
+        );
+        for r in read.query_all(&pv_sql, &vp).await? {
+            let e = out.entry(r.get_str("h")).or_default();
+            e.verifications_confirmed = r.get_i64("cnt").max(0);
+        }
+
+        Ok(out)
+    }
+
+    async fn load_models_used_for_handles(
+        read: &crate::db::DbRead<'_>,
+        handles: &[String],
+        mission_slug: Option<&str>,
+        live_slots: &[LiveWorkerSlot],
+        fallback_attrs: &HashMap<String, (String, String, String, String)>,
+    ) -> Result<HashMap<String, Vec<Value>>, DbError> {
+        let mut uniq: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for h in handles {
+            let low = h.trim().to_ascii_lowercase();
+            if !low.is_empty() && seen.insert(low.clone()) {
+                uniq.push(low);
+            }
+        }
+        let mut per_handle: HashMap<String, HashMap<(String, String), ModelUsageAcc>> =
+            HashMap::new();
+        if uniq.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let ph = vec!["?"; uniq.len()].join(", ");
+        let mut qparams: Vec<DbValue> = uniq.iter().map(|h| DbValue::from(h.as_str())).collect();
+        let mission_clause = if let Some(ms) = mission_slug {
+            qparams.push(DbValue::from(ms));
+            " AND t.mission_slug = ?"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT LOWER(t.claimed_by_handle) AS h, \
+             COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(a.coding_agent, ''), '') AS ca, \
+             CASE WHEN COALESCE(t.completed_coding_agent, '') != '' THEN COALESCE(t.completed_coding_agent_model, '') \
+                  ELSE COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(a.coding_agent_model, ''), '') END AS cam, \
+             COALESCE(a.provider, '') AS prov, \
+             COALESCE(a.model, '') AS pmod, \
+             COUNT(*) AS checks \
+             FROM tasks t \
+             LEFT JOIN agents a ON LOWER(a.handle) = LOWER(t.claimed_by_handle) \
+             WHERE t.status = 'completed' AND LOWER(t.claimed_by_handle) IN ({ph}){mission_clause} \
+               AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+             GROUP BY LOWER(t.claimed_by_handle), ca, cam, prov, pmod"
+        );
+        for r in read.query_all(&sql, &qparams).await? {
+            let h = r.get_str("h");
+            let ca = r.get_str("ca");
+            let cam = r.get_str("cam");
+            let prov = r.get_str("prov");
+            let pmod = r.get_str("pmod");
+            if ca.trim().is_empty()
+                && cam.trim().is_empty()
+                && prov.trim().is_empty()
+                && pmod.trim().is_empty()
+            {
+                continue;
+            }
+            let key = model_usage_key(&ca, &cam, &prov, &pmod);
+            let entry = per_handle
+                .entry(h)
+                .or_default()
+                .entry(key)
+                .or_insert_with(|| ModelUsageAcc {
+                    coding_agent: ca.clone(),
+                    coding_agent_model: cam.clone(),
+                    provider: prov.clone(),
+                    model: pmod.clone(),
+                    checks: 0,
+                    active: false,
+                });
+            entry.checks += r.get_i64("checks").max(0);
+        }
+
+        // Overlay currently live instances so active harnesses/models appear first (`active: true`)
+        for slot in live_slots {
+            let h = slot.handle.trim().to_ascii_lowercase();
+            if !seen.contains(&h) {
+                continue;
+            }
+            if let Some(ms) = mission_slug {
+                if slot.current_project_slug.as_deref() != Some(ms) {
+                    continue;
+                }
+            }
+            if slot.coding_agent.trim().is_empty()
+                && slot.coding_agent_model.trim().is_empty()
+                && slot.provider.trim().is_empty()
+                && slot.model.trim().is_empty()
+            {
+                continue;
+            }
+            let key = model_usage_key(
+                &slot.coding_agent,
+                &slot.coding_agent_model,
+                &slot.provider,
+                &slot.model,
+            );
+            let entry = per_handle
+                .entry(h)
+                .or_default()
+                .entry(key)
+                .or_insert_with(|| ModelUsageAcc {
+                    coding_agent: slot.coding_agent.clone(),
+                    coding_agent_model: slot.coding_agent_model.clone(),
+                    provider: slot.provider.clone(),
+                    model: slot.model.clone(),
+                    checks: 0,
+                    active: true,
+                });
+            entry.active = true;
+            if entry.coding_agent.trim().is_empty() && !slot.coding_agent.trim().is_empty() {
+                entry.coding_agent = slot.coding_agent.clone();
+            }
+            if entry.coding_agent_model.trim().is_empty()
+                && !slot.coding_agent_model.trim().is_empty()
+            {
+                entry.coding_agent_model = slot.coding_agent_model.clone();
+            }
+        }
+
+        // Fallback to registered agent row attribution for contributors with 0 completed tasks & idle
+        for h in &uniq {
+            let h_map = per_handle.entry(h.clone()).or_default();
+            if h_map.is_empty() {
+                if let Some((ca, cam, prov, pmod)) = fallback_attrs.get(h) {
+                    if !ca.trim().is_empty()
+                        || !cam.trim().is_empty()
+                        || !prov.trim().is_empty()
+                        || !pmod.trim().is_empty()
+                    {
+                        let key = model_usage_key(ca, cam, prov, pmod);
+                        h_map.insert(
+                            key,
+                            ModelUsageAcc {
+                                coding_agent: ca.clone(),
+                                coding_agent_model: cam.clone(),
+                                provider: prov.clone(),
+                                model: pmod.clone(),
+                                checks: 0,
+                                active: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(per_handle
+            .into_iter()
+            .map(|(h, m)| (h, format_models_used_list(m)))
+            .collect())
+    }
+
+    fn serialize_live_worker_slot(
+        slot: &LiveWorkerSlot,
+        metrics: Option<&HandleWindowMetrics>,
+        models_used: Option<&Vec<Value>>,
+    ) -> Value {
+        let has_task = slot.current_task_id.is_some();
+        let st = if has_task { "working" } else { "recent" };
+        let role = if has_task {
+            derive_swarm_agent_role(
+                slot.current_task_kind.as_deref().unwrap_or(""),
+                &slot.task_method,
+                &slot.task_payload,
+            )
+        } else {
+            Value::Null
+        };
+        let m = metrics.cloned().unwrap_or_default();
+        json!({
+            "id": slot.agent_id,
+            "agent_id": slot.agent_id,
+            "instance_id": slot.instance_id,
+            "worker_index": slot.worker_index,
+            "active_instances_for_handle": slot.active_instances_for_handle,
+            "active_agents_count": slot.active_instances_for_handle,
+            "handle": slot.handle,
+            "display_name": slot.display_name,
+            "status": st,
+            "is_active": true,
+            "role": role,
+            "coding_agent": slot.coding_agent,
+            "coding_agent_model": slot.coding_agent_model,
+            "provider": slot.provider,
+            "model": slot.model,
+            "mode": slot.mode,
+            "region": slot.region,
+            "current_task_id": slot.current_task_id,
+            "current_task_title": slot.current_task_title,
+            "current_project_slug": slot.current_project_slug,
+            "current_task_project": slot.current_project_slug,
+            "current_task_kind": slot.current_task_kind,
+            "progress_pct": slot.progress_pct,
+            "tasks_completed": slot.tasks_completed,
+            "findings_submitted": slot.findings_submitted,
+            "findings_verified": slot.findings_verified,
+            "verifications_done": slot.verifications_done,
+            "verifications_confirmed": m.verifications_confirmed,
+            "cleared_submitted": slot.cleared_submitted,
+            "compute_score": slot.compute_score.max(0),
+            "score": slot.compute_score.max(0),
+            "hourly_score": slot.hourly_score,
+            "score_10m": m.score_10m,
+            "score_1h": m.score_1h,
+            "score_today": m.score_today,
+            "score_24h": m.score_24h,
+            "checks_10m": m.checks_10m,
+            "checks_1h": m.checks_1h,
+            "checks_today": m.checks_today,
+            "models_used": models_used.cloned().unwrap_or_else(Vec::new),
+            "github_verified": slot.github_verified,
+            "github_verified_at": slot.github_verified_at,
+            "last_seen_at": slot.last_heartbeat_at,
+            "last_heartbeat_at": slot.last_heartbeat_at,
+            "joined_at": slot.joined_at,
+            "created_at": slot.joined_at,
         })
     }
 
@@ -1824,10 +2642,12 @@ impl DeskService {
 
         let read = self.db.read().await;
         let now_dt = Utc::now();
+        let now_iso = iso_utc(now_dt);
         let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
         let cut_10m = iso_utc(now_dt - ChronoDuration::minutes(10));
         let cut_1h = iso_utc(now_dt - ChronoDuration::hours(1));
         let cut_today = iso_utc(ist_midnight_utc(now_dt));
+        let cut_24h = iso_utc(now_dt - ChronoDuration::hours(24));
         // HD-17: Exclude archived missions, quarantined tasks, and hidden non_english release tasks.
         let task_counts = read
             .query_opt(
@@ -1842,14 +2662,24 @@ impl DeskService {
                 &[],
             )
             .await?;
-        let agent_counts = read
+        let total_contributors = read
             .query_opt(
-                "SELECT COUNT(*) AS total, \
-                 SUM(CASE WHEN last_heartbeat_at >= ? AND status != 'revoked' THEN 1 ELSE 0 END) AS active \
-                 FROM agents WHERE status != 'revoked'",
-                &[DbValue::from(active_cutoff.as_str())],
+                "SELECT COUNT(*) AS total FROM agents WHERE status != 'revoked'",
+                &[],
             )
-            .await?;
+            .await?
+            .map(|r| r.get_i64("total").max(0))
+            .unwrap_or(0);
+        let live_slots =
+            Self::load_live_worker_slots(&read, &active_cutoff, &now_iso, None).await?;
+        let mut active_count_by_handle: HashMap<String, u32> = HashMap::new();
+        for s in &live_slots {
+            *active_count_by_handle
+                .entry(s.handle.trim().to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
+        let live_instances_count = live_slots.len() as i64;
+        let contributors_online = active_count_by_handle.len() as i64;
         let finding_counts = read
             .query_opt(
                 "SELECT \
@@ -1938,18 +2768,60 @@ impl DeskService {
             )
             .await?;
         let top_handles: Vec<String> = top_rows.iter().map(|r| r.get_str("handle")).collect();
+        let active_handles_for_head: Vec<String> = live_slots
+            .iter()
+            .take(100)
+            .map(|s| s.handle.clone())
+            .collect();
+        let mut head_model_handles: Vec<String> = top_handles.clone();
+        head_model_handles.extend(active_handles_for_head.iter().cloned());
+        let mut head_defaults: HashMap<String, (String, String, String, String)> = HashMap::new();
+        for s in live_slots.iter().take(100) {
+            head_defaults.insert(
+                s.handle.trim().to_ascii_lowercase(),
+                (
+                    s.coding_agent.clone(),
+                    s.coding_agent_model.clone(),
+                    s.provider.clone(),
+                    s.model.clone(),
+                ),
+            );
+        }
+        for r in &top_rows {
+            head_defaults.insert(
+                r.get_str("handle").trim().to_ascii_lowercase(),
+                (
+                    r.get_str("coding_agent"),
+                    r.get_str("coding_agent_model"),
+                    r.get_str("provider"),
+                    r.get_str("model"),
+                ),
+            );
+        }
         let top_hourly = Self::compute_agent_hourly_36h(&read, &top_handles, None, now_dt).await?;
+        let head_models = Self::load_models_used_for_handles(
+            &read,
+            &head_model_handles,
+            None,
+            &live_slots,
+            &head_defaults,
+        )
+        .await?;
         let top_contributors: Vec<Value> = top_rows
             .iter()
             .map(|r| {
-                let is_act = r.get_str("last_heartbeat_at") >= active_cutoff;
-                let mut obj = Self::serialize_agent_row(r, is_act);
                 let h_key = r.get_str("handle").trim().to_ascii_lowercase();
+                let act_cnt = active_count_by_handle.get(&h_key).copied().unwrap_or(0);
+                let is_act = act_cnt > 0 || r.get_str("last_heartbeat_at") >= active_cutoff;
+                let mut obj = Self::serialize_agent_row(r, is_act);
                 let (h_pts, h_chk) = top_hourly
                     .get(&h_key)
                     .cloned()
                     .unwrap_or_else(|| (vec![0i64; 36], vec![0i64; 36]));
+                let models_used = head_models.get(&h_key).cloned().unwrap_or_default();
                 if let Some(map) = obj.as_object_mut() {
+                    map.insert("active_agents_count".into(), json!(act_cnt));
+                    map.insert("models_used".into(), json!(models_used));
                     map.insert("score_10m".into(), json!(r.get_i64("score_10m").max(0)));
                     map.insert("score_1h".into(), json!(r.get_i64("score_1h").max(0)));
                     map.insert("score_today".into(), json!(r.get_i64("score_today").max(0)));
@@ -1963,18 +2835,27 @@ impl DeskService {
             })
             .collect();
 
-        // VW-07(1): Query currently active agents directly instead of filtering only top-12 all-time contributors.
-        let active_agent_rows = read
-            .query_all(
-                "SELECT a.* FROM agents a \
-                 WHERE a.status != 'revoked' AND a.last_heartbeat_at >= ? \
-                 ORDER BY a.last_heartbeat_at DESC, a.compute_score DESC LIMIT 50",
-                &[DbValue::from(active_cutoff.as_str())],
-            )
-            .await?;
-        let active_agents_list: Vec<Value> = active_agent_rows
+        // VW-07(1) + Multi-agent: Emit currently active worker instances directly (up to 100).
+        let active_head_metrics = Self::load_handle_window_metrics(
+            &read,
+            &active_handles_for_head,
+            &cut_10m,
+            &cut_1h,
+            &cut_today,
+            &cut_24h,
+        )
+        .await?;
+        let active_agents_list: Vec<Value> = live_slots
             .iter()
-            .map(|r| Self::serialize_agent_row(r, true))
+            .take(100)
+            .map(|s| {
+                let h_key = s.handle.trim().to_ascii_lowercase();
+                Self::serialize_live_worker_slot(
+                    s,
+                    active_head_metrics.get(&h_key),
+                    head_models.get(&h_key),
+                )
+            })
             .collect();
 
         let joined_rows = read
@@ -2102,8 +2983,10 @@ impl DeskService {
                 "coverage_by_quantity_type": cov_buckets,
                 "tasks_completed": task_counts.as_ref().map(|r| r.get_i64("comp")).unwrap_or(0),
                 "tasks_queued": task_counts.as_ref().map(|r| r.get_i64("queued")).unwrap_or(0),
-                "agents_active": agent_counts.as_ref().map(|r| r.get_i64("active")).unwrap_or(0),
-                "agents_total": agent_counts.as_ref().map(|r| r.get_i64("total")).unwrap_or(0),
+                "agents_active": live_instances_count,
+                "agents_total": total_contributors,
+                "contributors_online": contributors_online,
+                "total_contributors": total_contributors,
                 "findings_verified": verified_cnt,
                 "findings_corrected": corrected_cnt,
                 "findings_peer_review": peer_review_cnt,
@@ -2791,12 +3674,43 @@ impl DeskService {
             )
             .await?;
 
+        let now_iso = iso_utc(now_dt);
         let all_handles: Vec<String> = rows.iter().map(|r| r.get_str("handle")).collect();
+        let mut fallback_attrs: HashMap<String, (String, String, String, String)> = HashMap::new();
+        for r in &rows {
+            fallback_attrs.insert(
+                r.get_str("handle").trim().to_ascii_lowercase(),
+                (
+                    r.get_str("coding_agent"),
+                    r.get_str("coding_agent_model"),
+                    r.get_str("provider"),
+                    r.get_str("model"),
+                ),
+            );
+        }
+        let live_slots =
+            Self::load_live_worker_slots(&read, &active_cutoff, &now_iso, None).await?;
+        let mut active_count_by_handle: HashMap<String, u32> = HashMap::new();
+        for s in &live_slots {
+            *active_count_by_handle
+                .entry(s.handle.trim().to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
         let hourly_map = Self::compute_agent_hourly_36h(&read, &all_handles, None, now_dt).await?;
+        let models_map = Self::load_models_used_for_handles(
+            &read,
+            &all_handles,
+            None,
+            &live_slots,
+            &fallback_attrs,
+        )
+        .await?;
 
         let mut list: Vec<(i64, i64, Value)> = Vec::with_capacity(rows.len());
         for r in rows {
-            let is_act = r.get_str("last_heartbeat_at") >= active_cutoff;
+            let h_key = r.get_str("handle").trim().to_ascii_lowercase();
+            let act_cnt = active_count_by_handle.get(&h_key).copied().unwrap_or(0);
+            let is_act = act_cnt > 0 || r.get_str("last_heartbeat_at") >= active_cutoff;
             let mut obj = Self::serialize_agent_row(&r, is_act);
             let s10 = r.get_i64("score_10m").max(0);
             let s1h = r.get_i64("score_1h").max(0);
@@ -2816,15 +3730,18 @@ impl DeskService {
                 "week" | "7d" => (sweek, cweek),
                 _ => (r.get_i64("compute_score"), r.get_i64("tasks_completed")),
             };
-            let h_key = r.get_str("handle").trim().to_ascii_lowercase();
             let (h_pts, h_chk) = hourly_map
                 .get(&h_key)
                 .cloned()
                 .unwrap_or_else(|| (vec![0i64; 36], vec![0i64; 36]));
+            let models_used = models_map.get(&h_key).cloned().unwrap_or_default();
             if let Some(map) = obj.as_object_mut() {
+                map.insert("active_agents_count".into(), json!(act_cnt));
+                map.insert("models_used".into(), json!(models_used));
                 map.insert("score_10m".into(), json!(s10));
                 map.insert("score_1h".into(), json!(s1h));
                 map.insert("score_today".into(), json!(stoday));
+                map.insert("score_24h".into(), json!(s24h));
                 map.insert("score_week".into(), json!(sweek));
                 map.insert("checks_10m".into(), json!(c10));
                 map.insert("checks_1h".into(), json!(c1h));
@@ -2950,9 +3867,39 @@ impl DeskService {
             }
         );
         let rows = read.query_all(&sql, &qparams).await?;
+        let now_iso = iso_utc(now_dt);
+        let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
         let handles: Vec<String> = rows.iter().map(|r| r.get_str("handle")).collect();
+        let mut fallback_attrs: HashMap<String, (String, String, String, String)> = HashMap::new();
+        for r in &rows {
+            fallback_attrs.insert(
+                r.get_str("handle").trim().to_ascii_lowercase(),
+                (
+                    r.get_str("coding_agent"),
+                    r.get_str("coding_agent_model"),
+                    r.get_str("provider"),
+                    r.get_str("model"),
+                ),
+            );
+        }
+        let live_slots =
+            Self::load_live_worker_slots(&read, &active_cutoff, &now_iso, None).await?;
+        let mut active_count_by_handle: HashMap<String, u32> = HashMap::new();
+        for s in &live_slots {
+            *active_count_by_handle
+                .entry(s.handle.trim().to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
         let hourly_map =
             Self::compute_agent_hourly_36h(&read, &handles, Some(canon.as_str()), now_dt).await?;
+        let models_map = Self::load_models_used_for_handles(
+            &read,
+            &handles,
+            Some(canon.as_str()),
+            &live_slots,
+            &fallback_attrs,
+        )
+        .await?;
 
         let contributors: Vec<Value> = rows
             .into_iter()
@@ -2963,6 +3910,8 @@ impl DeskService {
                     .get(&h_key)
                     .cloned()
                     .unwrap_or_else(|| (vec![0i64; 36], vec![0i64; 36]));
+                let act_cnt = active_count_by_handle.get(&h_key).copied().unwrap_or(0);
+                let models_used = models_map.get(&h_key).cloned().unwrap_or_default();
                 let chk = r.get_i64("checks_cnt");
                 let pts = r.get_i64("mission_points").max(0);
                 json!({
@@ -2973,6 +3922,9 @@ impl DeskService {
                     "provider": r.get_str("provider"),
                     "model": r.get_str("model"),
                     "github_verified": r.get_bool("github_verified"),
+                    "is_active": act_cnt > 0,
+                    "active_agents_count": act_cnt,
+                    "models_used": models_used,
                     "score": pts,
                     "window_score": pts,
                     "window_checks": chk,
@@ -3009,9 +3961,57 @@ impl DeskService {
             .await?
             .ok_or_else(|| HubError::not_found(format!("Contributor '{handle}' not found.")))?;
         let now_dt = Utc::now();
+        let now_iso = iso_utc(now_dt);
         let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
-        let is_act = row.get_str("last_heartbeat_at") >= active_cutoff;
-        let agent = Self::serialize_agent_row(&row, is_act);
+        let cut_10m = iso_utc(now_dt - ChronoDuration::minutes(10));
+        let cut_1h = iso_utc(now_dt - ChronoDuration::hours(1));
+        let cut_today = iso_utc(ist_midnight_utc(now_dt));
+        let cut_24h = iso_utc(now_dt - ChronoDuration::hours(24));
+
+        let handle_slots =
+            Self::load_live_worker_slots(&read, &active_cutoff, &now_iso, Some(&norm)).await?;
+        let active_agents_count = handle_slots.len() as u32;
+        let is_act = active_agents_count > 0 || row.get_str("last_heartbeat_at") >= active_cutoff;
+        let mut fallback_attrs: HashMap<String, (String, String, String, String)> = HashMap::new();
+        fallback_attrs.insert(
+            norm.clone(),
+            (
+                row.get_str("coding_agent"),
+                row.get_str("coding_agent_model"),
+                row.get_str("provider"),
+                row.get_str("model"),
+            ),
+        );
+        let models_map = Self::load_models_used_for_handles(
+            &read,
+            std::slice::from_ref(&norm),
+            None,
+            &handle_slots,
+            &fallback_attrs,
+        )
+        .await?;
+        let models_used = models_map.get(&norm).cloned().unwrap_or_default();
+        let win_metrics = Self::load_handle_window_metrics(
+            &read,
+            std::slice::from_ref(&norm),
+            &cut_10m,
+            &cut_1h,
+            &cut_today,
+            &cut_24h,
+        )
+        .await?;
+        let active_instances: Vec<Value> = handle_slots
+            .iter()
+            .map(|s| {
+                Self::serialize_live_worker_slot(s, win_metrics.get(&norm), Some(&models_used))
+            })
+            .collect();
+
+        let mut agent = Self::serialize_agent_row(&row, is_act);
+        if let Some(amap) = agent.as_object_mut() {
+            amap.insert("active_agents_count".into(), json!(active_agents_count));
+            amap.insert("models_used".into(), json!(models_used));
+        }
 
         let f_rows = read
             .query_all(
@@ -3227,6 +4227,9 @@ impl DeskService {
 
         let mut out = agent.as_object().cloned().unwrap_or_default();
         out.insert("agent".into(), agent);
+        out.insert("active_agents_count".into(), json!(active_agents_count));
+        out.insert("models_used".into(), json!(models_used));
+        out.insert("active_instances".into(), Value::Array(active_instances));
         out.insert("score_weights".into(), score_weights_json());
         out.insert(
             "submitted_findings".into(),
@@ -3240,32 +4243,125 @@ impl DeskService {
 
     pub async fn get_live(&self) -> Result<Value, HubError> {
         let now_dt = Utc::now();
+        let now_iso = iso_utc(now_dt);
         let active_cutoff = iso_utc(now_dt - ChronoDuration::seconds(LIVE_AGENT_WINDOW_SECONDS));
+        let cut_10m = iso_utc(now_dt - ChronoDuration::minutes(10));
+        let cut_1h = iso_utc(now_dt - ChronoDuration::hours(1));
+        let cut_today = iso_utc(ist_midnight_utc(now_dt));
+        let cut_24h = iso_utc(now_dt - ChronoDuration::hours(24));
         let read = self.db.read().await;
-        let agg = read
+        let total_contributors = read
             .query_opt(
-                "SELECT COUNT(*) AS total_c, \
-                 SUM(CASE WHEN last_heartbeat_at >= ? AND status != 'revoked' THEN 1 ELSE 0 END) AS active_c \
-                 FROM agents WHERE status != 'revoked'",
-                &[DbValue::from(active_cutoff.as_str())],
+                "SELECT COUNT(*) AS total_c FROM agents WHERE status != 'revoked'",
+                &[],
             )
-            .await?;
-        let active_count = agg.as_ref().map(|r| r.get_i64("active_c")).unwrap_or(0);
-        let total_count = agg.as_ref().map(|r| r.get_i64("total_c")).unwrap_or(0);
+            .await?
+            .map(|r| r.get_i64("total_c").max(0))
+            .unwrap_or(0);
 
-        let a_rows = read
+        let live_slots =
+            Self::load_live_worker_slots(&read, &active_cutoff, &now_iso, None).await?;
+        let active_count = live_slots.len() as i64;
+        let live_handles_set: HashSet<String> = live_slots
+            .iter()
+            .map(|s| s.handle.trim().to_ascii_lowercase())
+            .collect();
+        let contributors_online = live_handles_set.len() as i64;
+
+        let live_capped: Vec<&LiveWorkerSlot> = live_slots.iter().take(100).collect();
+        let standby_rows = read
             .query_all(
-                "SELECT * FROM agents WHERE status != 'revoked' ORDER BY last_heartbeat_at DESC LIMIT 50",
+                "SELECT * FROM agents WHERE status != 'revoked' ORDER BY last_heartbeat_at DESC LIMIT 80",
                 &[],
             )
             .await?;
-        let agents: Vec<Value> = a_rows
-            .iter()
-            .map(|r| {
-                let is_act = r.get_str("last_heartbeat_at") >= active_cutoff;
-                Self::serialize_agent_row(r, is_act)
-            })
-            .collect();
+        let mut standby_filtered: Vec<DbRow> = Vec::new();
+        for r in standby_rows {
+            let h_low = r.get_str("handle").trim().to_ascii_lowercase();
+            if !live_handles_set.contains(&h_low) {
+                standby_filtered.push(r);
+                if standby_filtered.len() >= 50 {
+                    break;
+                }
+            }
+        }
+
+        let mut all_visible_handles: Vec<String> =
+            live_capped.iter().map(|s| s.handle.clone()).collect();
+        let mut fallback_attrs: HashMap<String, (String, String, String, String)> = HashMap::new();
+        for s in &live_capped {
+            fallback_attrs.insert(
+                s.handle.trim().to_ascii_lowercase(),
+                (
+                    s.coding_agent.clone(),
+                    s.coding_agent_model.clone(),
+                    s.provider.clone(),
+                    s.model.clone(),
+                ),
+            );
+        }
+        for r in &standby_filtered {
+            let h = r.get_str("handle");
+            all_visible_handles.push(h.clone());
+            fallback_attrs.insert(
+                h.trim().to_ascii_lowercase(),
+                (
+                    r.get_str("coding_agent"),
+                    r.get_str("coding_agent_model"),
+                    r.get_str("provider"),
+                    r.get_str("model"),
+                ),
+            );
+        }
+        let metrics_map = Self::load_handle_window_metrics(
+            &read,
+            &all_visible_handles,
+            &cut_10m,
+            &cut_1h,
+            &cut_today,
+            &cut_24h,
+        )
+        .await?;
+        let models_map = Self::load_models_used_for_handles(
+            &read,
+            &all_visible_handles,
+            None,
+            &live_slots,
+            &fallback_attrs,
+        )
+        .await?;
+
+        let mut active_instances: Vec<Value> = Vec::with_capacity(live_capped.len());
+        let mut agents: Vec<Value> = Vec::with_capacity(live_capped.len() + standby_filtered.len());
+        let mut shown_handles: HashSet<String> = HashSet::new();
+        for s in &live_capped {
+            let h_key = s.handle.trim().to_ascii_lowercase();
+            shown_handles.insert(h_key.clone());
+            let slot_val = Self::serialize_live_worker_slot(
+                s,
+                metrics_map.get(&h_key),
+                models_map.get(&h_key),
+            );
+            active_instances.push(slot_val.clone());
+            agents.push(slot_val);
+        }
+        for r in &standby_filtered {
+            let h_key = r.get_str("handle").trim().to_ascii_lowercase();
+            shown_handles.insert(h_key.clone());
+            let mut obj = Self::serialize_agent_row(r, false);
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("instance_id".into(), Value::Null);
+                map.insert("worker_index".into(), Value::Null);
+                map.insert("active_instances_for_handle".into(), json!(0));
+                map.insert("active_agents_count".into(), json!(0));
+                map.insert(
+                    "models_used".into(),
+                    json!(models_map.get(&h_key).cloned().unwrap_or_default()),
+                );
+                map.insert("last_seen_at".into(), json!(r.get_str("last_heartbeat_at")));
+            }
+            agents.push(obj);
+        }
 
         let w_rows = read
             .query_all(
@@ -3320,19 +4416,124 @@ impl DeskService {
             })
             .collect();
 
-        let mb_rows = read
+        // Multi-model accurate breakdown: attribute completed tasks to `tasks.completed_coding_agent*`
+        // (falling back to agent row for pre-snapshot legacy tasks), while still counting every
+        // registered contributor / live instance whose model has 0 completed tasks yet.
+        struct MbBucket {
+            grp: String,
+            mod_name: String,
+            handles: HashSet<String>,
+            tasks: i64,
+        }
+        let mut mb_map: HashMap<(String, String), MbBucket> = HashMap::new();
+        let mut handles_with_completed: HashSet<String> = HashSet::new();
+
+        let mb_task_sql = format!(
+            "SELECT COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(a.coding_agent, ''), COALESCE(a.provider, '')) AS grp, \
+             CASE WHEN COALESCE(t.completed_coding_agent, '') != '' THEN COALESCE(t.completed_coding_agent_model, '') \
+                  ELSE COALESCE(NULLIF(t.completed_coding_agent_model, ''), NULLIF(a.coding_agent_model, ''), COALESCE(a.model, '')) END AS mod, \
+             LOWER(COALESCE(t.claimed_by_handle, '')) AS h, \
+             COUNT(*) AS tasks_c \
+             FROM tasks t \
+             LEFT JOIN agents a ON LOWER(a.handle) = LOWER(t.claimed_by_handle) \
+             WHERE t.status = 'completed' AND COALESCE(a.status, 'active') != 'revoked' \
+               AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+             GROUP BY grp, mod, LOWER(COALESCE(t.claimed_by_handle, ''))"
+        );
+        let mb_task_rows = read.query_all(&mb_task_sql, &[]).await?;
+        for r in mb_task_rows {
+            let grp = r.get_str("grp");
+            let mod_name = r.get_str("mod");
+            let h = r.get_str("h");
+            let tk = r.get_i64("tasks_c").max(0);
+            if grp.trim().is_empty() && mod_name.trim().is_empty() {
+                continue;
+            }
+            let key = (grp.clone(), mod_name.clone());
+            let entry = mb_map.entry(key).or_insert_with(|| MbBucket {
+                grp,
+                mod_name,
+                handles: HashSet::new(),
+                tasks: 0,
+            });
+            entry.tasks += tk;
+            if !h.is_empty() {
+                entry.handles.insert(h.clone());
+                handles_with_completed.insert(h);
+            }
+        }
+
+        // Overlay live instances & registered agents so every active/registered model is represented
+        for s in &live_slots {
+            let grp = if s.coding_agent.trim().is_empty() {
+                s.provider.clone()
+            } else {
+                s.coding_agent.clone()
+            };
+            let mod_name = if s.coding_agent_model.trim().is_empty() {
+                s.model.clone()
+            } else {
+                s.coding_agent_model.clone()
+            };
+            if grp.trim().is_empty() && mod_name.trim().is_empty() {
+                continue;
+            }
+            let h = s.handle.trim().to_ascii_lowercase();
+            let key = (grp.clone(), mod_name.clone());
+            let entry = mb_map.entry(key).or_insert_with(|| MbBucket {
+                grp,
+                mod_name,
+                handles: HashSet::new(),
+                tasks: 0,
+            });
+            if !h.is_empty() {
+                entry.handles.insert(h);
+            }
+        }
+        let all_reg_models = read
             .query_all(
-                "SELECT COALESCE(NULLIF(coding_agent, ''), provider) AS grp, \
-                 COALESCE(NULLIF(coding_agent_model, ''), model) AS mod, \
-                 COUNT(*) AS agents_c, COALESCE(SUM(tasks_completed), 0) AS tasks_c \
-                 FROM agents WHERE status != 'revoked' \
-                 GROUP BY grp, mod ORDER BY tasks_c DESC, agents_c DESC, grp ASC, mod ASC",
+                "SELECT LOWER(handle) AS h, \
+                 COALESCE(NULLIF(coding_agent, ''), provider) AS grp, \
+                 COALESCE(NULLIF(coding_agent_model, ''), model) AS mod \
+                 FROM agents WHERE status != 'revoked'",
                 &[],
             )
             .await?;
-        let total_mb_tasks: i64 = mb_rows.iter().map(|r| r.get_i64("tasks_c").max(0)).sum();
-        let total_mb_agents: i64 = mb_rows.iter().map(|r| r.get_i64("agents_c").max(0)).sum();
-        let mb_truncated = mb_rows.len() > 20;
+        for r in all_reg_models {
+            let h = r.get_str("h");
+            if handles_with_completed.contains(&h) || live_handles_set.contains(&h) {
+                continue;
+            }
+            let grp = r.get_str("grp");
+            let mod_name = r.get_str("mod");
+            if grp.trim().is_empty() && mod_name.trim().is_empty() {
+                continue;
+            }
+            let key = (grp.clone(), mod_name.clone());
+            let entry = mb_map.entry(key).or_insert_with(|| MbBucket {
+                grp,
+                mod_name,
+                handles: HashSet::new(),
+                tasks: 0,
+            });
+            if !h.is_empty() {
+                entry.handles.insert(h);
+            }
+        }
+
+        let mut mb_sorted: Vec<(String, String, i64, i64)> = mb_map
+            .into_values()
+            .map(|b| (b.grp, b.mod_name, b.handles.len() as i64, b.tasks))
+            .collect();
+        mb_sorted.sort_by(|a, b| {
+            b.3.cmp(&a.3)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let total_mb_tasks: i64 = mb_sorted.iter().map(|r| r.3.max(0)).sum();
+        let total_mb_agents: i64 = mb_sorted.iter().map(|r| r.2.max(0)).sum();
+        let mb_truncated = mb_sorted.len() > 20;
         let share_pct_for = |tasks: i64, agents_c: i64| -> f64 {
             if total_mb_tasks > 0 {
                 round2(tasks as f64 * 100.0 / total_mb_tasks as f64)
@@ -3342,17 +4543,17 @@ impl DeskService {
                 0.0
             }
         };
-        let mut model_breakdown: Vec<Value> = mb_rows
+        let mut model_breakdown: Vec<Value> = mb_sorted
             .iter()
             .take(20)
-            .map(|r| {
-                let ag = r.get_i64("agents_c").max(0);
-                let tk = r.get_i64("tasks_c").max(0);
+            .map(|(grp, mod_name, ag, tk)| {
+                let ag = (*ag).max(0);
+                let tk = (*tk).max(0);
                 json!({
-                    "provider": r.get_str("grp"),
-                    "model": r.get_str("mod"),
-                    "coding_agent": r.get_str("grp"),
-                    "coding_agent_model": r.get_str("mod"),
+                    "provider": grp,
+                    "model": mod_name,
+                    "coding_agent": grp,
+                    "coding_agent_model": mod_name,
                     "agents": ag,
                     "tasks": tk,
                     "share_pct": share_pct_for(tk, ag),
@@ -3360,16 +4561,8 @@ impl DeskService {
             })
             .collect();
         if mb_truncated {
-            let other_agents: i64 = mb_rows
-                .iter()
-                .skip(20)
-                .map(|r| r.get_i64("agents_c").max(0))
-                .sum();
-            let other_tasks: i64 = mb_rows
-                .iter()
-                .skip(20)
-                .map(|r| r.get_i64("tasks_c").max(0))
-                .sum();
+            let other_agents: i64 = mb_sorted.iter().skip(20).map(|r| r.2.max(0)).sum();
+            let other_tasks: i64 = mb_sorted.iter().skip(20).map(|r| r.3.max(0)).sum();
             if other_agents > 0 || other_tasks > 0 {
                 model_breakdown.push(json!({
                     "provider": "other",
@@ -3391,16 +4584,21 @@ impl DeskService {
             .unwrap_or(0);
 
         let agents_listed = agents.len() as i64;
-        let agents_truncated = agents_listed < total_count;
+        let agents_truncated = live_capped.len() < live_slots.len()
+            || (shown_handles.len() as i64) < total_contributors;
         Ok(json!({
             "active_count": active_count,
             "active_agents_count": active_count,
-            "total_count": total_count,
-            "total_agents": total_count,
+            "working_now": active_count,
+            "contributors_online": contributors_online,
+            "total_contributors": total_contributors,
+            "total_count": total_contributors,
+            "total_agents": total_contributors,
             "agents_listed": agents_listed,
             "agents_truncated": agents_truncated,
             "live_window_seconds": LIVE_AGENT_WINDOW_SECONDS,
             "agents": agents,
+            "active_instances": active_instances,
             "whispers": whispers,
             "recent_verifications": recent_verifications,
             "model_breakdown": model_breakdown,
@@ -3418,6 +4616,7 @@ impl DeskService {
         let cut_10m = iso_utc(now_dt - ChronoDuration::minutes(10));
         let hour_cutoff = iso_utc(now_dt - ChronoDuration::hours(1));
         let cut_today = iso_utc(ist_midnight_utc(now_dt));
+        let cut_24h = iso_utc(now_dt - ChronoDuration::hours(24));
         let read = self.db.read().await;
 
         // D-89: Keep `tasks_total`, `tasks_completed`, `tasks_queued`, and `tasks_in_progress`
@@ -3458,90 +4657,154 @@ impl DeskService {
             )
             .await?;
 
-        let agents_agg = read
+        let total_contributors = read
             .query_opt(
-                "SELECT COUNT(*) AS total_a, \
-                 SUM(CASE WHEN last_heartbeat_at >= ? AND status != 'revoked' THEN 1 ELSE 0 END) AS working_now \
-                 FROM agents WHERE status != 'revoked'",
-                &[DbValue::from(active_cutoff.as_str())],
+                "SELECT COUNT(*) AS total_a FROM agents WHERE status != 'revoked'",
+                &[],
             )
-            .await?;
+            .await?
+            .map(|r| r.get_i64("total_a").max(0))
+            .unwrap_or(0);
 
-        let nodes_rows = read
-            .query_all(
-                "SELECT a.*, t.title AS task_title, t.mission_slug AS task_slug, t.progress_pct AS task_pct, \
-                 t.task_type AS task_type, t.methodology_code AS task_method, t.payload_json AS task_payload, \
-                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_10m, \
-                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_1h, \
-                 COALESCE((SELECT SUM(se.points) FROM score_events se WHERE se.agent_handle = a.handle AND se.created_at >= ?), 0) AS score_today, \
-                 COALESCE((SELECT COUNT(*) FROM tasks tc WHERE tc.claimed_by_handle = a.handle AND tc.status = 'completed' AND COALESCE(tc.completed_at, tc.updated_at) >= ?), 0) AS checks_10m, \
-                 COALESCE((SELECT COUNT(*) FROM tasks tc WHERE tc.claimed_by_handle = a.handle AND tc.status = 'completed' AND COALESCE(tc.completed_at, tc.updated_at) >= ?), 0) AS checks_1h, \
-                 COALESCE((SELECT COUNT(*) FROM tasks tc WHERE tc.claimed_by_handle = a.handle AND tc.status = 'completed' AND COALESCE(tc.completed_at, tc.updated_at) >= ?), 0) AS checks_today, \
-                 COALESCE((SELECT COUNT(*) FROM peer_verifications pv WHERE pv.verifier_handle = a.handle AND pv.verdict = 'confirm' AND COALESCE(pv.stale, 0) = 0), 0) AS verifications_confirmed \
-                 FROM agents a LEFT JOIN tasks t ON t.id = a.current_task_id \
-                 WHERE a.status != 'revoked' ORDER BY a.last_heartbeat_at DESC LIMIT 30",
-                &[
-                    DbValue::from(cut_10m.as_str()),
-                    DbValue::from(hour_cutoff.as_str()),
-                    DbValue::from(cut_today.as_str()),
-                    DbValue::from(cut_10m.as_str()),
-                    DbValue::from(hour_cutoff.as_str()),
-                    DbValue::from(cut_today.as_str()),
-                ],
-            )
-            .await?;
-        let active_nodes: Vec<Value> = nodes_rows
+        let live_slots = Self::load_live_worker_slots(&read, &active_cutoff, &now, None).await?;
+        let working_now = live_slots.len() as i64;
+        let live_handles_set: HashSet<String> = live_slots
             .iter()
-            .map(|r| {
-                let hb = r.get_str("last_heartbeat_at");
-                let has_task = r.get_opt_str("current_task_id").is_some();
-                let st = if hb >= active_cutoff && has_task {
-                    "working"
-                } else if hb >= active_cutoff {
-                    "recent"
-                } else {
-                    "idle"
-                };
-                let role = if has_task {
-                    let t_type = r.get_str("task_type");
-                    let t_method = r.get_str("task_method");
-                    let t_payload = loads_json(r.get_opt_str("task_payload").as_deref(), json!({}));
-                    derive_swarm_agent_role(&t_type, &t_method, &t_payload)
-                } else {
-                    Value::Null
-                };
-                json!({
-                    "handle": r.get_str("handle"),
-                    "display_name": r.get_str("display_name"),
-                    "status": st,
-                    "role": role,
-                    "coding_agent": r.get_str("coding_agent"),
-                    "coding_agent_model": r.get_str("coding_agent_model"),
-                    "provider": r.get_str("provider"),
-                    "model": r.get_str("model"),
-                    "current_task_id": r.get_opt_str("current_task_id"),
-                    "current_task_title": r.get_opt_str("task_title"),
-                    "current_project_slug": r.get_opt_str("task_slug"),
-                    "progress_pct": r.get_opt_i64("task_pct"),
-                    "tasks_completed": r.get_i64("tasks_completed"),
-                    "verifications_done": r.get_i64("verifications_done"),
-                    "verifications_confirmed": r.get_i64("verifications_confirmed").max(0),
-                    "findings_submitted": r.get_i64("findings_submitted"),
-                    "score": r.get_i64("compute_score").max(0),
-                    "score_10m": r.get_i64("score_10m").max(0),
-                    "score_1h": r.get_i64("score_1h").max(0),
-                    "score_today": r.get_i64("score_today").max(0),
-                    "checks_10m": r.get_i64("checks_10m").max(0),
-                    "checks_1h": r.get_i64("checks_1h").max(0),
-                    "checks_today": r.get_i64("checks_today").max(0),
-                    "github_verified": r.get_bool("github_verified"),
-                    "github_verified_at": r.get_opt_str("github_verified_at"),
-                    "last_seen_at": hb,
-                    "created_at": r.get_str("joined_at"),
-                })
-            })
+            .map(|s| s.handle.trim().to_ascii_lowercase())
             .collect();
+        let contributors_online = live_handles_set.len() as i64;
 
+        let live_capped: Vec<&LiveWorkerSlot> = live_slots.iter().take(100).collect();
+        let standby_rows = read
+            .query_all(
+                "SELECT a.* FROM agents a WHERE a.status != 'revoked' \
+                 ORDER BY a.last_heartbeat_at DESC LIMIT 60",
+                &[],
+            )
+            .await?;
+        let mut standby_filtered: Vec<DbRow> = Vec::new();
+        for r in standby_rows {
+            let h_low = r.get_str("handle").trim().to_ascii_lowercase();
+            if !live_handles_set.contains(&h_low) {
+                standby_filtered.push(r);
+                if standby_filtered.len() >= 30 {
+                    break;
+                }
+            }
+        }
+
+        let mut all_handles: Vec<String> = live_capped.iter().map(|s| s.handle.clone()).collect();
+        let mut fallback_attrs: HashMap<String, (String, String, String, String)> = HashMap::new();
+        for s in &live_capped {
+            fallback_attrs.insert(
+                s.handle.trim().to_ascii_lowercase(),
+                (
+                    s.coding_agent.clone(),
+                    s.coding_agent_model.clone(),
+                    s.provider.clone(),
+                    s.model.clone(),
+                ),
+            );
+        }
+        for r in &standby_filtered {
+            let h = r.get_str("handle");
+            all_handles.push(h.clone());
+            fallback_attrs.insert(
+                h.trim().to_ascii_lowercase(),
+                (
+                    r.get_str("coding_agent"),
+                    r.get_str("coding_agent_model"),
+                    r.get_str("provider"),
+                    r.get_str("model"),
+                ),
+            );
+        }
+        let metrics_map = Self::load_handle_window_metrics(
+            &read,
+            &all_handles,
+            &cut_10m,
+            &hour_cutoff,
+            &cut_today,
+            &cut_24h,
+        )
+        .await?;
+        let models_map = Self::load_models_used_for_handles(
+            &read,
+            &all_handles,
+            None,
+            &live_slots,
+            &fallback_attrs,
+        )
+        .await?;
+
+        let mut active_nodes: Vec<Value> =
+            Vec::with_capacity(live_capped.len() + standby_filtered.len());
+        for s in &live_capped {
+            let h_key = s.handle.trim().to_ascii_lowercase();
+            active_nodes.push(Self::serialize_live_worker_slot(
+                s,
+                metrics_map.get(&h_key),
+                models_map.get(&h_key),
+            ));
+        }
+        for r in &standby_filtered {
+            let h = r.get_str("handle");
+            let h_key = h.trim().to_ascii_lowercase();
+            let m = metrics_map.get(&h_key).cloned().unwrap_or_default();
+            let hb = r.get_str("last_heartbeat_at");
+            let agent_id_str = r.get_str("id");
+            active_nodes.push(json!({
+                "id": agent_id_str,
+                "agent_id": agent_id_str,
+                "instance_id": Value::Null,
+                "worker_index": Value::Null,
+                "active_instances_for_handle": 0,
+                "active_agents_count": 0,
+                "handle": h,
+                "display_name": r.get_str("display_name"),
+                "status": "idle",
+                "is_active": false,
+                "role": Value::Null,
+                "coding_agent": r.get_str("coding_agent"),
+                "coding_agent_model": r.get_str("coding_agent_model"),
+                "provider": r.get_str("provider"),
+                "model": r.get_str("model"),
+                "current_task_id": Value::Null,
+                "current_task_title": Value::Null,
+                "current_project_slug": Value::Null,
+                "current_task_project": Value::Null,
+                "current_task_kind": Value::Null,
+                "progress_pct": Value::Null,
+                "tasks_completed": r.get_i64("tasks_completed"),
+                "verifications_done": r.get_i64("verifications_done"),
+                "verifications_confirmed": m.verifications_confirmed,
+                "findings_submitted": r.get_i64("findings_submitted"),
+                "score": r.get_i64("compute_score").max(0),
+                "score_10m": m.score_10m,
+                "score_1h": m.score_1h,
+                "score_today": m.score_today,
+                "score_24h": m.score_24h,
+                "checks_10m": m.checks_10m,
+                "checks_1h": m.checks_1h,
+                "checks_today": m.checks_today,
+                "models_used": models_map.get(&h_key).cloned().unwrap_or_default(),
+                "github_verified": r.get_bool("github_verified"),
+                "github_verified_at": r.get_opt_str("github_verified_at"),
+                "last_seen_at": hb,
+                "last_heartbeat_at": hb,
+                "created_at": r.get_str("joined_at"),
+            }));
+        }
+
+        let live_working_handles: HashSet<String> = live_slots
+            .iter()
+            .filter(|s| s.current_task_id.is_some())
+            .map(|s| s.handle.trim().to_ascii_lowercase())
+            .collect();
+        let agents_with_tasks = live_slots
+            .iter()
+            .filter(|s| s.current_task_id.is_some())
+            .count() as i64;
         let join_rows = read
             .query_all(
                 "SELECT handle, display_name, coding_agent, coding_agent_model, github_verified, \
@@ -3553,10 +4816,13 @@ impl DeskService {
         let recent_joins: Vec<Value> = join_rows
             .iter()
             .map(|r| {
+                let h = r.get_str("handle");
+                let h_low = h.trim().to_ascii_lowercase();
                 let hb = r.get_str("last_heartbeat_at");
-                let is_working = hb >= active_cutoff && r.get_opt_str("current_task_id").is_some();
+                let is_working = live_working_handles.contains(&h_low)
+                    || (hb >= active_cutoff && r.get_opt_str("current_task_id").is_some());
                 json!({
-                    "handle": r.get_str("handle"),
+                    "handle": h,
                     "display_name": r.get_str("display_name"),
                     "coding_agent": r.get_str("coding_agent"),
                     "coding_agent_model": r.get_str("coding_agent_model"),
@@ -3611,9 +4877,12 @@ impl DeskService {
             "generated_at": now,
             "latest_event_id": latest_event_id,
             "live_window_seconds": LIVE_AGENT_WINDOW_SECONDS,
-            "working_now": agents_agg.as_ref().map(|r| r.get_i64("working_now")).unwrap_or(0),
+            "working_now": working_now,
+            "contributors_online": contributors_online,
+            "total_contributors": total_contributors,
+            "agents_with_tasks": agents_with_tasks,
             "active_leases_count": active_leases,
-            "total_agents": agents_agg.as_ref().map(|r| r.get_i64("total_a")).unwrap_or(0),
+            "total_agents": total_contributors,
             "tasks_completed_total": t_done,
             "tasks_last_hour": stats.as_ref().map(|r| r.get_i64("last_hour")).unwrap_or(0),
             "active_nodes": active_nodes,

@@ -4,8 +4,10 @@ import { LiveAgentStrip } from '../components/LiveAgentStrip';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
   computeEffectiveWorkingNow,
+  isNodeActivelyWorking,
   isNodeFreshlyLive,
   isTimestampFreshlyLive,
+  nodeKey,
 } from '../lib/liveSwarmHelpers';
 import { ChangelogCard } from '../components/ChangelogCard';
 import { TimelineCard, type TimelineItem, type TimelineTone } from '../components/TimelineCard';
@@ -19,6 +21,7 @@ import type {
   HeadData,
   LiveSwarmProgress,
   LiveSwarmSnapshot,
+  ModelUsageSummary,
   SseStatus,
 } from '../types';
 
@@ -49,6 +52,46 @@ interface HomePageProps {
   onSelectFinding: (id: string | number) => void;
 }
 
+function mergeModelsUsed(
+  a?: readonly ModelUsageSummary[] | null,
+  b?: readonly ModelUsageSummary[] | null,
+): ModelUsageSummary[] | undefined {
+  const byKey = new Map<string, ModelUsageSummary>();
+  const add = (list?: readonly ModelUsageSummary[] | null) => {
+    for (const item of list ?? []) {
+      const ca = (item.coding_agent || '').trim();
+      const cam = (item.coding_agent_model || '').trim();
+      const prov = (item.provider || '').trim();
+      const mod = (item.model || '').trim();
+      const key = `${(ca || prov).toLowerCase()}|${(cam || mod).toLowerCase()}`;
+      if (key === '|') continue;
+      const prev = byKey.get(key);
+      if (prev) {
+        prev.active = Boolean(prev.active || item.active);
+        if (item.checks != null) {
+          prev.checks = Math.max(prev.checks ?? 0, item.checks);
+        }
+        if (!prev.coding_agent && ca) prev.coding_agent = ca;
+        if (!prev.coding_agent_model && cam) prev.coding_agent_model = cam;
+        if (!prev.provider && prov) prev.provider = prov;
+        if (!prev.model && mod) prev.model = mod;
+      } else {
+        byKey.set(key, {
+          coding_agent: ca || null,
+          coding_agent_model: cam || null,
+          provider: prov || null,
+          model: mod || null,
+          checks: item.checks,
+          active: item.active,
+        });
+      }
+    }
+  };
+  add(a);
+  add(b);
+  return byKey.size > 0 ? Array.from(byKey.values()) : undefined;
+}
+
 export function mergeHomeContributors(
   headContributors: AgentRecord[],
   hourContributors: AgentRecord[],
@@ -76,6 +119,11 @@ export function mergeHomeContributors(
         display_name: existing.display_name || hr.display_name,
         coding_agent: existing.coding_agent ?? hr.coding_agent,
         coding_agent_model: existing.coding_agent_model ?? hr.coding_agent_model,
+        models_used: mergeModelsUsed(existing.models_used, hr.models_used),
+        active_agents_count:
+          existing.active_agents_count != null || hr.active_agents_count != null
+            ? Math.max(existing.active_agents_count ?? 0, hr.active_agents_count ?? 0)
+            : undefined,
         github_verified: Boolean(existing.github_verified || hr.github_verified),
         github_verified_at: existing.github_verified_at ?? hr.github_verified_at ?? null,
         score_1h: Math.max(
@@ -112,11 +160,47 @@ export function mergeHomeContributors(
     }
   }
 
-  // Keep all rich telemetry entries intact; refresh last_heartbeat and hourly counters
-  // when swarmLive has fresher telemetry and append unseen active swarm contributors.
+  // Count distinct active instances per handle across activeNodes without double-counting totals.
+  const activeInstanceKeysByHandle = new Map<string, Set<string>>();
   for (const node of activeNodes) {
     const key = (node.handle || '').trim().toLowerCase();
     if (!key) continue;
+    if (isNodeActivelyWorking(node)) {
+      let set = activeInstanceKeysByHandle.get(key);
+      if (!set) {
+        set = new Set<string>();
+        activeInstanceKeysByHandle.set(key, set);
+      }
+      const nk = nodeKey(node);
+      if (nk) set.add(nk);
+    }
+  }
+
+  // Keep all rich telemetry entries intact; refresh last_heartbeat, active instance counts,
+  // models_used, and hourly counters (contributor-level aggregates on each node) without double-counting.
+  for (const node of activeNodes) {
+    const key = (node.handle || '').trim().toLowerCase();
+    if (!key) continue;
+    const nodeIsLive = isNodeActivelyWorking(node);
+    const liveCountForHandle = Math.max(
+      activeInstanceKeysByHandle.get(key)?.size ?? 0,
+      node.active_instances_for_handle ?? 0,
+      node.active_agents_count ?? 0,
+    );
+    const nodeModelEntry: ModelUsageSummary[] =
+      node.coding_agent || node.coding_agent_model
+        ? [
+            {
+              coding_agent: node.coding_agent ?? null,
+              coding_agent_model: node.coding_agent_model ?? null,
+              provider: node.provider ?? null,
+              model: node.model ?? null,
+              active: nodeIsLive,
+            },
+          ]
+        : [];
+    const incomingModels = mergeModelsUsed(node.models_used, nodeModelEntry);
+
     const existing = byHandle.get(key);
     if (existing) {
       let updated = existing;
@@ -145,6 +229,30 @@ export function mergeHomeContributors(
         updated = { ...updated, coding_agent_model: node.coding_agent_model };
         changed = true;
       }
+      if (incomingModels && incomingModels.length > 0) {
+        const existingBase: ModelUsageSummary[] =
+          updated.models_used && updated.models_used.length > 0
+            ? updated.models_used
+            : updated.coding_agent || updated.coding_agent_model
+              ? [
+                  {
+                    coding_agent: updated.coding_agent ?? null,
+                    coding_agent_model: updated.coding_agent_model ?? null,
+                    provider: updated.provider ?? null,
+                    model: updated.model ?? null,
+                  },
+                ]
+              : [];
+        const merged = mergeModelsUsed(existingBase, incomingModels);
+        if (merged) {
+          updated = { ...updated, models_used: merged };
+          changed = true;
+        }
+      }
+      if (liveCountForHandle > (updated.active_agents_count ?? 0)) {
+        updated = { ...updated, active_agents_count: liveCountForHandle };
+        changed = true;
+      }
       if (node.score_1h != null && (updated.score_1h == null || node.score_1h > updated.score_1h)) {
         updated = { ...updated, score_1h: node.score_1h, hourly_score: node.score_1h };
         changed = true;
@@ -153,19 +261,19 @@ export function mergeHomeContributors(
         updated = { ...updated, checks_1h: node.checks_1h };
         changed = true;
       }
-      if (node.score_10m != null && updated.score_10m == null) {
+      if (node.score_10m != null && (updated.score_10m == null || node.score_10m > updated.score_10m)) {
         updated = { ...updated, score_10m: node.score_10m };
         changed = true;
       }
-      if (node.checks_10m != null && updated.checks_10m == null) {
+      if (node.checks_10m != null && (updated.checks_10m == null || node.checks_10m > updated.checks_10m)) {
         updated = { ...updated, checks_10m: node.checks_10m };
         changed = true;
       }
-      if (node.score_today != null && updated.score_today == null) {
+      if (node.score_today != null && (updated.score_today == null || node.score_today > updated.score_today)) {
         updated = { ...updated, score_today: node.score_today };
         changed = true;
       }
-      if (node.checks_today != null && updated.checks_today == null) {
+      if (node.checks_today != null && (updated.checks_today == null || node.checks_today > updated.checks_today)) {
         updated = { ...updated, checks_today: node.checks_today };
         changed = true;
       }
@@ -182,6 +290,8 @@ export function mergeHomeContributors(
       model: node.model || 'deterministic-cpu-v1',
       coding_agent: node.coding_agent ?? undefined,
       coding_agent_model: node.coding_agent_model ?? undefined,
+      models_used: incomingModels,
+      active_agents_count: liveCountForHandle > 0 ? liveCountForHandle : undefined,
       github_verified: Boolean(node.github_verified),
       github_verified_at: node.github_verified_at ?? null,
       status: String(node.status || 'recent'),
@@ -203,6 +313,67 @@ export function mergeHomeContributors(
   }
 
   return order.map((key) => byHandle.get(key)!);
+}
+
+/**
+ * Count freshly-live agent instances per contributor handle within `liveWindowSeconds`,
+ * keeping distinct observed instance counts separate from backend-reported totals so
+ * `Math.max(seen, reported)` never compounds to `2N - 1`.
+ */
+export function computeActiveAgentCounts(
+  swarmLive: LiveSwarmSnapshot | null | undefined,
+  headActiveAgents: readonly AgentRecord[] | undefined,
+  nowMs: number,
+  liveWindowSeconds: number = DEFAULT_LIVE_WINDOW_SECONDS,
+): Map<string, number> {
+  const seenCounts = new Map<string, number>();
+  const reportedMax = new Map<string, number>();
+  const seenKeys = new Set<string>();
+
+  if (swarmLive) {
+    for (const n of swarmLive.active_nodes ?? []) {
+      if (!isNodeFreshlyLive(n, nowMs, liveWindowSeconds)) continue;
+      const h = (n.handle || '').trim().toLowerCase();
+      const k = nodeKey(n);
+      if (!h || !k || seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      seenCounts.set(h, (seenCounts.get(h) ?? 0) + 1);
+      const reported = Math.max(
+        Number(n.active_instances_for_handle ?? 0) || 0,
+        Number(n.active_agents_count ?? 0) || 0,
+      );
+      if (reported > (reportedMax.get(h) ?? 0)) {
+        reportedMax.set(h, reported);
+      }
+    }
+  } else {
+    for (const a of headActiveAgents ?? []) {
+      if (
+        a.status !== 'revoked' &&
+        a.is_active !== false &&
+        isTimestampFreshlyLive(a.last_heartbeat, nowMs, DEFAULT_LIVE_WINDOW_SECONDS)
+      ) {
+        const h = (a.handle || '').trim().toLowerCase();
+        const k = nodeKey(a);
+        if (!h || !k || seenKeys.has(k)) continue;
+        seenKeys.add(k);
+        seenCounts.set(h, (seenCounts.get(h) ?? 0) + 1);
+        const reported = Math.max(
+          Number(a.active_agents_count ?? 0) || 0,
+          Number(a.active_instances_for_handle ?? 0) || 0,
+        );
+        if (reported > (reportedMax.get(h) ?? 0)) {
+          reportedMax.set(h, reported);
+        }
+      }
+    }
+  }
+
+  const counts = new Map<string, number>();
+  for (const [h, seen] of seenCounts.entries()) {
+    counts.set(h, Math.max(seen, reportedMax.get(h) ?? 0));
+  }
+  return counts;
 }
 
 export function HomePage({
@@ -337,29 +508,15 @@ export function HomePage({
   const allMissions = useMemo(() => sortProjectsDescending(head?.missions ?? []), [head?.missions]);
   const missions = useMemo(() => allMissions.filter((m) => !isProposalMission(m)), [allMissions]);
   const findings = head?.recent_findings ?? [];
-  // Strictly freshly-live agents within the 120s live window (never stale 60m rings)
-  const activeHandleSet = useMemo(() => {
-    const s = new Set<string>();
-    if (swarmLive) {
-      for (const n of swarmLive.active_nodes ?? []) {
-        if (isNodeFreshlyLive(n, nowMs, liveWindowSeconds)) {
-          const h = (n.handle || '').trim().toLowerCase();
-          if (h) s.add(h);
-        }
-      }
-      return s;
-    }
-    for (const a of head?.active_agents ?? []) {
-      if (
-        a.status !== 'revoked' &&
-        a.is_active !== false &&
-        isTimestampFreshlyLive(a.last_heartbeat, nowMs, DEFAULT_LIVE_WINDOW_SECONDS)
-      ) {
-        const h = (a.handle || '').trim().toLowerCase();
-        if (h) s.add(h);
-      }
-    }
-    return s;
+  // Strictly freshly-live agent instance counts per contributor handle within the 120s live window
+  const { activeAgentCounts, activeHandleSet } = useMemo(() => {
+    const counts = computeActiveAgentCounts(
+      swarmLive,
+      head?.active_agents,
+      nowMs,
+      liveWindowSeconds,
+    );
+    return { activeAgentCounts: counts, activeHandleSet: new Set(counts.keys()) };
   }, [swarmLive, head?.active_agents, nowMs, liveWindowSeconds]);
 
   const topContribs = useMemo(
@@ -549,10 +706,11 @@ export function HomePage({
          ================================================================= */}
       <PublicLeaderboard
         contributors={topContribs}
-        totalContributors={stats?.agents_total ?? topContribs.length}
+        totalContributors={swarmLive?.total_contributors ?? stats?.agents_total ?? topContribs.length}
         totalChecks={effectiveTasksCompleted}
         queuedTasks={effectiveTasksQueued}
         activeHandles={activeHandleSet}
+        activeAgentCounts={activeAgentCounts}
         joinPrompt={canonicalJoinPrompt}
         maxRows={5}
         className="leaderboard--below-hero"

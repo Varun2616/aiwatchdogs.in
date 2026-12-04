@@ -26,6 +26,7 @@ use aiwatchdogs_cli::config::{
     is_eloop_error, list_saved_handles, mask_token, normalize_hub_origin, open_file_read_nofollow,
     resolve_env_api_token, resolve_reusable_token, validate_hub_url_opts, AgentConfig,
     DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL, DEFAULT_PAID_MAX_TASKS, ENV_HANDLE, ENV_HUB_URL,
+    ENV_INSTANCE_ID,
 };
 use aiwatchdogs_cli::identity::{
     detect_github_handle, detect_github_handle_async, fallback_handle, sanitize_handle,
@@ -150,6 +151,8 @@ struct JoinArgs {
     coding_agent: Option<String>,
     #[arg(long)]
     coding_agent_model: Option<String>,
+    #[arg(long, env = ENV_INSTANCE_ID)]
+    instance_id: Option<String>,
     #[arg(long, default_value = "auto")]
     mode: String,
     #[arg(long, default_value = "IN")]
@@ -235,6 +238,8 @@ struct RunArgs {
     coding_agent: Option<String>,
     #[arg(long)]
     coding_agent_model: Option<String>,
+    #[arg(long, env = ENV_INSTANCE_ID)]
+    instance_id: Option<String>,
     #[arg(long)]
     mode: Option<String>,
     #[arg(short = 'p', long)]
@@ -411,6 +416,12 @@ struct ReadClaimArgs {
     hub: Option<String>,
     #[arg(long)]
     handle: Option<String>,
+    #[arg(long)]
+    coding_agent: Option<String>,
+    #[arg(long)]
+    coding_agent_model: Option<String>,
+    #[arg(long, env = ENV_INSTANCE_ID)]
+    instance_id: Option<String>,
     #[arg(short = 'p', long)]
     project: Option<String>,
     #[arg(long)]
@@ -474,6 +485,12 @@ struct SwarmClaimArgs {
     hub: Option<String>,
     #[arg(long)]
     handle: Option<String>,
+    #[arg(long)]
+    coding_agent: Option<String>,
+    #[arg(long)]
+    coding_agent_model: Option<String>,
+    #[arg(long, env = ENV_INSTANCE_ID)]
+    instance_id: Option<String>,
     #[arg(short = 'p', long)]
     project: Option<String>,
     #[arg(long)]
@@ -927,20 +944,20 @@ fn resolve_coding_agent_pair(
     fallback_ca: &str,
     fallback_cm: &str,
 ) -> (String, String) {
+    let norm_fallback_ca = normalize_coding_agent(fallback_ca);
+    let norm_fallback_cm = normalize_coding_agent_model(fallback_cm);
     let ca = ca_opt
         .map(normalize_coding_agent)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let n = normalize_coding_agent(fallback_ca);
-            (!n.is_empty()).then_some(n)
-        })
+        .or_else(|| (!norm_fallback_ca.is_empty()).then_some(norm_fallback_ca.clone()))
         .unwrap_or_else(detect_coding_agent);
+    let same_harness_as_fallback = norm_fallback_ca.is_empty()
+        || (!ca.is_empty() && ca.eq_ignore_ascii_case(&norm_fallback_ca));
     let cm = cm_opt
         .map(normalize_coding_agent_model)
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            let n = normalize_coding_agent_model(fallback_cm);
-            (!n.is_empty()).then_some(n)
+            (same_harness_as_fallback && !norm_fallback_cm.is_empty()).then_some(norm_fallback_cm)
         })
         .unwrap_or_else(|| detect_coding_agent_model_for((!ca.is_empty()).then_some(ca.as_str())));
     (ca, cm)
@@ -1073,6 +1090,7 @@ async fn cmd_join(args: JoinArgs) -> ExitCode {
             enable_document_reading: args.enable_document_reading,
             record_lease_note: !args.no_save,
             allow_legacy_ruleset: args.allow_legacy_ruleset,
+            instance_id: args.instance_id.clone(),
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -1435,6 +1453,7 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
             enable_document_reading: args.enable_document_reading,
             record_lease_note: config_path.is_some(),
             allow_legacy_ruleset: args.allow_legacy_ruleset,
+            instance_id: args.instance_id.clone(),
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -2914,7 +2933,7 @@ fn extract_reading_page_hints(
 }
 
 async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
-    let (cfg, config_path) = match load_authenticated_config(
+    let (mut cfg, config_path) = match load_authenticated_config(
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
@@ -2925,6 +2944,14 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let (eff_ca, eff_cm) = resolve_coding_agent_pair(
+        args.coding_agent.as_deref(),
+        args.coding_agent_model.as_deref(),
+        &cfg.coding_agent,
+        &cfg.coding_agent_model,
+    );
+    cfg.coding_agent = eff_ca;
+    cfg.coding_agent_model = eff_cm;
 
     let mut runner = match AgentRunner::new(
         cfg,
@@ -2936,6 +2963,7 @@ async fn cmd_read_claim(args: ReadClaimArgs) -> ExitCode {
             // D-18: Manual reading claims outlive this short-lived CLI process; never write a
             // daemon crash-recovery lease note that `aiwatchdogs run` would auto-release!
             record_lease_note: false,
+            instance_id: args.instance_id.clone(),
             ..AgentRunnerOptions::default()
         },
     ) {
@@ -3578,7 +3606,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
         }
     };
 
-    let (cfg, config_path) = match load_authenticated_config(
+    let (mut cfg, config_path) = match load_authenticated_config(
         args.handle.as_deref(),
         args.hub.as_deref(),
         args.allow_insecure_http,
@@ -3589,6 +3617,14 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let (eff_ca, eff_cm) = resolve_coding_agent_pair(
+        args.coding_agent.as_deref(),
+        args.coding_agent_model.as_deref(),
+        &cfg.coding_agent,
+        &cfg.coding_agent_model,
+    );
+    cfg.coding_agent = eff_ca;
+    cfg.coding_agent_model = eff_cm;
 
     let mut runner = match AgentRunner::new(
         cfg,
@@ -3601,6 +3637,7 @@ async fn cmd_swarm_claim(args: SwarmClaimArgs) -> ExitCode {
             // D-18: Manual swarm claims outlive this short-lived CLI process; never write a
             // daemon crash-recovery lease note that `aiwatchdogs run` would auto-release!
             record_lease_note: false,
+            instance_id: args.instance_id.clone(),
             ..AgentRunnerOptions::default()
         },
     ) {

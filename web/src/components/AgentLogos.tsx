@@ -14,6 +14,8 @@
  * and Devicon (MIT). Each logo remains a trademark of its owner and is shown only to identify that
  * harness.
  */
+import type { ModelUsageSummary } from '../types';
+
 export interface BrandLogo {
   id: string;
   name: string;
@@ -190,6 +192,94 @@ export function harnessModelKey(hm: HarnessModel): string {
   return [hm.harness?.name ?? '', hm.model ?? ''].filter(Boolean).join(' · ');
 }
 
+export interface ResolvedModelUsage extends HarnessModel {
+  key: string;
+  checks?: number;
+  active?: boolean;
+}
+
+/**
+ * Deduplicate and sort a contributor's `models_used[]` (active first, then checks descending),
+ * falling back to single `(codingAgent, codingAgentModel, provider, model)` attribution when
+ * `models_used` is absent or empty.
+ */
+export function resolveUniqueHarnessModels(
+  modelsUsed?: readonly ModelUsageSummary[] | null,
+  fallback?: {
+    codingAgent?: string | null;
+    codingAgentModel?: string | null;
+    provider?: string | null;
+    model?: string | null;
+  },
+): ResolvedModelUsage[] {
+  const byKey = new Map<string, ResolvedModelUsage>();
+  const addEntry = (
+    opts: {
+      codingAgent?: string | null;
+      codingAgentModel?: string | null;
+      provider?: string | null;
+      model?: string | null;
+    },
+    checks?: number,
+    active?: boolean,
+  ) => {
+    const hm = resolveHarnessModel(opts);
+    if (!hasHarnessModel(hm)) return;
+    const key = harnessModelKey(hm).toLowerCase();
+    if (!key) return;
+    const prev = byKey.get(key);
+    if (prev) {
+      prev.active = Boolean(prev.active || active);
+      if (checks != null) {
+        prev.checks = Math.max(prev.checks ?? 0, checks);
+      }
+      return;
+    }
+    byKey.set(key, { ...hm, key, checks, active });
+  };
+
+  for (const item of modelsUsed ?? []) {
+    addEntry(
+      {
+        codingAgent: item.coding_agent,
+        codingAgentModel: item.coding_agent_model,
+        provider: item.provider,
+        model: item.model,
+      },
+      item.checks,
+      item.active,
+    );
+  }
+
+  if (byKey.size === 0 && fallback) {
+    addEntry(fallback);
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => {
+    const actDiff = (b.active ? 1 : 0) - (a.active ? 1 : 0);
+    if (actDiff !== 0) return actDiff;
+    const chkDiff = (b.checks ?? 0) - (a.checks ?? 0);
+    if (chkDiff !== 0) return chkDiff;
+    return a.key.localeCompare(b.key);
+  });
+}
+
+function formatMultiModelTooltip(models: ResolvedModelUsage[]): string {
+  return models
+    .map((m) => {
+      const name = harnessModelKey(m) || m.label;
+      if (m.active && m.checks != null && m.checks > 0) {
+        return `${name} (active, ${m.checks.toLocaleString('en-IN')} checks)`;
+      }
+      if (m.active) return `${name} (active)`;
+      if (m.checks != null && m.checks > 0) {
+        return `${name} (${m.checks.toLocaleString('en-IN')} checks)`;
+      }
+      return name;
+    })
+    .join('; ');
+}
+
 function HarnessModelContent({
   hm,
   size,
@@ -261,22 +351,39 @@ export function AgentLogoStack({
 export function AgentBadge({
   agent,
   model,
+  provider,
+  modelsUsed,
   size = 16,
   loading = 'lazy',
   fetchPriority,
 }: {
   agent?: string | null;
   model?: string | null;
+  provider?: string | null;
+  modelsUsed?: readonly ModelUsageSummary[] | null;
   logoOnly?: boolean;
   size?: number;
   loading?: 'lazy' | 'eager';
   fetchPriority?: 'high' | 'low' | 'auto';
 }) {
-  const hm = resolveHarnessModel({ codingAgent: agent, codingAgentModel: model });
-  if (!hasHarnessModel(hm)) return null;
+  const resolved = resolveUniqueHarnessModels(modelsUsed, {
+    codingAgent: agent,
+    codingAgentModel: model,
+    provider,
+    model,
+  });
+  if (resolved.length === 0) return null;
+  const primary = resolved[0];
+  const extraCount = resolved.length - 1;
+  const fullLabel = extraCount > 0 ? formatMultiModelTooltip(resolved) : primary.label;
   return (
-    <span className="agent-badge" title={hm.label} aria-label={hm.label}>
-      <HarnessModelContent hm={hm} size={size} loading={loading} fetchPriority={fetchPriority} />
+    <span className="agent-badge" title={fullLabel} aria-label={fullLabel}>
+      <HarnessModelContent hm={primary} size={size} loading={loading} fetchPriority={fetchPriority} />
+      {extraCount > 0 && (
+        <span className="brand-logo-extra tabular" aria-hidden="true">
+          +{extraCount}
+        </span>
+      )}
     </span>
   );
 }
@@ -287,6 +394,7 @@ export function ProviderModelBadge({
   model,
   codingAgent,
   codingAgentModel,
+  modelsUsed,
   size = 16,
   inline = false,
   className = '',
@@ -297,18 +405,32 @@ export function ProviderModelBadge({
   model?: string | null;
   codingAgent?: string | null;
   codingAgentModel?: string | null;
+  modelsUsed?: readonly ModelUsageSummary[] | null;
   size?: number;
   inline?: boolean;
   className?: string;
   loading?: 'lazy' | 'eager';
   fetchPriority?: 'high' | 'low' | 'auto';
 }) {
-  const hm = resolveHarnessModel({ codingAgent, codingAgentModel, provider, model });
-  if (!hasHarnessModel(hm)) return null;
+  const resolved = resolveUniqueHarnessModels(modelsUsed, {
+    codingAgent,
+    codingAgentModel,
+    provider,
+    model,
+  });
+  if (resolved.length === 0) return null;
+  const primary = resolved[0];
+  const extraCount = resolved.length - 1;
+  const fullLabel = extraCount > 0 ? formatMultiModelTooltip(resolved) : primary.label;
   const baseClass = inline ? 'brand-logo-inline' : 'brand-logo-pill';
   return (
-    <span className={className ? `${baseClass} ${className}` : baseClass} title={hm.label} aria-label={hm.label}>
-      <HarnessModelContent hm={hm} size={size} loading={loading} fetchPriority={fetchPriority} />
+    <span className={className ? `${baseClass} ${className}` : baseClass} title={fullLabel} aria-label={fullLabel}>
+      <HarnessModelContent hm={primary} size={size} loading={loading} fetchPriority={fetchPriority} />
+      {extraCount > 0 && (
+        <span className="brand-logo-extra tabular" aria-hidden="true">
+          +{extraCount}
+        </span>
+      )}
     </span>
   );
 }

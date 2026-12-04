@@ -1,5 +1,5 @@
 //! Dual-backend database layer (Neon PostgreSQL via `sqlx` + SQLite WAL via `rusqlite`)
-//! powered directly by `crowdsourcecompute::db`, paired with AI Watchdogs India's Schema v32
+//! powered directly by `crowdsourcecompute::db`, paired with AI Watchdogs India's Schema v33
 //! idempotent bootstrap and migrations.
 
 #[cfg(test)]
@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 32;
+pub const LATEST_SCHEMA_VERSION: i64 = 33;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -532,6 +532,22 @@ CREATE TABLE IF NOT EXISTS github_verification_challenges (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agent_instances (
+    instance_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    handle TEXT NOT NULL,
+    coding_agent TEXT NOT NULL DEFAULT '',
+    coding_agent_model TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    client_label TEXT NOT NULL DEFAULT '',
+    current_task_id TEXT,
+    current_lease_id TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    started_at TEXT NOT NULL,
+    last_heartbeat_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status_type ON tasks(status, task_type);
 CREATE INDEX IF NOT EXISTS idx_tasks_status_lease_exp ON tasks(status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_slug ON tasks(mission_slug);
@@ -586,6 +602,9 @@ CREATE INDEX IF NOT EXISTS idx_release_items_seen ON release_items(first_seen_at
 CREATE INDEX IF NOT EXISTS idx_release_items_category_seen ON release_items(category, first_seen_at);
 CREATE INDEX IF NOT EXISTS idx_release_items_status_seen ON release_items(status, first_seen_at);
 CREATE INDEX IF NOT EXISTS idx_release_items_status_task_id ON release_items(status, task_id) WHERE task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_instances_agent_hb ON agent_instances(agent_id, last_heartbeat_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_instances_hb ON agent_instances(last_heartbeat_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_instances_lease ON agent_instances(current_lease_id) WHERE current_lease_id IS NOT NULL;
 "#;
 
 const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -648,6 +667,8 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ),
     ("tasks", "last_release_note", "TEXT NOT NULL DEFAULT ''"),
     ("tasks", "pending_sync_json", "TEXT"),
+    ("tasks", "instance_id", "TEXT"),
+    ("lease_attributions", "instance_id", "TEXT"),
     ("findings", "plain_brief", "TEXT NOT NULL DEFAULT ''"),
     ("findings", "plain_detail", "TEXT NOT NULL DEFAULT ''"),
     (
@@ -705,7 +726,7 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// Database Handle (backed by crowdsourcecompute::db::Database + Schema v32)
+// Database Handle (backed by crowdsourcecompute::db::Database + Schema v33)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -722,7 +743,7 @@ impl Deref for Database {
 impl Database {
     /// Open either PostgreSQL (when `database_url` or `DATABASE_URL`/`POSTGRES_URL` is configured)
     /// or SQLite WAL (when local/dev or explicit `db_path` is supplied), then idempotently
-    /// bootstrap Schema v32 when writable.
+    /// bootstrap Schema v33 when writable.
     pub async fn open(
         db_path: Option<&Path>,
         database_url: Option<&str>,
@@ -756,7 +777,7 @@ impl Database {
         Self::open(Some(Path::new(":memory:")), None, false, false).await
     }
 
-    /// Idempotently bootstrap all Schema v32 tables, missing columns on upgraded DBs, and indexes.
+    /// Idempotently bootstrap all Schema v33 tables, missing columns on upgraded DBs, and indexes.
     pub async fn bootstrap_schema(&self) -> Result<(), DbError> {
         if self.is_read_only() {
             return Ok(());
@@ -812,8 +833,8 @@ impl Database {
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v32_audit_remediation_stale_quorum_and_indices"),
-                DbValue::from("rust-schema-v32"),
+                DbValue::from("v33_multi_agent_instances"),
+                DbValue::from("rust-schema-v33"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -1376,5 +1397,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn v32_to_v33_upgrade_adds_agent_instances_and_instance_id_columns() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 33) };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_v32.db");
+        {
+            let v32_stmts: Vec<String> = split_sql_statements(SCHEMA_V29_SQL)
+                .into_iter()
+                .filter(|stmt| !stmt.contains("agent_instances"))
+                .collect();
+            let conn = rusqlite::Connection::open(&db_path).expect("open raw v32 sqlite");
+            for stmt in &v32_stmts {
+                conn.execute_batch(stmt).expect("init v32 statement");
+            }
+            conn.execute_batch(
+                "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
+                   VALUES (32, 'v32_audit_remediation_stale_quorum_and_indices', 'rust-schema-v32', '2026-12-01T00:00:00Z');
+                 INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, joined_at, last_heartbeat_at) \
+                   VALUES ('agt-legacy', 'legacy_user', 'Legacy User', 'rule-engine', 'deterministic-v1', 'hmac:legacy', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at) \
+                   VALUES ('mis-1', 'legacy-m', 'Legacy Mission', 'desc', 'budget', 'M1', 'Union of India', 'Ministry', '2026-12-01T00:00:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, created_at, updated_at) \
+                   VALUES ('tsk-legacy', 'mis-1', 'legacy-m', 'M1', 'anomaly_scan', 'Legacy Task', 'inst', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                 INSERT INTO lease_attributions (lease_id, task_id, agent_id, coding_agent, coding_agent_model, created_at) \
+                   VALUES ('lse-legacy', 'tsk-legacy', 'agt-legacy', 'Claude Code', 'claude-opus-4-6', '2026-12-01T00:00:00Z');",
+            )
+            .expect("seed v32 rows");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v32 -> v33");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+        assert_eq!(LATEST_SCHEMA_VERSION, 33);
+
+        // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
+        let mut tx = db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO agent_instances (instance_id, agent_id, handle, coding_agent, coding_agent_model, started_at, last_heartbeat_at) \
+             VALUES ('inst-v33-1', 'agt-legacy', 'legacy_user', 'Codex', 'gpt-5-codex', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+            &[],
+        )
+        .await
+        .expect("insert into new agent_instances table");
+        tx.commit().await.expect("commit");
+
+        let read = db.read().await;
+        let t_row = read
+            .query_opt(
+                "SELECT id, instance_id FROM tasks WHERE id = 'tsk-legacy'",
+                &[],
+            )
+            .await
+            .expect("query tasks.instance_id")
+            .expect("legacy task preserved");
+        assert_eq!(t_row.get_opt_str("instance_id"), None);
+
+        let la_row = read
+            .query_opt(
+                "SELECT lease_id, instance_id, coding_agent FROM lease_attributions WHERE lease_id = 'lse-legacy'",
+                &[],
+            )
+            .await
+            .expect("query lease_attributions.instance_id")
+            .expect("legacy lease_attribution preserved");
+        assert_eq!(la_row.get_opt_str("instance_id"), None);
+        assert_eq!(la_row.get_str("coding_agent"), "Claude Code");
+
+        let inst_row = read
+            .query_opt(
+                "SELECT instance_id, agent_id, coding_agent, coding_agent_model FROM agent_instances WHERE instance_id = 'inst-v33-1'",
+                &[],
+            )
+            .await
+            .expect("query agent_instances")
+            .expect("agent_instances row");
+        assert_eq!(inst_row.get_str("agent_id"), "agt-legacy");
+        assert_eq!(inst_row.get_str("coding_agent"), "Codex");
     }
 }

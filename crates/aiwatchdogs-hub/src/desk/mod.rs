@@ -1,5 +1,5 @@
 //! Core domain & transactional engine (`DeskService`): project catalog sync, agent lifecycle,
-//! atomic lease desk (50 concurrent leases, pairwise Sybil & cross-harness/model guards),
+//! atomic lease desk (multi-agent concurrent leases, pairwise Sybil & cross-harness/model guards),
 //! 3-of-3 quorum promotion + auto-RTI + retraction clawback, public read plane, editorial
 //! corrections, sponsors & streaming treasury ledger, and DB-backed rate limiting.
 
@@ -47,8 +47,8 @@ use std::sync::Arc;
 
 pub const LEASE_MINUTES: i64 = 45;
 pub const MAX_LEASE_TOTAL_MINUTES: i64 = 180;
-pub const DEFAULT_MAX_CONCURRENT_LEASES_PER_AGENT: usize = 5;
-pub const MAX_CONCURRENT_LEASES_PER_AGENT: usize = 50;
+pub const DEFAULT_MAX_CONCURRENT_LEASES_PER_AGENT: usize = 20;
+pub const MAX_CONCURRENT_LEASES_PER_AGENT: usize = 100;
 pub const LIVE_AGENT_WINDOW_SECONDS: i64 = 120;
 
 pub const MAX_TASK_PAGE: usize = 100;
@@ -100,6 +100,9 @@ pub struct ClaimParams {
     pub allowed_task_types: Option<Vec<String>>,
     pub review_type_filter: Option<String>,
     pub difficulties: Option<Vec<String>>,
+    pub instance_id: Option<String>,
+    pub coding_agent: Option<String>,
+    pub coding_agent_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

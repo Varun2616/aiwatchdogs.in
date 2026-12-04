@@ -140,7 +140,7 @@ impl DeskService {
         let expired = tx
             .query_all(
                 &format!(
-                    "SELECT id, lease_id, claimed_by_agent_id, lease_expires_at FROM tasks \
+                    "SELECT id, lease_id, claimed_by_agent_id, instance_id, lease_expires_at FROM tasks \
                      WHERE status = 'claimed' AND lease_expires_at IS NOT NULL \
                      AND REPLACE(lease_expires_at, '+00:00', 'Z') <= ? \
                      ORDER BY lease_expires_at ASC, id ASC \
@@ -159,11 +159,12 @@ impl DeskService {
             let tid = row.get_str("id");
             let lid = row.get_opt_str("lease_id");
             let aid = row.get_opt_str("claimed_by_agent_id");
+            let iid = row.get_opt_str("instance_id");
             let affected = if let Some(ref l) = lid {
                 tx.execute(
                     "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
                      lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-                     retry_count = retry_count + 1, updated_at = ? \
+                     instance_id = NULL, retry_count = retry_count + 1, updated_at = ? \
                      WHERE id = ? AND status = 'claimed' AND lease_id = ?",
                     &[DbValue::from(now), DbValue::from(tid.as_str()), DbValue::from(l.as_str())],
                 )
@@ -172,7 +173,7 @@ impl DeskService {
                 tx.execute(
                     "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
                      lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-                     retry_count = retry_count + 1, updated_at = ? \
+                     instance_id = NULL, retry_count = retry_count + 1, updated_at = ? \
                      WHERE id = ? AND status = 'claimed' AND lease_id IS NULL",
                     &[DbValue::from(now), DbValue::from(tid.as_str())],
                 )
@@ -189,6 +190,16 @@ impl DeskService {
                 )
                 .await?;
             }
+            repoint_agent_instance_on_tx(
+                tx,
+                aid.as_deref(),
+                lid.as_deref(),
+                &tid,
+                iid.as_deref(),
+                now,
+                false,
+            )
+            .await?;
             Self::apply_pending_sync_on_tx(tx, &tid, now).await?;
             if let Some(ref a) = aid {
                 Self::repoint_agent_current_task(tx, a, &tid).await?;
@@ -214,7 +225,7 @@ impl DeskService {
         let expired = tx
             .query_all(
                 &format!(
-                    "SELECT id, lease_id, lease_expires_at FROM tasks \
+                    "SELECT id, lease_id, instance_id, lease_expires_at FROM tasks \
                      WHERE claimed_by_agent_id = ? AND status = 'claimed' \
                      AND lease_expires_at IS NOT NULL \
                      AND REPLACE(lease_expires_at, '+00:00', 'Z') <= ? \
@@ -232,11 +243,12 @@ impl DeskService {
             }
             let tid = row.get_str("id");
             let lid = row.get_opt_str("lease_id");
+            let iid = row.get_opt_str("instance_id");
             let affected = if let Some(ref l) = lid {
                 tx.execute(
                     "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
                      lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-                     retry_count = retry_count + 1, updated_at = ? \
+                     instance_id = NULL, retry_count = retry_count + 1, updated_at = ? \
                      WHERE id = ? AND status = 'claimed' AND lease_id = ?",
                     &[DbValue::from(now), DbValue::from(tid.as_str()), DbValue::from(l.as_str())],
                 )
@@ -245,7 +257,7 @@ impl DeskService {
                 tx.execute(
                     "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
                      lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-                     retry_count = retry_count + 1, updated_at = ? \
+                     instance_id = NULL, retry_count = retry_count + 1, updated_at = ? \
                      WHERE id = ? AND status = 'claimed' AND lease_id IS NULL",
                     &[DbValue::from(now), DbValue::from(tid.as_str())],
                 )
@@ -262,6 +274,16 @@ impl DeskService {
                 )
                 .await?;
             }
+            repoint_agent_instance_on_tx(
+                tx,
+                Some(agent_id),
+                lid.as_deref(),
+                &tid,
+                iid.as_deref(),
+                now,
+                false,
+            )
+            .await?;
             Self::apply_pending_sync_on_tx(tx, &tid, now).await?;
             Self::repoint_agent_current_task(tx, agent_id, &tid).await?;
         }
@@ -472,17 +494,63 @@ impl DeskService {
             _ => vec!["peer_verify", "primary"],
         };
         let require_gh_quorum = require_github_verified_quorum();
-        let caller_identity = caller.as_ref().map(|agent| ParticipantIdentity {
-            source_label: "candidate".into(),
-            handle: agent.get_str("handle"),
-            coding_agent: agent.get_str("coding_agent"),
-            coding_agent_model: agent.get_str("coding_agent_model"),
-            github_verified: agent.get_bool("github_verified"),
-            github_user_id: agent.get_str("github_user_id"),
-            registered_ip_hash: agent.get_str("registered_ip_hash"),
-        });
-
         let read = self.db.read().await;
+        let caller_identity = if let Some(ref agent) = caller {
+            let aid = agent.get_str("id");
+            let req_iid = sanitize_instance_id(params.instance_id.as_deref());
+            let matched_inst = if let Some(ref iid) = req_iid {
+                let scoped_iid: String = format!("{aid}::{iid}").chars().take(128).collect();
+                read.query_opt(
+                    "SELECT coding_agent, coding_agent_model FROM agent_instances \
+                     WHERE agent_id = ? AND (instance_id = ? OR instance_id = ?) LIMIT 1",
+                    &[
+                        DbValue::from(aid.as_str()),
+                        DbValue::from(iid.as_str()),
+                        DbValue::from(scoped_iid.as_str()),
+                    ],
+                )
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            let eff_ca = params
+                .coding_agent
+                .as_deref()
+                .map(normalize_coding_agent)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    matched_inst
+                        .as_ref()
+                        .map(|r| r.get_str("coding_agent"))
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| agent.get_str("coding_agent"));
+            let eff_cam = params
+                .coding_agent_model
+                .as_deref()
+                .map(normalize_coding_agent_model)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    matched_inst
+                        .as_ref()
+                        .map(|r| r.get_str("coding_agent_model"))
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| agent.get_str("coding_agent_model"));
+            Some(ParticipantIdentity {
+                source_label: "candidate".into(),
+                handle: agent.get_str("handle"),
+                coding_agent: eff_ca,
+                coding_agent_model: eff_cam,
+                github_verified: agent.get_bool("github_verified"),
+                github_user_id: agent.get_str("github_user_id"),
+                registered_ip_hash: agent.get_str("registered_ip_hash"),
+            })
+        } else {
+            None
+        };
         let mut eligible = 0i64;
         for phase in phase_order {
             if phase == "peer_verify"
@@ -862,10 +930,12 @@ impl DeskService {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_claim_response(
         task_row: &DbRow,
         lease_id: &str,
         lease_expires_at: &str,
+        instance_id: Option<&str>,
         finding_detail: Option<Value>,
         parent_task_payload: Option<&Value>,
         verified_readings: Option<Vec<Value>>,
@@ -941,6 +1011,9 @@ impl DeskService {
         let mut resp = Map::new();
         resp.insert("lease_id".into(), json!(lease_id));
         resp.insert("lease_expires_at".into(), json!(lease_expires_at));
+        if let Some(iid) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
+            resp.insert("instance_id".into(), json!(iid));
+        }
         resp.insert("role".into(), role);
         resp.insert("task".into(), task);
         if let Some(fdet) = finding_detail {
@@ -1368,8 +1441,75 @@ impl DeskService {
             return Err(HubError::unauthorized("Agent token has been revoked."));
         }
         let handle = agent.get_str("handle");
-        let coding_agent = agent.get_str("coding_agent");
-        let coding_agent_model = agent.get_str("coding_agent_model");
+        let req_instance_id = sanitize_instance_id(params.instance_id.as_deref());
+        let matched_instance = if let Some(ref iid) = req_instance_id {
+            let scoped_iid: String = format!("{aid}::{iid}").chars().take(128).collect();
+            tx.query_opt(
+                "SELECT instance_id, coding_agent, coding_agent_model, provider, model \
+                 FROM agent_instances \
+                 WHERE agent_id = ? AND (instance_id = ? OR instance_id = ?) LIMIT 1",
+                &[
+                    DbValue::from(aid.as_str()),
+                    DbValue::from(iid.as_str()),
+                    DbValue::from(scoped_iid.as_str()),
+                ],
+            )
+            .await?
+        } else {
+            None
+        };
+
+        let explicit_ca = match params
+            .coding_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let norm = normalize_coding_agent(raw);
+                if norm.is_empty() {
+                    return Err(HubError::unprocessable(
+                        "coding_agent must be a real coding-agent harness, not a placeholder.",
+                    ));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
+        let explicit_cam = match params
+            .coding_agent_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let norm = normalize_coding_agent_model(raw);
+                if norm.is_empty() {
+                    return Err(HubError::unprocessable(
+                        "coding_agent_model must be a real model identifier, not a placeholder.",
+                    ));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
+
+        let coding_agent = explicit_ca
+            .or_else(|| {
+                matched_instance
+                    .as_ref()
+                    .map(|r| r.get_str("coding_agent"))
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| agent.get_str("coding_agent"));
+        let coding_agent_model = explicit_cam
+            .or_else(|| {
+                matched_instance
+                    .as_ref()
+                    .map(|r| r.get_str("coding_agent_model"))
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| agent.get_str("coding_agent_model"));
         let candidate_id = ParticipantIdentity {
             source_label: "candidate".into(),
             handle: handle.clone(),
@@ -1406,11 +1546,13 @@ impl DeskService {
                 };
                 let verified_readings =
                     Self::fetch_verified_readings_for_task_on_tx(&mut tx, &existing_lease, fdet.as_ref()).await?;
+                let existing_iid = existing_lease.get_opt_str("instance_id");
                 tx.commit().await?;
                 return Ok(Some(Self::build_claim_response(
                     &existing_lease,
                     &lid,
                     &exp,
+                    existing_iid.as_deref(),
                     fdet,
                     parent_payload.as_ref(),
                     verified_readings,
@@ -1787,20 +1929,106 @@ impl DeskService {
             )));
         }
 
-        // Snapshot (coding_agent, coding_agent_model) into lease_attributions
+        // Bind per-worker instance slot (explicit `instance_id` or non-busy fallback slot)
+        let inst_provider = matched_instance
+            .as_ref()
+            .map(|r| r.get_str("provider"))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| agent.get_str("provider"));
+        let inst_model = matched_instance
+            .as_ref()
+            .map(|r| r.get_str("model"))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| agent.get_str("model"));
+
+        let bound_instance_id: Option<String> = if let Some(ref iid) = req_instance_id {
+            let saved = upsert_agent_instance_on_tx(
+                &mut tx,
+                iid,
+                &aid,
+                &handle,
+                &coding_agent,
+                &coding_agent_model,
+                &inst_provider,
+                &inst_model,
+                "",
+                Some(&tid),
+                Some(&lease_id),
+                true,
+                &now,
+            )
+            .await?;
+            Some(saved)
+        } else {
+            let fallback_iid =
+                synthesize_fallback_instance_id(&aid, &coding_agent, &coding_agent_model);
+            let fallback_busy = tx
+                .query_opt(
+                    "SELECT ai.current_lease_id FROM agent_instances ai \
+                     JOIN tasks t ON t.lease_id = ai.current_lease_id \
+                     WHERE ai.instance_id = ? AND ai.agent_id = ? AND t.status = 'claimed' \
+                     AND (t.lease_expires_at IS NULL OR REPLACE(t.lease_expires_at, '+00:00', 'Z') > ?) \
+                     LIMIT 1",
+                    &[
+                        DbValue::from(fallback_iid.as_str()),
+                        DbValue::from(aid.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await?
+                .is_some();
+            if fallback_busy {
+                // Legacy client holding multiple concurrent leases without `instance_id`:
+                // leave the first slot intact; live views synthesize a distinct `lease-<id>` slot.
+                None
+            } else {
+                let saved = upsert_agent_instance_on_tx(
+                    &mut tx,
+                    &fallback_iid,
+                    &aid,
+                    &handle,
+                    &coding_agent,
+                    &coding_agent_model,
+                    &inst_provider,
+                    &inst_model,
+                    "",
+                    Some(&tid),
+                    Some(&lease_id),
+                    true,
+                    &now,
+                )
+                .await?;
+                Some(saved)
+            }
+        };
+
+        if let Some(ref bi) = bound_instance_id {
+            tx.execute(
+                "UPDATE tasks SET instance_id = ? WHERE id = ? AND lease_id = ?",
+                &[
+                    DbValue::from(bi.as_str()),
+                    DbValue::from(tid.as_str()),
+                    DbValue::from(lease_id.as_str()),
+                ],
+            )
+            .await?;
+        }
+
+        // Snapshot (coding_agent, coding_agent_model, instance_id) immutably into lease_attributions
         tx.execute(
-            "INSERT INTO lease_attributions (lease_id, task_id, agent_id, coding_agent, coding_agent_model, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?) \
+            "INSERT INTO lease_attributions (lease_id, task_id, agent_id, coding_agent, coding_agent_model, instance_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(lease_id) DO UPDATE SET \
                task_id = excluded.task_id, agent_id = excluded.agent_id, \
                coding_agent = excluded.coding_agent, coding_agent_model = excluded.coding_agent_model, \
-               created_at = excluded.created_at",
+               instance_id = excluded.instance_id, created_at = excluded.created_at",
             &[
                 DbValue::from(lease_id.as_str()),
                 DbValue::from(tid.as_str()),
                 DbValue::from(aid.as_str()),
                 DbValue::from(coding_agent.as_str()),
                 DbValue::from(coding_agent_model.as_str()),
+                DbValue::from(bound_instance_id.as_deref()),
                 DbValue::from(now.as_str()),
             ],
         )
@@ -1832,6 +2060,9 @@ impl DeskService {
         let mut envelopes = Vec::new();
         let mut ev_map = Map::new();
         ev_map.insert("agent_handle".into(), json!(handle));
+        if let Some(ref bi) = bound_instance_id {
+            ev_map.insert("instance_id".into(), json!(bi));
+        }
         ev_map.insert("task_id".into(), json!(tid));
         ev_map.insert(
             "mission_slug".into(),
@@ -1861,6 +2092,7 @@ impl DeskService {
             &task_row,
             &lease_id,
             &expires_at,
+            bound_instance_id.as_deref(),
             fdet,
             parent_payload.as_ref(),
             verified_readings,
@@ -2287,6 +2519,19 @@ impl DeskService {
         whisper_text: Option<&str>,
         progress_pct: Option<i64>,
     ) -> Result<Value, HubError> {
+        self.heartbeat_with_instance(lease_id, token, whisper_text, progress_pct, None)
+            .await
+    }
+
+    /// Instance-aware lease heartbeat extending lease TTL and refreshing the owning worker instance.
+    pub async fn heartbeat_with_instance(
+        &self,
+        lease_id: &str,
+        token: Option<&str>,
+        whisper_text: Option<&str>,
+        progress_pct: Option<i64>,
+        instance_id: Option<&str>,
+    ) -> Result<Value, HubError> {
         let agent = self
             .authenticate_agent(token, true)
             .await?
@@ -2294,6 +2539,7 @@ impl DeskService {
         let aid = agent.get_str("id");
         let handle = agent.get_str("handle");
         let clean_whisper = validate_whisper_text(whisper_text)?;
+        let req_instance_id = sanitize_instance_id(instance_id);
         let now_dt = Utc::now();
         let now = iso_utc(now_dt);
 
@@ -2387,6 +2633,53 @@ impl DeskService {
             return Err(HubError::unauthorized("Agent token has been revoked."));
         }
 
+        let eff_inst_id = req_instance_id.or_else(|| task.get_opt_str("instance_id"));
+        let saved_inst_id = if let Some(ref iid) = eff_inst_id {
+            let (la_ca, la_cam) = match tx
+                .query_opt(
+                    "SELECT coding_agent, coding_agent_model FROM lease_attributions WHERE lease_id = ? LIMIT 1",
+                    &[DbValue::from(lease_id)],
+                )
+                .await?
+            {
+                Some(la) => (la.get_str("coding_agent"), la.get_str("coding_agent_model")),
+                None => (
+                    agent.get_str("coding_agent"),
+                    agent.get_str("coding_agent_model"),
+                ),
+            };
+            let tid_str = task.get_str("id");
+            let saved = upsert_agent_instance_on_tx(
+                &mut tx,
+                iid,
+                &aid,
+                &handle,
+                &la_ca,
+                &la_cam,
+                &agent.get_str("provider"),
+                &agent.get_str("model"),
+                "",
+                Some(&tid_str),
+                Some(lease_id),
+                true,
+                &now,
+            )
+            .await?;
+            Some(saved)
+        } else {
+            tx.execute(
+                "UPDATE agent_instances SET status = 'active', last_heartbeat_at = ? \
+                 WHERE agent_id = ? AND current_lease_id = ?",
+                &[
+                    DbValue::from(now.as_str()),
+                    DbValue::from(aid.as_str()),
+                    DbValue::from(lease_id),
+                ],
+            )
+            .await?;
+            None
+        };
+
         if !clean_whisper.is_empty() {
             let wid = format!("wh-{}", rand_hex(6));
             let mslug = task.get_str("mission_slug");
@@ -2408,6 +2701,9 @@ impl DeskService {
             .await?;
             let mut ev_map = Map::new();
             ev_map.insert("agent_handle".into(), json!(handle));
+            if let Some(ref si) = saved_inst_id {
+                ev_map.insert("instance_id".into(), json!(si));
+            }
             ev_map.insert("mission_slug".into(), json!(mslug));
             ev_map.insert("message".into(), json!(clean_whisper));
             ev_map.insert("task_id".into(), json!(task.get_str("id")));
@@ -2425,13 +2721,17 @@ impl DeskService {
             self.broker.publish_envelope(env);
         }
 
-        Ok(json!({
+        let mut out = json!({
             "lease_id": lease_id,
             "task_id": task.get_str("id"),
             "status": "active",
             "lease_expires_at": next_exp_iso,
             "progress_pct": eff_pct,
-        }))
+        });
+        if let (Some(si), Some(obj)) = (saved_inst_id, out.as_object_mut()) {
+            obj.insert("instance_id".into(), json!(si));
+        }
+        Ok(out)
     }
 
     /// Release an active lease back to `queued`, applying FIFO 50-entry `excluded_handles_json`
@@ -2529,7 +2829,7 @@ impl DeskService {
             .execute(
                 "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
                  lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-                 excluded_handles_json = ?, last_release_note = ?, updated_at = ? \
+                 instance_id = NULL, excluded_handles_json = ?, last_release_note = ?, updated_at = ? \
                  WHERE id = ? AND status = 'claimed' AND lease_id = ?",
                 &[
                     DbValue::from(dumps_json(&json!(excluded))),
@@ -2548,6 +2848,17 @@ impl DeskService {
         tx.execute(
             "DELETE FROM lease_attributions WHERE lease_id = ?",
             &[DbValue::from(lease_id)],
+        )
+        .await?;
+        let task_iid = task.get_opt_str("instance_id");
+        repoint_agent_instance_on_tx(
+            &mut tx,
+            Some(aid.as_str()),
+            Some(lease_id),
+            &tid,
+            task_iid.as_deref(),
+            &now,
+            true,
         )
         .await?;
         Self::apply_pending_sync_on_tx(&mut tx, &tid, &now).await?;

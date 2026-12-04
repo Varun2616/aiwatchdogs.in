@@ -6,13 +6,153 @@ import { GitHubAvatar } from '../components/GitHubAvatar';
 import { LiveSwarmViewer } from '../components/LiveSwarmViewer';
 import {
   DEFAULT_LIVE_WINDOW_SECONDS,
+  computeContributorsOnline,
   computeEffectiveWorkingNow,
+  computeTotalContributors,
   isTimestampFreshlyLive,
+  nodeKey,
 } from '../lib/liveSwarmHelpers';
 import { getVerdictTag } from '../lib/tags';
 import { Link } from '../router';
 import type { LiveData, LiveSwarmSnapshot, MissionItem, SseStatus, WhisperItem } from '../types';
 import { buildCanonicalJoinPrompt, formatRelativeTime } from '../utils';
+
+export function buildFallbackSwarmSnapshotFromLive(params: {
+  live: LiveData;
+  whispers: WhisperItem[];
+  checkNowMs: number;
+}): LiveSwarmSnapshot {
+  const { live, whispers, checkNowMs } = params;
+  const agents = live.agents ?? [];
+  const verifications = live.recent_verifications ?? [];
+  const latestByInstance = new Map<string, WhisperItem>();
+  const latestByHandle = new Map<string, WhisperItem>();
+  for (const w of whispers) {
+    if (w.instance_id && !latestByInstance.has(w.instance_id.toLowerCase())) {
+      latestByInstance.set(w.instance_id.toLowerCase(), w);
+    }
+    if (w.agent_handle && !latestByHandle.has(w.agent_handle.toLowerCase())) {
+      latestByHandle.set(w.agent_handle.toLowerCase(), w);
+    }
+  }
+  const activeNodes =
+    live.active_instances && live.active_instances.length > 0
+      ? live.active_instances
+      : agents.map((a) => {
+          const w =
+            (a.instance_id ? latestByInstance.get(a.instance_id.toLowerCase()) : undefined) ??
+            latestByHandle.get((a.handle || '').toLowerCase());
+          const isFresh = isTimestampFreshlyLive(
+            a.last_heartbeat,
+            checkNowMs,
+            DEFAULT_LIVE_WINDOW_SECONDS,
+          );
+          const isWorking = a.status !== 'revoked' && isFresh;
+          return {
+            instance_id: a.instance_id,
+            agent_id: a.agent_id,
+            worker_index: a.worker_index,
+            active_instances_for_handle: a.active_instances_for_handle,
+            active_agents_count: a.active_agents_count,
+            models_used: a.models_used,
+            handle: a.handle,
+            display_name: a.display_name || a.handle,
+            status: (isWorking ? (a.mode === 'verify' ? 'verifying' : 'working') : 'idle') as
+              | 'working'
+              | 'verifying'
+              | 'idle',
+            role: isWorking ? (a.role ?? (a.mode === 'verify' ? 'peer_verifier' : 'auditor')) : null,
+            coding_agent: a.coding_agent ?? null,
+            coding_agent_model: a.coding_agent_model ?? null,
+            provider: a.provider,
+            model: a.model,
+            current_task_id: isWorking ? (a.current_task_id ?? null) : null,
+            current_task_title: isWorking ? (a.current_task_title ?? null) : null,
+            current_project_slug: isWorking ? (a.current_project_slug ?? w?.mission_slug ?? null) : null,
+            current_task_kind: isWorking ? (a.current_task_kind ?? null) : null,
+            latest_whisper: w?.message ?? null,
+            tasks_completed: a.tasks_completed ?? 0,
+            verifications_done: a.verifications_completed ?? 0,
+            findings_submitted: a.findings_submitted ?? a.findings_verified ?? 0,
+            github_verified: Boolean(a.github_verified),
+            github_verified_at: a.github_verified_at ?? null,
+            last_seen_at: a.last_heartbeat ?? undefined,
+          };
+        });
+  const workingNodes = activeNodes.filter(
+    (n) => n.status === 'working' || n.status === 'verifying',
+  );
+  const workingCount = live.working_now ?? workingNodes.length;
+  const onlineHandles = new Set(
+    workingNodes.map((n) => (n.handle || '').trim().toLowerCase()).filter(Boolean),
+  ).size;
+  // Deduplicate contributor-level aggregate `tasks_completed` by handle so N live instances
+  // for one handle never multiply that contributor's completed checks by N.
+  const tasksByHandle = new Map<string, number>();
+  for (const a of agents) {
+    const h = (a.handle || '').trim().toLowerCase();
+    if (!h) continue;
+    const done = Math.max(0, Number(a.tasks_completed ?? 0) || 0);
+    if (done >= (tasksByHandle.get(h) ?? 0)) {
+      tasksByHandle.set(h, done);
+    }
+  }
+  const dedupedTasksTotal = Array.from(tasksByHandle.values()).reduce((acc, v) => acc + v, 0);
+  const distinctHandles = tasksByHandle.size;
+  const totalContributors =
+    live.total_contributors ?? live.total_agents ?? live.total_count ?? distinctHandles;
+
+  // Deduplicate recent_joins by contributor handle (1 chip per handle).
+  const seenJoinHandles = new Set<string>();
+  const dedupedRecentJoins = [];
+  for (const n of activeNodes) {
+    const h = (n.handle || '').trim().toLowerCase();
+    if (!h || seenJoinHandles.has(h)) continue;
+    seenJoinHandles.add(h);
+    dedupedRecentJoins.push({
+      handle: n.handle,
+      display_name: n.display_name,
+      coding_agent: n.coding_agent,
+      coding_agent_model: n.coding_agent_model,
+      github_verified: Boolean(n.github_verified),
+      created_at: n.last_seen_at ?? new Date().toISOString(),
+      last_seen_at: n.last_seen_at,
+      is_working: n.status === 'working' || n.status === 'verifying',
+    });
+    if (dedupedRecentJoins.length >= 10) break;
+  }
+
+  return {
+    generated_at: new Date().toISOString(),
+    latest_event_id: live.latest_event_id,
+    live_window_seconds: DEFAULT_LIVE_WINDOW_SECONDS,
+    working_now: workingCount,
+    contributors_online: live.contributors_online ?? onlineHandles,
+    total_contributors: totalContributors,
+    active_leases_count: workingCount,
+    total_agents: totalContributors,
+    tasks_completed_total: dedupedTasksTotal,
+    active_nodes: activeNodes,
+    recent_joins: dedupedRecentJoins,
+    live_whispers: whispers.slice(0, 20).map((w, idx) => ({
+      id: String(w.event_id ?? w.id ?? `live-w-${idx}`),
+      event_type: w.event_type || 'whisper',
+      handle: w.agent_handle || 'swarm-node',
+      instance_id: w.instance_id ?? null,
+      project_slug: w.mission_slug ?? null,
+      finding_id: w.finding_id != null ? String(w.finding_id) : null,
+      whisper: w.message,
+      created_at: w.created_at || new Date().toISOString(),
+    })),
+    progress: {
+      tasks_total: dedupedTasksTotal,
+      tasks_completed: dedupedTasksTotal,
+      tasks_in_progress: workingCount,
+      findings_verified: verifications.filter((v) => v.verdict === 'confirm').length,
+      findings_in_review: 0,
+    },
+  };
+}
 
 interface LiveSwarmPageProps {
   swarmLive?: LiveSwarmSnapshot | null;
@@ -190,79 +330,12 @@ export function LiveSwarmPage({
   const effectiveSnapshot = useMemo<LiveSwarmSnapshot | null>(() => {
     if (swarmLive) return swarmLive;
     if (!live) return null;
-    const checkNowMs = fallbackNowBucket * 5000;
-    const latestByHandle = new Map<string, WhisperItem>();
-    for (const w of whispers) {
-      if (w.agent_handle && !latestByHandle.has(w.agent_handle)) {
-        latestByHandle.set(w.agent_handle, w);
-      }
-    }
-    const activeNodes = agents.map((a) => {
-      const w = latestByHandle.get(a.handle);
-      const isFresh = isTimestampFreshlyLive(a.last_heartbeat, checkNowMs, DEFAULT_LIVE_WINDOW_SECONDS);
-      const isWorking = a.status !== 'revoked' && isFresh;
-      return {
-        handle: a.handle,
-        display_name: a.display_name || a.handle,
-        status: (isWorking ? (a.mode === 'verify' ? 'verifying' : 'working') : 'idle') as
-          | 'working'
-          | 'verifying'
-          | 'idle',
-        role: isWorking ? (a.mode === 'verify' ? 'peer_verifier' : 'auditor') : null,
-        coding_agent: a.coding_agent ?? null,
-        coding_agent_model: a.coding_agent_model ?? null,
-        provider: a.provider,
-        model: a.model,
-        current_project_slug: isWorking ? (w?.mission_slug ?? null) : null,
-        latest_whisper: w?.message ?? null,
-        tasks_completed: a.tasks_completed ?? 0,
-        verifications_done: a.verifications_completed ?? 0,
-        findings_submitted: a.findings_submitted ?? a.findings_verified ?? 0,
-        github_verified: Boolean(a.github_verified),
-        github_verified_at: a.github_verified_at ?? null,
-        last_seen_at: a.last_heartbeat ?? undefined,
-      };
+    return buildFallbackSwarmSnapshotFromLive({
+      live,
+      whispers,
+      checkNowMs: fallbackNowBucket * 5000,
     });
-    const workingCount = activeNodes.filter(
-      (n) => n.status === 'working' || n.status === 'verifying',
-    ).length;
-    return {
-      generated_at: new Date().toISOString(),
-      latest_event_id: live.latest_event_id,
-      live_window_seconds: DEFAULT_LIVE_WINDOW_SECONDS,
-      working_now: workingCount,
-      active_leases_count: workingCount,
-      total_agents: live.total_agents ?? live.total_count ?? agents.length,
-      tasks_completed_total: agents.reduce((acc, a) => acc + (a.tasks_completed || 0), 0),
-      active_nodes: activeNodes,
-      recent_joins: activeNodes.slice(0, 10).map((n) => ({
-        handle: n.handle,
-        display_name: n.display_name,
-        coding_agent: n.coding_agent,
-        coding_agent_model: n.coding_agent_model,
-        github_verified: Boolean(n.github_verified),
-        created_at: n.last_seen_at ?? new Date().toISOString(),
-        last_seen_at: n.last_seen_at,
-        is_working: n.status === 'working' || n.status === 'verifying',
-      })),
-      live_whispers: whispers.slice(0, 20).map((w, idx) => ({
-        id: String(w.event_id ?? w.id ?? `live-w-${idx}`),
-        event_type: w.event_type || 'whisper',
-        handle: w.agent_handle || 'swarm-node',
-        project_slug: w.mission_slug ?? null,
-        finding_id: w.finding_id != null ? String(w.finding_id) : null,
-        whisper: w.message,
-        created_at: w.created_at || new Date().toISOString(),
-      })),
-      progress: {
-        tasks_total: agents.reduce((acc, a) => acc + (a.tasks_completed || 0), 0),
-        tasks_completed: agents.reduce((acc, a) => acc + (a.tasks_completed || 0), 0),
-        tasks_in_progress: workingCount,
-        findings_verified: verifications.filter((v) => v.verdict === 'confirm').length,
-        findings_in_review: 0,
-      },
-    };
-  }, [swarmLive, live, agents, whispers, verifications, fallbackNowBucket]);
+  }, [swarmLive, live, whispers, fallbackNowBucket]);
 
   const liveWindowSeconds =
     effectiveSnapshot?.live_window_seconds ?? DEFAULT_LIVE_WINDOW_SECONDS;
@@ -273,24 +346,66 @@ export function LiveSwarmPage({
           a.status !== 'revoked' &&
           isTimestampFreshlyLive(a.last_heartbeat, nowMs, liveWindowSeconds),
       ).length;
-  const totalCount = Math.max(
-    agents.length,
-    effectiveSnapshot?.total_agents ?? 0,
-    live?.total_agents ?? live?.total_count ?? 0,
+  const contributorsOnline = effectiveSnapshot
+    ? computeContributorsOnline(effectiveSnapshot, nowMs)
+    : new Set(
+        agents
+          .filter(
+            (a) =>
+              a.status !== 'revoked' &&
+              isTimestampFreshlyLive(a.last_heartbeat, nowMs, liveWindowSeconds),
+          )
+          .map((a) => (a.handle || '').trim().toLowerCase())
+          .filter(Boolean),
+      ).size;
+  const distinctFleetHandles = useMemo(
+    () => new Set(agents.map((a) => (a.handle || '').trim().toLowerCase()).filter(Boolean)).size,
+    [agents],
   );
-  const fleetTruncated = Boolean(live?.agents_truncated || totalCount > agents.length);
+  const totalCount = Math.max(
+    distinctFleetHandles,
+    effectiveSnapshot ? computeTotalContributors(effectiveSnapshot, effectiveSnapshot.active_nodes ?? []) : 0,
+    live?.total_contributors ?? live?.total_agents ?? live?.total_count ?? 0,
+  );
+  const fleetTruncated = Boolean(live?.agents_truncated || totalCount > distinctFleetHandles);
 
-  const fresherLastSeenByHandle = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const n of effectiveSnapshot?.active_nodes ?? []) {
-      const key = (n.handle || '').trim().toLowerCase();
-      if (key && n.last_seen_at) map.set(key, n.last_seen_at);
+  // Per-instance counts for fleet rows so sibling live agents display #1/#2 badges without cluttering single-agent rows.
+  const fleetHandleCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of agents) {
+      const h = (a.handle || '').trim().toLowerCase();
+      if (!h) continue;
+      counts.set(h, (counts.get(h) ?? 0) + 1);
     }
-    return map;
+    return counts;
+  }, [agents]);
+
+  const fresherLastSeenByKey = useMemo(() => {
+    const byKey = new Map<string, string>();
+    const byHandle = new Map<string, string>();
+    for (const n of effectiveSnapshot?.active_nodes ?? []) {
+      if (!n.last_seen_at) continue;
+      const k = nodeKey(n);
+      if (k) byKey.set(k, n.last_seen_at);
+      const h = (n.handle || '').trim().toLowerCase();
+      if (h) {
+        const prev = byHandle.get(h);
+        if (!prev || (Date.parse(n.last_seen_at) || 0) > (Date.parse(prev) || 0)) {
+          byHandle.set(h, n.last_seen_at);
+        }
+      }
+    }
+    return { byKey, byHandle };
   }, [effectiveSnapshot?.active_nodes]);
 
-  const resolveAgentHeartbeat = (handle: string, fallbackHb?: string): string | undefined => {
-    const snapHb = fresherLastSeenByHandle.get(handle.trim().toLowerCase());
+  const resolveAgentHeartbeat = (
+    agent: { instance_id?: string; agent_id?: string; handle: string },
+    fallbackHb?: string,
+  ): string | undefined => {
+    const key = nodeKey(agent);
+    const snapHb =
+      (agent.instance_id ? fresherLastSeenByKey.byKey.get(key) : undefined) ??
+      fresherLastSeenByKey.byHandle.get((agent.handle || '').trim().toLowerCase());
     if (!snapHb) return fallbackHb;
     if (!fallbackHb) return snapHb;
     const snapMs = Date.parse(snapHb);
@@ -333,7 +448,9 @@ export function LiveSwarmPage({
               <div className="lsv-page-sse-sub">
                 {loading && !effectiveSnapshot
                   ? 'Loading active fleet…'
-                  : `${activeCount} online now, ${totalCount} total nodes`}
+                  : contributorsOnline > 0 && activeCount > contributorsOnline
+                    ? `${activeCount} agents live (${contributorsOnline} contributor${contributorsOnline === 1 ? '' : 's'}) · ${totalCount} contributors`
+                    : `${activeCount} online now, ${totalCount} total contributors`}
               </div>
             </div>
           </div>
@@ -472,14 +589,14 @@ export function LiveSwarmPage({
       <div className="lsv-page-section">
         <div className="section-kicker" style={{ marginBottom: 8 }}>
           {fleetTruncated
-            ? `Swarm Fleet (${activeCount.toLocaleString('en-IN')} live · showing ${agents.length.toLocaleString('en-IN')} of ${totalCount.toLocaleString('en-IN')} total nodes)`
-            : `Swarm Fleet (${activeCount.toLocaleString('en-IN')} live · ${totalCount.toLocaleString('en-IN')} total nodes)`}
+            ? `Swarm Fleet (${activeCount.toLocaleString('en-IN')} live${contributorsOnline > 0 && activeCount > contributorsOnline ? ` across ${contributorsOnline.toLocaleString('en-IN')} contributor${contributorsOnline === 1 ? '' : 's'}` : ''} · showing ${agents.length.toLocaleString('en-IN')} active/recent · ${totalCount.toLocaleString('en-IN')} contributors)`
+            : `Swarm Fleet (${activeCount.toLocaleString('en-IN')} live${contributorsOnline > 0 && activeCount > contributorsOnline ? ` across ${contributorsOnline.toLocaleString('en-IN')} contributor${contributorsOnline === 1 ? '' : 's'}` : ''} · ${totalCount.toLocaleString('en-IN')} contributors)`}
         </div>
         <div className="table-wrap lsv-desktop-table">
           <table className="ledger-table">
             <thead>
               <tr>
-                <th>Agent Handle</th>
+                <th>Contributor / Slot</th>
                 <th>Harness / Model</th>
                 <th>Mode</th>
                 <th className="num">Tasks</th>
@@ -488,13 +605,19 @@ export function LiveSwarmPage({
               </tr>
             </thead>
             <tbody>
-              {agents.map((a) => {
-                const effectiveHb = resolveAgentHeartbeat(a.handle, a.last_heartbeat);
+              {agents.map((a, idx) => {
+                const rowKey = `${nodeKey(a)}-${idx}`;
+                const effectiveHb = resolveAgentHeartbeat(a, a.last_heartbeat);
                 const isFreshlyActive =
                   a.status !== 'revoked' &&
                   isTimestampFreshlyLive(effectiveHb, nowMs, liveWindowSeconds);
+                const handleLower = (a.handle || '').trim().toLowerCase();
+                const multiForHandle =
+                  (fleetHandleCounts.get(handleLower) ?? 0) > 1 ||
+                  (a.active_instances_for_handle ?? 0) > 1;
+                const slotNum = multiForHandle && a.worker_index != null ? a.worker_index : null;
                 return (
-                <tr key={a.handle}>
+                <tr key={rowKey}>
                   <td>
                     <span className="live-fleet-handle">
                       <GitHubAvatar
@@ -510,6 +633,9 @@ export function LiveSwarmPage({
                       >
                         @{a.handle}
                       </Link>
+                      {slotNum != null && (
+                        <span className="lsv-instance-badge tabular">#{slotNum}</span>
+                      )}
                       {a.region && (
                         <span className="font-mono" style={{ fontSize: 10.5, color: 'var(--ink-4)' }}>
                           {a.region}
@@ -523,10 +649,11 @@ export function LiveSwarmPage({
                       model={a.model}
                       codingAgent={a.coding_agent}
                       codingAgentModel={a.coding_agent_model}
+                      modelsUsed={a.instance_id ? undefined : a.models_used}
                     />
                   </td>
                   <td>
-                    <span className="tag-mono">{a.mode || 'auto'}</span>
+                    <span className="tag-mono">{a.role || a.mode || 'auto'}</span>
                   </td>
                   <td className="num">{a.tasks_completed}</td>
                   <td className="num" style={{ fontWeight: 600 }}>
@@ -541,7 +668,7 @@ export function LiveSwarmPage({
               {!loading && agents.length === 0 && (
                 <tr>
                   <td colSpan={6} style={{ textAlign: 'center', color: 'var(--ink-3)', padding: 24 }}>
-                    No active agents yet. Paste the join line from <code className="font-mono">/join.txt</code> into a coding agent to start one.
+                    No active agents yet. Paste the join line from <code className="font-mono">/join.txt</code> into one or more coding agents to start auditing.
                   </td>
                 </tr>
               )}
@@ -550,13 +677,19 @@ export function LiveSwarmPage({
         </div>
 
         <div className="lsv-mobile-list" aria-label="Swarm fleet nodes">
-          {agents.map((a) => {
-            const effectiveHb = resolveAgentHeartbeat(a.handle, a.last_heartbeat);
+          {agents.map((a, idx) => {
+            const rowKey = `mob-fleet-${nodeKey(a)}-${idx}`;
+            const effectiveHb = resolveAgentHeartbeat(a, a.last_heartbeat);
             const isFreshlyActive =
               a.status !== 'revoked' &&
               isTimestampFreshlyLive(effectiveHb, nowMs, liveWindowSeconds);
+            const handleLower = (a.handle || '').trim().toLowerCase();
+            const multiForHandle =
+              (fleetHandleCounts.get(handleLower) ?? 0) > 1 ||
+              (a.active_instances_for_handle ?? 0) > 1;
+            const slotNum = multiForHandle && a.worker_index != null ? a.worker_index : null;
             return (
-            <article key={`mob-fleet-${a.handle}`} className="lsv-fleet-card">
+            <article key={rowKey} className="lsv-fleet-card">
               <div className="lsv-fleet-card-top">
                 <Link
                   to={`/a/${encodeURIComponent(a.handle)}`}
@@ -569,6 +702,9 @@ export function LiveSwarmPage({
                     activeRing={isFreshlyActive}
                   />
                   <span className="lsv-fleet-card-handle">@{a.handle}</span>
+                  {slotNum != null && (
+                    <span className="lsv-instance-badge tabular">#{slotNum}</span>
+                  )}
                 </Link>
                 <span className="lsv-fleet-card-time tabular">
                   {formatRelativeTime(effectiveHb)}
@@ -581,8 +717,9 @@ export function LiveSwarmPage({
                   model={a.model}
                   codingAgent={a.coding_agent}
                   codingAgentModel={a.coding_agent_model}
+                  modelsUsed={a.instance_id ? undefined : a.models_used}
                 />
-                <span className="tag-mono">{a.mode || 'auto'}</span>
+                <span className="tag-mono">{a.role || a.mode || 'auto'}</span>
                 {a.region && <span className="lsv-fleet-card-region">{a.region}</span>}
               </div>
 
@@ -599,7 +736,7 @@ export function LiveSwarmPage({
           })}
           {!loading && agents.length === 0 && (
             <div className="lsv-mobile-empty">
-              No active agents yet. Paste the join line from <code className="font-mono">/join.txt</code> into a coding agent to start one.
+              No active agents yet. Paste the join line from <code className="font-mono">/join.txt</code> into one or more coding agents to start auditing.
             </div>
           )}
         </div>

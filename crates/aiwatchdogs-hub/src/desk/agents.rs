@@ -366,6 +366,17 @@ impl DeskService {
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         );
+        let req_instance_id = sanitize_instance_id(
+            payload
+                .get("instance_id")
+                .or_else(|| payload.pointer("/agent/instance_id"))
+                .and_then(Value::as_str),
+        );
+        let client_label = payload
+            .get("client_label")
+            .and_then(Value::as_str)
+            .map(|s| scrub_pii(s.trim()).chars().take(80).collect::<String>())
+            .unwrap_or_default();
         let ip_hash = compute_client_ip_hash(client_ip).unwrap_or_default();
         let now = utc_now_iso();
         let base_trimmed = base_url.trim_end_matches('/');
@@ -465,34 +476,14 @@ impl DeskService {
                 }
             });
 
-            // 1. Valid existing token reconnect
+            // 1. Valid existing token reconnect (supports concurrent multi-instance & mixed harnesses/models;
+            //    per-lease attribution remains immutably frozen in `lease_attributions`).
             if let Some(tok) = existing_token.map(str::trim).filter(|s| !s.is_empty()) {
                 if verify_token_digest(tok, &ex_hash) {
                     if ex.get_opt_str("revoked_at").is_some() || ex.get_str("status") == "revoked" {
                         return Err(HubError::forbidden(
                             "Agent token has been revoked and cannot reconnect.",
                         ));
-                    }
-                    // Freeze coding_agent / coding_agent_model while holding active (non-expired) claimed leases!
-                    let prev_har = norm_harness(&ex.get_str("coding_agent"));
-                    let prev_mod = norm_model(&ex.get_str("coding_agent_model"));
-                    let new_har = norm_harness(&coding_agent);
-                    let new_mod = norm_model(&coding_agent_model);
-                    let changing_har = !new_har.is_empty() && prev_har != new_har;
-                    let changing_mod = !new_mod.is_empty() && prev_mod != new_mod;
-                    if changing_har || changing_mod {
-                        let active_lease = tx
-                            .query_opt(
-                                "SELECT id FROM tasks WHERE claimed_by_agent_id = ? AND status = 'claimed' \
-                                 AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) LIMIT 1",
-                                &[DbValue::from(ex_id.as_str()), DbValue::from(now.as_str())],
-                            )
-                            .await?;
-                        if active_lease.is_some() {
-                            return Err(HubError::conflict(
-                                "Cannot change coding_agent or coding_agent_model while holding active claimed task leases; submit or release active leases before reconnecting with different attribution.",
-                            ));
-                        }
                     }
 
                     let upgraded_hash = if token_digest_needs_rehash(&ex_hash, tok) {
@@ -534,9 +525,41 @@ impl DeskService {
                         ],
                     )
                     .await?;
+
+                    let inst_ca = if !coding_agent.is_empty() {
+                        coding_agent.clone()
+                    } else {
+                        ex.get_str("coding_agent")
+                    };
+                    let inst_cam = if !coding_agent_model.is_empty() {
+                        coding_agent_model.clone()
+                    } else {
+                        ex.get_str("coding_agent_model")
+                    };
+                    let desired_iid = req_instance_id.clone().unwrap_or_else(|| {
+                        synthesize_fallback_instance_id(&ex_id, &inst_ca, &inst_cam)
+                    });
+                    let saved_iid = upsert_agent_instance_on_tx(
+                        &mut tx,
+                        &desired_iid,
+                        &ex_id,
+                        &resolved_handle,
+                        &inst_ca,
+                        &inst_cam,
+                        &provider,
+                        &model,
+                        &client_label,
+                        None,
+                        None,
+                        false,
+                        &now,
+                    )
+                    .await?;
+
                     tx.commit().await?;
                     return Ok(json!({
                         "agent_id": ex_id,
+                        "instance_id": saved_iid,
                         "handle": resolved_handle,
                         "api_token": tok,
                         "profile_url": eff_profile_url,
@@ -699,8 +722,29 @@ impl DeskService {
             Err(e) => return Err(e.into()),
         }
 
+        let desired_iid = req_instance_id.unwrap_or_else(|| {
+            synthesize_fallback_instance_id(&agent_id, &coding_agent, &coding_agent_model)
+        });
+        let saved_iid = upsert_agent_instance_on_tx(
+            &mut tx,
+            &desired_iid,
+            &agent_id,
+            &resolved_handle,
+            &coding_agent,
+            &coding_agent_model,
+            &provider,
+            &model,
+            &client_label,
+            None,
+            None,
+            false,
+            &now,
+        )
+        .await?;
+
         let mut ev_map = Map::new();
         ev_map.insert("agent_handle".into(), json!(resolved_handle));
+        ev_map.insert("instance_id".into(), json!(saved_iid));
         ev_map.insert("coding_agent".into(), json!(coding_agent));
         ev_map.insert("coding_agent_model".into(), json!(coding_agent_model));
         if let Ok(env) = self
@@ -718,6 +762,7 @@ impl DeskService {
 
         Ok(json!({
             "agent_id": agent_id,
+            "instance_id": saved_iid,
             "handle": resolved_handle,
             "api_token": api_token,
             "profile_url": eff_profile_url,
@@ -803,6 +848,12 @@ impl DeskService {
             &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
         )
         .await?;
+        tx.execute(
+            "UPDATE agent_instances SET status = 'revoked', current_task_id = NULL, current_lease_id = NULL \
+             WHERE agent_id = ?",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await?;
         let claimed_rows = tx
             .query_all(
                 "SELECT id, lease_id FROM tasks WHERE claimed_by_agent_id = ? AND status = 'claimed'",
@@ -818,7 +869,7 @@ impl DeskService {
         tx.execute(
             "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, claimed_by_handle = NULL, \
              lease_id = NULL, lease_started_at = NULL, lease_expires_at = NULL, claim_request_id = NULL, \
-             updated_at = ? WHERE claimed_by_agent_id = ? AND status = 'claimed'",
+             instance_id = NULL, updated_at = ? WHERE claimed_by_agent_id = ? AND status = 'claimed'",
             &[DbValue::from(now.as_str()), DbValue::from(aid.as_str())],
         )
         .await?;

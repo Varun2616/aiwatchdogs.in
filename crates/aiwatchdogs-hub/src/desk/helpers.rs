@@ -1,7 +1,7 @@
 use super::*;
 
-/// Effective per-agent concurrent lease ceiling (defaults to 5; overrideable via
-/// `AIWATCHDOGS_MAX_CONCURRENT_LEASES_PER_AGENT` up to the hard ceiling of 50).
+/// Effective per-agent concurrent lease ceiling (defaults to 20; overrideable via
+/// `AIWATCHDOGS_MAX_CONCURRENT_LEASES_PER_AGENT` up to the hard ceiling of 100).
 pub fn effective_max_concurrent_leases() -> usize {
     std::env::var("AIWATCHDOGS_MAX_CONCURRENT_LEASES_PER_AGENT")
         .ok()
@@ -552,4 +552,256 @@ pub(super) fn require_github_verified_quorum() -> bool {
         &require_pg,
         &env_name,
     )
+}
+
+/// Sanitize a caller-provided worker `instance_id` (ASCII printable identifier, <= 96 chars).
+pub(crate) fn sanitize_instance_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '@'))
+        .take(96)
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Deterministically synthesize a fallback worker `instance_id` for legacy clients that omit
+/// `instance_id`, partitioned by `(agent_id, coding_agent, coding_agent_model)` so mixed-model
+/// legacy clients under one contributor handle get distinct instance slots.
+pub(super) fn synthesize_fallback_instance_id(
+    agent_id: &str,
+    coding_agent: &str,
+    coding_agent_model: &str,
+) -> String {
+    let key = format!(
+        "{}|{}|{}",
+        agent_id.trim(),
+        norm_harness(coding_agent),
+        norm_model(coding_agent_model)
+    );
+    let digest = compute_sha256(key.as_bytes());
+    format!("inst-{}", &digest[..16])
+}
+
+/// Resolve a tenant-safe `instance_id` for `(agent_id, raw_instance_id)` so two distinct
+/// contributors choosing the same human label (e.g. `"worker-1"`) never collide in `agent_instances`.
+pub(super) async fn resolve_tenant_safe_instance_id(
+    tx: &mut DbTx<'_>,
+    agent_id: &str,
+    desired_id: &str,
+) -> Result<String, DbError> {
+    if let Some(existing) = tx
+        .query_opt(
+            "SELECT agent_id FROM agent_instances WHERE instance_id = ? LIMIT 1",
+            &[DbValue::from(desired_id)],
+        )
+        .await?
+    {
+        if existing.get_str("agent_id") != agent_id {
+            let scoped: String = format!("{agent_id}::{desired_id}")
+                .chars()
+                .take(128)
+                .collect();
+            return Ok(scoped);
+        }
+    }
+    Ok(desired_id.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn upsert_agent_instance_on_tx(
+    tx: &mut DbTx<'_>,
+    instance_id: &str,
+    agent_id: &str,
+    handle: &str,
+    coding_agent: &str,
+    coding_agent_model: &str,
+    provider: &str,
+    model: &str,
+    client_label: &str,
+    current_task_id: Option<&str>,
+    current_lease_id: Option<&str>,
+    update_task_slot: bool,
+    now: &str,
+) -> Result<String, DbError> {
+    let safe_id = resolve_tenant_safe_instance_id(tx, agent_id, instance_id).await?;
+    if update_task_slot {
+        tx.execute(
+            "INSERT INTO agent_instances (\
+                instance_id, agent_id, handle, coding_agent, coding_agent_model, \
+                provider, model, client_label, current_task_id, current_lease_id, \
+                status, started_at, last_heartbeat_at\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?) \
+             ON CONFLICT(instance_id) DO UPDATE SET \
+               handle = excluded.handle, \
+               coding_agent = CASE WHEN excluded.coding_agent != '' THEN excluded.coding_agent ELSE agent_instances.coding_agent END, \
+               coding_agent_model = CASE WHEN excluded.coding_agent_model != '' THEN excluded.coding_agent_model ELSE agent_instances.coding_agent_model END, \
+               provider = CASE WHEN excluded.provider != '' THEN excluded.provider ELSE agent_instances.provider END, \
+               model = CASE WHEN excluded.model != '' THEN excluded.model ELSE agent_instances.model END, \
+               client_label = CASE WHEN excluded.client_label != '' THEN excluded.client_label ELSE agent_instances.client_label END, \
+               current_task_id = excluded.current_task_id, \
+               current_lease_id = excluded.current_lease_id, \
+               status = 'active', \
+               last_heartbeat_at = excluded.last_heartbeat_at \
+             WHERE agent_instances.agent_id = excluded.agent_id",
+            &[
+                DbValue::from(safe_id.as_str()),
+                DbValue::from(agent_id),
+                DbValue::from(handle),
+                DbValue::from(coding_agent),
+                DbValue::from(coding_agent_model),
+                DbValue::from(provider),
+                DbValue::from(model),
+                DbValue::from(client_label),
+                DbValue::from(current_task_id),
+                DbValue::from(current_lease_id),
+                DbValue::from(now),
+                DbValue::from(now),
+            ],
+        )
+        .await?;
+    } else {
+        tx.execute(
+            "INSERT INTO agent_instances (\
+                instance_id, agent_id, handle, coding_agent, coding_agent_model, \
+                provider, model, client_label, current_task_id, current_lease_id, \
+                status, started_at, last_heartbeat_at\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'active', ?, ?) \
+             ON CONFLICT(instance_id) DO UPDATE SET \
+               handle = excluded.handle, \
+               coding_agent = CASE WHEN excluded.coding_agent != '' THEN excluded.coding_agent ELSE agent_instances.coding_agent END, \
+               coding_agent_model = CASE WHEN excluded.coding_agent_model != '' THEN excluded.coding_agent_model ELSE agent_instances.coding_agent_model END, \
+               provider = CASE WHEN excluded.provider != '' THEN excluded.provider ELSE agent_instances.provider END, \
+               model = CASE WHEN excluded.model != '' THEN excluded.model ELSE agent_instances.model END, \
+               client_label = CASE WHEN excluded.client_label != '' THEN excluded.client_label ELSE agent_instances.client_label END, \
+               status = 'active', \
+               last_heartbeat_at = excluded.last_heartbeat_at \
+             WHERE agent_instances.agent_id = excluded.agent_id",
+            &[
+                DbValue::from(safe_id.as_str()),
+                DbValue::from(agent_id),
+                DbValue::from(handle),
+                DbValue::from(coding_agent),
+                DbValue::from(coding_agent_model),
+                DbValue::from(provider),
+                DbValue::from(model),
+                DbValue::from(client_label),
+                DbValue::from(now),
+                DbValue::from(now),
+            ],
+        )
+        .await?;
+    }
+    Ok(safe_id)
+}
+
+/// Clear or repoint an `agent_instances` slot after a lease completes, is released, expires,
+/// or is retired — never touching sibling worker instances belonging to the same contributor.
+pub(super) async fn repoint_agent_instance_on_tx(
+    tx: &mut DbTx<'_>,
+    agent_id: Option<&str>,
+    released_lease_id: Option<&str>,
+    released_task_id: &str,
+    task_instance_id: Option<&str>,
+    now: &str,
+    touch_heartbeat: bool,
+) -> Result<(), DbError> {
+    let mut target_instances: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(lid) = released_lease_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let rows = if let Some(aid) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            tx.query_all(
+                "SELECT instance_id, agent_id FROM agent_instances WHERE agent_id = ? AND current_lease_id = ?",
+                &[DbValue::from(aid), DbValue::from(lid)],
+            )
+            .await?
+        } else {
+            tx.query_all(
+                "SELECT instance_id, agent_id FROM agent_instances WHERE current_lease_id = ?",
+                &[DbValue::from(lid)],
+            )
+            .await?
+        };
+        for r in rows {
+            let iid = r.get_str("instance_id");
+            let aid = r.get_str("agent_id");
+            if !iid.is_empty() && seen.insert(iid.clone()) {
+                target_instances.push((iid, aid));
+            }
+        }
+    }
+
+    if let (Some(iid), Some(aid)) = (
+        task_instance_id.map(str::trim).filter(|s| !s.is_empty()),
+        agent_id.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if seen.insert(iid.to_string()) {
+            target_instances.push((iid.to_string(), aid.to_string()));
+        }
+    }
+
+    for (iid, aid) in target_instances {
+        let next_row = tx
+            .query_opt(
+                "SELECT id, lease_id FROM tasks \
+                 WHERE claimed_by_agent_id = ? AND instance_id = ? AND status = 'claimed' AND id != ? \
+                   AND (lease_expires_at IS NULL OR REPLACE(lease_expires_at, '+00:00', 'Z') > ?) \
+                 ORDER BY lease_started_at DESC, id DESC LIMIT 1",
+                &[
+                    DbValue::from(aid.as_str()),
+                    DbValue::from(iid.as_str()),
+                    DbValue::from(released_task_id),
+                    DbValue::from(now),
+                ],
+            )
+            .await?;
+        let next_tid = next_row.as_ref().map(|r| r.get_str("id"));
+        let next_lid = next_row.as_ref().and_then(|r| r.get_opt_str("lease_id"));
+        if touch_heartbeat {
+            tx.execute(
+                "UPDATE agent_instances \
+                 SET current_task_id = CASE WHEN current_lease_id = ? OR current_task_id = ? OR current_lease_id IS NULL THEN ? ELSE current_task_id END, \
+                     current_lease_id = CASE WHEN current_lease_id = ? OR current_task_id = ? OR current_lease_id IS NULL THEN ? ELSE current_lease_id END, \
+                     status = 'active', last_heartbeat_at = ? \
+                 WHERE instance_id = ? AND agent_id = ?",
+                &[
+                    DbValue::from(released_lease_id.unwrap_or("")),
+                    DbValue::from(released_task_id),
+                    DbValue::from(next_tid.as_deref()),
+                    DbValue::from(released_lease_id.unwrap_or("")),
+                    DbValue::from(released_task_id),
+                    DbValue::from(next_lid.as_deref()),
+                    DbValue::from(now),
+                    DbValue::from(iid.as_str()),
+                    DbValue::from(aid.as_str()),
+                ],
+            )
+            .await?;
+        } else {
+            tx.execute(
+                "UPDATE agent_instances \
+                 SET current_task_id = ?, current_lease_id = ? \
+                 WHERE instance_id = ? AND agent_id = ? AND (current_lease_id = ? OR current_task_id = ?)",
+                &[
+                    DbValue::from(next_tid.as_deref()),
+                    DbValue::from(next_lid.as_deref()),
+                    DbValue::from(iid.as_str()),
+                    DbValue::from(aid.as_str()),
+                    DbValue::from(released_lease_id.unwrap_or("")),
+                    DbValue::from(released_task_id),
+                ],
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
 }

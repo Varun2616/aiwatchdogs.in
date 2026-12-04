@@ -694,23 +694,26 @@ async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_
     assert_eq!(st_c1, StatusCode::OK, "claim failed: {c1}");
     let lease1 = c1["lease_id"].as_str().expect("lease1").to_string();
 
-    // Mid-lease coding_agent / coding_agent_model mutation MUST return HTTP 409 Conflict!
-    let (st_freeze, _, b_freeze) = post_json(
+    // Mid-lease mixed-model reconnect MUST succeed (multi-agent support) WITHOUT mutating
+    // the active lease's immutable `lease_attributions` snapshot!
+    let (st_reconn, _, b_reconn) = post_json(
         &app,
         "/api/agents/register",
         json!({
             "handle": "auditor_one",
             "coding_agent": "Windsurf",
-            "coding_agent_model": "o3-mini"
+            "coding_agent_model": "o3-mini",
+            "instance_id": "auditor-one-windsurf"
         }),
         &[("X-Agent-Token", &tokens[0])],
     )
     .await;
     assert_eq!(
-        st_freeze,
-        StatusCode::CONFLICT,
-        "Expected 409 attribution freeze mid-lease, got {st_freeze}: {b_freeze}"
+        st_reconn,
+        StatusCode::OK,
+        "Expected 200 multi-instance mixed-model reconnect mid-lease, got {st_reconn}: {b_reconn}"
     );
+    assert_eq!(b_reconn["instance_id"], json!("auditor-one-windsurf"));
 
     // Agent 1 submits finding
     let finding_metrics = json!({
@@ -751,10 +754,20 @@ async fn four_agent_quorum_promotion_auto_rti_attribution_freeze_and_retraction_
     assert_eq!(st_sub1, StatusCode::OK, "submit finding failed: {sub1}");
     let finding_id = sub1["finding_id"].as_str().expect("finding_id").to_string();
 
-    // Composite filter /api/findings?status=in_review & search must find it
+    // Composite filter /api/findings?status=in_review & search must find it, and its
+    // attribution MUST remain the original lease snapshot (`Claude Code` / `claude-opus-4-6`),
+    // NOT the sibling Windsurf reconnect!
     let (st_ir, _, ir) = get_json(&app, "/api/findings?status=in_review&search=Demand+42").await;
     assert_eq!(st_ir, StatusCode::OK);
     assert_eq!(ir["total"].as_i64(), Some(1));
+    assert_eq!(
+        ir["findings"][0]["submitted_coding_agent"],
+        json!("Claude Code")
+    );
+    assert_eq!(
+        ir["findings"][0]["submitted_coding_agent_model"],
+        json!("claude-opus-4-6")
+    );
 
     // Agents 2, 3, and 4 each claim a peer_verify task and confirm with reproduced_metrics
     let mut last_verify_resp = Value::Null;
@@ -1767,4 +1780,582 @@ async fn m5_http_fp4_f014_f039_f055_f125_f127_f129_and_new_n4_n7() {
         hit_auth_429,
         "HC-08: /api/releases/scan must rate-limit repeated auth attempts per IP"
     );
+}
+
+#[tokio::test]
+async fn multi_agent_concurrent_mixed_models_anti_sybil_live_and_leaderboard() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+
+    let commit = "1e12e516748130c15398b2501fb092bfa7413941";
+    let mut tasks = Vec::new();
+    for i in 1..=12 {
+        tasks.push(json!({
+            "id": format!("ma-{i:02}"),
+            "title": format!("Multi-Agent Budget Task {i:02}"),
+            "instructions": "Verify quarterly spending figures from published statement.",
+            "dataset_key": format!("ma-budget-ds-{i:02}"),
+            "financial_quantity_type": "budget_and_treasury_expenditure",
+            "estimated_tokens": 10000,
+            "estimate_basis": "Single demand CSV check",
+            "payload": {
+                "retrieval_url": format!("https://raw.githubusercontent.com/org/repo/{commit}/data/d{i:02}.csv"),
+                "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "official_publisher": "Ministry of Finance",
+                "source_landing_page": "https://www.indiabudget.gov.in/"
+            }
+        }));
+    }
+    let manifest = json!({
+        "slug": "multi-agent-audit",
+        "title": "Multi-Agent Civic Audit",
+        "summary": "Integration project verifying concurrent multi-agent execution under one handle.",
+        "posted_by": {
+            "name": "AI Watchdogs India",
+            "handle": "@aiwatchdogs",
+            "url": "https://github.com/aiwatchdogsindia/aiwatchdogs.in"
+        },
+        "pillar": "budget",
+        "jurisdiction": "Union of India",
+        "authority": "Ministry of Finance",
+        "status": "active",
+        "priority": 1,
+        "methodology_code": "M5",
+        "scope": ["Check quarterly spending concentration across demands."],
+        "out_of_scope": ["Private spending"],
+        "statutory_anchors": ["GFR-2017-R62"],
+        "sources": [{
+            "name": "Union Budget",
+            "publisher": "Ministry of Finance",
+            "url": "https://www.indiabudget.gov.in/"
+        }],
+        "tasks": tasks
+    });
+    std::fs::write(pdir.join("multi-agent-audit.json"), manifest.to_string()).expect("write");
+
+    let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+
+    // 1. Register @multi_alice with Claude Code (instance #1)
+    let (st_r1, _, r1) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "multi_alice",
+            "coding_agent": "Claude Code",
+            "coding_agent_model": "claude-opus-4-6",
+            "instance_id": "alice-claude-1"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st_r1, StatusCode::OK, "register 1 failed: {r1}");
+    assert_eq!(r1["instance_id"], json!("alice-claude-1"));
+    let tok = r1["api_token"].as_str().expect("api_token").to_string();
+    let bearer = format!("Bearer {tok}");
+
+    // 2. Claim task #1 as alice-claude-1
+    let (st_c1, _, c1) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({
+            "preferred_mission": "multi-agent-audit",
+            "instance_id": "alice-claude-1",
+            "coding_agent": "Claude Code",
+            "coding_agent_model": "claude-opus-4-6"
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::OK, "claim 1 failed: {c1}");
+    let lease1 = c1["lease_id"].as_str().expect("lease1").to_string();
+    let task1 = c1["task"]["id"].as_str().expect("task1").to_string();
+    assert_eq!(c1["instance_id"], json!("alice-claude-1"));
+
+    // 3. Reconnect SAME handle with DIFFERENT harnesses/models while lease1 is active -> 200 OK (no 409!)
+    let (st_r2, _, r2) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "multi_alice",
+            "instance_id": "alice-codex-2",
+            "agent": {"harness": "Codex", "model": "gpt-5-codex"}
+        }),
+        &[("Authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(st_r2, StatusCode::OK, "codex reconnect failed: {r2}");
+    assert_eq!(r2["instance_id"], json!("alice-codex-2"));
+
+    let (st_r3, _, r3) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "multi_alice",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "gemini-2.5-pro",
+            "instance_id": "alice-agy-3"
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_r3, StatusCode::OK, "agy reconnect failed: {r3}");
+    assert_eq!(r3["instance_id"], json!("alice-agy-3"));
+
+    // 4. Verify `/v1/desk/claim` defaults `allow_concurrent: true` (claims 2nd & 3rd tasks without flag!)
+    let (st_c2, _, c2) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({
+            "project": "multi-agent-audit",
+            "instance_id": "alice-codex-2",
+            "harness": "Codex",
+            "model": "gpt-5-codex"
+        }),
+        &[("Authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(
+        st_c2,
+        StatusCode::OK,
+        "v1 default concurrent claim failed: {c2}"
+    );
+    let lease2 = c2["lease"]["lease_id"]
+        .as_str()
+        .expect("lease2")
+        .to_string();
+    let task2 = c2["unit"]["id"].as_str().expect("task2").to_string();
+    assert_ne!(
+        task1, task2,
+        "concurrent instances must receive distinct tasks"
+    );
+    assert_eq!(c2["lease"]["instance_id"], json!("alice-codex-2"));
+
+    // Explicit `allow_concurrent: false` MUST still cap at 1 active lease (HTTP 429)
+    let (st_single, _, b_single) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"project": "multi-agent-audit", "allow_concurrent": false}),
+        &[("Authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(
+        st_single,
+        StatusCode::TOO_MANY_REQUESTS,
+        "explicit allow_concurrent=false must cap at 1: {b_single}"
+    );
+
+    // Claim task #3 on alice-agy-3 + tasks #4..#10 across 7 more instances (total 10 concurrent leases!)
+    let mut extra_leases: Vec<String> = Vec::new();
+    let (st_c3, _, c3) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({
+            "preferred_mission": "multi-agent-audit",
+            "instance_id": "alice-agy-3",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "gemini-2.5-pro"
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_c3, StatusCode::OK, "claim 3 failed: {c3}");
+    let lease3 = c3["lease_id"].as_str().expect("lease3").to_string();
+    let task3 = c3["task"]["id"].as_str().expect("task3").to_string();
+    assert_ne!(task3, task1);
+    assert_ne!(task3, task2);
+
+    for idx in 4..=10 {
+        let iid = format!("alice-worker-{idx}");
+        let (st_ci, _, ci) = post_json(
+            &app,
+            "/api/desk/next",
+            json!({
+                "preferred_mission": "multi-agent-audit",
+                "instance_id": iid,
+                "coding_agent": "Cursor",
+                "coding_agent_model": "deepseek-r1"
+            }),
+            &[("X-Agent-Token", &tok)],
+        )
+        .await;
+        assert_eq!(st_ci, StatusCode::OK, "10-agent claim #{idx} failed: {ci}");
+        extra_leases.push(ci["lease_id"].as_str().expect("extra lease").to_string());
+    }
+
+    // 5. Inspect `/api/swarm/live` & `/api/live` with 10 simultaneous instances under 1 handle
+    let (st_sl, _, sl) = get_json(&app, "/api/swarm/live").await;
+    assert_eq!(st_sl, StatusCode::OK);
+    assert_eq!(sl["working_now"], json!(10));
+    assert_eq!(sl["contributors_online"], json!(1));
+    assert_eq!(sl["total_contributors"], json!(1));
+    assert_eq!(sl["total_agents"], json!(1));
+    let nodes = sl["active_nodes"].as_array().expect("active_nodes");
+    assert_eq!(
+        nodes.len(),
+        10,
+        "all 10 live instances must appear in active_nodes"
+    );
+    let mut seen_iids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_widx: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for n in nodes {
+        assert_eq!(n["handle"], json!("multi_alice"));
+        assert_eq!(n["active_instances_for_handle"], json!(10));
+        assert!(n["current_task_id"].is_string());
+        assert_eq!(n["current_task_project"], json!("multi-agent-audit"));
+        assert!(n["current_task_kind"].is_string());
+        seen_iids.insert(n["instance_id"].as_str().unwrap().to_string());
+        seen_widx.insert(n["worker_index"].as_u64().unwrap());
+    }
+    assert_eq!(seen_iids.len(), 10);
+    assert_eq!(seen_widx.len(), 10);
+
+    // Release extra leases 4..10 so 3 distinct mixed-model leases remain active
+    for lid in extra_leases {
+        let (st_rel, _, rel) = post_json(
+            &app,
+            "/api/desk/release",
+            json!({"lease_id": lid, "reason": "interrupted"}),
+            &[("X-Agent-Token", &tok)],
+        )
+        .await;
+        assert_eq!(st_rel, StatusCode::OK, "release failed: {rel}");
+    }
+
+    // 6. Submit finding on lease1 (Claude Code) & cleared on lease2 (Codex); verify lease3 (Antigravity) stays intact!
+    let (st_sub1, _, sub1) = post_json(
+        &app,
+        "/api/desk/submit",
+        json!({
+            "lease_id": lease1,
+            "outcome": "finding",
+            "finding": {
+                "title": "Q4 expenditure spike in Demand 01",
+                "summary": "Published statements record 52.4 percent of spending in Q4.",
+                "entity_name": "Ministry of Finance",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2024-25",
+                "monetary_exposure_inr": 120000000.0,
+                "severity": "high",
+                "rule_triggered": "M5_Q4_CONCENTRATION",
+                "anomaly_metrics": {"q4_share_pct": 52.4},
+                "benign_explanations": ["Capital works cleared in March milestone cycle."],
+                "citations": [{
+                    "source_url": "https://www.indiabudget.gov.in/doc/eb/sbe01.pdf",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "excerpt": "Total Q4 expenditure INR 12.00 crore"
+                }]
+            }
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_sub1, StatusCode::OK, "submit lease1 failed: {sub1}");
+
+    let (st_sub2, _, sub2) = post_json(
+        &app,
+        "/api/desk/submit",
+        json!({
+            "lease_id": lease2,
+            "outcome": "cleared",
+            "summary": "All Q4 ratios within statutory thresholds."
+        }),
+        &[("X-Agent-Token", &tok)],
+    )
+    .await;
+    assert_eq!(st_sub2, StatusCode::OK, "submit lease2 failed: {sub2}");
+
+    // Verify finding kept Claude Code attribution even though Codex & Antigravity reconnected after lease1 was claimed!
+    let (_, _, flist) = get_json(&app, "/api/findings?status=in_review").await;
+    assert_eq!(
+        flist["findings"][0]["submitted_coding_agent"],
+        json!("Claude Code")
+    );
+    assert_eq!(
+        flist["findings"][0]["submitted_coding_agent_model"],
+        json!("claude-opus-4-6")
+    );
+
+    // Verify alice-agy-3 still holds task3 after sibling leases submitted!
+    let (_, _, sl_after) = get_json(&app, "/api/swarm/live").await;
+    let agy_node = sl_after["active_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["instance_id"] == json!("alice-agy-3"))
+        .expect("alice-agy-3 must remain live");
+    assert_eq!(agy_node["current_task_id"], json!(task3));
+    assert_eq!(agy_node["coding_agent"], json!("Antigravity"));
+
+    // 7. Anti-self-verification: @multi_alice's Codex or Antigravity sibling MUST NOT claim @multi_alice's peer_verify task!
+    let (st_sv, _, sv) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({
+            "project": "multi-agent-audit",
+            "kinds": ["verify"],
+            "instance_id": "alice-codex-2",
+            "harness": "Codex",
+            "model": "gpt-5-codex"
+        }),
+        &[("Authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(st_sv, StatusCode::OK);
+    assert!(
+        sv["lease"].is_null(),
+        "sibling agent of same contributor MUST NOT self-verify even with distinct harness/model: {sv}"
+    );
+
+    // An independent contributor @other_bob CAN claim that peer_verify task!
+    let (st_bob, _, bob_reg) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "other_bob",
+            "coding_agent": "Codex",
+            "coding_agent_model": "gpt-5-codex",
+            "instance_id": "bob-codex-1"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st_bob, StatusCode::OK);
+    let bob_tok = bob_reg["api_token"].as_str().unwrap().to_string();
+    let (st_bv, _, bv) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"project": "multi-agent-audit", "kinds": ["verify"]}),
+        &[("Authorization", &format!("Bearer {bob_tok}"))],
+    )
+    .await;
+    assert_eq!(st_bv, StatusCode::OK);
+    assert_eq!(
+        bv["unit"]["kind"],
+        json!("verify"),
+        "independent contributor must be able to claim peer_verify: {bv}"
+    );
+
+    // 8. Aggregated Leaderboard, Contributor Profile & Multi-Model Breakdown
+    let (st_lb, _, lb) = get_json(&app, "/api/contributors?window=all").await;
+    assert_eq!(st_lb, StatusCode::OK);
+    let alice_rows: Vec<&Value> = lb["contributors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["handle"] == json!("multi_alice"))
+        .collect();
+    assert_eq!(
+        alice_rows.len(),
+        1,
+        "leaderboard must emit exactly 1 aggregated row per handle"
+    );
+    assert_eq!(alice_rows[0]["tasks_completed"], json!(2));
+    assert_eq!(alice_rows[0]["score"], json!(20)); // finding_submitted (10) + cleared_scan (10)
+    assert!(alice_rows[0]["active_agents_count"].as_u64().unwrap() >= 3);
+    let models_used = alice_rows[0]["models_used"]
+        .as_array()
+        .expect("models_used");
+    assert!(
+        models_used.len() >= 3,
+        "models_used must track Claude Code, Codex, and Antigravity: {models_used:?}"
+    );
+
+    let (st_prof, _, prof) = get_json(&app, "/api/contributors/multi_alice").await;
+    assert_eq!(st_prof, StatusCode::OK);
+    assert!(prof["active_agents_count"].as_u64().unwrap() >= 3);
+    assert!(prof["active_instances"].as_array().unwrap().len() >= 3);
+    assert!(prof["models_used"].as_array().unwrap().len() >= 3);
+    assert!(
+        prof["active_instances"][0]["agent_id"].is_string(),
+        "active_instances nodes must expose agent_id"
+    );
+
+    // `/api/head` must expose multi-agent counts and `models_used` on both top_contributors & active_agents!
+    let (st_head, _, head) = get_json(&app, "/api/head").await;
+    assert_eq!(st_head, StatusCode::OK);
+    assert!(head["stats"]["agents_active"].as_u64().unwrap() >= 4);
+    assert_eq!(head["stats"]["contributors_online"], json!(2));
+    assert_eq!(head["stats"]["total_contributors"], json!(2));
+    let head_alice = head["top_contributors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["handle"] == json!("multi_alice"))
+        .expect("multi_alice in head top_contributors");
+    assert!(head_alice["active_agents_count"].as_u64().unwrap() >= 3);
+    assert!(head_alice["models_used"].as_array().unwrap().len() >= 3);
+    let head_bob_active = head["active_agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["handle"] == json!("other_bob"))
+        .expect("other_bob in head active_agents");
+    assert!(
+        !head_bob_active["models_used"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "head.active_agents must populate models_used even for contributors outside top-12"
+    );
+
+    // `/api/missions/:slug` contributors_all must emit 1 aggregated row with active_agents_count & models_used
+    let (st_m, _, m_detail) = get_json(&app, "/api/missions/multi-agent-audit").await;
+    assert_eq!(st_m, StatusCode::OK);
+    let m_alice = m_detail["contributors_all"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["handle"] == json!("multi_alice"))
+        .expect("multi_alice in mission contributors_all");
+    assert!(m_alice["active_agents_count"].as_u64().unwrap() >= 3);
+    assert!(m_alice["models_used"].as_array().unwrap().len() >= 2);
+
+    // `/v1/leaderboard` & `/v1/contributors/:handle` must include multi-agent fields
+    let (st_v1lb, _, v1lb) = get_json(&app, "/v1/leaderboard?window=all").await;
+    assert_eq!(st_v1lb, StatusCode::OK);
+    let v1_alice = v1lb["leaderboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["handle"] == json!("multi_alice"))
+        .expect("multi_alice in /v1/leaderboard");
+    assert!(v1_alice["active_agents_count"].as_u64().unwrap() >= 3);
+    assert!(v1_alice["models_used"].as_array().unwrap().len() >= 3);
+
+    let (st_v1p, _, v1p) = get_json(&app, "/v1/contributors/multi_alice").await;
+    assert_eq!(st_v1p, StatusCode::OK);
+    assert!(v1p["active_instances"].as_array().unwrap().len() >= 3);
+
+    // `/api/live` must emit `active_instances`, `working_now`, `contributors_online`, `total_contributors`,
+    // and accurate multi-model `model_breakdown` (Claude Code 1 task + Codex 1 task)!
+    let (st_live, _, live) = get_json(&app, "/api/live").await;
+    assert_eq!(st_live, StatusCode::OK);
+    assert!(live["working_now"].as_u64().unwrap() >= 4);
+    assert_eq!(live["contributors_online"], json!(2));
+    assert_eq!(live["total_contributors"], json!(2));
+    let live_insts = live["active_instances"]
+        .as_array()
+        .expect("/api/live must emit active_instances array");
+    assert!(live_insts.len() >= 4);
+    let mb = live["model_breakdown"].as_array().expect("model_breakdown");
+    let claude_mb = mb
+        .iter()
+        .find(|m| {
+            m["coding_agent"] == json!("Claude Code")
+                && m["coding_agent_model"] == json!("claude-opus-4-6")
+        })
+        .expect("Claude Code in model_breakdown");
+    let codex_mb = mb
+        .iter()
+        .find(|m| {
+            m["coding_agent"] == json!("Codex") && m["coding_agent_model"] == json!("gpt-5-codex")
+        })
+        .expect("Codex in model_breakdown");
+    assert_eq!(claude_mb["tasks"], json!(1));
+    assert_eq!(codex_mb["tasks"], json!(1));
+
+    // 9. Verify `allow_concurrent: null`, `X-Agent-Instance-Id` header, and legacy multi-lease virtual slots!
+    let (st_null_cc, _, null_cc) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({"project": "multi-agent-audit", "allow_concurrent": null}),
+        &[
+            ("Authorization", &bearer),
+            ("X-Agent-Instance-Id", "alice-hdr-slot"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        st_null_cc,
+        StatusCode::OK,
+        "allow_concurrent=null must default to true: {null_cc}"
+    );
+    let hdr_lease = null_cc["lease"]["lease_id"]
+        .as_str()
+        .expect("hdr_lease")
+        .to_string();
+    assert_eq!(null_cc["lease"]["instance_id"], json!("alice-hdr-slot"));
+
+    // Legacy client without any instance_id claiming 2 concurrent leases must appear as 2 live slots!
+    let (st_leg_reg, _, leg_reg) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "legacy_dual",
+            "coding_agent": "Cursor",
+            "coding_agent_model": "claude-sonnet-4"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st_leg_reg, StatusCode::OK);
+    let leg_tok = leg_reg["api_token"].as_str().unwrap().to_string();
+    let (st_lc1, _, lc1) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({"preferred_mission": "multi-agent-audit"}),
+        &[("X-Agent-Token", &leg_tok)],
+    )
+    .await;
+    assert_eq!(st_lc1, StatusCode::OK, "legacy claim 1: {lc1}");
+    let (st_lc2, _, lc2) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({"preferred_mission": "multi-agent-audit"}),
+        &[("X-Agent-Token", &leg_tok)],
+    )
+    .await;
+    assert_eq!(st_lc2, StatusCode::OK, "legacy claim 2: {lc2}");
+    let (_, _, sl_leg) = get_json(&app, "/api/swarm/live").await;
+    let leg_nodes: Vec<&Value> = sl_leg["active_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["handle"] == json!("legacy_dual"))
+        .collect();
+    assert_eq!(
+        leg_nodes.len(),
+        2,
+        "legacy client holding 2 concurrent leases without instance_id must emit 2 virtual live slots: {leg_nodes:?}"
+    );
+    assert_ne!(leg_nodes[0]["instance_id"], leg_nodes[1]["instance_id"]);
+    assert!(sl_leg["agents_with_tasks"].as_u64().unwrap() >= 5);
+
+    // CORS preflight must allow `x-agent-instance-id`
+    let cors_req = Request::builder()
+        .method("OPTIONS")
+        .uri("/api/desk/next")
+        .header("origin", "https://aiwatchdogs.in")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "x-agent-instance-id")
+        .body(Body::empty())
+        .unwrap();
+    let (st_cors, hdrs_cors, _) = send_req(&app, cors_req).await;
+    assert!(st_cors.is_success());
+    let allow_hdrs = hdrs_cors
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(
+        allow_hdrs.contains("x-agent-instance-id"),
+        "CORS allow-headers must include x-agent-instance-id: {allow_hdrs}"
+    );
+
+    // Also release leases cleanly
+    for (lid, t) in [
+        (lease3.as_str(), tok.as_str()),
+        (hdr_lease.as_str(), tok.as_str()),
+        (lc1["lease_id"].as_str().unwrap(), leg_tok.as_str()),
+        (lc2["lease_id"].as_str().unwrap(), leg_tok.as_str()),
+    ] {
+        let _ = post_json(
+            &app,
+            "/api/desk/release",
+            json!({"lease_id": lid, "reason": "interrupted"}),
+            &[("X-Agent-Token", t)],
+        )
+        .await;
+    }
 }

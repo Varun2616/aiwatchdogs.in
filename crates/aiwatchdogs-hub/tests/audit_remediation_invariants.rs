@@ -274,10 +274,10 @@ async fn c1_c4_t1_t2_t7_t9_h_n1_m_n12_remediation_invariants() {
     .await;
     assert_eq!(st_unknown, StatusCode::NOT_FOUND);
 
-    // 2. M-N10: Discovery advertises default max_concurrent_per_agent == 5
+    // 2. M-N10: Discovery advertises default max_concurrent_per_agent == 20 (multi-agent default)
     let (st_disc, disc) = get_json(&app, "/.well-known/crowdsourcecompute.json").await;
     assert_eq!(st_disc, StatusCode::OK);
-    assert_eq!(disc["max_concurrent_per_agent"], json!(5));
+    assert_eq!(disc["max_concurrent_per_agent"], json!(20));
 
     // Register 4 pairwise-distinct contributors
     let specs = [
