@@ -27,6 +27,7 @@ use crate::{
     configured_vercel_hosts, extra_allowed_hosts, is_https_request, is_production_env,
     is_release_watch_configured, vercel_team_host_re, HubError, HubState, HUB_VERSION,
 };
+use aiwatchdogs_core::constants::is_valid_handle_syntax;
 use aiwatchdogs_core::rti::{
     apply_editorial_hold_notice, is_finding_under_editorial_hold, DEFAULT_EDITORIAL_HOLD_NOTICE,
 };
@@ -2436,7 +2437,7 @@ async fn api_agents_register(
     require_current_cli(&headers)?;
     let client_ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&client_ip);
-    let x_agent_token = header_str(&headers, "x-agent-token");
+    let x_agent_token = extract_agent_token(&headers);
     let idem_hdr = header_str(&headers, "idempotency-key");
 
     let burst_limit = desk_rate_limit_int("AIWATCHDOGS_REGISTER_RATE_LIMIT", 5);
@@ -2545,7 +2546,7 @@ async fn api_agents_verify_github_challenge(
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     let res = state
         .desk
-        .create_github_verification_challenge(header_str(&headers, "x-agent-token"), &base_url)
+        .create_github_verification_challenge(extract_agent_token(&headers), &base_url)
         .await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
@@ -2572,7 +2573,7 @@ async fn api_agents_verify_github_confirm(
     let res = state
         .desk
         .confirm_github_verification(
-            header_str(&headers, "x-agent-token"),
+            extract_agent_token(&headers),
             req.gist_url.as_deref(),
             req.gist_id.as_deref(),
         )
@@ -2593,7 +2594,7 @@ async fn api_agents_verify_github_device_start(
         .await?;
     let res = state
         .desk
-        .start_github_device_flow(header_str(&headers, "x-agent-token"))
+        .start_github_device_flow(extract_agent_token(&headers))
         .await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
@@ -2617,7 +2618,7 @@ async fn api_agents_verify_github_device_poll(
         .await?;
     let res = state
         .desk
-        .poll_github_device_flow(header_str(&headers, "x-agent-token"), &body.device_code)
+        .poll_github_device_flow(extract_agent_token(&headers), &body.device_code)
         .await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
@@ -2635,7 +2636,7 @@ async fn api_agents_rotate_token(
         .await?;
     let res = state
         .desk
-        .rotate_agent_token(header_str(&headers, "x-agent-token"))
+        .rotate_agent_token(extract_agent_token(&headers))
         .await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
@@ -2653,7 +2654,94 @@ async fn api_agents_revoke(
         .await?;
     let res = state
         .desk
-        .revoke_agent_token(header_str(&headers, "x-agent-token"))
+        .revoke_agent_token(extract_agent_token(&headers))
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+#[derive(Deserialize)]
+struct AgentRecoverChallengeRequest {
+    handle: String,
+}
+
+#[derive(Deserialize)]
+struct AgentRecoverConfirmRequest {
+    handle: String,
+    gist_url: String,
+    #[serde(default)]
+    recovery_secret: String,
+}
+
+async fn api_agents_recover_challenge(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<AgentRecoverChallengeRequest>,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .auth_limiter
+        .check(&format!("agent_recover_challenge_ip:{rate_ip}"), 10, 600, 1)?;
+    state
+        .desk
+        .check_rate_limit(&format!("agent_recover_challenge_ip:{rate_ip}"), 10, 600)
+        .await?;
+    let norm_handle = body
+        .handle
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase();
+    if is_valid_handle_syntax(&norm_handle) {
+        state
+            .desk
+            .check_rate_limit(
+                &format!("agent_recover_challenge_handle:{norm_handle}"),
+                5,
+                600,
+            )
+            .await?;
+    }
+    let res = state
+        .desk
+        .create_token_recovery_challenge(&body.handle)
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+async fn api_agents_recover_confirm(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<AgentRecoverConfirmRequest>,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .auth_limiter
+        .check(&format!("agent_recover_confirm_ip:{rate_ip}"), 10, 600, 1)?;
+    state
+        .desk
+        .check_rate_limit(&format!("agent_recover_confirm_ip:{rate_ip}"), 10, 600)
+        .await?;
+    let norm_handle = body
+        .handle
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase();
+    if is_valid_handle_syntax(&norm_handle) {
+        state
+            .desk
+            .check_rate_limit(
+                &format!("agent_recover_confirm_handle:{norm_handle}"),
+                5,
+                600,
+            )
+            .await?;
+    }
+    let res = state
+        .desk
+        .confirm_token_recovery_via_gist(&body.handle, &body.gist_url, &body.recovery_secret)
         .await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
@@ -2683,7 +2771,7 @@ async fn api_desk_next(
     Json(body): Json<DeskNextRequest>,
 ) -> Result<Response, HubError> {
     require_current_cli(&headers)?;
-    let tok = header_str(&headers, "x-agent-token");
+    let tok = extract_agent_token(&headers);
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     enforce_desk_write_rate_limit(&state.desk, &rate_ip, "claim", tok, 240, 600).await?;
@@ -2774,7 +2862,7 @@ async fn api_desk_beat(
             ));
         }
     }
-    let tok = header_str(&headers, "x-agent-token");
+    let tok = extract_agent_token(&headers);
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     enforce_desk_write_rate_limit(&state.desk, &rate_ip, "beat", tok, 300, 600).await?;
@@ -2809,7 +2897,7 @@ async fn api_desk_release(
     headers: HeaderMap,
     Json(body): Json<DeskReleaseRequest>,
 ) -> Result<Response, HubError> {
-    let tok = header_str(&headers, "x-agent-token");
+    let tok = extract_agent_token(&headers);
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     enforce_desk_write_rate_limit(&state.desk, &rate_ip, "release", tok, 120, 300).await?;
@@ -2855,7 +2943,7 @@ async fn api_desk_usage(
     }
     let usage = parse_usage_report_compat(body.usage)?;
     usage.validate().map_err(HubError::unprocessable)?;
-    let tok = header_str(&headers, "x-agent-token");
+    let tok = extract_agent_token(&headers);
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     enforce_desk_write_rate_limit(&state.desk, &rate_ip, "usage", tok, 120, 300).await?;
@@ -2870,7 +2958,7 @@ async fn api_desk_submit(
     Json(body): Json<Value>,
 ) -> Result<Response, HubError> {
     require_current_cli(&headers)?;
-    let tok = header_str(&headers, "x-agent-token");
+    let tok = extract_agent_token(&headers);
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     enforce_desk_write_rate_limit(&state.desk, &rate_ip, "submit", tok, 120, 300).await?;
@@ -2971,6 +3059,27 @@ async fn api_admin_finding_correction(
             },
         )
         .await?;
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+async fn api_admin_reset_agent_token(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    Path(handle): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .auth_limiter
+        .check(&format!("admin_auth:{rate_ip}"), 20, 600, 1)?;
+    require_admin_auth(&headers)?;
+    if state.read_only {
+        return Err(HubError::service_unavailable(
+            "This deployment is read-only.",
+        ));
+    }
+    let res = state.desk.admin_reset_agent_token(&handle).await?;
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
 
@@ -4234,6 +4343,14 @@ pub fn build_router(state: HubState) -> Router {
         )
         .route("/api/agents/rotate-token", post(api_agents_rotate_token))
         .route("/api/agents/revoke", post(api_agents_revoke))
+        .route(
+            "/api/agents/recover/challenge",
+            post(api_agents_recover_challenge),
+        )
+        .route(
+            "/api/agents/recover/confirm",
+            post(api_agents_recover_confirm),
+        )
         .route("/api/desk/next", post(api_desk_next))
         .route("/api/desk/beat", post(api_desk_beat))
         .route("/api/desk/release", post(api_desk_release))
@@ -4242,6 +4359,10 @@ pub fn build_router(state: HubState) -> Router {
         .route(
             "/api/admin/findings/{finding_id}/correction",
             post(api_admin_finding_correction),
+        )
+        .route(
+            "/api/admin/agents/{handle}/reset-token",
+            post(api_admin_reset_agent_token),
         )
         // Agent discovery, crawlability, explicit .md pages, and Streamable HTTP MCP
         .route("/llms.txt", get(llms_txt))

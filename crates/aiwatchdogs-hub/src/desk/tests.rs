@@ -6299,3 +6299,482 @@ async fn wave3_wv01_to_wv22_hd16_visualizer_contracts() {
         "WV-06: W1 checkpoints enriched with GIGW framework metadata"
     );
 }
+
+#[tokio::test]
+async fn issue192_github_gist_token_recovery_invariants() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+
+    let tok_ver = register_test_agent(&desk, "gh_rec_user", "Codex", "gpt-5", "10.30.0.1").await;
+    let _tok_unver =
+        register_test_agent(&desk, "unver_rec_user", "Codex", "gpt-5", "10.30.0.2").await;
+    let _tok_rev = register_test_agent(&desk, "rev_rec_user", "Codex", "gpt-5", "10.30.0.3").await;
+
+    // Mark gh_rec_user as GitHub-verified with immutable numeric user ID 99001122, and rev_rec_user as revoked.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let now = utc_now_iso();
+        tx.execute(
+            "UPDATE agents SET github_verified = 1, github_user_id = '99001122', github_verified_at = ? WHERE handle = 'gh_rec_user'",
+            &[DbValue::from(now.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE agents SET github_verified = 1, github_user_id = '99001199', status = 'revoked', revoked_at = ? WHERE handle = 'rev_rec_user'",
+            &[DbValue::from(now.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 1. Unknown handle -> 404; unverified handle -> 403; revoked handle -> 403.
+    assert_eq!(
+        desk.create_token_recovery_challenge("no_such_user")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        desk.create_token_recovery_challenge("unver_rec_user")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        desk.create_token_recovery_challenge("rev_rec_user")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::FORBIDDEN
+    );
+
+    // 2. Two `/challenge` calls while unexpired share the DB `server_nonce` (no clobbering DoS!)
+    //    while issuing distinct private `recovery_secret` + bound `challenge_token` pairs.
+    let ch1 = desk
+        .create_token_recovery_challenge("gh_rec_user")
+        .await
+        .expect("challenge 1");
+    assert_eq!(ch1["ok"], json!(true));
+    assert_eq!(ch1["method"], json!("github_gist_recovery"));
+    let pub_ch1 = ch1["challenge_token"].as_str().unwrap().to_string();
+    let sec1 = ch1["recovery_secret"].as_str().unwrap().to_string();
+    assert!(pub_ch1.starts_with("aiwatchdogs-recover-gh_rec_user-"));
+    assert!(sec1.starts_with("awd_rec_") && sec1.len() >= 32);
+
+    let db_nonce_1 = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT challenge_token FROM github_verification_challenges WHERE handle = 'gh_rec_user'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("challenge_token");
+    assert!(
+        pub_ch1.contains(&db_nonce_1),
+        "public challenge must embed server_nonce"
+    );
+
+    let ch2 = desk
+        .create_token_recovery_challenge("gh_rec_user")
+        .await
+        .expect("challenge 2 (simulated attacker/second caller)");
+    let pub_ch2 = ch2["challenge_token"].as_str().unwrap().to_string();
+    let sec2 = ch2["recovery_secret"].as_str().unwrap().to_string();
+    let db_nonce_2 = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT challenge_token FROM github_verification_challenges WHERE handle = 'gh_rec_user'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("challenge_token");
+    assert_eq!(
+        db_nonce_2, db_nonce_1,
+        "unexpired server_nonce in DB must be reused without clobbering victim"
+    );
+    assert_ne!(sec2, sec1, "each call must mint a distinct recovery_secret");
+    assert_ne!(
+        pub_ch2, pub_ch1,
+        "distinct recovery_secrets must produce distinct bound challenge_tokens"
+    );
+
+    // 3. Invalid gist_url formats (HTTP, SSRF host, non-hex ID, extra path segments) and bad/empty
+    //    recovery_secret values rejected 422 BEFORE any outbound GitHub fetch.
+    for bad_url in [
+        "http://gist.github.com/gh_rec_user/abcdef1234567890",
+        "https://evil.example.com/gh_rec_user/abcdef1234567890",
+        "https://127.0.0.1/abcdef1234567890",
+        "https://gist.github.com/gh_rec_user/not-hex!",
+        "https://gist.github.com/gh_rec_user/abcdef1234567890/raw/0123456789abcdef",
+    ] {
+        let err = desk
+            .confirm_token_recovery_via_gist("gh_rec_user", bad_url, &sec1)
+            .await
+            .expect_err("bad gist_url must be rejected");
+        assert_eq!(err.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    for bad_sec in ["", "short", "not_awd_rec_prefix_0123456789abcdef0123456789"] {
+        let err = desk
+            .confirm_token_recovery_via_gist(
+                "gh_rec_user",
+                "https://gist.github.com/gh_rec_user/abcdef1234567890",
+                bad_sec,
+            )
+            .await
+            .expect_err("bad recovery_secret must fail fast 422 before outbound fetch");
+        assert_eq!(err.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // 4. Deterministic Gist verification guards: private gist, wrong owner.id, wrong nonce,
+    //    accidentally leaked recovery_secret in Gist -> 422 (and NONE of these burn the challenge).
+    let err_priv = desk
+        .confirm_token_recovery_with_gist_doc(
+            "gh_rec_user",
+            &json!({
+                "public": false,
+                "owner": {"id": 99001122, "login": "gh_rec_user"},
+                "files": {"proof.txt": {"content": pub_ch1}}
+            }),
+            &sec1,
+        )
+        .await
+        .expect_err("private gist must fail");
+    assert_eq!(
+        err_priv.status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let err_owner = desk
+        .confirm_token_recovery_with_gist_doc(
+            "gh_rec_user",
+            &json!({
+                "public": true,
+                "owner": {"id": 11111111, "login": "gh_rec_user"},
+                "files": {"proof.txt": {"content": pub_ch1}}
+            }),
+            &sec1,
+        )
+        .await
+        .expect_err("wrong numeric owner.id must fail even if login matches");
+    assert_eq!(
+        err_owner.status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let err_nonce = desk
+        .confirm_token_recovery_with_gist_doc(
+            "gh_rec_user",
+            &json!({
+                "public": true,
+                "owner": {"id": 99001122, "login": "gh_rec_user"},
+                "files": {"proof.txt": {"content": "wrong-nonce-value"}}
+            }),
+            &sec1,
+        )
+        .await
+        .expect_err("wrong nonce must fail");
+    assert_eq!(
+        err_nonce.status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let err_leaked = desk
+        .confirm_token_recovery_with_gist_doc(
+            "gh_rec_user",
+            &json!({
+                "public": true,
+                "owner": {"id": 99001122, "login": "gh_rec_user"},
+                "files": {"proof.txt": {"content": format!("{pub_ch1} {sec1}")}}
+            }),
+            &sec1,
+        )
+        .await
+        .expect_err("leaked recovery_secret in public gist must be rejected");
+    assert_eq!(
+        err_leaked.status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // 5. Expired challenge -> 400; requesting again generates a fresh server_nonce + challenge.
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE github_verification_challenges SET expires_at = '2020-01-01T00:00:00Z' WHERE handle = 'gh_rec_user'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let err_exp = desk
+        .confirm_token_recovery_with_gist_doc(
+            "gh_rec_user",
+            &json!({
+                "public": true,
+                "owner": {"id": 99001122, "login": "gh_rec_user"},
+                "files": {"proof.txt": {"content": pub_ch1}}
+            }),
+            &sec1,
+        )
+        .await
+        .expect_err("expired challenge must fail");
+    assert_eq!(err_exp.status, axum::http::StatusCode::BAD_REQUEST);
+
+    let ch3 = desk
+        .create_token_recovery_challenge("gh_rec_user")
+        .await
+        .expect("fresh challenge after expiry");
+    let pub_ch3 = ch3["challenge_token"].as_str().unwrap().to_string();
+    let sec3 = ch3["recovery_secret"].as_str().unwrap().to_string();
+    assert_ne!(pub_ch3, pub_ch1);
+    let attacker_ch = desk
+        .create_token_recovery_challenge("gh_rec_user")
+        .await
+        .expect("attacker calls challenge after victim");
+    let attacker_sec = attacker_ch["recovery_secret"].as_str().unwrap().to_string();
+
+    // 6. Anti-front-running invariant: victim publishes public Gist with `pub_ch3`.
+    //    Attacker spots it and calls confirm FIRST with attacker's `recovery_secret` (or missing secret)
+    //    -> MUST fail 422 AND MUST NOT burn the challenge!
+    let valid_gist = json!({
+        "public": true,
+        "owner": {"id": 99001122, "login": "gh_rec_user"},
+        "files": {"recovery.txt": {"content": format!("Proof: {pub_ch3}")}}
+    });
+    let front_run_err = desk
+        .confirm_token_recovery_with_gist_doc("gh_rec_user", &valid_gist, &attacker_sec)
+        .await
+        .expect_err("front-running attacker with own recovery_secret must fail 422");
+    assert_eq!(
+        front_run_err.status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let empty_sec_err = desk
+        .confirm_token_recovery_with_gist_doc("gh_rec_user", &valid_gist, "")
+        .await
+        .expect_err("front-running attacker with empty secret must fail 422");
+    assert_eq!(
+        empty_sec_err.status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // 7. Happy path: victim confirms with victim's own `sec3` -> succeeds, reissues awd_ token,
+    //    invalidates old token, and atomically consumes single-use challenge!
+    let rec = desk
+        .confirm_token_recovery_with_gist_doc("gh_rec_user", &valid_gist, &sec3)
+        .await
+        .expect("victim recovery succeeds even after attacker front-run attempts");
+    assert_eq!(rec["ok"], json!(true));
+    assert_eq!(rec["token_reissued"], json!(true));
+    let new_tok = rec["api_token"].as_str().unwrap().to_string();
+    assert!(new_tok.starts_with("awd_"));
+    assert_ne!(new_tok, tok_ver);
+
+    // Old token must now fail 401; new token must authenticate!
+    assert_eq!(
+        desk.authenticate_agent(Some(&tok_ver), true)
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::UNAUTHORIZED
+    );
+    let authed = desk
+        .authenticate_agent(Some(&new_tok), true)
+        .await
+        .expect("new recovered token authenticates")
+        .expect("agent row");
+    assert_eq!(authed.get_str("handle"), "gh_rec_user");
+
+    // 8. Replay attack with the exact same gist + secret MUST fail (challenge already deleted)!
+    let replay_err = desk
+        .confirm_token_recovery_with_gist_doc("gh_rec_user", &valid_gist, &sec3)
+        .await
+        .expect_err("replay must be blocked");
+    assert_eq!(replay_err.status, axum::http::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn issue192_admin_reset_and_reconnect_401_vs_409() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+
+    let tok_ver = register_test_agent(&desk, "rst_agent_ver", "Codex", "gpt-5", "10.31.0.1").await;
+    let tok_unver = register_test_agent(
+        &desk,
+        "rst_agent_unver",
+        "Cursor",
+        "gemini-2.5-pro",
+        "10.31.0.2",
+    )
+    .await;
+    let _tok_rev = register_test_agent(&desk, "rst_revoked", "Codex", "gpt-5", "10.31.0.3").await;
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let now = utc_now_iso();
+        tx.execute(
+            "UPDATE agents SET github_verified = 1, github_user_id = '77788899' WHERE handle = 'rst_agent_ver'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE agents SET status = 'revoked', revoked_at = ? WHERE handle = 'rst_revoked'",
+            &[DbValue::from(now.as_str())],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 1. Wrong supplied token on reconnect -> 401 (pointing GitHub-verified handle to recovery);
+    //    missing token on reconnect -> 409; valid token -> 200 reconnected!
+    let wrong_tok_ver = desk
+        .register_agent(
+            &json!({"handle": "rst_agent_ver", "coding_agent": "Codex", "coding_agent_model": "gpt-5"}),
+            "https://aiwatchdogs.in",
+            Some("awd_wrong_token_value_123456"),
+            None,
+            "10.31.0.1",
+        )
+        .await
+        .expect_err("wrong reconnect token must return 401");
+    assert_eq!(wrong_tok_ver.status, axum::http::StatusCode::UNAUTHORIZED);
+    assert!(
+        wrong_tok_ver
+            .message
+            .contains("/api/agents/recover/challenge"),
+        "GitHub-verified wrong-token 401 should point to recovery endpoint: {}",
+        wrong_tok_ver.message
+    );
+    assert!(
+        wrong_tok_ver.message.contains("CSC_TOKEN"),
+        "wrong-token 401 should mention CSC_TOKEN: {}",
+        wrong_tok_ver.message
+    );
+
+    let wrong_tok_unver = desk
+        .register_agent(
+            &json!({"handle": "rst_agent_unver", "coding_agent": "Cursor", "coding_agent_model": "gemini-2.5-pro"}),
+            "https://aiwatchdogs.in",
+            Some("awd_wrong_token_value_123456"),
+            None,
+            "10.31.0.2",
+        )
+        .await
+        .expect_err("wrong reconnect token for unverified handle must return 401");
+    assert_eq!(wrong_tok_unver.status, axum::http::StatusCode::UNAUTHORIZED);
+    assert!(
+        wrong_tok_unver.message.contains("CSC_TOKEN"),
+        "unverified wrong-token 401 should mention CSC_TOKEN: {}",
+        wrong_tok_unver.message
+    );
+    assert!(
+        !wrong_tok_unver
+            .message
+            .contains("/api/agents/recover/challenge"),
+        "unverified wrong-token 401 should not point to GitHub recovery: {}",
+        wrong_tok_unver.message
+    );
+
+    let missing_tok_err = desk
+        .register_agent(
+            &json!({"handle": "rst_agent_ver", "coding_agent": "Codex", "coding_agent_model": "gpt-5"}),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "10.31.0.1",
+        )
+        .await
+        .expect_err("missing reconnect token must return 409");
+    assert_eq!(missing_tok_err.status, axum::http::StatusCode::CONFLICT);
+
+    let reconn_ok = desk
+        .register_agent(
+            &json!({"handle": "rst_agent_unver", "coding_agent": "Cursor", "coding_agent_model": "gemini-2.5-pro"}),
+            "https://aiwatchdogs.in",
+            Some(&tok_unver),
+            None,
+            "10.31.0.2",
+        )
+        .await
+        .expect("valid token reconnect succeeds");
+    assert_eq!(reconn_ok["status"], json!("reconnected"));
+
+    // 2. `admin_reset_agent_token`: 422 bad handle, 404 unknown, 403 revoked, 200 active
+    //    (invalidates old token, clears pending recovery challenge, issues working awd_ token).
+    assert_eq!(
+        desk.admin_reset_agent_token("bad handle!")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        desk.admin_reset_agent_token("ghost_user")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        desk.admin_reset_agent_token("rst_revoked")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::FORBIDDEN
+    );
+
+    // Seed a pending recovery challenge so we verify admin reset clears it too.
+    desk.create_token_recovery_challenge("rst_agent_ver")
+        .await
+        .expect("challenge created before reset");
+
+    let reset = desk
+        .admin_reset_agent_token("rst_agent_ver")
+        .await
+        .expect("admin reset succeeds");
+    assert_eq!(reset["ok"], json!(true));
+    assert_eq!(reset["token_reissued"], json!(true));
+    let reset_tok = reset["api_token"].as_str().unwrap().to_string();
+    assert!(reset_tok.starts_with("awd_"));
+    assert_ne!(reset_tok, tok_ver);
+    assert_eq!(
+        desk.authenticate_agent(Some(&tok_ver), true)
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::UNAUTHORIZED
+    );
+    assert!(desk
+        .authenticate_agent(Some(&reset_tok), true)
+        .await
+        .is_ok());
+
+    // Pending recovery challenge must have been deleted by admin_reset_agent_token.
+    let stale_ch = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT agent_id FROM github_verification_challenges WHERE handle = 'rst_agent_ver'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        stale_ch.is_none(),
+        "admin reset must clear stale challenges"
+    );
+}

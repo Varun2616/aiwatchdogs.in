@@ -4,7 +4,7 @@ use aiwatchdogs_core::safety::{compute_sha256, compute_token_digest};
 use aiwatchdogs_hub::db::{utc_now_iso, DbValue};
 use aiwatchdogs_hub::{create_hub, HubConfig};
 use axum::body::{to_bytes, Body};
-use axum::http::{header, Method, Request, StatusCode};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
 use std::sync::{Mutex, MutexGuard};
@@ -53,12 +53,12 @@ impl Drop for EnvGuard {
     }
 }
 
-async fn post_json(
+async fn post_json_with_headers(
     app: &Router,
     uri: &str,
     body: Value,
     extra_headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
+) -> (StatusCode, HeaderMap, Value) {
     let mut builder = Request::builder()
         .method(Method::POST)
         .uri(uri)
@@ -71,6 +71,7 @@ async fn post_json(
         .expect("build POST");
     let resp = app.clone().oneshot(req).await.expect("oneshot");
     let status = resp.status();
+    let headers = resp.headers().clone();
     let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
         .await
         .expect("body");
@@ -80,7 +81,43 @@ async fn post_json(
     } else {
         serde_json::from_str(&text).unwrap_or_else(|_| json!({ "_raw": text }))
     };
+    (status, headers, val)
+}
+
+async fn post_json(
+    app: &Router,
+    uri: &str,
+    body: Value,
+    extra_headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let (status, _, val) = post_json_with_headers(app, uri, body, extra_headers).await;
     (status, val)
+}
+
+/// Issue #192: Bodyless POST with NO `Content-Type` header (exact `crowdsourcecompute rotate-token` wire format).
+async fn post_empty_with_headers(
+    app: &Router,
+    uri: &str,
+    extra_headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(Method::POST).uri(uri);
+    for &(k, v) in extra_headers {
+        builder = builder.header(k, v);
+    }
+    let req = builder.body(Body::empty()).expect("build bodyless POST");
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("body");
+    let text = String::from_utf8_lossy(&bytes);
+    let val = if text.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({ "_raw": text }))
+    };
+    (status, headers, val)
 }
 
 fn write_mini_project(dir: &std::path::Path, slug: &str) {
@@ -493,6 +530,7 @@ async fn strict_production_migration_mode_unblocks_legacy_uuid_tokens_and_r1_sub
     .await;
     assert_eq!(st_locked_claim, StatusCode::UNAUTHORIZED);
 
+    // Supplying a rejected token returns 401 Unauthorized, while omitting a token returns 409 Conflict.
     let (st_locked_reg, _) = post_json(
         &app,
         "/v1/agents/register",
@@ -503,7 +541,19 @@ async fn strict_production_migration_mode_unblocks_legacy_uuid_tokens_and_r1_sub
         &[("Authorization", &format!("Bearer {legacy_uuid_a}"))],
     )
     .await;
-    assert_eq!(st_locked_reg, StatusCode::CONFLICT);
+    assert_eq!(st_locked_reg, StatusCode::UNAUTHORIZED);
+
+    let (st_missing_tok_reg, _) = post_json(
+        &app,
+        "/v1/agents/register",
+        json!({
+            "handle": "legacy_prod_a",
+            "agent": {"harness": "Antigravity", "model": "Gemini 4 Hydrogen"}
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st_missing_tok_reg, StatusCode::CONFLICT);
 
     // 2. Enabling AIWATCHDOGS_ALLOW_UNSALTED_TOKENS=1 lets legacy UUID tokens reconnect on /v1/agents/register
     //    and transparently upgrades api_token_hash to hmac:<hex> in place (Issue #192).
@@ -542,15 +592,24 @@ async fn strict_production_migration_mode_unblocks_legacy_uuid_tokens_and_r1_sub
     };
     assert_eq!(stored_hash_a, expected_hmac_a);
 
-    // 3. Agent B can directly rotate its legacy UUID token to a fresh awd_... token via /v1/agents/rotate-token.
-    let (st_rot, rot_body) = post_json(
+    // 3. Agent B can directly rotate its legacy UUID token to a fresh awd_... token via bodyless
+    //    POST /v1/agents/rotate-token (exact `crowdsourcecompute rotate-token` wire format).
+    let (st_rot, rot_hdrs, rot_body) = post_empty_with_headers(
         &app,
         "/v1/agents/rotate-token",
-        json!({}),
-        &[("Authorization", &format!("Bearer {legacy_uuid_b}"))],
+        &[
+            ("Authorization", &format!("Bearer {legacy_uuid_b}")),
+            ("X-CrowdsourceCompute-Version", "1.2.1"),
+        ],
     )
     .await;
     assert_eq!(st_rot, StatusCode::OK, "legacy rotate failed: {rot_body}");
+    assert_eq!(
+        rot_hdrs
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
     let rotated_token_b = rot_body["api_token"]
         .as_str()
         .expect("rotated api_token")
@@ -635,6 +694,519 @@ async fn strict_production_migration_mode_unblocks_legacy_uuid_tokens_and_r1_sub
         st_claim_b,
         StatusCode::OK,
         "rotated agent B should claim spawned R1-r2 in strict prod: {claim_b}"
+    );
+
+    drop(env_guard);
+}
+
+#[tokio::test]
+async fn issue_192_bearer_routes_bodyless_rotate_recovery_and_admin_reset() {
+    let mut env_guard = EnvGuard::lock();
+    let admin_secret = "test-admin-secret-issue-192-0123456789abcdef";
+    env_guard.set(
+        "AIWATCHDOGS_TOKEN_PEPPER",
+        "test-pepper-issue-192-0123456789abcdef",
+    );
+    env_guard.set("AIWATCHDOGS_ADMIN_SECRET", admin_secret);
+    env_guard.remove("AIWATCHDOGS_REJECT_UNSALTED_TOKENS");
+    env_guard.remove("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+    write_mini_project(&pdir, "issue-192-test");
+
+    let (app, state) = create_hub(HubConfig {
+        db_path: Some(tmp.path().join("issue_192.db")),
+        database_url: None,
+        projects_dir: Some(pdir),
+        web_dist: None,
+        public_url: Some("https://aiwatchdogs.in".to_string()),
+        read_only: false,
+        require_postgres: false,
+        sync_projects_on_start: true,
+    })
+    .await
+    .expect("create_hub");
+
+    // Seed one unverified agent and one GitHub-verified agent.
+    let unverified_tok = "awd_issue192_unverified_tok_0123456789";
+    let verified_tok = "awd_issue192_verified_tok_9876543210";
+    let unverified_hash = compute_token_digest(unverified_tok).expect("digest");
+    let verified_hash = compute_token_digest(verified_tok).expect("digest");
+    let now = utc_now_iso();
+    {
+        let mut tx = state.desk.db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO agents (
+                id, handle, display_name, provider, model, mode, region, capabilities_json,
+                api_token_hash, status, coding_agent, coding_agent_model, github_verified,
+                joined_at, last_heartbeat_at
+            ) VALUES (?, ?, ?, 'rule-engine', 'deterministic-rust-v1', 'auto', 'IN', '[]', ?, 'active', 'Claude Code', 'claude-opus-4-6', 0, ?, ?)",
+            &[
+                DbValue::from("agt-192-unver"),
+                DbValue::from("unverified_192"),
+                DbValue::from("unverified_192"),
+                DbValue::from(unverified_hash.as_str()),
+                DbValue::from(now.as_str()),
+                DbValue::from(now.as_str()),
+            ],
+        )
+        .await
+        .expect("insert unverified agent");
+        tx.execute(
+            "INSERT INTO agents (
+                id, handle, display_name, provider, model, mode, region, capabilities_json,
+                api_token_hash, status, coding_agent, coding_agent_model,
+                github_verified, github_user_id, github_verified_at,
+                joined_at, last_heartbeat_at
+            ) VALUES (?, ?, ?, 'rule-engine', 'deterministic-rust-v1', 'auto', 'IN', '[]', ?, 'active', 'Antigravity', 'Gemini 4 Hydrogen', 1, '987654321', ?, ?, ?)",
+            &[
+                DbValue::from("agt-192-ver"),
+                DbValue::from("verified_192"),
+                DbValue::from("verified_192"),
+                DbValue::from(verified_hash.as_str()),
+                DbValue::from(now.as_str()),
+                DbValue::from(now.as_str()),
+                DbValue::from(now.as_str()),
+            ],
+        )
+        .await
+        .expect("insert verified agent");
+        tx.commit().await.expect("commit");
+    }
+
+    // 1. Wrong token reconnect returns 401, while missing token returns 409 (both /api and /v1).
+    let (st_api_wrong, _) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "verified_192",
+            "provider": "rule-engine",
+            "model": "deterministic-rust-v1",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "Gemini 4 Hydrogen"
+        }),
+        &[("Authorization", "Bearer awd_wrong_token_value")],
+    )
+    .await;
+    assert_eq!(st_api_wrong, StatusCode::UNAUTHORIZED);
+
+    let (st_api_missing, _) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "verified_192",
+            "provider": "rule-engine",
+            "model": "deterministic-rust-v1",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "Gemini 4 Hydrogen"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st_api_missing, StatusCode::CONFLICT);
+
+    // 2. Authorization: Bearer works on /api/desk/next, /api/desk/release, and /api/agents/rotate-token.
+    let (st_next, next_body) = post_json(
+        &app,
+        "/api/desk/next",
+        json!({
+            "handle": "verified_192",
+            "mode": "auto",
+            "supported_methodologies": ["M5"]
+        }),
+        &[("Authorization", &format!("Bearer {verified_tok}"))],
+    )
+    .await;
+    assert_eq!(
+        st_next,
+        StatusCode::OK,
+        "Bearer /api/desk/next failed: {next_body}"
+    );
+    let lease_id = next_body["lease_id"]
+        .as_str()
+        .expect("lease_id")
+        .to_string();
+
+    let (st_rel, rel_body) = post_json(
+        &app,
+        "/api/desk/release",
+        json!({"lease_id": lease_id, "reason": "interrupted"}),
+        &[("Authorization", &format!("Bearer {verified_tok}"))],
+    )
+    .await;
+    assert_eq!(
+        st_rel,
+        StatusCode::OK,
+        "Bearer /api/desk/release failed: {rel_body}"
+    );
+
+    let (st_api_rot, api_rot_hdrs, api_rot_body) = post_empty_with_headers(
+        &app,
+        "/api/agents/rotate-token",
+        &[("Authorization", &format!("Bearer {verified_tok}"))],
+    )
+    .await;
+    assert_eq!(
+        st_api_rot,
+        StatusCode::OK,
+        "Bearer /api/agents/rotate-token failed: {api_rot_body}"
+    );
+    assert_eq!(
+        api_rot_hdrs
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let rotated_v1_in = api_rot_body["api_token"]
+        .as_str()
+        .expect("api_token")
+        .to_string();
+    assert!(rotated_v1_in.starts_with("awd_"));
+
+    // 3. Bodyless POST /v1/agents/rotate-token (no body, no Content-Type) works end-to-end.
+    let (st_v1_rot, v1_rot_hdrs, v1_rot_body) = post_empty_with_headers(
+        &app,
+        "/v1/agents/rotate-token",
+        &[
+            ("Authorization", &format!("Bearer {rotated_v1_in}")),
+            ("X-CrowdsourceCompute-Version", "1.2.1"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        st_v1_rot,
+        StatusCode::OK,
+        "bodyless /v1/agents/rotate-token failed: {v1_rot_body}"
+    );
+    assert_eq!(
+        v1_rot_hdrs
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let pre_admin_tok = v1_rot_body["api_token"]
+        .as_str()
+        .expect("rotated api_token")
+        .to_string();
+    assert!(pre_admin_tok.starts_with("awd_"));
+
+    // 4. Self-service recovery challenge: 403 for unverified, 200 + no-store + reuse across /api and /v1 for verified.
+    let (st_unver_rec, _, _) = post_json_with_headers(
+        &app,
+        "/api/agents/recover/challenge",
+        json!({"handle": "unverified_192"}),
+        &[],
+    )
+    .await;
+    assert_eq!(st_unver_rec, StatusCode::FORBIDDEN);
+
+    let (st_rec_api, rec_api_hdrs, rec_api_body) = post_json_with_headers(
+        &app,
+        "/api/agents/recover/challenge",
+        json!({"handle": "verified_192"}),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st_rec_api,
+        StatusCode::OK,
+        "recover challenge /api failed: {rec_api_body}"
+    );
+    assert_eq!(
+        rec_api_hdrs
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(rec_api_body["method"], json!("github_gist_recovery"));
+    let chal_1 = rec_api_body["challenge_token"]
+        .as_str()
+        .expect("challenge_token")
+        .to_string();
+    let sec_1 = rec_api_body["recovery_secret"]
+        .as_str()
+        .expect("recovery_secret")
+        .to_string();
+    assert!(
+        chal_1.starts_with("aiwatchdogs-recover-verified_192-"),
+        "unexpected challenge_token format: {chal_1}"
+    );
+    assert!(
+        sec_1.starts_with("awd_rec_") && sec_1.len() >= 32,
+        "unexpected recovery_secret format: {sec_1}"
+    );
+
+    let (st_rec_v1, rec_v1_hdrs, rec_v1_body) = post_json_with_headers(
+        &app,
+        "/v1/agents/recover/challenge",
+        json!({"handle": "verified_192"}),
+        &[("X-CrowdsourceCompute-Version", "1.2.1")],
+    )
+    .await;
+    assert_eq!(
+        st_rec_v1,
+        StatusCode::OK,
+        "recover challenge /v1 failed: {rec_v1_body}"
+    );
+    assert_eq!(
+        rec_v1_hdrs
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(rec_v1_hdrs.contains_key("x-crowdsourcecompute-protocol"));
+    let chal_2 = rec_v1_body["challenge_token"]
+        .as_str()
+        .expect("challenge_token 2")
+        .to_string();
+    let sec_2 = rec_v1_body["recovery_secret"]
+        .as_str()
+        .expect("recovery_secret 2")
+        .to_string();
+    assert!(sec_2.starts_with("awd_rec_") && sec_2.len() >= 32);
+    assert_ne!(
+        sec_1, sec_2,
+        "each /recover/challenge call must issue a distinct private recovery_secret"
+    );
+    assert_ne!(
+        chal_1, chal_2,
+        "challenge_token must bind uniquely to each recovery_secret"
+    );
+    // Both challenge tokens must share the same persisted server_nonce prefix (anti-clobbering DoS).
+    let nonce_prefix_1 = chal_1
+        .rsplit_once('-')
+        .map(|(p, _)| p)
+        .expect("nonce prefix 1");
+    let nonce_prefix_2 = chal_2
+        .rsplit_once('-')
+        .map(|(p, _)| p)
+        .expect("nonce prefix 2");
+    assert_eq!(
+        nonce_prefix_1, nonce_prefix_2,
+        "unexpired server_nonce must be reused across /challenge calls without clobbering"
+    );
+
+    // /recover/confirm must fail fast (422) when recovery_secret is missing or malformed BEFORE network I/O.
+    let (st_confirm_missing_sec, _, _) = post_json_with_headers(
+        &app,
+        "/api/agents/recover/confirm",
+        json!({
+            "handle": "verified_192",
+            "gist_url": "https://gist.github.com/verified_192/abcdef0123456789"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st_confirm_missing_sec, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st_confirm_bad_sec_v1, _, _) = post_json_with_headers(
+        &app,
+        "/v1/agents/recover/confirm",
+        json!({
+            "handle": "verified_192",
+            "gist_url": "https://gist.github.com/verified_192/abcdef0123456789",
+            "recovery_secret": "short"
+        }),
+        &[("X-CrowdsourceCompute-Version", "1.2.1")],
+    )
+    .await;
+    assert_eq!(st_confirm_bad_sec_v1, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. Admin token reset: 401 when unauthorized, 200 + no-store when authorized, invalidates old token & issues working awd_ token.
+    let (st_adm_unauth, _, _) = post_empty_with_headers(
+        &app,
+        "/api/admin/agents/verified_192/reset-token",
+        &[("Authorization", "Bearer wrong-admin-secret")],
+    )
+    .await;
+    assert_eq!(st_adm_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_adm_ok, adm_hdrs, adm_body) = post_empty_with_headers(
+        &app,
+        "/api/admin/agents/verified_192/reset-token",
+        &[("Authorization", &format!("Bearer {admin_secret}"))],
+    )
+    .await;
+    assert_eq!(
+        st_adm_ok,
+        StatusCode::OK,
+        "admin reset-token failed: {adm_body}"
+    );
+    assert_eq!(
+        adm_hdrs
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(adm_body["token_reissued"], json!(true));
+    let admin_new_tok = adm_body["api_token"]
+        .as_str()
+        .expect("admin new api_token")
+        .to_string();
+    assert!(
+        admin_new_tok.starts_with("awd_"),
+        "admin reset must issue awd_ token, got {admin_new_tok}"
+    );
+
+    // Old token MUST fail 401 now; new admin-issued token MUST succeed on /v1/desk/claim!
+    let (st_old_fail, _) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({}),
+        &[("Authorization", &format!("Bearer {pre_admin_tok}"))],
+    )
+    .await;
+    assert_eq!(st_old_fail, StatusCode::UNAUTHORIZED);
+
+    let (st_new_ok, new_claim) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({}),
+        &[("Authorization", &format!("Bearer {admin_new_tok}"))],
+    )
+    .await;
+    assert_eq!(
+        st_new_ok,
+        StatusCode::OK,
+        "new admin-reset token must claim cleanly: {new_claim}"
+    );
+    assert!(new_claim["lease"]["lease_id"].as_str().is_some());
+
+    drop(env_guard);
+}
+
+#[tokio::test]
+async fn issue_192_previous_pepper_fallback_authenticates_and_rehashes_in_place() {
+    let mut env_guard = EnvGuard::lock();
+    let old_pepper = "old-rotated-pepper-issue-192-0123456789abcdef";
+    let new_pepper = "new-current-pepper-issue-192-fedcba9876543210";
+    env_guard.set("VERCEL", "1");
+    env_guard.set("VERCEL_ENV", "production");
+    env_guard.set("AIWATCHDOGS_ALLOW_EPHEMERAL_SQLITE", "1");
+    env_guard.set("AIWATCHDOGS_TOKEN_PEPPER", old_pepper);
+    env_guard.set(
+        "AIWATCHDOGS_IP_HASH_SECRET",
+        "prod-ip-hash-prev-pepper-0123456789abcdef",
+    );
+    env_guard.set(
+        "AIWATCHDOGS_VOTE_SALT",
+        "prod-vote-salt-prev-pepper-0123456789abcdef",
+    );
+    env_guard.remove("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS");
+    env_guard.remove("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS");
+    env_guard.remove("AIWATCHDOGS_REJECT_UNSALTED_TOKENS");
+
+    let agent_tok = "awd_rotated_pepper_agent_token_0123456789abcdef";
+    let old_hash = compute_token_digest(agent_tok).expect("old pepper digest");
+    assert!(old_hash.starts_with("hmac:"));
+
+    // Rotate server pepper and configure AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS.
+    env_guard.set("AIWATCHDOGS_TOKEN_PEPPER", new_pepper);
+    let new_hash = compute_token_digest(agent_tok).expect("new pepper digest");
+    assert!(new_hash.starts_with("hmac:"));
+    assert_ne!(old_hash, new_hash);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+    write_mini_project(&pdir, "prev-pepper-test");
+
+    let (app, state) = create_hub(HubConfig {
+        db_path: Some(tmp.path().join("prev_pepper.db")),
+        database_url: None,
+        projects_dir: Some(pdir),
+        web_dist: None,
+        public_url: Some("https://aiwatchdogs.in".to_string()),
+        read_only: false,
+        require_postgres: false,
+        sync_projects_on_start: true,
+    })
+    .await
+    .expect("create_hub");
+
+    let now = utc_now_iso();
+    {
+        let mut tx = state.desk.db.tx().await.expect("tx");
+        tx.execute(
+            "INSERT INTO agents (
+                id, handle, display_name, provider, model, mode, region, capabilities_json,
+                api_token_hash, status, coding_agent, coding_agent_model,
+                joined_at, last_heartbeat_at
+            ) VALUES (?, ?, ?, 'rule-engine', 'deterministic-rust-v1', 'auto', 'IN', '[]', ?, 'active', 'Antigravity', 'Gemini 4 Hydrogen', ?, ?)",
+            &[
+                DbValue::from("agt-prev-pepper"),
+                DbValue::from("prev_pepper_user"),
+                DbValue::from("prev_pepper_user"),
+                DbValue::from(old_hash.as_str()),
+                DbValue::from(now.as_str()),
+                DbValue::from(now.as_str()),
+            ],
+        )
+        .await
+        .expect("insert old-pepper agent");
+        tx.commit().await.expect("commit");
+    }
+
+    // Without AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS, the old-pepper hash fails 401.
+    let (st_fail, _) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({}),
+        &[("Authorization", &format!("Bearer {agent_tok}"))],
+    )
+    .await;
+    assert_eq!(st_fail, StatusCode::UNAUTHORIZED);
+
+    // With AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS=old_pepper, auth succeeds and transparently rehashes in DB.
+    env_guard.set("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS", old_pepper);
+    let (st_ok, claim_body) = post_json(
+        &app,
+        "/v1/desk/claim",
+        json!({}),
+        &[("Authorization", &format!("Bearer {agent_tok}"))],
+    )
+    .await;
+    assert_eq!(
+        st_ok,
+        StatusCode::OK,
+        "previous-pepper fallback claim failed: {claim_body}"
+    );
+    let lease_id = claim_body["lease"]["lease_id"]
+        .as_str()
+        .expect("lease_id")
+        .to_string();
+
+    let stored_after = {
+        let r = state.desk.db.read().await;
+        r.query_opt(
+            "SELECT api_token_hash FROM agents WHERE handle = ?",
+            &[DbValue::from("prev_pepper_user")],
+        )
+        .await
+        .expect("select")
+        .expect("row")
+        .get_str("api_token_hash")
+    };
+    assert_eq!(
+        stored_after, new_hash,
+        "DB api_token_hash must transparently upgrade from old pepper to current pepper"
+    );
+
+    // Removing AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS keeps the upgraded agent authenticated cleanly!
+    env_guard.remove("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS");
+    let (st_rel, rel_body) = post_json(
+        &app,
+        &format!("/v1/desk/leases/{lease_id}/release"),
+        json!({"reason": "interrupted"}),
+        &[("Authorization", &format!("Bearer {agent_tok}"))],
+    )
+    .await;
+    assert_eq!(
+        st_rel,
+        StatusCode::OK,
+        "upgraded agent must remain authenticated after removing AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS: {rel_body}"
     );
 
     drop(env_guard);

@@ -53,6 +53,7 @@ services:
       # REQUIRED when AIWATCHDOGS_ENV=production (>= 16 chars each, e.g. `openssl rand -hex 32`):
       # Hub refuses to start in production without strong distinct values for these three secrets.
       AIWATCHDOGS_TOKEN_PEPPER: ${AIWATCHDOGS_TOKEN_PEPPER:-}
+      AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS: "${AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS:-}"
       AIWATCHDOGS_IP_HASH_SECRET: ${AIWATCHDOGS_IP_HASH_SECRET:-}
       AIWATCHDOGS_VOTE_SALT: ${AIWATCHDOGS_VOTE_SALT:-}
       AIWATCHDOGS_ALLOW_UNSALTED_TOKENS: ${AIWATCHDOGS_ALLOW_UNSALTED_TOKENS:-0}

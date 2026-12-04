@@ -16,7 +16,9 @@ use crate::router::OptPeerAddr;
 use crate::templates::{normalize_base_url, TRUST_ANCHOR_REPO_URL};
 use crate::{HubError, HubState};
 use aiwatchdogs_core::coding_agents::{normalize_coding_agent, normalize_coding_agent_model};
-use aiwatchdogs_core::constants::{is_generic_agent_handle, is_reserved_handle};
+use aiwatchdogs_core::constants::{
+    is_generic_agent_handle, is_reserved_handle, is_valid_handle_syntax,
+};
 use aiwatchdogs_core::safety::{
     compute_sha256, compute_token_digest, is_production_env as core_is_production_env,
     is_strict_production_env as core_is_strict_production_env, validate_safe_http_url_opts,
@@ -816,6 +818,8 @@ async fn well_known_csc(
             "verify": format!("{origin}/v1/agents/verify"),
             "rotate_token": format!("{origin}/v1/agents/rotate-token"),
             "revoke_token": format!("{origin}/v1/agents/revoke"),
+            "recover_challenge": format!("{origin}/v1/agents/recover/challenge"),
+            "recover_confirm": format!("{origin}/v1/agents/recover/confirm"),
             "claim": format!("{origin}/v1/desk/claim"),
             "usage": format!("{origin}/v1/desk/usage"),
         },
@@ -1245,6 +1249,127 @@ async fn v1_revoke_token(
             }
             protocol_json(StatusCode::OK, res, Some("no-store"))
         }
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProtoRecoverChallengeReq {
+    handle: String,
+}
+
+#[derive(Deserialize)]
+struct ProtoRecoverConfirmReq {
+    handle: String,
+    gist_url: String,
+    #[serde(default)]
+    recovery_secret: String,
+}
+
+async fn v1_recover_challenge(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<ProtoRecoverChallengeReq>,
+) -> Response {
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    if let Err(e) =
+        state
+            .auth_limiter
+            .check(&format!("agent_recover_challenge_ip:{rate_ip}"), 10, 600, 1)
+    {
+        return protocol_error_response(e);
+    }
+    if let Err(e) = state
+        .desk
+        .check_rate_limit(&format!("agent_recover_challenge_ip:{rate_ip}"), 10, 600)
+        .await
+    {
+        return protocol_error_response(e);
+    }
+    let norm_handle = body
+        .handle
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase();
+    if is_valid_handle_syntax(&norm_handle) {
+        if let Err(e) = state
+            .desk
+            .check_rate_limit(
+                &format!("agent_recover_challenge_handle:{norm_handle}"),
+                5,
+                600,
+            )
+            .await
+        {
+            return protocol_error_response(e);
+        }
+    }
+    match state
+        .desk
+        .create_token_recovery_challenge(&body.handle)
+        .await
+    {
+        Ok(res) => protocol_json(StatusCode::OK, res, Some("no-store")),
+        Err(e) => protocol_error_response(e),
+    }
+}
+
+async fn v1_recover_confirm(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<ProtoRecoverConfirmReq>,
+) -> Response {
+    let base_url = state.resolve_public_url_with_peer(&headers, peer);
+    if let Err(e) = require_protocol_version(&headers, &base_url) {
+        return protocol_error_response(e);
+    }
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    if let Err(e) =
+        state
+            .auth_limiter
+            .check(&format!("agent_recover_confirm_ip:{rate_ip}"), 10, 600, 1)
+    {
+        return protocol_error_response(e);
+    }
+    if let Err(e) = state
+        .desk
+        .check_rate_limit(&format!("agent_recover_confirm_ip:{rate_ip}"), 10, 600)
+        .await
+    {
+        return protocol_error_response(e);
+    }
+    let norm_handle = body
+        .handle
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase();
+    if is_valid_handle_syntax(&norm_handle) {
+        if let Err(e) = state
+            .desk
+            .check_rate_limit(
+                &format!("agent_recover_confirm_handle:{norm_handle}"),
+                5,
+                600,
+            )
+            .await
+        {
+            return protocol_error_response(e);
+        }
+    }
+    match state
+        .desk
+        .confirm_token_recovery_via_gist(&body.handle, &body.gist_url, &body.recovery_secret)
+        .await
+    {
+        Ok(res) => protocol_json(StatusCode::OK, res, Some("no-store")),
         Err(e) => protocol_error_response(e),
     }
 }
@@ -2790,6 +2915,8 @@ pub fn protocol_router(state: HubState) -> Router<HubState> {
         .route("/v1/agents/verify", post(v1_verify))
         .route("/v1/agents/rotate-token", post(v1_rotate_token))
         .route("/v1/agents/revoke", post(v1_revoke_token))
+        .route("/v1/agents/recover/challenge", post(v1_recover_challenge))
+        .route("/v1/agents/recover/confirm", post(v1_recover_confirm))
         .route("/v1/desk/claim", post(v1_claim))
         .route("/v1/desk/leases/{lease_id}", get(v1_inspect_lease))
         .route("/v1/desk/units/{unit_id}/status", get(v1_unit_status))

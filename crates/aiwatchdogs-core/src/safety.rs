@@ -4032,6 +4032,20 @@ pub fn validate_production_crypto_secrets_opts(strict: bool) -> Result<(), Strin
         );
     }
 
+    let prev_peppers_raw = env_trimmed("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS");
+    if !prev_peppers_raw.is_empty()
+        && prev_peppers_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(is_placeholder_crypto_secret)
+    {
+        problems.push(
+            "AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS contains a placeholder template value and must be cleaned or replaced"
+                .to_string(),
+        );
+    }
+
     if !problems.is_empty() {
         return Err(format!(
             "Production cryptographic secret validation failed: {}.",
@@ -4048,6 +4062,33 @@ pub fn compute_sha256(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn hmac_token_digest(pepper: &str, token: &str) -> String {
+    let mac = hmac_sha256_bytes(pepper.as_bytes(), token.as_bytes());
+    format!("hmac:{}", hex::encode(mac))
+}
+
+fn previous_token_peppers(current_pepper: &str) -> Vec<String> {
+    let raw = env_trimmed("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS");
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let strict_prod = is_strict_production_env();
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || trimmed == current_pepper {
+            continue;
+        }
+        if strict_prod && is_placeholder_crypto_secret(trimmed) {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 /// Compute a keyed HMAC-SHA256 digest (`hmac:<hex>`) using `AIWATCHDOGS_TOKEN_PEPPER`,
 /// failing closed in strict production if the pepper is missing or shorter than 16 chars.
 pub fn compute_token_digest(token: &str) -> Result<String, String> {
@@ -4060,14 +4101,63 @@ pub fn compute_token_digest(token: &str) -> Result<String, String> {
         ));
     }
     if !secret.is_empty() {
-        let mac = hmac_sha256_bytes(secret.as_bytes(), token.as_bytes());
-        Ok(format!("hmac:{}", hex::encode(mac)))
+        Ok(hmac_token_digest(&secret, token))
     } else {
         Ok(compute_sha256(token.as_bytes()))
     }
 }
 
-/// Constant-time token digest verification supporting both `hmac:<hex>` and optional legacy SHA-256.
+/// Compute candidate `hmac:<hex>` digests for `token` under each rotated pepper listed in the
+/// optional comma-separated `AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS` env var.
+///
+/// Used by storage lookups (e.g., `SELECT ... WHERE api_token_hash = ?`) so pre-rotation tokens
+/// can be located, verified via [`verify_token_digest`], and transparently re-hashed under the
+/// current `AIWATCHDOGS_TOKEN_PEPPER`. Fails closed (empty vec) if `token` is empty or if strict
+/// production lacks a valid current `AIWATCHDOGS_TOKEN_PEPPER`.
+pub fn compute_previous_token_digests(token: &str) -> Vec<String> {
+    if token.is_empty() {
+        return Vec::new();
+    }
+    let current = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
+    if current.is_empty()
+        || (is_strict_production_env()
+            && (current.len() < MIN_CRYPTO_SECRET_LENGTH || is_placeholder_crypto_secret(&current)))
+    {
+        return Vec::new();
+    }
+    previous_token_peppers(&current)
+        .into_iter()
+        .map(|prev| hmac_token_digest(&prev, token))
+        .collect()
+}
+
+/// Compute all candidate lookup digests for `token` in priority order:
+/// `[current_digest, ...previous_pepper_hmac_digests, (legacy_unsalted_sha256 if current is hmac:)]`,
+/// deduplicated.
+///
+/// Fails closed with `Err(...)` whenever [`compute_token_digest`] fails in strict production.
+/// Callers MUST still verify the fetched row via [`verify_token_digest`] so strict-production
+/// unsalted-token rejection rules remain enforced.
+pub fn candidate_token_digests(token: &str) -> Result<Vec<String>, String> {
+    let current = compute_token_digest(token)?;
+    let mut out = vec![current.clone()];
+    if current.starts_with("hmac:") {
+        for prev_digest in compute_previous_token_digests(token) {
+            if !out.contains(&prev_digest) {
+                out.push(prev_digest);
+            }
+        }
+        let legacy = compute_sha256(token.as_bytes());
+        if !out.contains(&legacy) {
+            out.push(legacy);
+        }
+    }
+    Ok(out)
+}
+
+/// Constant-time token digest verification supporting current `AIWATCHDOGS_TOKEN_PEPPER`,
+/// rotated fallback peppers in comma-separated `AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS`, and
+/// optional legacy unsalted SHA-256 digests.
 /// Legacy unsalted SHA-256 digests are rejected by default in strict production unless explicitly allowed.
 pub fn verify_token_digest(token: &str, stored_digest: &str) -> bool {
     if token.is_empty() || stored_digest.is_empty() {
@@ -4082,15 +4172,39 @@ pub fn verify_token_digest(token: &str, stored_digest: &str) -> bool {
         {
             return false;
         }
-        let mac = hmac_sha256_bytes(secret.as_bytes(), token.as_bytes());
-        let expected = format!("hmac:{}", hex::encode(mac));
-        return expected.as_bytes().ct_eq(stored_digest.as_bytes()).into();
+        let expected = hmac_token_digest(&secret, token);
+        let mut matched: bool = expected.as_bytes().ct_eq(stored_digest.as_bytes()).into();
+        for prev in previous_token_peppers(&secret) {
+            let prev_expected = hmac_token_digest(&prev, token);
+            matched |= bool::from(prev_expected.as_bytes().ct_eq(stored_digest.as_bytes()));
+        }
+        return matched;
     }
     if should_reject_unsalted_tokens() {
         return false;
     }
     let expected = compute_sha256(token.as_bytes());
     expected.as_bytes().ct_eq(stored_digest.as_bytes()).into()
+}
+
+/// Return `true` when a valid current `AIWATCHDOGS_TOKEN_PEPPER` is configured AND
+/// `stored_digest` is NOT the `hmac:<hex>` digest of `token` under the *current* pepper.
+///
+/// Call this after [`verify_token_digest`] succeeds so both legacy unsalted SHA-256 rows and
+/// previous-pepper `hmac:<hex>` rows transparently upgrade in-place under the current pepper.
+pub fn token_digest_needs_rehash(stored_digest: &str, token: &str) -> bool {
+    if token.is_empty() || stored_digest.is_empty() {
+        return false;
+    }
+    let secret = env_trimmed("AIWATCHDOGS_TOKEN_PEPPER");
+    if secret.is_empty()
+        || (is_strict_production_env()
+            && (secret.len() < MIN_CRYPTO_SECRET_LENGTH || is_placeholder_crypto_secret(&secret)))
+    {
+        return false;
+    }
+    let expected = hmac_token_digest(&secret, token);
+    !bool::from(expected.as_bytes().ct_eq(stored_digest.as_bytes()))
 }
 
 const NON_SYBIL_CLIENT_IPS: &[&str] =
@@ -4441,9 +4555,11 @@ mod tests {
             "AIWATCHDOGS_REQUIRE_CRYPTO_SECRETS",
             "AIWATCHDOGS_ENFORCE_PROD_SECRETS",
             "AIWATCHDOGS_TOKEN_PEPPER",
+            "AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS",
             "AIWATCHDOGS_IP_HASH_SECRET",
             "AIWATCHDOGS_VOTE_SALT",
             "AIWATCHDOGS_REJECT_UNSALTED_TOKENS",
+            "AIWATCHDOGS_ALLOW_UNSALTED_TOKENS",
         ] {
             env::remove_var(k);
         }
@@ -5302,5 +5418,93 @@ mod tests {
             sanitize_external_neutrality_text("Routine CAG audit observation on fund utilization."),
             "Routine CAG audit observation on fund utilization."
         );
+    }
+
+    #[test]
+    fn issue192_previous_pepper_fallback_and_rehash_detection() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_crypto_env();
+
+        let token = "awd_test_agent_token_0123456789abcdef";
+        let old_pepper_1 = "old-pepper-one-0123456789abcdef";
+        let old_pepper_2 = "old-pepper-two-fedcba9876543210";
+        let cur_pepper = "new-pepper-cur-aaaaaaaaaaaaaaaa";
+
+        // Hash token under old_pepper_1 and old_pepper_2 before rotation
+        env::set_var("AIWATCHDOGS_ENV", "production");
+        env::set_var("AIWATCHDOGS_TOKEN_PEPPER", old_pepper_1);
+        let old_digest_1 = compute_token_digest(token).expect("old digest 1");
+        env::set_var("AIWATCHDOGS_TOKEN_PEPPER", old_pepper_2);
+        let old_digest_2 = compute_token_digest(token).expect("old digest 2");
+
+        // Rotate to cur_pepper with comma-separated previous peppers (including whitespace & blanks)
+        env::set_var("AIWATCHDOGS_TOKEN_PEPPER", cur_pepper);
+        env::set_var(
+            "AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS",
+            format!(" , {old_pepper_1} , , {old_pepper_2} , {cur_pepper} "),
+        );
+        let cur_digest = compute_token_digest(token).expect("current digest");
+        assert_ne!(cur_digest, old_digest_1);
+        assert_ne!(cur_digest, old_digest_2);
+
+        // Current pepper match: verify == true, needs_rehash == false
+        assert!(verify_token_digest(token, &cur_digest));
+        assert!(!token_digest_needs_rehash(&cur_digest, token));
+
+        // Previous pepper matches: verify == true, needs_rehash == true, candidate list includes both
+        let prev_candidates = compute_previous_token_digests(token);
+        assert_eq!(
+            prev_candidates,
+            vec![old_digest_1.clone(), old_digest_2.clone()]
+        );
+        let all_candidates = candidate_token_digests(token).expect("candidate digests");
+        assert_eq!(
+            all_candidates,
+            vec![
+                cur_digest.clone(),
+                old_digest_1.clone(),
+                old_digest_2.clone(),
+                compute_sha256(token.as_bytes()),
+            ]
+        );
+        assert!(verify_token_digest(token, &old_digest_1));
+        assert!(token_digest_needs_rehash(&old_digest_1, token));
+        assert!(verify_token_digest(token, &old_digest_2));
+        assert!(token_digest_needs_rehash(&old_digest_2, token));
+
+        // Wrong token fails verification under both current and previous peppers
+        assert!(!verify_token_digest("awd_wrong_token", &cur_digest));
+        assert!(!verify_token_digest("awd_wrong_token", &old_digest_1));
+        assert!(!verify_token_digest("awd_wrong_token", &old_digest_2));
+
+        // Placeholder entries in AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS are ignored in strict prod
+        // and flagged by validate_production_crypto_secrets_opts
+        let placeholder = "replace-with-64-hex-char-old-pepper";
+        let placeholder_digest = hmac_token_digest(placeholder, token);
+        env::set_var(
+            "AIWATCHDOGS_IP_HASH_SECRET",
+            "ip-secret-value-1234567890abcdef",
+        );
+        env::set_var("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS", placeholder);
+        assert!(!verify_token_digest(token, &placeholder_digest));
+        assert!(compute_previous_token_digests(token).is_empty());
+        let err = validate_production_crypto_secrets_opts(true).unwrap_err();
+        assert!(
+            err.contains("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS"),
+            "err={err}"
+        );
+        env::remove_var("AIWATCHDOGS_PREVIOUS_TOKEN_PEPPERS");
+
+        // Unsalted legacy SHA-256 match when migration mode allows it -> verify == true, needs_rehash == true
+        let legacy_sha = compute_sha256(token.as_bytes());
+        assert!(!verify_token_digest(token, &legacy_sha)); // rejected by default in strict prod
+        env::set_var("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS", "1");
+        assert!(verify_token_digest(token, &legacy_sha));
+        assert!(token_digest_needs_rehash(&legacy_sha, token));
+
+        // Without current pepper configured (dev mode), needs_rehash returns false
+        clear_crypto_env();
+        assert!(verify_token_digest(token, &legacy_sha));
+        assert!(!token_digest_needs_rehash(&legacy_sha, token));
     }
 }

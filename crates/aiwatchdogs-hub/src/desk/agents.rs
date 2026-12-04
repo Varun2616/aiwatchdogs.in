@@ -127,28 +127,20 @@ impl DeskService {
             }
             return Ok(None);
         }
-        let digest = compute_token_digest(raw)
+        let candidates = candidate_token_digests(raw)
             .map_err(|e| HubError::internal(format!("Token digest unavailable: {e}")))?;
-        let mut matched_legacy = false;
+        let current_digest = candidates.first().cloned().unwrap_or_default();
         let read = self.db.read().await;
-        let mut row = read
-            .query_opt(
-                "SELECT * FROM agents WHERE api_token_hash = ? LIMIT 1",
-                &[DbValue::from(digest.as_str())],
-            )
-            .await?;
-        if row.is_none() && digest.starts_with("hmac:") {
-            // Backward-compatible fallback for pre-pepper legacy SHA-256 token digests
-            // (gated by verify_token_digest below, which defaults to rejecting unsalted tokens in strict production).
-            let legacy_digest = compute_sha256(raw.as_bytes());
+        let mut row = None;
+        for cand in &candidates {
             row = read
                 .query_opt(
                     "SELECT * FROM agents WHERE api_token_hash = ? LIMIT 1",
-                    &[DbValue::from(legacy_digest.as_str())],
+                    &[DbValue::from(cand.as_str())],
                 )
                 .await?;
             if row.is_some() {
-                matched_legacy = true;
+                break;
             }
         }
         let Some(agent) = row else {
@@ -167,14 +159,18 @@ impl DeskService {
         if agent.get_opt_str("revoked_at").is_some() || agent.get_str("status") == "revoked" {
             return Err(HubError::forbidden("Agent token has been revoked."));
         }
-        // Transparently upgrade verified legacy unsalted SHA-256 hashes to peppered HMAC-SHA256.
-        if matched_legacy && digest.starts_with("hmac:") && !self.db.is_read_only() {
+        // Transparently upgrade verified legacy unsalted SHA-256 and previous-pepper hmac: hashes
+        // to the current peppered HMAC-SHA256 digest in place (Issue #192).
+        if token_digest_needs_rehash(&stored_hash, raw)
+            && current_digest.starts_with("hmac:")
+            && !self.db.is_read_only()
+        {
             if let Ok(mut tx) = self.db.tx_no_bump().await {
                 let _ = tx
                     .execute(
                         "UPDATE agents SET api_token_hash = ? WHERE id = ? AND api_token_hash = ?",
                         &[
-                            DbValue::from(digest.as_str()),
+                            DbValue::from(current_digest.as_str()),
                             DbValue::from(agent.get_str("id").as_str()),
                             DbValue::from(stored_hash.as_str()),
                         ],
@@ -220,28 +216,21 @@ impl DeskService {
         if clean.len() < 16 {
             return Ok(None);
         }
-        let digest = compute_token_digest(clean)
+        let candidates = candidate_token_digests(clean)
             .map_err(|e| HubError::internal(format!("Digest error: {e}")))?;
-        let mut matched_legacy = false;
+        let current_digest = candidates.first().cloned().unwrap_or_default();
         let read = self.db.read().await;
-        let mut row = read
-            .query_opt(
-                "SELECT id, handle, registration_key_hash, revoked_at, status FROM agents \
-                 WHERE registration_key_hash = ? LIMIT 1",
-                &[DbValue::from(digest.as_str())],
-            )
-            .await?;
-        if row.is_none() && digest.starts_with("hmac:") {
-            let legacy_digest = compute_sha256(clean.as_bytes());
+        let mut row = None;
+        for cand in &candidates {
             row = read
                 .query_opt(
                     "SELECT id, handle, registration_key_hash, revoked_at, status FROM agents \
                      WHERE registration_key_hash = ? LIMIT 1",
-                    &[DbValue::from(legacy_digest.as_str())],
+                    &[DbValue::from(cand.as_str())],
                 )
                 .await?;
             if row.is_some() {
-                matched_legacy = true;
+                break;
             }
         }
         if let Some(r) = row {
@@ -250,13 +239,16 @@ impl DeskService {
                 && r.get_str("status") != "revoked"
                 && verify_token_digest(clean, &stored_rk_hash)
             {
-                if matched_legacy && digest.starts_with("hmac:") && !self.db.is_read_only() {
+                if token_digest_needs_rehash(&stored_rk_hash, clean)
+                    && current_digest.starts_with("hmac:")
+                    && !self.db.is_read_only()
+                {
                     if let Ok(mut tx) = self.db.tx_no_bump().await {
                         let _ = tx
                             .execute(
                                 "UPDATE agents SET registration_key_hash = ? WHERE id = ? AND registration_key_hash = ?",
                                 &[
-                                    DbValue::from(digest.as_str()),
+                                    DbValue::from(current_digest.as_str()),
                                     DbValue::from(r.get_str("id").as_str()),
                                     DbValue::from(stored_rk_hash.as_str()),
                                 ],
@@ -392,22 +384,19 @@ impl DeskService {
                     .query_opt("SELECT pg_advisory_xact_lock(?)", &[DbValue::Int(lock_key)])
                     .await;
             }
-            let reg_digest = compute_token_digest(&clean_reg_key)
+            let reg_candidates = candidate_token_digests(&clean_reg_key)
                 .map_err(|e| HubError::internal(format!("Key hash error: {e}")))?;
-            let mut found = tx
-                .query_opt(
-                    "SELECT * FROM agents WHERE registration_key_hash = ? LIMIT 1",
-                    &[DbValue::from(reg_digest.as_str())],
-                )
-                .await?;
-            if found.is_none() && reg_digest.starts_with("hmac:") {
-                let legacy_digest = compute_sha256(clean_reg_key.as_bytes());
+            let mut found = None;
+            for cand in &reg_candidates {
                 found = tx
                     .query_opt(
                         "SELECT * FROM agents WHERE registration_key_hash = ? LIMIT 1",
-                        &[DbValue::from(legacy_digest.as_str())],
+                        &[DbValue::from(cand.as_str())],
                     )
                     .await?;
+                if found.is_some() {
+                    break;
+                }
             }
             if let Some(ref frow) = found {
                 let fh = frow.get_str("handle").trim().to_ascii_lowercase();
@@ -506,7 +495,7 @@ impl DeskService {
                         }
                     }
 
-                    let upgraded_hash = if !ex_hash.starts_with("hmac:") {
+                    let upgraded_hash = if token_digest_needs_rehash(&ex_hash, tok) {
                         compute_token_digest(tok)
                             .ok()
                             .filter(|d| d.starts_with("hmac:"))
@@ -555,6 +544,21 @@ impl DeskService {
                         "status": "reconnected",
                     }));
                 }
+                let is_revoked =
+                    ex.get_opt_str("revoked_at").is_some() || ex.get_str("status") == "revoked";
+                let gh_verified = !is_revoked
+                    && ex.get_bool("github_verified")
+                    && !ex.get_str("github_user_id").trim().is_empty();
+                let msg = if gh_verified {
+                    format!(
+                        "Provided token does not match handle '{resolved_handle}'. Ensure no stale CSC_TOKEN env var is overriding your saved credential, or recover this GitHub-verified handle via POST /api/agents/recover/challenge."
+                    )
+                } else {
+                    format!(
+                        "Provided token does not match handle '{resolved_handle}'. Check that you are passing the saved api_token for '{resolved_handle}' (and unset any stale CSC_TOKEN env var), or contact a hub maintainer if the credential was lost."
+                    )
+                };
+                return Err(HubError::unauthorized(msg));
             }
 
             // 2. Idempotent registration recovery within 15-min window for unused unrevoked account
@@ -828,6 +832,532 @@ impl DeskService {
             "handle": handle,
             "status": "revoked",
             "revoked_at": now,
+        }))
+    }
+
+    /// Validate and extract the hexadecimal Gist ID from a public `https://gist.github.com/...` URL.
+    fn extract_verified_gist_id(gist_url: &str) -> Result<String, HubError> {
+        let clean = gist_url.trim();
+        if clean.is_empty()
+            || clean.len() > 2048
+            || clean
+                .chars()
+                .any(|c| c.is_whitespace() || (c as u32) < 32 || (c as u32) == 127)
+        {
+            return Err(HubError::unprocessable(
+                "Provide a valid public https://gist.github.com/... Gist URL.",
+            ));
+        }
+        let parsed = url::Url::parse(clean).map_err(|_| {
+            HubError::unprocessable("Provide a valid public https://gist.github.com/... Gist URL.")
+        })?;
+        if parsed.scheme() != "https"
+            || parsed.host_str() != Some("gist.github.com")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.port().is_some()
+        {
+            return Err(HubError::unprocessable(
+                "gist_url must be a clean https://gist.github.com/... URL.",
+            ));
+        }
+        let segs: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        let extracted = match segs.as_slice() {
+            [id] | [_, id]
+                if (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_hexdigit()) =>
+            {
+                Some((*id).to_string())
+            }
+            _ => None,
+        };
+        extracted.ok_or_else(|| {
+            HubError::unprocessable(
+                "Provide a valid public https://gist.github.com/<user>/<gist_id> URL.",
+            )
+        })
+    }
+
+    /// Deterministically derive the public Gist challenge string bound to the agent ID, handle,
+    /// server-stored single-use `server_nonce`, and per-request private `recovery_secret` (#192).
+    fn derive_recovery_public_challenge(
+        agent_id: &str,
+        norm_handle: &str,
+        server_nonce: &str,
+        recovery_secret: &str,
+    ) -> String {
+        let binding_full = compute_sha256(
+            format!("recover-bind:{agent_id}:{norm_handle}:{server_nonce}:{recovery_secret}")
+                .as_bytes(),
+        );
+        let binding = binding_full.get(..24).unwrap_or(&binding_full);
+        format!("aiwatchdogs-recover-{norm_handle}-{server_nonce}-{binding}")
+    }
+
+    fn validate_recovery_secret(recovery_secret: &str) -> Result<&str, HubError> {
+        let clean = recovery_secret.trim();
+        if !clean.starts_with("awd_rec_")
+            || clean.len() < 32
+            || clean.len() > 128
+            || clean
+                .chars()
+                .any(|c| c.is_whitespace() || (c as u32) < 32 || (c as u32) == 127)
+        {
+            return Err(HubError::unprocessable(
+                "Provide the private recovery_secret returned by /api/agents/recover/challenge.",
+            ));
+        }
+        Ok(clean)
+    }
+
+    /// Issue a 15-minute GitHub-Gist recovery challenge for an active, GitHub-verified handle (#192).
+    ///
+    /// Anti-clobbering & anti-front-running design (zero schema changes):
+    /// - DB stores ONLY a 128-bit `server_nonce` (`method = 'github_gist_recovery'`), reused while
+    ///   unexpired so unauthenticated callers cannot clobber a victim's in-flight recovery.
+    /// - Each call mints an in-memory private `recovery_secret` (`awd_rec_...`) and derives a
+    ///   bound public `challenge_token = aiwatchdogs-recover-<handle>-<server_nonce>-<sha256[..24]>`.
+    /// - Front-running attackers monitoring public Gists cannot steal the minted token because
+    ///   `/recover/confirm` requires the matching private `recovery_secret` to recompute the binding.
+    pub async fn create_token_recovery_challenge(&self, handle: &str) -> Result<Value, HubError> {
+        let norm_handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        if norm_handle.is_empty() || !is_valid_handle_syntax(&norm_handle) {
+            return Err(HubError::unprocessable(
+                "Handle must be 2–32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
+            ));
+        }
+
+        let mut tx = self.db.tx_no_bump().await?;
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        let Some(agent) = tx
+            .query_opt(
+                &format!(
+                    "SELECT id, handle, status, revoked_at, github_verified, github_user_id \
+                     FROM agents WHERE handle = ? LIMIT 1{lock_clause}"
+                ),
+                &[DbValue::from(norm_handle.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::not_found(format!(
+                "Handle '{norm_handle}' not found."
+            )));
+        };
+        if agent.get_str("status") == "revoked" || agent.get_opt_str("revoked_at").is_some() {
+            return Err(HubError::forbidden(
+                "Agent handle has been revoked and cannot be recovered.",
+            ));
+        }
+        let gh_uid = agent.get_str("github_user_id");
+        if !agent.get_bool("github_verified") || gh_uid.trim().is_empty() {
+            return Err(HubError::forbidden(
+                "Self-service token recovery requires a GitHub-verified handle. Contact a hub maintainer for manual reset or register a new handle.",
+            ));
+        }
+        let aid = agent.get_str("id");
+        let now_dt = Utc::now();
+        let now = iso_utc(now_dt);
+
+        // Reuse any unexpired `github_gist_recovery` server_nonce to prevent unauthenticated challenge-clobbering DoS.
+        let existing_ch = tx
+            .query_opt(
+                "SELECT challenge_token, method, expires_at FROM github_verification_challenges WHERE agent_id = ?",
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?;
+        let (server_nonce, expires_at) = match existing_ch {
+            Some(row)
+                if row.get_str("method") == "github_gist_recovery"
+                    && !is_timestamp_expired(&row.get_str("expires_at"), now_dt) =>
+            {
+                (row.get_str("challenge_token"), row.get_str("expires_at"))
+            }
+            _ => {
+                let fresh_nonce = rand_hex(16);
+                let fresh_exp = iso_utc(now_dt + ChronoDuration::minutes(15));
+                tx.execute(
+                    "INSERT INTO github_verification_challenges \
+                     (agent_id, handle, challenge_token, method, expires_at, created_at) \
+                     VALUES (?, ?, ?, 'github_gist_recovery', ?, ?) \
+                     ON CONFLICT(agent_id) DO UPDATE SET \
+                       handle = excluded.handle, \
+                       challenge_token = excluded.challenge_token, \
+                       method = 'github_gist_recovery', \
+                       expires_at = excluded.expires_at, \
+                       created_at = excluded.created_at",
+                    &[
+                        DbValue::from(aid.as_str()),
+                        DbValue::from(norm_handle.as_str()),
+                        DbValue::from(fresh_nonce.as_str()),
+                        DbValue::from(fresh_exp.as_str()),
+                        DbValue::from(now.as_str()),
+                    ],
+                )
+                .await?;
+                (fresh_nonce, fresh_exp)
+            }
+        };
+        tx.commit().await?;
+
+        let recovery_secret = format!("awd_rec_{}", rand_hex(24));
+        let public_challenge = Self::derive_recovery_public_challenge(
+            &aid,
+            &norm_handle,
+            &server_nonce,
+            &recovery_secret,
+        );
+
+        Ok(json!({
+            "ok": true,
+            "handle": norm_handle,
+            "method": "github_gist_recovery",
+            "challenge_token": public_challenge,
+            "recovery_secret": recovery_secret,
+            "expires_at": expires_at,
+            "instructions": format!(
+                "1) Create a public GitHub Gist under the GitHub account verified for '@{norm_handle}' containing ONLY '{public_challenge}' (NEVER paste recovery_secret into the Gist). \
+                 2) Keep recovery_secret private and POST {{\"handle\": \"{norm_handle}\", \"gist_url\": \"https://gist.github.com/...\", \"recovery_secret\": \"<recovery_secret>\"}} to /api/agents/recover/confirm (or /v1/agents/recover/confirm)."
+            ),
+        }))
+    }
+
+    /// Confirm a GitHub-Gist token recovery challenge by fetching the public Gist via GitHub API
+    /// and reissuing a fresh peppered `awd_...` token if identity, binding & secret checks pass (Issue #192).
+    pub async fn confirm_token_recovery_via_gist(
+        &self,
+        handle: &str,
+        gist_url: &str,
+        recovery_secret: &str,
+    ) -> Result<Value, HubError> {
+        if self.db.is_read_only() {
+            return Err(HubError::service_unavailable(
+                "This deployment is read-only.",
+            ));
+        }
+        let norm_handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        if norm_handle.is_empty() || !is_valid_handle_syntax(&norm_handle) {
+            return Err(HubError::unprocessable(
+                "Handle must be 2–32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
+            ));
+        }
+        let clean_secret = Self::validate_recovery_secret(recovery_secret)?;
+        let extracted_id = Self::extract_verified_gist_id(gist_url)?;
+
+        // Fail fast before making any outbound GitHub HTTP request.
+        {
+            let read = self.db.read().await;
+            let Some(agent) = read
+                .query_opt(
+                    "SELECT id, status, revoked_at, github_verified, github_user_id FROM agents WHERE handle = ? LIMIT 1",
+                    &[DbValue::from(norm_handle.as_str())],
+                )
+                .await?
+            else {
+                return Err(HubError::not_found(format!(
+                    "Handle '{norm_handle}' not found."
+                )));
+            };
+            if agent.get_str("status") == "revoked" || agent.get_opt_str("revoked_at").is_some() {
+                return Err(HubError::forbidden(
+                    "Agent handle has been revoked and cannot be recovered.",
+                ));
+            }
+            if !agent.get_bool("github_verified")
+                || agent.get_str("github_user_id").trim().is_empty()
+            {
+                return Err(HubError::forbidden(
+                    "Self-service token recovery requires a GitHub-verified handle.",
+                ));
+            }
+            let aid = agent.get_str("id");
+            let Some(ch) = read
+                .query_opt(
+                    "SELECT method, expires_at FROM github_verification_challenges WHERE agent_id = ?",
+                    &[DbValue::from(aid.as_str())],
+                )
+                .await?
+            else {
+                return Err(HubError::bad_request(
+                    "No active token recovery challenge; request one first.",
+                ));
+            };
+            if ch.get_str("method") != "github_gist_recovery" {
+                return Err(HubError::bad_request(
+                    "No active token recovery challenge; request one first.",
+                ));
+            }
+            if is_timestamp_expired(&ch.get_str("expires_at"), Utc::now()) {
+                return Err(HubError::bad_request(
+                    "Token recovery challenge has expired; request a new challenge.",
+                ));
+            }
+        }
+
+        let gist_api_url = format!("https://api.github.com/gists/{extracted_id}");
+        let client = Self::build_hardened_github_client(&gist_api_url).await?;
+        let resp = client
+            .get(&gist_api_url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| {
+                HubError::bad_gateway(format!("GitHub API request failed: {}", e.without_url()))
+            })?;
+        if !resp.status().is_success() {
+            return Err(HubError::unprocessable(format!(
+                "Could not fetch GitHub Gist '{extracted_id}' (HTTP {}).",
+                resp.status().as_u16()
+            )));
+        }
+        let body = Self::read_bounded_github_json(resp, 512 * 1024).await?;
+        self.confirm_token_recovery_with_gist_doc(&norm_handle, &body, clean_secret)
+            .await
+    }
+
+    /// Deterministic core of GitHub-Gist token recovery (shared by live API and offline unit tests).
+    pub(super) async fn confirm_token_recovery_with_gist_doc(
+        &self,
+        handle: &str,
+        gist_body: &Value,
+        recovery_secret: &str,
+    ) -> Result<Value, HubError> {
+        let norm_handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        if norm_handle.is_empty() || !is_valid_handle_syntax(&norm_handle) {
+            return Err(HubError::unprocessable(
+                "Handle must be 2–32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
+            ));
+        }
+        let clean_secret = Self::validate_recovery_secret(recovery_secret)?;
+        if gist_body.get("public").and_then(Value::as_bool) != Some(true) {
+            return Err(HubError::unprocessable(
+                "Recovery Gist must be public (secret/private Gists are not accepted).",
+            ));
+        }
+        let owner_id = gist_body
+            .pointer("/owner/id")
+            .and_then(Value::as_u64)
+            .filter(|&i| i > 0)
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        if owner_id.is_empty() {
+            return Err(HubError::unprocessable(
+                "GitHub Gist response is missing owner.id.",
+            ));
+        }
+
+        let now_dt = Utc::now();
+        let now = iso_utc(now_dt);
+        let mut tx = self.db.tx().await?;
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        let Some(agent) = tx
+            .query_opt(
+                &format!(
+                    "SELECT id, handle, status, revoked_at, github_verified, github_user_id \
+                     FROM agents WHERE handle = ? LIMIT 1{lock_clause}"
+                ),
+                &[DbValue::from(norm_handle.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::not_found(format!(
+                "Handle '{norm_handle}' not found."
+            )));
+        };
+        if agent.get_str("status") == "revoked" || agent.get_opt_str("revoked_at").is_some() {
+            return Err(HubError::forbidden(
+                "Agent handle has been revoked and cannot be recovered.",
+            ));
+        }
+        let stored_gh_uid = agent.get_str("github_user_id");
+        if !agent.get_bool("github_verified") || stored_gh_uid.trim().is_empty() {
+            return Err(HubError::forbidden(
+                "Self-service token recovery requires a GitHub-verified handle.",
+            ));
+        }
+        let aid = agent.get_str("id");
+        let Some(ch) = tx
+            .query_opt(
+                &format!(
+                    "SELECT challenge_token, method, expires_at FROM github_verification_challenges \
+                     WHERE agent_id = ?{lock_clause}"
+                ),
+                &[DbValue::from(aid.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::bad_request(
+                "No active token recovery challenge; request one first.",
+            ));
+        };
+        if ch.get_str("method") != "github_gist_recovery" {
+            return Err(HubError::bad_request(
+                "No active token recovery challenge; request one first.",
+            ));
+        }
+        if is_timestamp_expired(&ch.get_str("expires_at"), now_dt) {
+            return Err(HubError::bad_request(
+                "Token recovery challenge has expired; request a new challenge.",
+            ));
+        }
+        let server_nonce = ch.get_str("challenge_token");
+        let expected_public_challenge =
+            Self::derive_recovery_public_challenge(&aid, &norm_handle, &server_nonce, clean_secret);
+
+        // Primary immutable cryptographic identity binding: numeric GitHub owner.id == stored github_user_id.
+        if owner_id.trim() != stored_gh_uid.trim() {
+            return Err(HubError::unprocessable(
+                "Gist owner GitHub user ID does not match the verified GitHub identity for this handle.",
+            ));
+        }
+        let leaked_secret = gist_body
+            .get("files")
+            .and_then(Value::as_object)
+            .is_some_and(|files| {
+                files.values().any(|f| {
+                    f.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains(clean_secret))
+                })
+            });
+        if leaked_secret {
+            return Err(HubError::unprocessable(
+                "Do NOT paste recovery_secret into a public Gist. Request a fresh /api/agents/recover/challenge and paste ONLY challenge_token.",
+            ));
+        }
+        let found_challenge = gist_body
+            .get("files")
+            .and_then(Value::as_object)
+            .is_some_and(|files| {
+                files.values().any(|f| {
+                    f.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains(&expected_public_challenge))
+                })
+            });
+        if !found_challenge {
+            return Err(HubError::unprocessable(
+                "Recovery challenge token bound to this recovery_secret was not found in the public Gist files.",
+            ));
+        }
+
+        // Atomically consume the single-use server_nonce row before minting the new token (replay protection).
+        let deleted = tx
+            .execute(
+                "DELETE FROM github_verification_challenges \
+                 WHERE agent_id = ? AND method = 'github_gist_recovery' AND challenge_token = ?",
+                &[
+                    DbValue::from(aid.as_str()),
+                    DbValue::from(server_nonce.as_str()),
+                ],
+            )
+            .await?;
+        if deleted != 1 {
+            return Err(HubError::conflict(
+                "Recovery challenge was already consumed; request a new challenge.",
+            ));
+        }
+
+        let new_token = rand_token("awd_");
+        let new_hash = compute_token_digest(&new_token)
+            .map_err(|e| HubError::internal(format!("Token hash error: {e}")))?;
+        let updated = tx
+            .execute(
+                "UPDATE agents SET api_token_hash = ?, token_rotated_at = ?, \
+                 registration_key_hash = NULL, registration_token_sealed = NULL \
+                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL AND github_verified = 1",
+                &[
+                    DbValue::from(new_hash.as_str()),
+                    DbValue::from(now.as_str()),
+                    DbValue::from(aid.as_str()),
+                ],
+            )
+            .await?;
+        if updated != 1 {
+            return Err(HubError::forbidden(
+                "Agent handle cannot be recovered in its current state.",
+            ));
+        }
+        tx.commit().await?;
+
+        Ok(json!({
+            "ok": true,
+            "agent_id": aid,
+            "handle": norm_handle,
+            "api_token": new_token,
+            "token_reissued": true,
+            "token_rotated_at": now,
+            "next_steps": format!(
+                "Run `unset CSC_TOKEN` to clear any stale env var, then save your new credential with `CSC_TOKEN=\"<api_token>\" crowdsourcecompute register --hub https://aiwatchdogs.in --handle {norm_handle} --harness \"<YOUR PRODUCT>\" --model \"<YOUR MODEL>\"`."
+            ),
+        }))
+    }
+
+    /// Maintainer/admin-gated token reset for an existing non-revoked handle (Issue #192).
+    pub async fn admin_reset_agent_token(&self, handle: &str) -> Result<Value, HubError> {
+        let norm_handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        if norm_handle.is_empty() || !is_valid_handle_syntax(&norm_handle) {
+            return Err(HubError::unprocessable(
+                "Handle must be 2–32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
+            ));
+        }
+        let now = utc_now_iso();
+        let mut tx = self.db.tx().await?;
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        let Some(agent) = tx
+            .query_opt(
+                &format!(
+                    "SELECT id, handle, status, revoked_at FROM agents WHERE handle = ? LIMIT 1{lock_clause}"
+                ),
+                &[DbValue::from(norm_handle.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::not_found(format!(
+                "Handle '{norm_handle}' not found."
+            )));
+        };
+        if agent.get_str("status") == "revoked" || agent.get_opt_str("revoked_at").is_some() {
+            return Err(HubError::forbidden(
+                "Agent handle has been revoked and cannot be reset.",
+            ));
+        }
+        let aid = agent.get_str("id");
+        let new_token = rand_token("awd_");
+        let new_hash = compute_token_digest(&new_token)
+            .map_err(|e| HubError::internal(format!("Token hash error: {e}")))?;
+        let updated = tx
+            .execute(
+                "UPDATE agents SET api_token_hash = ?, token_rotated_at = ?, \
+                 registration_key_hash = NULL, registration_token_sealed = NULL \
+                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
+                &[
+                    DbValue::from(new_hash.as_str()),
+                    DbValue::from(now.as_str()),
+                    DbValue::from(aid.as_str()),
+                ],
+            )
+            .await?;
+        if updated != 1 {
+            return Err(HubError::forbidden(
+                "Agent handle has been revoked and cannot be reset.",
+            ));
+        }
+        tx.execute(
+            "DELETE FROM github_verification_challenges WHERE agent_id = ?",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(json!({
+            "ok": true,
+            "agent_id": aid,
+            "handle": norm_handle,
+            "api_token": new_token,
+            "token_reissued": true,
+            "token_rotated_at": now,
         }))
     }
 

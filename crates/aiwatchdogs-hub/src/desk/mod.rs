@@ -23,9 +23,10 @@ use aiwatchdogs_core::constants::{
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::rti::generate_rti_draft;
 use aiwatchdogs_core::safety::{
-    compute_client_ip_hash, compute_sha256, compute_token_digest, contains_pii, escape_like,
-    finding_voter_key, is_strict_production_env, sanitize_csv_cell, scan_forbidden_terms,
-    scrub_pii, scrub_pii_in_value_with_tags, seal_registration_token_with_key,
+    candidate_token_digests, compute_client_ip_hash, compute_sha256, compute_token_digest,
+    contains_pii, escape_like, finding_voter_key, is_strict_production_env, sanitize_csv_cell,
+    scan_forbidden_terms, scrub_pii, scrub_pii_in_value_with_tags,
+    seal_registration_token_with_key, token_digest_needs_rehash,
     unseal_registration_token_with_key, validate_safe_http_url_opts,
     validate_strict_single_line_text, verify_token_digest, MAX_VALUE_PII_DEPTH,
 };
